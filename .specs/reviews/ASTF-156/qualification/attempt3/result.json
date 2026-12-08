@@ -1,0 +1,13 @@
+{
+ "code": 0,
+ "out": {
+  "schema": "ship-ticket-supervisor-v1",
+  "outcome": "settled",
+  "wave_id": "W-Q",
+  "tickets": {
+   "T-1": "shipped"
+  },
+  "reasons": {},
+  "ticks": 32
+ }
+}

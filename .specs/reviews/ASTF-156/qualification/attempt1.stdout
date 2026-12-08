@@ -1,0 +1,35 @@
+{
+ "code": 2,
+ "out": {
+  "schema": "ship-ticket-supervisor-v1",
+  "outcome": "settled",
+  "wave_id": "W-Q",
+  "tickets": {
+   "T-1": "blocked"
+  },
+  "reasons": {
+   "T-1": {
+    "code": "second_opinion_provenance_mismatch",
+    "reason": "re5c6cff44e0c:T-1:review.second:rx-dev-ci-ebc1b5c3408a: route claude:claude-opus-4-8 requested, the provider reports it served claude-opus-4-8, claude-fable-5-2"
+   }
+  },
+  "ticks": 79
+ }
+}
+repo <SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo 
+bare <SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/origin.git
+blocked {"T-1":{"code":"second_opinion_provenance_mismatch","reason":"re5c6cff44e0c:T-1:review.second:rx-dev-ci-ebc1b5c3408a: route claude:claude-opus-4-8 requested, the provider reports it served claude-opus-4-8, claude-fable-5-2","op_id":"re5c6cff44e0c:T-1:review.second:rx-dev-ci-ebc1b5c3408a"}} 
+ship_ready undefined
+drive recorded ran 
+commit recorded published 
+push recorded published 
+pr recorded published 
+merge.validate recorded validated 
+ci.diagnose recorded ran 
+ci.deviate recorded recorded deviation_recorded
+drive recorded ran 
+review.primary recorded ran 
+review.second recorded ran 
+ebc1b5c Plan T-1
+b271dd8 base
+4c796ed init

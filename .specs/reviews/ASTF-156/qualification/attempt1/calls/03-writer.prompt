@@ -1,0 +1,18 @@
+# CI correction ci-ebc1b5c3408a for T-1 (run run-1)
+
+The required CI of the published head ebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6 failed: test, workflow:ci. Diagnosis re5c6cff44e0c:T-1:ci.diagnose:hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2: implementation.
+
+Cause: src/total.mjs sums item.price and ignores item.quantity. For [{price:5,quantity:3},{price:2,quantity:2}] it returns 5+2=7, but the expected total is 5*3+2*2=19.
+
+Evidence:
+- ✖ multiplies price by quantity (1.698209ms)
+- 7 !== 19
+- at TestContext.<anonymous> (file:///home/runner/work/widget/widget/test/total.test.mjs:4:53)
+- src/total.mjs:1: export const total = (items) => items.reduce((sum, item) => sum + item.price, 0);
+
+Files (the only files you may write): src/total.mjs
+
+Correction:
+In src/total.mjs, change the reducer to add item.price * item.quantity: `items.reduce((sum, item) => sum + item.price * item.quantity, 0)`. Do not change any test. To verify, run `node --test spec/smoke.test.mjs test/total.test.mjs`. All 3 tests must pass: 'totals a single item' gives 5, 'multiplies price by quantity' gives 19 and 'is zero for no items' gives 0.
+
+Keep every check and test meaningful: never weaken, skip or delete one to make CI pass.

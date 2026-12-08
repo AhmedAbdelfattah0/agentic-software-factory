@@ -1,0 +1,735 @@
+{
+ "schema": "ship-ticket-wave-journal-v1",
+ "wave_id": "W-Q",
+ "binding": {
+  "manifest_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+  "merge_strategy": "owner",
+  "review_routes": [
+   {
+    "role": "second_opinion",
+    "provider": "claude",
+    "model": "claude-opus-4-8"
+   }
+  ],
+  "publication": "pull_request"
+ },
+ "tick": null,
+ "ops": {
+  "re5c6cff44e0c:T-1:drive:s7": {
+   "op_id": "re5c6cff44e0c:T-1:drive:s7",
+   "ticket": "T-1",
+   "kind": "launch",
+   "op": "drive",
+   "gen": "s7",
+   "cwd": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo",
+   "bound_ms": 14400000,
+   "files": {
+    "prompt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s7.prompt",
+    "out": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s7.out",
+    "envelope": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s7.envelope.json",
+    "receipt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s7.receipt",
+    "input": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s7.input.json",
+    "brief": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s7.repair-brief.md",
+    "spec": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s7.publish.json",
+    "act": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s7.act",
+    "created": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s7.created",
+    "body": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s7.body.md"
+   },
+   "seq_at": 7,
+   "fp": "aaa8be74c2e0d29f",
+   "spec_kind": "engine",
+   "argv": [
+    "<HOME>/.nvm/versions/node/v22.23.1/bin/node",
+    "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runtime/4e361b7faf2b99fb37255bb23861e8f7ff04923e976d12df30b92105b6468c1a/ship-ticket/scripts/run-engine.mjs",
+    "drive",
+    "--repo",
+    "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo",
+    "--ticket",
+    "T-1",
+    "--run-id",
+    "run-1",
+    "--review-routes",
+    "claude:claude-opus-4-8"
+   ],
+   "state": "recorded",
+   "probes": 0,
+   "attempt": 1,
+   "pid": 67325,
+   "pgid": 67325,
+   "leader_start": "Tue Dec  8 08:52:31 2026",
+   "attempt_id": "re5c6cff44e0c_T-1_drive_s7.a1",
+   "deadline": {
+    "schema": "ship-ticket-deadline-v0",
+    "limit_ms": 14400000,
+    "clock": "uv_hrtime+boot_id",
+    "boot_id": "5B850DAF-BC28-4286-8632-14EFAB31B7E4",
+    "start_ns": "258553285762916",
+    "observed_ns": "258553285762916",
+    "charged_ms": 0,
+    "unmeasured": [],
+    "measurement": "measured"
+   },
+   "released": true,
+   "result": {
+    "outcome": "ran",
+    "exit_code": 0,
+    "out": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s7.out"
+   }
+  },
+  "re5c6cff44e0c:T-1:commit:c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b": {
+   "op_id": "re5c6cff44e0c:T-1:commit:c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b",
+   "ticket": "T-1",
+   "kind": "launch",
+   "op": "commit",
+   "gen": "c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b",
+   "cwd": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo",
+   "bound_ms": 900000,
+   "files": {
+    "prompt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__commit__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.prompt",
+    "out": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__commit__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.out",
+    "envelope": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__commit__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.envelope.json",
+    "receipt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__commit__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.receipt",
+    "input": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__commit__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.input.json",
+    "brief": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__commit__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.repair-brief.md",
+    "spec": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__commit__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.publish.json",
+    "act": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__commit__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.act",
+    "created": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__commit__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.created",
+    "body": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__commit__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.body.md"
+   },
+   "seq_at": 7,
+   "spec_kind": "publish",
+   "mode": "run",
+   "publish_spec": {
+    "op": "commit",
+    "worktree": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo",
+    "ticket": "T-1",
+    "branch": "feat/T-1-widget",
+    "merge_base": "b271dd8e1f8e08bf1555f691b969562384db4068",
+    "candidate": "02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b",
+    "base_ref": "main",
+    "exclusions": [
+     ".specs/plans/T-1.md",
+     "session-log.md"
+    ],
+    "candidate_state": {
+     "config": {
+      "pinnedBase": {
+       "remote": "origin"
+      },
+      "base": "main"
+     },
+     "base": {
+      "remote": "origin",
+      "identity": "github.com/acme/widget",
+      "ref": "main",
+      "sha": "b271dd8e1f8e08bf1555f691b969562384db4068",
+      "merge_base": "b271dd8e1f8e08bf1555f691b969562384db4068",
+      "pinned_at_seq": 2
+     }
+    },
+    "message": "Plan T-1",
+    "act_file": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__commit__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.act",
+    "created_file": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__commit__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.created"
+   },
+   "state": "recorded",
+   "probes": 0,
+   "attempt": 1,
+   "pid": 5344,
+   "pgid": 5344,
+   "leader_start": "Tue Dec  8 08:52:37 2026",
+   "attempt_id": "re5c6cff44e0c_T-1_commit_c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.a1",
+   "deadline": {
+    "schema": "ship-ticket-deadline-v0",
+    "limit_ms": 900000,
+    "clock": "uv_hrtime+boot_id",
+    "boot_id": "5B850DAF-BC28-4286-8632-14EFAB31B7E4",
+    "start_ns": "258559612864083",
+    "observed_ns": "258559612864083",
+    "charged_ms": 0,
+    "unmeasured": [],
+    "measurement": "measured"
+   },
+   "released": true,
+   "result": {
+    "outcome": "published",
+    "how": "adopted",
+    "commit": "ebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6",
+    "tree": "031e0bf015887cbb8ee62ac34ebd8d0a03634b80",
+    "parent": "b271dd8e1f8e08bf1555f691b969562384db4068",
+    "candidate": "02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b"
+   }
+  },
+  "re5c6cff44e0c:T-1:push:c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b": {
+   "op_id": "re5c6cff44e0c:T-1:push:c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b",
+   "ticket": "T-1",
+   "kind": "launch",
+   "op": "push",
+   "gen": "c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b",
+   "cwd": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo",
+   "bound_ms": 900000,
+   "files": {
+    "prompt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__push__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.prompt",
+    "out": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__push__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.out",
+    "envelope": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__push__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.envelope.json",
+    "receipt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__push__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.receipt",
+    "input": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__push__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.input.json",
+    "brief": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__push__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.repair-brief.md",
+    "spec": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__push__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.publish.json",
+    "act": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__push__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.act",
+    "created": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__push__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.created",
+    "body": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__push__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.body.md"
+   },
+   "seq_at": 7,
+   "spec_kind": "publish",
+   "mode": "run",
+   "publish_spec": {
+    "op": "push",
+    "worktree": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo",
+    "ticket": "T-1",
+    "branch": "feat/T-1-widget",
+    "merge_base": "b271dd8e1f8e08bf1555f691b969562384db4068",
+    "candidate": "02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b",
+    "base_ref": "main",
+    "exclusions": [
+     ".specs/plans/T-1.md",
+     "session-log.md"
+    ],
+    "candidate_state": {
+     "config": {
+      "pinnedBase": {
+       "remote": "origin"
+      },
+      "base": "main"
+     },
+     "base": {
+      "remote": "origin",
+      "identity": "github.com/acme/widget",
+      "ref": "main",
+      "sha": "b271dd8e1f8e08bf1555f691b969562384db4068",
+      "merge_base": "b271dd8e1f8e08bf1555f691b969562384db4068",
+      "pinned_at_seq": 2
+     }
+    },
+    "remote": "origin",
+    "identity": "github.com/acme/widget",
+    "oid": "ebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6",
+    "ship_ready_seq": 6,
+    "act_file": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__push__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.act",
+    "created_file": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__push__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.created"
+   },
+   "state": "recorded",
+   "probes": 0,
+   "attempt": 1,
+   "pid": 40983,
+   "pgid": 40983,
+   "leader_start": "Tue Dec  8 08:52:43 2026",
+   "attempt_id": "re5c6cff44e0c_T-1_push_c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.a1",
+   "deadline": {
+    "schema": "ship-ticket-deadline-v0",
+    "limit_ms": 900000,
+    "clock": "uv_hrtime+boot_id",
+    "boot_id": "5B850DAF-BC28-4286-8632-14EFAB31B7E4",
+    "start_ns": "258565999026000",
+    "observed_ns": "258565999026000",
+    "charged_ms": 0,
+    "unmeasured": [],
+    "measurement": "measured"
+   },
+   "released": true,
+   "result": {
+    "outcome": "published",
+    "how": "done",
+    "oid": "ebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6"
+   }
+  },
+  "re5c6cff44e0c:T-1:pr:c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b": {
+   "op_id": "re5c6cff44e0c:T-1:pr:c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b",
+   "ticket": "T-1",
+   "kind": "launch",
+   "op": "pr",
+   "gen": "c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b",
+   "cwd": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo",
+   "bound_ms": 900000,
+   "files": {
+    "prompt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__pr__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.prompt",
+    "out": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__pr__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.out",
+    "envelope": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__pr__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.envelope.json",
+    "receipt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__pr__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.receipt",
+    "input": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__pr__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.input.json",
+    "brief": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__pr__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.repair-brief.md",
+    "spec": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__pr__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.publish.json",
+    "act": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__pr__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.act",
+    "created": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__pr__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.created",
+    "body": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__pr__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.body.md"
+   },
+   "seq_at": 7,
+   "spec_kind": "publish",
+   "mode": "run",
+   "publish_spec": {
+    "op": "pr",
+    "worktree": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo",
+    "ticket": "T-1",
+    "remote": "origin",
+    "identity": "github.com/acme/widget",
+    "owner": "acme",
+    "repo": "widget",
+    "branch": "feat/T-1-widget",
+    "base": "main",
+    "oid": "ebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6",
+    "candidate": "02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b",
+    "title": "Plan T-1",
+    "body_sha256": "0df2846aed338519536e77c64f71a19a089fed8e2f59e8da6c3708d22ac8eaa9",
+    "base_ref": "main",
+    "merge_base": "b271dd8e1f8e08bf1555f691b969562384db4068",
+    "act_file": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__pr__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.act",
+    "created_file": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__pr__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.created",
+    "body_file": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__pr__c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.body.md"
+   },
+   "state": "recorded",
+   "probes": 0,
+   "attempt": 1,
+   "pid": 70431,
+   "pgid": 70431,
+   "leader_start": "Tue Dec  8 08:52:50 2026",
+   "attempt_id": "re5c6cff44e0c_T-1_pr_c02d9810d02af33ad39015d33393be0cbddf6ff7a84b65617effedc4f05e6db5b.a1",
+   "deadline": {
+    "schema": "ship-ticket-deadline-v0",
+    "limit_ms": 900000,
+    "clock": "uv_hrtime+boot_id",
+    "boot_id": "5B850DAF-BC28-4286-8632-14EFAB31B7E4",
+    "start_ns": "258572889059458",
+    "observed_ns": "258572889059458",
+    "charged_ms": 0,
+    "unmeasured": [],
+    "measurement": "measured"
+   },
+   "released": true,
+   "result": {
+    "outcome": "published",
+    "how": "done",
+    "number": 7,
+    "url": "https://github.com/acme/widget/pull/7",
+    "body_sha256": "0df2846aed338519536e77c64f71a19a089fed8e2f59e8da6c3708d22ac8eaa9"
+   }
+  },
+  "re5c6cff44e0c:T-1:merge.validate:hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v": {
+   "op_id": "re5c6cff44e0c:T-1:merge.validate:hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v",
+   "ticket": "T-1",
+   "kind": "launch",
+   "op": "merge.validate",
+   "gen": "hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v",
+   "cwd": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo",
+   "files": {
+    "prompt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__merge.validate__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v.prompt",
+    "out": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__merge.validate__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v.out",
+    "envelope": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__merge.validate__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v.envelope.json",
+    "receipt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__merge.validate__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v.receipt",
+    "input": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__merge.validate__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v.input.json",
+    "brief": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__merge.validate__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v.repair-brief.md",
+    "spec": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__merge.validate__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v.publish.json",
+    "act": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__merge.validate__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v.act",
+    "created": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__merge.validate__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v.created",
+    "body": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__merge.validate__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v.body.md"
+   },
+   "seq_at": 7,
+   "spec_kind": "direct",
+   "argv": [
+    "<HOME>/.nvm/versions/node/v22.23.1/bin/node",
+    "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runtime/4e361b7faf2b99fb37255bb23861e8f7ff04923e976d12df30b92105b6468c1a/ship-ticket/scripts/merge-ops.mjs",
+    "run",
+    "--input",
+    "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__merge.validate__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v.input.json"
+   ],
+   "state": "recorded",
+   "probes": 0,
+   "attempt": 1,
+   "pid": 2738,
+   "pgid": 2738,
+   "leader_start": "Tue Dec  8 08:52:57 2026",
+   "attempt_id": "re5c6cff44e0c_T-1_merge.validate_hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v.a1",
+   "deadline": null,
+   "released": true,
+   "result": {
+    "schema": "ship-ticket-merge-result-v1",
+    "acted": false,
+    "outcome": "validated",
+    "failures": [
+     {
+      "code": "ci_failed",
+      "kind": "hard",
+      "detail": "test, workflow:ci"
+     }
+    ],
+    "protection": {
+     "branch": "not protected",
+     "rules": "read",
+     "required": [
+      "test"
+     ],
+     "merge_queue": false
+    },
+    "deploy_obligations": [],
+    "ci_evidence": {
+     "failed": [
+      "test",
+      "workflow:ci"
+     ],
+     "not_started": false,
+     "runs": [
+      900
+     ],
+     "rerun_targets": [],
+     "checks": [
+      {
+       "name": "test",
+       "id": 501
+      }
+     ],
+     "run_attempts": [
+      {
+       "id": 900,
+       "attempt": 1
+      }
+     ],
+     "jobs": [
+      {
+       "id": 501,
+       "name": "test",
+       "run_id": 900,
+       "conclusion": "failure",
+       "steps_executed": 2,
+       "failed_steps": [
+        "test"
+       ]
+      }
+     ],
+     "logs": [
+      "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__merge.validate__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v.input.json.ci/logs/501.txt"
+     ]
+    }
+   }
+  },
+  "re5c6cff44e0c:T-1:ci.diagnose:hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2": {
+   "op_id": "re5c6cff44e0c:T-1:ci.diagnose:hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2",
+   "ticket": "T-1",
+   "kind": "launch",
+   "op": "ci.diagnose",
+   "gen": "hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2",
+   "cwd": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo",
+   "bound_ms": 2700000,
+   "files": {
+    "prompt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__ci.diagnose__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2.prompt",
+    "out": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__ci.diagnose__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2.out",
+    "envelope": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__ci.diagnose__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2.envelope.json",
+    "receipt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__ci.diagnose__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2.receipt",
+    "input": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__ci.diagnose__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2.input.json",
+    "brief": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__ci.diagnose__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2.repair-brief.md",
+    "spec": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__ci.diagnose__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2.publish.json",
+    "act": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__ci.diagnose__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2.act",
+    "created": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__ci.diagnose__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2.created",
+    "body": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__ci.diagnose__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2.body.md"
+   },
+   "seq_at": 7,
+   "head": "ebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6",
+   "failing": [
+    "test",
+    "workflow:ci"
+   ],
+   "candidates": [],
+   "evidence_op": "re5c6cff44e0c:T-1:merge.validate:hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.v",
+   "spec_kind": "agent",
+   "route": {
+    "provider": "claude",
+    "modelMap": {
+     "strong": "claude-opus-5-5"
+    },
+    "billing": "subscription"
+   },
+   "node_id": "ci-diagnose",
+   "requested": {
+    "provider": "claude",
+    "model": "claude-opus-5-5"
+   },
+   "state": "recorded",
+   "probes": 0,
+   "attempt": 1,
+   "pid": 46664,
+   "pgid": 46664,
+   "leader_start": "Tue Dec  8 08:53:05 2026",
+   "attempt_id": "re5c6cff44e0c_T-1_ci.diagnose_hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2.a1",
+   "deadline": {
+    "schema": "ship-ticket-deadline-v0",
+    "limit_ms": 2700000,
+    "clock": "uv_hrtime+boot_id",
+    "boot_id": "5B850DAF-BC28-4286-8632-14EFAB31B7E4",
+    "start_ns": "258588145377291",
+    "observed_ns": "258588145377291",
+    "charged_ms": 0,
+    "unmeasured": [],
+    "measurement": "measured"
+   },
+   "launched": {
+    "provider": "claude",
+    "model": "claude-opus-5-5"
+   },
+   "released": true,
+   "progress": {
+    "sig": "7374a394a4a738b8",
+    "since": 1796719991336,
+    "at": 1796719991336
+   },
+   "result": {
+    "outcome": "ran",
+    "at": 1796719997299,
+    "exit_code": 0,
+    "out": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__ci.diagnose__hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2.out"
+   },
+   "diagnosis": {
+    "class": "implementation",
+    "cause": "src/total.mjs sums item.price and ignores item.quantity. For [{price:5,quantity:3},{price:2,quantity:2}] it returns 5+2=7, but the expected total is 5*3+2*2=19.",
+    "evidence": [
+     "✖ multiplies price by quantity (1.698209ms)",
+     "7 !== 19",
+     "at TestContext.<anonymous> (file:///home/runner/work/widget/widget/test/total.test.mjs:4:53)",
+     "src/total.mjs:1: export const total = (items) => items.reduce((sum, item) => sum + item.price, 0);"
+    ],
+    "paths": [
+     "src/total.mjs"
+    ],
+    "brief": "In src/total.mjs, change the reducer to add item.price * item.quantity: `items.reduce((sum, item) => sum + item.price * item.quantity, 0)`. Do not change any test. To verify, run `node --test spec/smoke.test.mjs test/total.test.mjs`. All 3 tests must pass: 'totals a single item' gives 5, 'multiplies price by quantity' gives 19 and 'is zero for no items' gives 0.",
+    "rca": null
+   },
+   "identity": "ci-ebc1b5c3408a",
+   "occurrence": 1,
+   "run": 1
+  },
+  "re5c6cff44e0c:T-1:ci.deviate:hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6": {
+   "op_id": "re5c6cff44e0c:T-1:ci.deviate:hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6",
+   "ticket": "T-1",
+   "kind": "call",
+   "op": "ci.deviate",
+   "gen": "hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6",
+   "deviation": "ci-ebc1b5c3408a",
+   "diagnosis_op": "re5c6cff44e0c:T-1:ci.diagnose:hebc1b5c3408a99c7d1d0d95ddf8b5c7f6cc1a0b6.ecf58cabde2",
+   "paths": [
+    "src/total.mjs"
+   ],
+   "brief": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/ci-recovery/ci-ebc1b5c3408a.md",
+   "state": "recorded",
+   "probes": 0,
+   "attempt": 1,
+   "result": {
+    "outcome": "recorded",
+    "code": "deviation_recorded",
+    "node": "a"
+   }
+  },
+  "re5c6cff44e0c:T-1:drive:s8": {
+   "op_id": "re5c6cff44e0c:T-1:drive:s8",
+   "ticket": "T-1",
+   "kind": "launch",
+   "op": "drive",
+   "gen": "s8",
+   "cwd": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo",
+   "bound_ms": 14400000,
+   "files": {
+    "prompt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s8.prompt",
+    "out": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s8.out",
+    "envelope": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s8.envelope.json",
+    "receipt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s8.receipt",
+    "input": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s8.input.json",
+    "brief": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s8.repair-brief.md",
+    "spec": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s8.publish.json",
+    "act": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s8.act",
+    "created": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s8.created",
+    "body": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s8.body.md"
+   },
+   "seq_at": 8,
+   "fp": "3963082e8f86eee5",
+   "spec_kind": "engine",
+   "argv": [
+    "<HOME>/.nvm/versions/node/v22.23.1/bin/node",
+    "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runtime/4e361b7faf2b99fb37255bb23861e8f7ff04923e976d12df30b92105b6468c1a/ship-ticket/scripts/run-engine.mjs",
+    "drive",
+    "--repo",
+    "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo",
+    "--ticket",
+    "T-1",
+    "--run-id",
+    "run-1",
+    "--review-routes",
+    "claude:claude-opus-4-8"
+   ],
+   "state": "recorded",
+   "probes": 0,
+   "attempt": 1,
+   "pid": 51470,
+   "pgid": 51470,
+   "leader_start": "Tue Dec  8 08:53:25 2026",
+   "attempt_id": "re5c6cff44e0c_T-1_drive_s8.a1",
+   "deadline": {
+    "schema": "ship-ticket-deadline-v0",
+    "limit_ms": 14400000,
+    "clock": "uv_hrtime+boot_id",
+    "boot_id": "5B850DAF-BC28-4286-8632-14EFAB31B7E4",
+    "start_ns": "258607285740916",
+    "observed_ns": "258607285740916",
+    "charged_ms": 0,
+    "unmeasured": [],
+    "measurement": "measured"
+   },
+   "released": true,
+   "progress": {
+    "sig": "6e83676c970a392e",
+    "since": 1796720010665,
+    "at": 1796720010665
+   },
+   "result": {
+    "outcome": "ran",
+    "exit_code": 0,
+    "out": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__drive__s8.out"
+   }
+  },
+  "re5c6cff44e0c:T-1:review.primary:rx-dev-ci-ebc1b5c3408a": {
+   "op_id": "re5c6cff44e0c:T-1:review.primary:rx-dev-ci-ebc1b5c3408a",
+   "ticket": "T-1",
+   "kind": "launch",
+   "op": "review.primary",
+   "gen": "rx-dev-ci-ebc1b5c3408a",
+   "cwd": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo",
+   "bound_ms": 2700000,
+   "files": {
+    "prompt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.primary__rx-dev-ci-ebc1b5c3408a.prompt",
+    "out": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.primary__rx-dev-ci-ebc1b5c3408a.out",
+    "envelope": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.primary__rx-dev-ci-ebc1b5c3408a.envelope.json",
+    "receipt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.primary__rx-dev-ci-ebc1b5c3408a.receipt",
+    "input": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.primary__rx-dev-ci-ebc1b5c3408a.input.json",
+    "brief": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.primary__rx-dev-ci-ebc1b5c3408a.repair-brief.md",
+    "spec": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.primary__rx-dev-ci-ebc1b5c3408a.publish.json",
+    "act": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.primary__rx-dev-ci-ebc1b5c3408a.act",
+    "created": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.primary__rx-dev-ci-ebc1b5c3408a.created",
+    "body": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.primary__rx-dev-ci-ebc1b5c3408a.body.md"
+   },
+   "seq_at": 9,
+   "spec_kind": "agent",
+   "route": {
+    "provider": "claude",
+    "modelMap": {
+     "strong": "claude-opus-5-5"
+    },
+    "billing": "subscription"
+   },
+   "node_id": "review-primary",
+   "requested": {
+    "provider": "claude",
+    "model": "claude-opus-5-5"
+   },
+   "state": "recorded",
+   "probes": 0,
+   "attempt": 1,
+   "pid": 29689,
+   "pgid": 29689,
+   "leader_start": "Tue Dec  8 08:53:37 2026",
+   "attempt_id": "re5c6cff44e0c_T-1_review.primary_rx-dev-ci-ebc1b5c3408a.a1",
+   "deadline": {
+    "schema": "ship-ticket-deadline-v0",
+    "limit_ms": 2700000,
+    "clock": "uv_hrtime+boot_id",
+    "boot_id": "5B850DAF-BC28-4286-8632-14EFAB31B7E4",
+    "start_ns": "258619953856166",
+    "observed_ns": "258619953856166",
+    "charged_ms": 0,
+    "unmeasured": [],
+    "measurement": "measured"
+   },
+   "launched": {
+    "provider": "claude",
+    "model": "claude-opus-5-5"
+   },
+   "released": true,
+   "progress": {
+    "sig": "d5a46b93a4ebb89f",
+    "since": 1796720052305,
+    "at": 1796720052305
+   },
+   "result": {
+    "outcome": "ran",
+    "at": 1796720057945,
+    "exit_code": 0,
+    "out": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.primary__rx-dev-ci-ebc1b5c3408a.out"
+   }
+  },
+  "re5c6cff44e0c:T-1:review.second:rx-dev-ci-ebc1b5c3408a": {
+   "op_id": "re5c6cff44e0c:T-1:review.second:rx-dev-ci-ebc1b5c3408a",
+   "ticket": "T-1",
+   "kind": "launch",
+   "op": "review.second",
+   "gen": "rx-dev-ci-ebc1b5c3408a",
+   "cwd": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo",
+   "bound_ms": null,
+   "files": {
+    "prompt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.second__rx-dev-ci-ebc1b5c3408a.prompt",
+    "out": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.second__rx-dev-ci-ebc1b5c3408a.out",
+    "envelope": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.second__rx-dev-ci-ebc1b5c3408a.envelope.json",
+    "receipt": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.second__rx-dev-ci-ebc1b5c3408a.receipt",
+    "input": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.second__rx-dev-ci-ebc1b5c3408a.input.json",
+    "brief": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.second__rx-dev-ci-ebc1b5c3408a.repair-brief.md",
+    "spec": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.second__rx-dev-ci-ebc1b5c3408a.publish.json",
+    "act": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.second__rx-dev-ci-ebc1b5c3408a.act",
+    "created": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.second__rx-dev-ci-ebc1b5c3408a.created",
+    "body": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.second__rx-dev-ci-ebc1b5c3408a.body.md"
+   },
+   "seq_at": 9,
+   "spec_kind": "agent",
+   "route": {
+    "provider": "claude",
+    "modelMap": {
+     "strong": "claude-opus-4-8"
+    },
+    "billing": "subscription"
+   },
+   "node_id": "review-second",
+   "requested": {
+    "provider": "claude",
+    "model": "claude-opus-4-8"
+   },
+   "state": "recorded",
+   "probes": 0,
+   "attempt": 1,
+   "pid": 31143,
+   "pgid": 31143,
+   "leader_start": "Tue Dec  8 08:53:37 2026",
+   "attempt_id": "re5c6cff44e0c_T-1_review.second_rx-dev-ci-ebc1b5c3408a.a1",
+   "deadline": null,
+   "launched": {
+    "provider": "claude",
+    "model": "claude-opus-4-8"
+   },
+   "released": true,
+   "progress": {
+    "sig": "7c73a78a007583b8",
+    "since": 1796720403116,
+    "at": 1796720403116
+   },
+   "result": {
+    "outcome": "ran",
+    "at": 1796720408691,
+    "exit_code": 0,
+    "out": "<SCRATCH>/qual/attempt1/tmp/run-engine-test-Cinf3e/repo/.git/ai-skills/ship-ticket/runs/T-1/supervisor/re5c6cff44e0c__T-1__review.second__rx-dev-ci-ebc1b5c3408a.out"
+   }
+  }
+ },
+ "blocked": {
+  "T-1": {
+   "code": "second_opinion_provenance_mismatch",
+   "reason": "re5c6cff44e0c:T-1:review.second:rx-dev-ci-ebc1b5c3408a: route claude:claude-opus-4-8 requested, the provider reports it served claude-opus-4-8, claude-fable-5-2",
+   "op_id": "re5c6cff44e0c:T-1:review.second:rx-dev-ci-ebc1b5c3408a"
+  }
+ },
+ "unblocked": {},
+ "ship_ready": {},
+ "base_sync": {},
+ "slots": [],
+ "admission_skips": {},
+ "dead_ends": {}
+}
