@@ -106,3 +106,20 @@ test('a relative CODEX_HOME is resolved, so the login link does not dangle', (t)
   const home = codexAgentHome({ ...p.env, CODEX_HOME: relative(process.cwd(), p.own) });
   assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), '{"tokens":1}');
 });
+
+test('a sign-in made in the agent home before its first use is kept', (t) => {
+  const p = person(t);
+  write(join(`${p.own}.ship-ticket`, 'auth.json'), '{"separate":true}');
+  const home = codexAgentHome(p.env);
+  codexAgentHome(p.env);
+  assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), '{"separate":true}');
+  assert.equal(readFileSync(join(p.own, 'auth.json'), 'utf8'), '{"tokens":1}');
+});
+
+test('a hard-linked login is removed at sign-out (the Windows path)', (t) => {
+  const p = person(t);
+  const home = codexAgentHome(p.env, 'subscription', 'win32');
+  rmSync(join(p.own, 'auth.json'));
+  codexAgentHome(p.env, 'subscription', 'win32');
+  assert.ok(!existsSync(join(home, 'auth.json')));
+});

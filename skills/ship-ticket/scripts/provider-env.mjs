@@ -136,11 +136,13 @@ export function codexAgentHome(env = process.env, billing = 'subscription', plat
   const login = join(own, 'auth.json'), linked = join(home, 'auth.json');
   let now = null;
   try { now = lstatSync(linked, { bigint: true }); } catch { /* none yet */ }
+  const ours = !now || now.isSymbolicLink() || String(now.ino) === before?.linkedIno; // else: a sign-in made in this home itself
+  if (!ours) return home;
   if (existsSync(login)) {
+    mark(String(statSync(login, { bigint: true }).ino)); // before linking: an interrupted setup still knows the hard link is ours
     if (platform === 'win32') place('auth.json', (tmp) => linkSync(login, tmp)); // a symlink needs a privilege there
     else if (!now?.isSymbolicLink() || readlinkSync(linked) !== login) place('auth.json', (tmp) => symlinkSync(login, tmp));
-    mark(String(lstatSync(linked, { bigint: true }).ino));
-  } else if (now && (now.isSymbolicLink() || String(now.ino) === before?.linkedIno)) rmSync(linked, { force: true }); // signed out; a login made in this home itself stays
+  } else if (now) rmSync(linked, { force: true }); // signed out
   return home;
 }
 
