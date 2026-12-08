@@ -12,6 +12,7 @@ import {
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { createHash } from 'node:crypto';
 import { aggregate, buildRun, SUMMARY_SCHEMA, withMeasured } from './run-summary.mjs';
 import { CEILING_METRICS, GAP_REASONS, IDENTITY_ACTIVITIES, SKILL_REVISION, STRING_METRICS, expectedReviewRoles } from './review-intervals.mjs';
@@ -209,6 +210,7 @@ function git(repo, args) {
   const result = spawnSync('git', ['-C', repo, ...args], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    env: scrubbedGitEnv(), // ASTF-192
   });
   if (result.status !== 0) {
     fail(result.stderr.trim() || `git ${args.join(' ')} failed`);

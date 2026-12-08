@@ -9,6 +9,7 @@
  * (S-28a, S-15). This module lives beside the engine, not in lib/: lib/ holds the hardened git runner and its directory scans.
  */
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { authGit } from './engine-base.mjs';
 
 const SAFE_REMOTE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -33,7 +34,7 @@ export const sameRepository = (a, b) => Boolean(a?.slug && b?.slug) && a.slug.to
 
 /** EVERY configured value of `key` (all scopes): { ok: true, values } ([] when unset, git exit 1) | { ok: false, reason } (any other failure). */
 function configAll(repoRoot, key) {
-  const r = spawnSync('git', ['config', '--get-all', key], { cwd: repoRoot, encoding: 'utf8', timeout: 30000 });
+  const r = spawnSync('git', ['config', '--get-all', key], { cwd: repoRoot, encoding: 'utf8', timeout: 30000, env: scrubbedGitEnv() });
   if (r.status === 1 && !r.error) return { ok: true, values: [] };
   if (r.status !== 0 || r.error) return { ok: false, reason: `git config --get-all ${key} failed (${(r.stderr || r.error?.message || `exit ${r.status}`).trim()})` };
   return { ok: true, values: r.stdout.split('\n').map(s => s.trim()).filter(Boolean) };
@@ -86,7 +87,7 @@ export function remoteUrl(repoRoot, name) {
  */
 export function resolveBaseRef(S, repoRoot, remote) {
   if (S?.config?.base && S.config.base !== 'HEAD') return { ok: true, ref: S.config.base };
-  const r = authGit(repoRoot, ['ls-remote', '--symref', '--', remote, 'HEAD']);
+  const r = authGit(repoRoot, ['ls-remote', '--symref', '--', remote, 'HEAD'], { env: scrubbedGitEnv() });
   if (r.status !== 0) return no('base_remote_unavailable', `git ls-remote --symref ${remote} HEAD failed (${(r.stderr || r.error?.message || `exit ${r.status}`).trim()}): the default branch cannot be resolved`);
   const m = /^ref: refs\/heads\/(\S+)\s+HEAD$/m.exec(r.stdout);
   return m ? { ok: true, ref: m[1] } : no('base_remote_unavailable', `remote ${remote} names no default branch (ls-remote --symref HEAD): bind config.base`);

@@ -21,6 +21,7 @@
  *   pin/unpin  keep T, R and N reachable under run-private refs while the step is in flight (a gc never takes them).
  */
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { lstatSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -30,9 +31,9 @@ const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const SAFE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 const GIT_TIMEOUT_MS = 120 * 1000;
 /** The environment of every git call: no inherited GIT_* (no redirected index, dir or object store), no prompt, no replace refs. */
-const env = (extra = {}) => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))), GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1', ...extra });
+const env = (extra = {}) => scrubbedGitEnv({ GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1', ...extra });
 const runner = (cwd) => (args, { extra, input, timeout = GIT_TIMEOUT_MS } = {}) => spawnSync('git', ['--no-replace-objects', '-C', cwd, ...args],
-  { encoding: 'utf8', timeout, maxBuffer: 256 * 1024 * 1024, env: env(extra), ...(input !== undefined ? { input } : {}) });
+  { encoding: 'utf8', timeout, maxBuffer: 256 * 1024 * 1024, ...(input !== undefined ? { input } : {}), env: env(extra) });
 /** The bound of a remote read under the journal lock (ls-remote, fetch), like the supervisor's other remote reads. */
 const REMOTE_TIMEOUT_MS = 60 * 1000;
 const no = (code, reason, extra = {}) => ({ ok: false, code, reason, ...extra });

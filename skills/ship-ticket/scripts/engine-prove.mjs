@@ -31,6 +31,7 @@ import { statSync, accessSync, openSync, readSync, closeSync, realpathSync, cons
 import { randomUUID, createHash } from 'node:crypto';
 import { delimiter, isAbsolute, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { prepare, checkInvocation } from './fast-checks.mjs';
 import { note, sha, estimateMs, securityOn, entryAncestors, earlyChecksOn, judgment, PROOF_CLASSIFICATIONS, openFailure } from './engine-dag.mjs';
 import { baseCandidate, baseCommit, onBase } from './engine-base-read.mjs';
@@ -391,7 +392,7 @@ function rerunSet(S, inputs, prior) {
 export function mergeBase(E) {
   const b = baseOf(E);
   if (!b) return null;
-  const r = onBase(E.S, () => spawnSync('git', ['merge-base', 'HEAD', b], { cwd: E.ctx.repoRoot, encoding: 'utf8', timeout: 60000 }));
+  const r = onBase(E.S, () => spawnSync('git', ['merge-base', 'HEAD', b], { cwd: E.ctx.repoRoot, encoding: 'utf8', timeout: 60000, env: scrubbedGitEnv() }));
   return r.status === 0 ? r.stdout.trim() : null;
 }
 

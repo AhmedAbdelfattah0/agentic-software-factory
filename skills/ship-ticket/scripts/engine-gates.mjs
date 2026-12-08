@@ -12,6 +12,7 @@ import { existsSync, statSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { gateRed, gateReview, gateShipReady, specResults, redOwed, findingRecurrence, reviewRecordsOf, answeredGenerations } from './gate.mjs';
 import * as io from './engine-io.mjs';
 import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
@@ -1037,7 +1038,7 @@ const MAX_ADDED_BYTES = 1024 * 1024;
 function changedFiles(E, paths) {
   const root = E.ctx.repoRoot, added = new Map();
   const r = onBase(E.S, () => spawnSync('git', ['-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', '-U0', baseRef(E.S), '--'],
-    { cwd: root, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 60000 }));
+    { cwd: root, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 60000, env: scrubbedGitEnv() }));
   if (r.status === 0) for (const [p, lines] of addedLinesByFile(r.stdout)) added.set(p, lines);
   return paths.map(p => {
     if (added.has(p)) return { path: p, added: added.get(p) };

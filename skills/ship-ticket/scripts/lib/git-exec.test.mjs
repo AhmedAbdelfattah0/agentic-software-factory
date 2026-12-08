@@ -846,6 +846,7 @@ const OUT_OF_SCOPE = {
   'deadline.mjs': 'S1 persisted deadline record and the D5 duration telemetry; spawns `sysctl -n kern.bootsessionuuid` (darwin) only, never git',
   'test-tmp.test-helper.mjs': 'ASTF-160 test tooling (imported only by tests): mkdtemp and rmSync of the temp directories a test process created; spawns nothing, never git',
   'shape.mjs': 'S-30b closed-schema validator; no fs, child_process or git output (uses Reflect for own-key reads, which T4a would refuse)',
+  'git-env.mjs': 'ASTF-192 the environment of every git child outside the hermetic runner (scrubAmbient plus a closed list of kept keys); spawns nothing and reads no git output',
 };
 /**
  * Where an import or re-export specifier lands, resolved as Node's ESM resolver does: a watched builtin name is itself;

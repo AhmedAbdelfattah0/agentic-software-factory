@@ -19,7 +19,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, dirname, posix } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { testKindsVerdict, CODES, POINTS, LIMITS } from './engine-test-kinds.mjs';
@@ -545,7 +545,8 @@ function closure(entry) {
     if (seen.has(f)) continue;
     seen.add(f);
     const src = readFileSync(join(HERE, f), 'utf8');
-    for (const m of src.matchAll(/(?:from|import\()\s*'\.\/([^']+)'/g)) todo.push(m[1]);
+    // relative to the importing module (ASTF-192: lib/git-env.mjs imports ./git-exec.mjs, a sibling under lib/)
+    for (const m of src.matchAll(/(?:from|import\()\s*'\.\/([^']+)'/g)) todo.push(posix.join(posix.dirname(f), m[1]));
   }
   return [...seen].sort();
 }

@@ -51,6 +51,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { pathToFileURL } from 'node:url';
 import { aggregateUsage, attachUsage, buildRun, engineResources, truncatedOutputs, union, withMeasured } from './run-summary.mjs';
 import { unitProjection, unitStates } from './engine-units.mjs';
@@ -454,7 +455,7 @@ function parseArgs(argv) {
 }
 
 function git(repo, args) {
-  const r = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000 });
+  const r = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000, env: scrubbedGitEnv() });
   if (r.status !== 0) fail(r.stderr.trim() || `git ${args.join(' ')} failed`);
   return r.stdout.trim();
 }

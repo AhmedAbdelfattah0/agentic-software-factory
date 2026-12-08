@@ -6,6 +6,7 @@
  * Node built-ins only. Pure helpers live in engine-dag.mjs.
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync,
   renameSync, writeFileSync, appendFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, normalize, resolve } from 'node:path';
@@ -24,7 +25,7 @@ export { delay, boundary, gitPath, writeStateAtomic, acquireLock } from './lib/d
 export function commonGitDir(repoRoot) {
   // ASTF-189: the repository at `repoRoot`, never one an ambient GIT_* (GIT_DIR, GIT_COMMON_DIR ...) points at (the archive, the
   // succession pins and the supervisor's repo id all resolve through here)
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+  const env = scrubbedGitEnv();
   const r = spawnSync('git', ['rev-parse', '--git-common-dir'], { cwd: repoRoot, env, encoding: 'utf8', timeout: 15000 });
   if (r.status !== 0) throw coded('not_a_repo', `${repoRoot} is not a git work tree`);
   return resolve(repoRoot, r.stdout.trim());
@@ -74,7 +75,7 @@ export function treeFingerprints(root, rel, out = {}) {
 /** Fingerprints of `paths` keyed by path. */
 export const fingerprints = (root, paths) => Object.fromEntries([...new Set(paths)].map(p => [p, fingerprint(root, p)]));
 
-const gitOut = (root, args) => { const r = spawnSync('git', args, { cwd: root, encoding: 'utf8', timeout: 30000 }); return r.status === 0 ? r.stdout.trim() : ''; };
+const gitOut = (root, args) => { const r = spawnSync('git', args, { cwd: root, encoding: 'utf8', timeout: 30000, env: scrubbedGitEnv() }); return r.status === 0 ? r.stdout.trim() : ''; };
 
 /**
  * Map of every dirty or untracked path (minus `exclude`) to its fingerprint; null without git. A rename records both paths.
@@ -82,7 +83,7 @@ const gitOut = (root, args) => { const r = spawnSync('git', args, { cwd: root, e
  * as a change outside its write set (the working-tree diff alone would hide them: a commit or stash leaves the tree clean).
  */
 export function snapshot(root, exclude = []) {
-  const r = spawnSync('git', ['status', '--porcelain', '-z', '--untracked-files=all'], { cwd: root, encoding: 'utf8', timeout: 30000 });
+  const r = spawnSync('git', ['status', '--porcelain', '-z', '--untracked-files=all'], { cwd: root, encoding: 'utf8', timeout: 30000, env: scrubbedGitEnv() });
   if (r.status !== 0) return null;
   const out = {};
   const entries = r.stdout.split('\0');
@@ -162,7 +163,7 @@ export const RELEASE = RELEASE_BYTE;
 
 /** Commit hash `ref` resolves to in `repoRoot`, or null when it does not resolve. */
 export function resolveCommit(repoRoot, ref) {
-  const r = spawnSync('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: repoRoot, encoding: 'utf8', timeout: 15000 });
+  const r = spawnSync('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: repoRoot, encoding: 'utf8', timeout: 15000, env: scrubbedGitEnv() });
   return r.status === 0 ? r.stdout.trim() : null;
 }
 

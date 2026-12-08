@@ -59,6 +59,7 @@ import { readFileSync, existsSync, openSync, writeSync, fsyncSync, closeSync, mk
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
@@ -714,7 +715,7 @@ export const publishCommand = (mode, specFile) => ({ file: process.execPath, arg
 
 // ---------------------------------------------------------------------------------------------------- the child
 
-const CHILD_ENV = () => ({ ...process.env, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' });
+const CHILD_ENV = () => scrubbedGitEnv({ GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' }); // ASTF-192: git and gh children
 
 /** Durable act marker: created exclusively and fsynced (file and directory) BEFORE the one mutating command. */
 function writeDurable(file, value) {
@@ -1041,7 +1042,7 @@ function outsideConversion(s, tree, changed) {
     const co = join(dir, 'co'); // the empty repository's own work tree
     mkdirSync(co);
     const empty = (args, opts) => spawnSync('git', ['-c', `core.attributesFile=${join(dir, 'none')}`, `--git-dir=${bare}`, `--work-tree=${co}`, '--literal-pathspecs', ...args],
-      { cwd: co, env: { ...indexed, GIT_OBJECT_DIRECTORY: objects.stdout.trim(), GIT_ATTR_NOSYSTEM: '1' }, timeout: 120000, maxBuffer: 256 * 1024 * 1024, ...opts });
+      { cwd: co, timeout: 120000, maxBuffer: 256 * 1024 * 1024, ...opts, env: { ...indexed, GIT_OBJECT_DIRECTORY: objects.stdout.trim(), GIT_ATTR_NOSYSTEM: '1' } });
     const alone = empty(['check-attr', '--cached', '-z', '--stdin', ...CONVERTING], { encoding: 'utf8', input });
     if (here.status !== 0 || alone.status !== 0) return unreadable;
     const byPath = (out) => {

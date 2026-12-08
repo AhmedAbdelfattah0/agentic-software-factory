@@ -98,6 +98,7 @@
 import { examSubjects, probeRunner, owedProbes } from './engine-adversarial.mjs';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync, lstatSync, openSync, closeSync, fstatSync, statSync, constants as FS } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { createHash } from 'node:crypto';
 import { sameReviewer, builtBy, canonicalProvider, reviewPair } from './gate.mjs';
 import { recompute, obligations } from './engine-classification.mjs'; // ASTF-139: the review count follows the recorded classification
@@ -187,7 +188,7 @@ const PERMANENT_CAUSES = new Set(['worktree_mismatch', 'approval_mismatch', 'dag
 function inputFingerprint(ctx, t, S, withSeq = true) {
   if (ctx.deps.fingerprint) return ctx.deps.fingerprint(t, S);
   if (!existsSync(t.worktree)) return `missing:${withSeq ? seqOf(S) : ''}`;
-  const git = (...a) => { try { const r = spawnSync('git', ['--no-optional-locks', '-C', t.worktree, ...a], { encoding: 'utf8', timeout: 15000, maxBuffer: 64 * 1024 * 1024 }); return r.status === 0 ? r.stdout : null; } catch { return null; } };
+  const git = (...a) => { try { const r = spawnSync('git', ['--no-optional-locks', '-C', t.worktree, ...a], { encoding: 'utf8', timeout: 15000, maxBuffer: 64 * 1024 * 1024, env: scrubbedGitEnv() }); return r.status === 0 ? r.stdout : null; } catch { return null; } };
   const parts = [git('rev-parse', 'HEAD'), git('symbolic-ref', '-q', 'HEAD') ?? '', git('diff', 'HEAD'), git('ls-files', '-o', '--exclude-standard'), git('config', '--get-regexp', '^(remote|branch)\\.') ?? ''];
   return parts[0] === null || parts[2] === null || parts[3] === null ? null : createHash('sha256').update([...parts, ...(withSeq ? [seqOf(S)] : [])].join('\0')).digest('hex').slice(0, 16);
 }
@@ -1133,7 +1134,7 @@ function opSignature(ctx, o, leftover = false) {
 function ownedContent(ctx, t) {
   if (ctx.deps.fingerprint) return ''; // an injected fingerprint stands for the whole input state
   if (!existsSync(t.worktree)) return '';
-  const r = spawnSync('git', ['--no-optional-locks', '-C', t.worktree, 'ls-files', '-m', '-o', '--exclude-standard', '-z'], { encoding: 'utf8', timeout: 15000, maxBuffer: 64 * 1024 * 1024 });
+  const r = spawnSync('git', ['--no-optional-locks', '-C', t.worktree, 'ls-files', '-m', '-o', '--exclude-standard', '-z'], { encoding: 'utf8', timeout: 15000, maxBuffer: 64 * 1024 * 1024, env: scrubbedGitEnv() });
   if (r.status !== 0) return null;
   const h = createHash('sha256');
   for (const f of r.stdout.split('\0').filter(Boolean).sort()) {
@@ -1670,7 +1671,7 @@ function secondVerdict(o) {
 /** merge-base(HEAD, base) of the worktree (engine-prove mergeBase of an unpinned run): null with no base or no git work tree, undefined when git failed in one. */
 const reviewMergeBase = (cwd, base) => {
   if (!base || !existsSync(join(cwd, '.git'))) return null;
-  const r = spawnSync('git', ['merge-base', 'HEAD', base], { cwd, encoding: 'utf8', timeout: 60000 });
+  const r = spawnSync('git', ['merge-base', 'HEAD', base], { cwd, encoding: 'utf8', timeout: 60000, env: scrubbedGitEnv() });
   return r.status === 0 ? r.stdout.trim() : undefined;
 };
 
@@ -3407,7 +3408,7 @@ const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 const REMOTE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** The bound of one remote read made under the journal lock (a slow remote parks the ticket; it never holds the batch for long). */
 export const VERIFY_TIMEOUT_MS = 15000;
-const gitIn = (cwd, args) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+const gitIn = (cwd, args) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS, env: scrubbedGitEnv({ GIT_TERMINAL_PROMPT: '0' }) });
 
 /** The remote's ONE github.com repository (strict parse of its one URL) -> { ok, identity } | { ok: false, code, reason }. */
 export function publishIdentity(worktree, remote) {
@@ -3447,7 +3448,7 @@ export function verifyRemoteBase(worktree, remote, base, mergeBase) {
 export function syncBase(t, { merge, remote, base, pinned = false }) {
   const no = (reason) => ({ ok: false, code: 'base_sync_failed', reason });
   const g = (args) => spawnSync('git', ['-C', t.worktree, ...args], { encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS,
-    env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))), GIT_TERMINAL_PROMPT: '0' } }); // no GIT_DIR/GIT_INDEX_FILE/... override
+    env: scrubbedGitEnv({ GIT_TERMINAL_PROMPT: '0' }) }); // no GIT_DIR/GIT_INDEX_FILE/... override
   if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(merge ?? '')) return no('the dependency has no recorded merge commit');
   if (!BRANCH_RE.test(String(t.branch)) || !REMOTE_RE.test(String(remote)) || !BRANCH_RE.test(String(base))) return no('the merge target is not a valid remote and branch');
   const on = g(['symbolic-ref', '-q', 'HEAD']);

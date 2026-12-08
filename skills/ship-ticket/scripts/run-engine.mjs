@@ -28,6 +28,7 @@ import { restoreProbe } from './engine-adversarial.mjs';
 import { faultOf } from './factory-defect.mjs'; // ASTF-171
 import { readFileSync, existsSync, mkdirSync, copyFileSync, writeFileSync, readdirSync, renameSync, rmSync, realpathSync, cpSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
@@ -84,7 +85,7 @@ const STATE_SCHEMA = 'ship-ticket-engine-state-v1';
 
 /** The top level of the work tree at `repoRoot` (realpath when it exists), recorded on a durable run as `worktree`. */
 function worktreeTop(repoRoot) {
-  const r = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: repoRoot, encoding: 'utf8', timeout: 15000 });
+  const r = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: repoRoot, encoding: 'utf8', timeout: 15000, env: scrubbedGitEnv() });
   const top = r.status === 0 ? r.stdout.trim() : resolve(repoRoot);
   try { return realpathSync(top); } catch { return resolve(top); }
 }
@@ -997,7 +998,7 @@ export async function rebind(ctx) {
     const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
     if (!takeover && (!c.candidate_id || c.candidate_id !== S.freeze.candidate))
       throw coded('rebind_not_frozen_tree', `work tree is ${c.candidate_id ?? c.reason}, frozen is ${S.freeze.candidate}: revert the edit or record an owner RETRY for a new review`);
-    const git = (args) => spawnSync('git', ['-C', ctx.repoRoot, ...args], { encoding: 'utf8', timeout: 60000, env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))) });
+    const git = (args) => spawnSync('git', ['-C', ctx.repoRoot, ...args], { encoding: 'utf8', timeout: 60000, env: scrubbedGitEnv() });
     if (takeover) {
       const head = git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']).stdout.trim();
       if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(String(ctx.head)) || head !== ctx.head) throw coded('rebind_takeover_head', `HEAD is ${head || 'unreadable'}, not the inherited head ${ctx.head}`);

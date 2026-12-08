@@ -32,6 +32,7 @@ import { repoIdentityOn } from './engine-dag.mjs';
 import { underHardenedGit, wellFormedBase, localBaseMoved, movedRoute } from './engine-base-read.mjs';
 import { verifyBase, authGit } from './engine-base.mjs';
 import { identityRecord, validIdentityRecord } from './github-identity.mjs';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 
 export const IDENTITY_CODES = Object.freeze(['identity_changed', 'identity_unbound', 'identity_state_missing']);
 const no = (code, reasons, extra = {}) => ({ ok: false, code, judgment_point: true, reasons, ...extra });
@@ -63,7 +64,7 @@ export function identityStateHolds(S) {
  */
 export function readRepoIdentity(root, remote) {
   return underHardenedGit(() => {
-    const r = authGit(root, ['config', '-z', '--get-regexp', `^remote\\.${reEscape(remote)}\\.(url|pushurl)$`]);
+    const r = authGit(root, ['config', '-z', '--get-regexp', `^remote\\.${reEscape(remote)}\\.(url|pushurl)$`], { env: scrubbedGitEnv() });
     const fail = (why) => ({ ok: false, code: 'remote_ambiguous', judgment_point: true, reasons: [`remote ${remote}: ${why}; configure exactly one URL `
       + '(and at most one push URL, of the same repository on github.com), or start a new run'] });
     if (r.error || (r.status !== 0 && r.status !== 1)) return fail(`git config failed (${(r.stderr || r.error?.message || `exit ${r.status}`).trim()})`);

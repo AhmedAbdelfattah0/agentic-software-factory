@@ -33,6 +33,7 @@
  * Exit: 0 pass or not_declared, 1 fail/refused, 2 usage.
  */
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { closeSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, fstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
@@ -80,7 +81,7 @@ const GIT_ENV_DROP = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_
 // pathspecs (a directory name with glob characters), and no fsmonitor hook.
 /** The environment with EVERY inherited GIT_* variable removed: used for each child this module spawns (git, run-log, declared checks). */
 const cleanEnv = () => { const e = { ...process.env }; for (const k of Object.keys(e)) if (k.toUpperCase().startsWith('GIT_')) delete e[k]; return e; };
-const gitEnv = () => { const e = cleanEnv(); e.GIT_NO_REPLACE_OBJECTS = '1'; e.GIT_LITERAL_PATHSPECS = '1'; return e; };
+const gitEnv = () => scrubbedGitEnv({ GIT_NO_REPLACE_OBJECTS: '1', GIT_LITERAL_PATHSPECS: '1' });
 const gitRaw = (cwd, args) => execFileSync('git', ['--no-replace-objects', '-c', 'core.fsmonitor=false', ...args], { cwd, env: gitEnv(), maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
 /** Strip ONLY the single trailing LF git emits: a leading space or a trailing CR belongs to a directory name. */
 export const stripNewline = (b) => b.toString('utf8').replace(/\n$/, '');

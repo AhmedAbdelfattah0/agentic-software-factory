@@ -641,7 +641,8 @@ test('wave: read-only vocabulary and import graph (B11)', () => {
   const specs = [...src.matchAll(/^import .* from '([^']+)'/gm)].map((x) => x[1]);
   // S1: lib/run-placement.mjs is the read-only placement resolver of engine state (a leaf: node built-ins only, no writes)
   // ASTF-135: lib/red-environment.mjs is the pure RED-environment predicate (no import at all), shared with the engine's preflight and init
-  assert.deepEqual(specs.sort(), ['./brief.mjs', './engine-runtime.mjs', './harness.mjs', './lib/red-environment.mjs', './lib/run-placement.mjs', './lib/shape.mjs', './run-state.mjs', './ship-ready-check.mjs', 'node:child_process', 'node:crypto', 'node:fs', 'node:path', 'node:url'].sort());
+  // ASTF-192: lib/git-env.mjs is the one scrubbed environment of every git child (pure: no fs, no spawn)
+  assert.deepEqual(specs.sort(), ['./brief.mjs', './engine-runtime.mjs', './harness.mjs', './lib/git-env.mjs', './lib/red-environment.mjs', './lib/run-placement.mjs', './lib/shape.mjs', './run-state.mjs', './ship-ready-check.mjs', 'node:child_process', 'node:crypto', 'node:fs', 'node:path', 'node:url'].sort());
   // ASTF-131: engine-runtime.mjs is the pinned-version resolver; wave calls it with rebuild: false, so it reads only
   assert.ok(!specs.some((s) => s !== './engine-runtime.mjs' && /gate|carrier|engine-|run-engine|durable-io/.test(s)), 'no gate/carrier/engine internals are imported');
   assert.ok(/rebuild: false/.test(src), 'the resolver is read-only here');

@@ -12,6 +12,7 @@
  * Exit codes: 0 no overlap, 1 overlap (listed on stdout), 2 usage error, 3 git or input failure (bad ref, unreadable dag).
  */
 import { execFileSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { isEntrypoint } from './harness.mjs';
@@ -25,7 +26,7 @@ const norm = (p) => String(p).replace(/\\/g, '/').replace(/^\.\//, '').replace(/
  */
 export function changedFiles(repo, base, target) {
   for (const ref of [base, target]) if (String(ref).startsWith('-')) throw new Error(`refused ref: ${ref}`);
-  const out = execFileSync('git', ['-C', resolve(repo), 'diff', '--name-only', '--no-renames', '-z', `${base}`, `${target}`, '--'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const out = execFileSync('git', ['-C', resolve(repo), 'diff', '--name-only', '--no-renames', '-z', `${base}`, `${target}`, '--'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: scrubbedGitEnv() });
   return out.split('\0').filter(Boolean);
 }
 

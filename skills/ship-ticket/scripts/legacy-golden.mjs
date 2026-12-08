@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 
 export const BASE_SHA = '752371eb91a2df5568bf7a455d1ccb3d635dd687';
 const here = dirname(fileURLToPath(import.meta.url));
@@ -19,7 +20,7 @@ export const GOLDEN = join(here, 'legacy-figures.golden.json');
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'legacy-base-')));
   try {
-    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+    const env = scrubbedGitEnv();
     const top = spawnSync('git', ['-C', here, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', env }).stdout.trim();
     // The pinned base commit must be present: CI checks out shallow, so fetch exactly that SHA (depth 1, best effort) when it is missing.
     // Never skipped and never replaced by the working tree; a clear failure if the commit cannot be obtained.

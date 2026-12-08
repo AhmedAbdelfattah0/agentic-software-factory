@@ -25,14 +25,15 @@
  */
 import { existsSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isEntrypoint } from './harness.mjs';
 
 const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const TIMEOUT = 60000;
-// the repository-selecting variables never reach Git (no GIT_DIR/GIT_INDEX_FILE override); transport settings (GIT_SSH_COMMAND, GIT_CONFIG_*) stay
-const SELECTING = /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX|CEILING_DIRECTORIES|DISCOVERY_ACROSS_FILESYSTEM|REPLACE_REF_BASE|NO_REPLACE_OBJECTS|GRAFT_FILE|SHALLOW_FILE)$/;
-const env = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !SELECTING.test(k))), GIT_TERMINAL_PROMPT: '0' });
+// the repository-selecting variables never reach Git (no GIT_DIR/GIT_INDEX_FILE override); ASTF-192: the one scrubbed environment
+// (transport and authentication such as GIT_SSH_COMMAND stay; an ambient GIT_CONFIG_* does not, it can re-point the work tree)
+const env = () => scrubbedGitEnv({ GIT_TERMINAL_PROMPT: '0' });
 
 export function prepareWorkspace({ repo, worktree, branch, base, require = [], fetch = false }) {
   const no = (code, reason) => ({ ok: false, code, reason });

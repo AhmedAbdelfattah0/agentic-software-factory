@@ -52,6 +52,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, existsSync, readdirSync, statSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validate } from './lib/shape.mjs';
@@ -538,9 +539,9 @@ export function waveVerdict(decisions) {
 
 // ---- IO (read-only) ----------------------------------------------------------------------------------------------------
 // ambient GIT_* variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE ...) would point a read at another repository; replace refs would rewrite ancestry
-const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))); // Windows names are case-insensitive
-const git = (cwd, args, { input } = {}) => spawnSync('git', ['--no-optional-locks', '--no-replace-objects', ...args], { cwd, encoding: 'utf8', timeout: 20000, env: gitEnv(),
-  maxBuffer: 64 * 1024 * 1024, ...(input !== undefined ? { input } : {}) });
+const gitEnv = () => scrubbedGitEnv(); // ASTF-192: case-insensitive on every OS
+const git = (cwd, args, { input } = {}) => spawnSync('git', ['--no-optional-locks', '--no-replace-objects', ...args], { cwd, encoding: 'utf8', timeout: 20000,
+  maxBuffer: 64 * 1024 * 1024, ...(input !== undefined ? { input } : {}), env: gitEnv() });
 
 /** Worktree precondition for a ticket with no engine state yet: exists, on `branch`, clean. Returns problem codes ([] = ok). */
 /** ASTF-189: `worktree_not_a_repo` (git cannot place `dir`, a transient failure included), `worktree_not_toplevel` (a directory
