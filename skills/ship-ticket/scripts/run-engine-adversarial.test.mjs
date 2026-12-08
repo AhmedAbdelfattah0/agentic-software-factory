@@ -3,7 +3,7 @@
 // the cause, and ship-ready runs it again.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, writeFileSync, symlinkSync, rmSync, mkdirSync, renameSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync, symlinkSync, rmSync, lstatSync } from 'node:fs';
 import { owedProbes } from './engine-adversarial.mjs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -100,6 +100,10 @@ test('A8 a probe cannot leave the repository, keep a changed tree, or see a cred
   refused(fx.gate('review', examine(fx, [row({ ...PROBE, file: 'test/dangling.test.mjs' })])), 'adversarial_rows_missing');
   rmSync(join(fx.repo, 'test/dangling.test.mjs'));
   assert.ok(!existsSync(join(fx.root, 'nowhere.mjs')));
+  symlinkSync('../nowhere/dir', join(fx.repo, 'fixtures'));
+  refused(fx.gate('review', examine(fx, [row({ ...PROBE, file: 'fixtures/p.test.mjs' })])), 'adversarial_rows_missing');
+  assert.ok(lstatSync(join(fx.repo, 'fixtures')).isSymbolicLink(), 'a dangling link in a parent is left as it was');
+  rmSync(join(fx.repo, 'fixtures'));
   const leak = PROBE.source + "test('env', () => assert.notEqual(process.env.DATABASE_URL, 'secret'));\n";
   refused(fx.gate('review', examine(fx, [row({ ...PROBE, name: 'env', source: leak })]) ), 'adversarial_probe_unsupported') ;
   const writes = PROBE.source.replace("test('", "(await import('node:fs')).writeFileSync('src/extra.txt', 'x');\ntest('");
@@ -239,16 +243,24 @@ for (const unsupported of [false, true]) {
   });
 }
 
-test('A11 a directory replaced by a link after the review is never written through', { skip: SKIP }, (t) => {
-  const fx = built(t);
-  ok(fx.gate('review', examine(fx, [row(PROBE)])));
-  ok(fx.cli('drive'));
-  const outside = join(fx.root, 'outside');
-  mkdirSync(outside);
-  writeFileSync(join(outside, 'duplicate.test.mjs'), 'untouched');
-  renameSync(join(fx.repo, 'test'), join(fx.root, 'moved'));
-  symlinkSync(outside, join(fx.repo, 'test'));
-  fx.gate('review', confirmReview('rx-1', fx.candidate()));
-  assert.equal(readFileSync(join(outside, 'duplicate.test.mjs'), 'utf8'), 'untouched');
-  assert.notEqual(fx.gate('ship-ready', {}).status, 0);
-});
+// The test code itself swaps its path for a link while the engine runs it, after the engine's first look at the path.
+const SWAP = "rmSync('test/duplicate.test.mjs'); symlinkSync('../../outside.mjs', 'test/duplicate.test.mjs');";
+const swapping = "import { rmSync, symlinkSync } from 'node:fs';\n" + PROBE.source;
+for (const [label, committed, recorded, restored] of [
+  ['the committed test, before the recorded source is written', swapping + `test.after(() => { ${SWAP} });\n`, PROBE.source, false],
+  ['the recorded source, before the committed bytes are restored', PROBE.source, swapping.replace('assert.equal(l.total, 5);', `assert.equal(l.total, 5); ${SWAP}`), true],
+]) {
+  test(`A11 a probe path replaced by a link by ${label} is never written through`, { skip: SKIP }, (t) => {
+    const fx = built(t, { 'src/ledger.mjs': FIXED, [PROBE.file]: committed });
+    const outside = join(fx.repo, '..', 'outside.mjs');
+    t.after(() => rmSync(outside, { force: true }));
+    ok(fx.gate('review', examine(fx, [row({ ...PROBE, source: recorded })])));
+    ok(fx.cli('drive'));
+    fx.gate('review', confirmReview('rx-1', fx.candidate()));
+    assert.ok(!existsSync(outside), 'nothing is created through the link');
+    assert.equal(fx.readState().adversarial_overlay, undefined);
+    const ship = fx.gate('ship-ready', {});
+    assert.equal(ship.status === 0, restored, ship.stdout); // a restored file ships; a swapped committed file never does
+    if (restored) assert.equal(readFileSync(join(fx.repo, PROBE.file), 'utf8'), committed);
+  });
+}

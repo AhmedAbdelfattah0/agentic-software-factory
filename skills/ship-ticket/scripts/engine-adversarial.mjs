@@ -16,8 +16,8 @@
  * temporary HOME; there is no filesystem or network sandbox (the same residual as every test command). A probe that changes the tree does
  * not count.
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, statSync, lstatSync, realpathSync } from 'node:fs';
-import { join, dirname, sep } from 'node:path';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, statSync, lstatSync } from 'node:fs';
+import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { baseCandidate } from './engine-base-read.mjs';
 import { gateRed, specResults } from './gate.mjs';
@@ -46,16 +46,19 @@ async function sealed(E, fn) {
   try { return await fn(probeEnv(E.ctx.env ?? process.env, home)); } finally { rmSync(home, { recursive: true, force: true }); }
 }
 
-/** A new file inside the repository, outside git metadata and plan records, with no link leading out of it. */
+/**
+ * A file path inside the repository, outside git metadata and plan records, with no link or non-directory anywhere on it. Test
+ * code runs between a check and the next write, so this is asked at every write and restore, not once.
+ */
 function inRepo(root, file) {
   if (!exactRel(file) || file.split('/').some((x) => x.toLowerCase() === '.git') || file.toLowerCase().startsWith('.specs/')) return false;
-  let d = dirname(join(root, file));
-  while (!existsSync(d)) d = dirname(d);
-  const real = realpathSync(d), top = realpathSync(root);
-  return real === top || (real.startsWith(top + sep) && !real.slice(top.length).split(sep).some((x) => x.toLowerCase() === '.git'));
+  const parts = file.split('/');
+  return parts.every((_, i) => {
+    const s = entry(join(root, ...parts.slice(0, i + 1)));
+    return !s || (i === parts.length - 1 ? s.isFile() : s.isDirectory());
+  });
 }
-const present = (p) => { try { return Boolean(lstatSync(p)); } catch { return false; } };
-const regular = (p) => { try { return lstatSync(p).isFile(); } catch { return false; } };
+const entry = (p) => { try { return lstatSync(p); } catch { return null; } };
 const treeMoved = (E, candidate) => baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions).candidate_id !== candidate;
 
 export const adversarialOn = (S) => S?.adversarial === 1;
@@ -95,7 +98,7 @@ export function examRefusal(S, root, input, rows) {
     const p = r.probe;
     if (!isObj(p) || !filled(p.name) || !filled(p.source) || !inRepo(root, p.file))
       return { ...missing(`the FAIL row ${r.subject} needs probe { file, name, source }: a new test file in the repository that fails on this candidate`), subjects: [r.subject] };
-    if (present(join(root, p.file))) return { ...missing(`probe file ${p.file} already exists: a probe is a new test file`), subjects: [r.subject] };
+    if (entry(join(root, p.file))) return { ...missing(`probe file ${p.file} already exists: a probe is a new test file`), subjects: [r.subject] };
   }
   return null;
 }
@@ -104,17 +107,20 @@ export function examRefusal(S, root, input, rows) {
 export async function restoreProbe(E) {
   const o = E.S?.adversarial_overlay;
   if (!o) return;
-  const path = join(E.ctx.repoRoot, o.file);
-  if (o.original === null) rmSync(path, { force: true });
-  else writeFileSync(path, Buffer.from(o.original, 'base64'));
-  if (o.created) rmSync(join(E.ctx.repoRoot, o.created), { recursive: true, force: true });
+  const root = E.ctx.repoRoot, path = join(root, o.file), parent = dirname(o.file);
+  if (parent === '.' || inRepo(root, `${parent}/_`)) {
+    rmSync(path, { recursive: true, force: true }); // a link put there since is removed, never written through
+    if (o.original !== null) writeFileSync(path, Buffer.from(o.original, 'base64'));
+    if (o.created) rmSync(join(root, o.created), { recursive: true, force: true });
+  } else note(E.S, 'ADVERSARIAL_RESTORE_SKIPPED', { file: o.file }); // a parent became a link: the changed tree is left to be seen
   delete E.S.adversarial_overlay;
   await E.commit();
 }
 
-/** Run `fn` with the probe source at its path; what was there is put back. */
-async function withProbe(E, probe, fn) {
+/** Run `fn` with the probe source at its path; what was there is put back. A path that is no longer safe gives `blocked`. */
+async function withProbe(E, probe, blocked, fn) {
   const root = E.ctx.repoRoot, path = join(root, probe.file);
+  if (!inRepo(root, probe.file)) return blocked;
   let created = null;
   for (let d = dirname(probe.file); d !== '.' && !existsSync(join(root, d)); d = dirname(d)) created = d;
   E.S.adversarial_overlay = { file: probe.file, original: existsSync(path) ? readFileSync(path).toString('base64') : null, created };
@@ -161,7 +167,7 @@ export async function probeDefects(E, input, rows, candidate) {
   if (!runner) return null;
   for (const r of rows.filter((x) => x.outcome === 'FAIL' && x.probe)) {
     const spec = { file: r.probe.file, name: r.probe.name };
-    const v = await sealed(E, (env) => withProbe(E, r.probe, async () => {
+    const v = await sealed(E, (env) => withProbe(E, r.probe, { ok: false, code: 'spec_missing', reasons: ['a link is on the probe path'] }, async () => {
       const got = await gateRed({ state: E.S, node: 'adversarial', command: commandFor(E, runner, spec.file), format: runner.format, specs: [spec],
         baselineCandidate: candidate, timeoutMs: estimateMs(E.S.config.timeoutMs), resources: [], slot: { map: 'red_adversarial', key: `${input.review_execution}/${r.subject}` } }, runnerDeps(E, env));
       E.S = got.state;
@@ -199,9 +205,9 @@ async function openProbes(E, candidate) {
   for (const r of owedProbes(E.S)) {
     const spec = { file: r.probe.file, name: r.probe.name };
     const [committed, recorded] = await sealed(E, async (env) => {
-      const c = inRepo(E.ctx.repoRoot, spec.file) && regular(join(E.ctx.repoRoot, spec.file)) ? // a directory replaced by a link since is never followed
+      const c = inRepo(E.ctx.repoRoot, spec.file) && entry(join(E.ctx.repoRoot, spec.file)) ? // a directory replaced by a link since is never followed
         await runSpec(E, runner, spec, env) : 'missing';
-      return [c, c === 'pass' ? await withProbe(E, r.probe, () => runSpec(E, runner, spec, env)) : 'unrun'];
+      return [c, c === 'pass' ? await withProbe(E, r.probe, 'unrun', () => runSpec(E, runner, spec, env)) : 'unrun'];
     });
     if (committed !== 'pass' || recorded !== 'pass') open.push(`${r.subject}: ${spec.file} "${spec.name}" is ${committed !== 'pass' ? `${committed} as committed` : `${recorded} as first recorded`}`);
   }
