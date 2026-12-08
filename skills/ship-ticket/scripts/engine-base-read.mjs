@@ -19,7 +19,7 @@
  * a credential helper).
  */
 import { devNull } from 'node:os';
-import { coded, baseRef, pinnedBaseOn } from './engine-dag.mjs';
+import { coded, baseRef, pinnedBaseOn, factoryDefaults, DEFAULT_PIN_REMOTE, namedBase } from './engine-dag.mjs';
 import * as io from './engine-io.mjs';
 import { verifyBase, authGit } from './engine-base.mjs';
 import { remoteIdentity, remoteUrl, resolveBaseRef } from './remote-identity.mjs';
@@ -89,15 +89,9 @@ export function wellFormedBase(B) {
 export function pinBaseRecord(root, config, record) {
   return underHardenedGit(() => {
     const remote = config.pinnedBase.remote;
-    // S-28a: a repoIdentity run passes the ONE snapshot it bound (github-identity.mjs record); nothing is re-read from config
-    const snap = record === undefined ? undefined : validIdentityRecord(record); // the validated COPY is what is read
-    if (snap === null) throw coded('base_unverified', 'the identity snapshot is not a valid record');
-    const id = snap !== undefined ? { ok: true, identity: { slug: snap.identity } } : remoteIdentity(root, remote);
-    if (!id.ok) throw coded(id.code, id.reasons.join('; '));
-    const u = snap !== undefined ? { ok: true, url: snap.url } : remoteUrl(root, remote);
-    if (!u.ok) throw coded(u.code, u.reasons.join('; '));
-    if (authGit(root, ['symbolic-ref', '-q', 'HEAD']).status !== 0)
-      throw coded('base_unverified', 'HEAD is detached: a pinned base is recorded for a branch, so check out the ticket branch, then init');
+    const l = localPin(root, config, record);
+    if (!l.ok) throw coded(l.code, l.reason);
+    const { id, u } = l;
     // ASTF-135: no upstream is required of the ticket branch. Nothing reads it (the base is the commit the remote's ONE URL names,
     // verified below), the Factory creates the branch from an object id (workspace.mjs) and publishes it by refspec, never by tracking
     // (ship.md), so a required upstream only made a Factory-created workspace unpinnable. Setting one would be a hazard instead (a
@@ -108,6 +102,82 @@ export function pinBaseRecord(root, config, record) {
     if (!v.ok) throw coded(v.code, v.reasons.join('; '));
     return { base: { remote, identity: v.base.identity, ref: v.base.ref, sha: v.base.sha, merge_base: v.base.merge_base }, local: localBaseMoved(root, config, v.base.merge_base)?.observed };
   });
+}
+
+/**
+ * The LOCAL checks a pin makes before its remote read (no network), shared by pinBaseRecord and by init's default eligibility
+ * (pinLocalRefusal), so a pin init would only supply is supplied only where these hold: the remote names ONE URL (and, without an
+ * identity snapshot, at most one push URL, of the same repository), HEAD is on a branch, and a named config.base is a ref name git
+ * accepts as a branch. `skip`: the FACTORY_DEFAULTS code of a refusal. Called under underHardenedGit.
+ * -> { ok: true, id, u } | { ok: false, code, skip, reason }
+ */
+function localPin(root, config, record) {
+  const remote = config.pinnedBase.remote;
+  const refuse = (code, skip, reason) => ({ ok: false, code, skip, reason });
+  // S-28a: a repoIdentity run passes the ONE snapshot it bound (github-identity.mjs record); nothing is re-read from config
+  const snap = record === undefined ? undefined : validIdentityRecord(record); // the validated COPY is what is read
+  if (snap === null) return refuse('base_unverified', 'remote_unresolved', 'the identity snapshot is not a valid record');
+  const id = snap !== undefined ? { ok: true, identity: { slug: snap.identity } } : remoteIdentity(root, remote);
+  if (!id.ok) return refuse(id.code, 'remote_unresolved', id.reasons.join('; '));
+  const u = snap !== undefined ? { ok: true, url: snap.url } : remoteUrl(root, remote);
+  if (!u.ok) return refuse(u.code, 'remote_unresolved', u.reasons.join('; '));
+  if (authGit(root, ['symbolic-ref', '-q', 'HEAD']).status !== 0)
+    return refuse('base_unverified', 'head_detached', 'HEAD is detached: a pinned base is recorded for a branch, so check out the ticket branch, then init');
+  const base = namedBase(config);
+  if (base !== null && authGit(root, ['check-ref-format', `refs/heads/${base}`]).status !== 0)
+    return refuse('base_unverified', 'base_not_a_branch', `config.base ${JSON.stringify(base)} is not a valid branch name: no remote can have it`);
+  return { ok: true, id, u };
+}
+
+/**
+ * ASTF-135 (D1): the refusal of the local checks the pin would make for `config` (with config.pinnedBase), as a FACTORY_DEFAULTS skip
+ * { code, reason }, or null. Besides localPin it reads one thing locally that the pin's remote read would only find later: a base that
+ * names a remote-tracking ref (refs/remotes/<base>, no local branch of that name, e.g. `origin/main`) is not a branch of the remote.
+ */
+export function pinLocalRefusal(root, config) {
+  return underHardenedGit(() => {
+    const l = localPin(root, config);
+    if (!l.ok) return { code: l.skip, reason: `${l.code}: ${l.reason}` };
+    const has = (ref) => authGit(root, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).status === 0;
+    const base = namedBase(config);
+    if (base !== null && !has(`refs/heads/${base}`) && has(`refs/remotes/${base}`))
+      return { code: 'base_not_a_branch', reason: `config.base ${JSON.stringify(base)} names the remote-tracking ref refs/remotes/${base}, not a branch of ${config.pinnedBase.remote}` };
+    return null;
+  });
+}
+
+/**
+ * ASTF-135 (BRD 6.6, 15.4, 18.7): what init supplies by default to a validated DAG document `doc` (its approved config) for a run in
+ * `placement`: factoryDefaults, the pin's remote the declared one or DEFAULT_PIN_REMOTE, and the pin's own local checks
+ * (pinLocalRefusal; nothing is fetched, and they run only for a run every other condition admits). Used by preflight, init and the
+ * supervisor (a not-yet-initialized dependent), so all three decide alike.
+ */
+export function defaultRecovery(root, doc, placement) {
+  const remote = doc.config?.pinnedBase?.remote ?? DEFAULT_PIN_REMOTE;
+  const pre = factoryDefaults(doc.config, doc.nodes, { placement, remote });
+  if (pre.skipped) return pre;
+  return factoryDefaults(doc.config, doc.nodes, { placement, remote, local: pinLocalRefusal(root, pre.config) });
+}
+
+/**
+ * ASTF-135 (D1): the pin of a SUPPLIED config.pinnedBase (never a declared one: its refusal stays the refusal it always was). A
+ * refusal becomes a recorded skip, so an approved run is never stopped by recovery it did not ask for; except a remote that could not
+ * be read, or whose base tip is not fetched yet: that is thrown (base_remote_unavailable, held and retried), never recorded as a
+ * skip, because a transient outage would otherwise cost the run its recovery for its whole life. A base branch the REACHABLE remote
+ * does not have (`ls-remote --exit-code` exit 2) is a skip. -> { pin } | { skip: { code, reason } }
+ */
+export function suppliedPin(root, config) {
+  try { return { pin: pinBaseRecord(root, config) }; } catch (e) {
+    if (!['base_unverified', 'base_remote_unavailable', 'remote_ambiguous'].includes(e?.code)) throw e;
+    if (e.code !== 'base_remote_unavailable') return { skip: { code: e.code, reason: e.message } };
+    const base = namedBase(config);
+    const absent = base !== null && underHardenedGit(() => {
+      const u = remoteUrl(root, config.pinnedBase.remote);
+      return u.ok && authGit(root, ['ls-remote', '--exit-code', '--', u.url, `refs/heads/${base}`]).status === 2;
+    });
+    if (!absent) throw e;
+    return { skip: { code: 'base_ref_missing', reason: `${config.pinnedBase.remote} has no branch ${base}: ${e.message}` } };
+  }
 }
 
 /**

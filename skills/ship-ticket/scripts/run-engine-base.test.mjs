@@ -304,7 +304,8 @@ test('no engine module reads config.base except through baseRef (a partial switc
   const ALLOWED = ["engine-dag.mjs: export const baseRef = (S) => (pinnedBaseOn(S) ? pinnedMergeBase(S) : S?.config?.base ?? 'HEAD');",
     "run-engine.mjs: try { ({ declaration, baseSha } = pinned ? onBase(pinned, () => tk.readDeclaration(ctx.repoRoot, baseRef(pinned))) : tk.readDeclaration(ctx.repoRoot, config.base ?? 'HEAD')); }",
     "run-engine.mjs: note(E.S, 'BASE_LOCAL_DIVERGED', { advisory: true, ref: dag.config.base, expected: pin.base.merge_base, observed: pin.local });",
-    // ASTF-135: init's default eligibility (whether config.base names a branch at all), no git read
+    // ASTF-135: init's default eligibility (whether config.base names a branch at all), no git read; the pin's own name checks read it
+    // through namedBase (engine-dag.mjs), which this guard does not count: it is never a candidate's base
     "engine-dag.mjs: if (!(typeof config.base === 'string' && config.base !== 'HEAD')) return skip('base_unnamed', 'config.base names no base branch: there is no remote base to follow');"];
   assert.deepEqual(hits.sort(), [...ALLOWED].sort(), 'every base read goes through baseRef (the accessor, the flag-off declaration read, one event label and the default eligibility check)');
   // every candidate id and base commit is read through the base-read module, never io directly

@@ -533,13 +533,16 @@ for RED; `[]` when none are needed), for example:
 "config": { "base": "main", "redEnvironment": { "setup": [ { "cmd": "npm", "args": ["ci"] } ] }, ... }
 ```
 
-`preflight` refuses a new plan that names its base but leaves `redEnvironment` out of a RED-capable DAG
-(`red_environment_required`, with the field to add) and prints `base_drift_recovery` with the decision
-otherwise. `init` stays lenient: a plan approved before this rule is never re-approved for it. A run init
-cannot supply recovery to (no `config.base`, an approved RED-bearing run without `redEnvironment`,
-`config.durableRun: false`, `config.repoIdentity`, no resolvable remote) keeps the older route: a moved merge base is the owner's (archive
-and start a new run, or a RETRY), and a base that moved before publication parks the ticket
-`base_drift_needs_succession`, naming the recorded reason (never published stale).
+`preflight` and `wave.mjs one` refuse a new plan whose run follows its base (succession declared, or
+supplied) but leaves `redEnvironment` out of a RED-capable DAG (`red_environment_required`, with the field
+to add); `preflight` prints `base_drift_recovery` with the decision otherwise. `init` applies the same rule
+only to a plan approved after `RED_ENVIRONMENT_CUTOFF`: one approved before it is never re-approved. A run
+init cannot supply recovery to (no `config.base`, a base that is not a branch name or names a
+remote-tracking ref, a detached HEAD, a remote with several URLs or a push URL of another repository, a
+base branch the remote lacks, an approved RED-bearing run without `redEnvironment`, `config.durableRun:
+false`, `config.repoIdentity`) starts as approved and keeps the older route: a moved merge base is the
+owner's (archive and start a new run, or a RETRY), and a base that moved before publication parks the
+ticket `base_drift_needs_succession`, naming the recorded reason (never published stale).
 
 **Risk-evidence specs name their kind.** When a risk label requires a `*-spec` evidence kind
 (`RISK_EVIDENCE` in `harness.mjs`; e.g. payments → `failure-path-spec`, `idempotency-spec`), the DAG node that

@@ -49,9 +49,8 @@ import { archiveRoot, readArchive, windowRefusal, sourceRefusal, adoptable, appl
 import { redChanges } from './engine-attempts.mjs';
 import { repoIdentityOn, earlyChecksOn, hostClaimRequiredOn, widthAdvisory } from './engine-dag.mjs';
 import { repoIdentityVersion, earlyChecksVersion, stageVersion, hostClaimVersion, successionVersion } from './engine-policy.mjs';
-import { successionOn, isObj, factoryDefaults, DEFAULT_PIN_REMOTE, REDENV_ADVICE } from './engine-dag.mjs';
-import { underHardenedGit } from './engine-base-read.mjs';
-import { remoteUrl } from './remote-identity.mjs';
+import { successionOn, isObj, REDENV_ADVICE, redEnvironmentMissing, redEnvironmentLegacy } from './engine-dag.mjs';
+import { defaultRecovery, suppliedPin } from './engine-base-read.mjs';
 import { succeed as succeedGeneration, headOid, transitionPhase } from './engine-succession.mjs'; // PR-4b
 import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal, stageBindingRefusal } from './stage-obligations.mjs';
 import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2: the CLI entry check only (main), never the library
@@ -497,8 +496,10 @@ async function bindStage(ctx, config, nodes, narrative, text) {
  * format-3 block the obligation matrix and inventory completeness), callable BEFORE approval: no lock, no state, no
  * START and no write. It also refuses a node that reads what a transitive dependent writes (dag_read_write_dependency,
  * STAB-410 F-9), a check init never runs. A DAG without config.securityPolicy is refused (security_policy_required: no START approves it).
- * ASTF-135: a RED-capable DAG that names its base and declares no config.redEnvironment is refused (red_environment_required), a check
- * init never runs (an approved plan is never re-approved for it); otherwise base_drift_recovery reports what init will supply.
+ * ASTF-135: a RED-capable DAG whose run follows its base (config.succession declared, or supplied by init) and declares no
+ * config.redEnvironment is refused (red_environment_required; init applies the same rule only to a START after RED_ENVIRONMENT_CUTOFF,
+ * so an approved plan is never re-approved for it); otherwise base_drift_recovery reports what init will supply, from the same local
+ * checks (a base branch the remote lacks is found only by init's pin read, which records it as a skip).
  * ctx: { repoRoot, ticket, dagFile, planFile?, catalogFile? }. Returns the obligation matrix, or throws a coded refusal.
  */
 export async function preflight(ctx) {
@@ -520,10 +521,12 @@ export async function preflight(ctx) {
   if (!m.ok) throw coded(m.code, `the §3a obligation matrix does not verify: ${(m.reasons ?? []).join('; ')}`);
   const stage = await bindStage(ctx, dag.config, dag.nodes, narrative, text);
   const wa = widthAdvisory(dag.config, dag.nodes); // Phase 0 G2: advisory only, never a refusal
-  const recovery = recoveryDefaults(ctx, doc, initPlacement(ctx)); // ASTF-135: what init will supply
-  // ASTF-135 (BRD 6.6, 15.4): a NEW plan whose run can run RED declares how a checkout of its base is prepared for RED, so a moved base
-  // is followed by default; init itself stays lenient (an already-approved plan is never re-approved for it)
-  if (recovery.skipped?.code === 'red_environment_undeclared') throw coded('red_environment_required', REDENV_ADVICE);
+  // ASTF-135 (BRD 6.6, 15.4): a NEW plan whose run follows its base (succession declared, or supplied by init) and can run RED declares
+  // how a checkout of its base is prepared for RED (the one predicate, lib/red-environment.mjs); init applies it only to a START after
+  // RED_ENVIRONMENT_CUTOFF (an already-approved plan is never re-approved for it)
+  const placement = initPlacement(ctx);
+  if (redEnvironmentMissing(doc.config, doc.nodes, { placement })) throw coded('red_environment_required', REDENV_ADVICE);
+  const recovery = defaultRecovery(ctx.repoRoot, doc, placement); // ASTF-135: what init will supply (the same decision init makes)
   return { ok: true, code: 'preflight_ok', writes: 'none', ...(wa ? { width_advisory: wa } : {}),
     base_drift_recovery: recovery.skipped ? { available: false, skipped: recovery.skipped } : { available: true, supplied: recovery.applied }, block_format: block.policy, effective_pairs: block.pairs.length,
     dropped_pairs: (block.na_pairs ?? []).length, counts: m.counts, matrix_digest: m.matrix_digest, matrix: m.matrix,
@@ -605,19 +608,6 @@ async function bindTestKinds(ctx, config, text, pinned = null) {
     floor: { line, claimed: rec.claimed, ai: rec.ai }, tests: { globs: declaration?.tests?.globs ?? [] }, records: {}, refused: null, freeze_evidence: null };
 }
 
-/**
- * ASTF-135: factoryDefaults over a validated DAG document `doc` (its approved config) for a run in `placement`: the pin's remote is the
- * declared one or DEFAULT_PIN_REMOTE, resolved by the hardened local read of its one configured URL (remoteUrl; nothing is fetched).
- */
-function recoveryDefaults(ctx, doc, placement) {
-  const name = isObj(doc.config.pinnedBase) ? doc.config.pinnedBase.remote : DEFAULT_PIN_REMOTE;
-  // the remote is read last, and only for a run every other condition admits: a run that cannot be defaulted runs no extra git process
-  const pre = factoryDefaults(doc.config, doc.nodes, { placement, remote: { name, ok: true } });
-  if (pre.skipped) return pre;
-  const remote = { name, ...underHardenedGit(() => { const u = remoteUrl(ctx.repoRoot, name); return u.ok ? { ok: true } : { ok: false, reason: u.reasons.join('; ') }; }) };
-  return factoryDefaults(doc.config, doc.nodes, { placement, remote });
-}
-
 /** Create the state ledger after verifying the approved narrative, the DAG binding and the pinned exclusions. */
 export async function init(ctx) {
   const placement = initPlacement(ctx);
@@ -648,9 +638,19 @@ async function initLocked(ctx, placement) {
     let doc;
     try { doc = JSON.parse(raw); } catch { throw coded('dag_invalid', 'DAG is not JSON'); }
     validateEngineDag(doc, { ticket: ctx.ticket }); // the approved DAG as written
+    // ASTF-135 (D2): the RED-environment rule of preflight, for a plan approved after it existed (earlier ones run as approved)
+    if (redEnvironmentMissing(doc.config, doc.nodes, { placement: E.P.placement }) && !redEnvironmentLegacy(start)) throw coded('red_environment_required', REDENV_ADVICE);
     // ASTF-135: routine base-drift recovery by default. The effective config (the approved one plus what factoryDefaults supplies) is
     // what every later step and S.config read, so the policy version and the state agree; the DAG bytes, the plan and START are untouched.
-    const defaults = recoveryDefaults(ctx, doc, E.P.placement);
+    let defaults = defaultRecovery(ctx.repoRoot, doc, E.P.placement);
+    // D1: a SUPPLIED pin is read now; its refusal is a recorded skip (the run starts as approved, without recovery), never a stop,
+    // except an unreadable remote, which is thrown and retried (suppliedPin). A declared pin is read below, as it always was.
+    let supplied = null;
+    if (defaults.applied.includes('pinnedBase')) {
+      const tried = suppliedPin(ctx.repoRoot, defaults.config);
+      if (tried.skip) defaults = { config: doc.config, applied: [], skipped: tried.skip };
+      else supplied = tried.pin;
+    }
     const dag = validateEngineDag({ ...doc, config: defaults.config }, { ticket: ctx.ticket }); // the effective config is validated again
     const dagDigest = sha(raw);
     const narrative = text.slice(0, text.indexOf(BEGIN)) + text.slice(text.indexOf(END));
@@ -661,7 +661,7 @@ async function initLocked(ctx, placement) {
     // identity_unbound when it names no repository on github.com (nothing written); the pin is then read by that snapshot only
     const idBound = repoIdentityOn(dag) ? bindIdentity(ctx.repoRoot, dag.config.pinnedBase.remote) : null;
     if (idBound && !idBound.ok) throw coded(idBound.code, idBound.reasons.join('; '));
-    const pin = pinnedBaseOn(dag) ? pinBaseRecord(ctx.repoRoot, dag.config, idBound?.record) : null; // before the declaration read: it reads at the base
+    const pin = supplied ?? (pinnedBaseOn(dag) ? pinBaseRecord(ctx.repoRoot, dag.config, idBound?.record) : null); // before the declaration read: it reads at the base
     const testKinds = await bindTestKinds(ctx, dag.config, text, pin ? { base: pin.base, config: dag.config } : null);
     // ASTF-139 (BRD 5.7): the planning debate a plan owes is verified HERE, whatever the entry point: the same start-check debate verification
     const debate = debateEvidence(text, start, { repo: ctx.repoRoot });

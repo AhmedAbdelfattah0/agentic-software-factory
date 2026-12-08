@@ -299,13 +299,13 @@ export function localBaseDiverged(worktree, base, merge) {
 }
 
 /**
- * Bring a local `<base>` branch that lags behind `merge` forward to it (fast-forward only), as `git pull --ff-only` would: the
- * engine compares the run's pin with the LOCAL base branch too (base_moved_local). One checked out in another work tree is advanced
- * there only when it is clean, on that branch, with no merge/rebase/cherry-pick/bisect in progress, never overwriting an ignored
- * file. A local base that already holds `merge`, or that does not exist, needs nothing. `dry`: decide only, write nothing.
- * -> null | the reason it was (or would be) left alone.
+ * Bring a local `<base>` branch that lags behind `merge` forward to it (fast-forward only), as `git pull --ff-only` would: an
+ * UNPINNED run measures from the local base branch (supervisor.mjs syncBase, a not-yet-initialized dependent; a pinned one only
+ * reads localBaseDiverged). One checked out in another work tree is advanced there only when it is clean, on that branch, with no
+ * merge/rebase/cherry-pick/bisect in progress, never overwriting an ignored file. A local base that already holds `merge`, or that
+ * does not exist, needs nothing. -> null | the reason it was left alone.
  */
-export function advanceLocalBase(worktree, base, merge, { dry = false } = {}) {
+export function advanceLocalBase(worktree, base, merge) {
   const g = runner(worktree);
   const local = g(['rev-parse', '--verify', '--quiet', `refs/heads/${base}^{commit}`]);
   if (local.status !== 0 || g(['merge-base', '--is-ancestor', merge, local.stdout.trim()]).status === 0) return null;
@@ -313,7 +313,7 @@ export function advanceLocalBase(worktree, base, merge, { dry = false } = {}) {
   if (g(['merge-base', '--is-ancestor', old, merge]).status !== 0) return `the local ${base} (${old}) has diverged from ${merge}: it carries local-only commits, the owner decides`;
   const holder = g(['worktree', 'list', '--porcelain']).stdout.split('\n\n').map((b2) => ({ path: /^worktree (.+)$/m.exec(b2)?.[1], branch: /^branch (.+)$/m.exec(b2)?.[1] }))
     .find((w) => w.branch === `refs/heads/${base}`);
-  if (!holder) return dry || g(['update-ref', '-m', 'ship-ticket base sync', `refs/heads/${base}`, merge, old]).status === 0 ? null : `the local ${base} could not be advanced to ${merge}`;
+  if (!holder) return g(['update-ref', '-m', 'ship-ticket base sync', `refs/heads/${base}`, merge, old]).status === 0 ? null : `the local ${base} could not be advanced to ${merge}`;
   const h = runner(holder.path);
   const busy = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'BISECT_LOG', 'sequencer', 'rebase-merge', 'rebase-apply'].find((n) => {
     const p = h(['rev-parse', '--git-path', n]); return p.status !== 0 || existsSync(resolve(holder.path, p.stdout.trim())); // an unreadable state counts as busy: fail closed
@@ -324,7 +324,6 @@ export function advanceLocalBase(worktree, base, merge, { dry = false } = {}) {
   if (st.stdout.trim() !== '') return `the local ${base} is checked out in ${holder.path} with uncommitted changes and is behind ${merge}: update it there (git -C ${holder.path} merge --ff-only ${merge})`;
   const onBase = h(['symbolic-ref', '-q', 'HEAD']); // the checkout may have been switched since the listing: the write names its branch again
   if (onBase.status !== 0 || onBase.stdout.trim() !== `refs/heads/${base}`) return `the checkout ${holder.path} is no longer on ${base}: nothing was written to it`;
-  if (dry) return null; // `dry`: only whether it can follow (base drift checks it before anything moves)
   const ffh = h(['merge', '--ff-only', '--no-overwrite-ignore', '--no-autostash', '--quiet', merge]);
   return ffh.status === 0 ? null : `the local ${base} checked out in ${holder.path} could not be fast-forwarded to ${merge}: ${first(ffh)}`;
 }

@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
-import { fixture, primaryReview, secondOpinion, withOrigin } from './engine-test-fixture.mjs';
+import { fixture, primaryReview, secondOpinion, withOrigin, BEGIN, END, narrativeDigest } from './engine-test-fixture.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 import { markerPath } from './engine-supervised.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
@@ -55,9 +55,14 @@ save(); process.stderr.write('fake gh: not served'); process.exit(1);
  * the fetched base OID, so it has NO upstream), the DAG is the committed `.specs/plans/T-1.dag.json` and the SUPERVISOR runs init. Otherwise
  * the fixture repo is the work tree, on a branch tracking origin/main, initialized here.
  */
-export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], behaviour = { a: { write: { 'src/a.txt': 'a1\n' } } }, config = {}, base = {}, publication, dependency = false, github = null, workspace = false, narrativeExtra = '' } = {}) {
-  const fx = fixture(t, { commit: true, nodes, behaviour, narrativeExtra, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, width: 1, base: 'main',
+export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], behaviour = { a: { write: { 'src/a.txt': 'a1\n' } } }, config = {}, base = {}, publication, dependency = false, github = null, workspace = false, narrativeExtra = '', startAt } = {}) {
+  const fx = fixture(t, { commit: true, nodes, behaviour, narrativeExtra, ...(startAt ? { startAt } : {}), config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, width: 1, base: 'main',
     pinnedBase: { remote: 'origin' }, succession: { version: 1 }, redEnvironment: { setup: [] }, testCommands: { proof: PASS_CMD, unit: PASS_CMD }, ...config } });
+  if (startAt) { // a plan approved after the debate cutoff records its classification: a light (low + STANDARD) plan, approved at `startAt`
+    const at = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: fx.repo, encoding: 'utf8' }).stdout.trim().slice(0, 12), text = readFileSync(fx.planFile, 'utf8');
+    const narrative = `${text.slice(0, text.indexOf(BEGIN))}risk-floor: floor=STANDARD; classes=none; claimed=STANDARD; ai=STANDARD; final=STANDARD; paths=1; matched=0; base=${at}; head=planned; declaration=none\nclassification: complexity=low\n\n`;
+    writeFileSync(fx.planFile, `${narrative}${BEGIN}\n${JSON.stringify({ run_id: 'run-1', event: 'START', timestamp: startAt, approved_plan_digest: narrativeDigest(`${narrative}${BEGIN}\n${END}\n`) })}\n${END}\n`);
+  }
   for (const [p, c] of Object.entries(base)) { mkdirSync(join(fx.repo, dirname(p)), { recursive: true }); writeFileSync(join(fx.repo, p), c); }
   const dagRel = '.specs/plans/T-1.dag.json';
   if (workspace) writeFileSync(join(fx.repo, dagRel), readFileSync(fx.dagFile)); // the approved DAG bytes, committed with the base
@@ -109,7 +114,8 @@ export function driftWave(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], beh
       for (const x of Object.values(J().ops)) if (x.kind === 'launch' && x.state !== 'recorded' && x.pgid) await waitFor(() => (existsSync(x.files.envelope) && !leaderAlive(x.pid)) || !alive(x.pgid), x.op_id);
       if (until(J(), r.out)) return r.out;
     }
-    throw new Error(`not reached: ${JSON.stringify({ last, blocked: J().blocked, gates: S().events.filter((e) => e.type === 'GATE').slice(-6), ops: ops().map((x) => [x.op_id, x.state, x.result?.outcome ?? x.phase ?? null]) })}`);
+    const gates = existsSync(fx.stateFile()) ? S().events.filter((e) => e.type === 'GATE').slice(-6) : 'no engine state';
+    throw new Error(`not reached: ${JSON.stringify({ last, blocked: J().blocked, gates, ops: ops().map((x) => [x.op_id, x.state, x.result?.outcome ?? x.phase ?? null, x.result?.cause ?? null]) })}`);
   };
   const up = join(fx.root, 'upstream');
   const ug = (...a) => { const r = spawnSync('git', ['-c', 'user.name=u', '-c', 'user.email=u@example.com', ...a], { cwd: up, encoding: 'utf8' }); assert.equal(r.status, 0, `${a.join(' ')}: ${r.stderr}`); return r.stdout.trim(); };
@@ -184,6 +190,11 @@ test('ASTF-135 scenario 1: an UNRELATED change lands on main during BUILD: the s
   assert.equal(done.ship_ready.candidate_id, done.review_chain.at(-1).candidate_id, 'SHIP_READY of the reviewed candidate');
   assert.deepEqual([done.base.merge_base, done.local_proof.base_commit, done.local_proof.generation], [tip, tip, 1], 'the proof ran on the current base, in the generation');
   assert.deepEqual(done.review_chain.map((r) => [r.review_execution, r.kind, r.outcome]), [['rx-1', 'original', 'PASS']]);
+  // the reviewer is given the run's verified merge base (the moved pin), never a range from a local base branch
+  for (const leg of ['review.primary', 'review.second']) {
+    const prompt = readFileSync(Object.values(w.J().ops).find((x) => x.op === leg).files.prompt, 'utf8');
+    assert.ok(prompt.includes(`measured from the run's verified merge base ${tip}`) && prompt.includes(`git diff ${tip}`), `${leg}: the prompt names review_base ${tip}`);
+  }
   assert.equal(w.J().blocked['T-1'], undefined);
   assert.equal(readFileSync(w.fx.planFile, 'utf8').match(/"event":"RETRY"/g), null, 'no RETRY');
 });
@@ -870,4 +881,152 @@ test('ASTF-135 by default on a Factory workspace: the caller checkout has main c
   await w.run(() => Boolean(w.S().ship_ready), 40);
   assert.equal(w.S().local_proof.base_commit, tip);
   assert.equal(w.o.sha('HEAD'), callerHead);
+});
+
+// ------------------------------------------------------------------------------------------- ASTF-135 review batch (D1, C1, C3, C4, D2)
+
+/** A policy-2 Factory-workspace wave (preflight needs a security policy): `config` over the defaulted shape. */
+async function p2Wave(t, { config = {}, ...more } = {}) {
+  const SP = await import('./security-plan.mjs');
+  const cat = SP.loadCatalog();
+  const bools = Object.entries(cat.catalog.fact_vocabulary).filter(([, d]) => d.type === 'bool').map(([k]) => k);
+  const sel = SP.selectControls(cat, { security_policy: 2, surfaces: [], facts: Object.fromEntries(bools.map((k) => [k, false])), evidence: Object.fromEntries(bools.map((k) => [k, 'src/a.txt:1'])) });
+  assert.equal(sel.ok, true);
+  return driftWave(t, { workspace: true, narrativeExtra: SP.renderSection3a(sel) + '\n\n', ...more,
+    config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined, securityPolicy: 2, catalogDigest: cat.digest, controlCoverage: [], ...config } });
+}
+const preflightOf = async (w) => (await import('./run-engine.mjs')).preflight({ repoRoot: w.wt, ticket: 'T-1', dagFile: join(w.wt, '.specs/plans/T-1.dag.json') });
+const initOp = (J) => Object.values(J.ops).filter((x) => x.op === 'init').at(-1);
+const ENGINE = join(dirname(fileURLToPath(import.meta.url)), 'run-engine.mjs');
+/** The engine's own init in the ticket work tree (a run started by hand, outside a wave). */
+const cliInit = (w) => spawnSync(process.execPath, [ENGINE, 'init', '--repo', w.wt, '--ticket', 'T-1', '--run-id', 'run-1', '--dag', join(w.wt, '.specs/plans/T-1.dag.json')], { encoding: 'utf8', env: w.fx.env });
+
+test('ASTF-135 D1: a pin init would only SUPPLY never stops an approved run: a push URL of another repository, a detached HEAD, a base naming a remote-tracking ref or no branch: initialized without recovery, the skip recorded; preflight never claims recovery', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const cases = [ // [what, config, setup, the skip code, supervised]
+    ['a push URL of another repository', {}, (w) => assert.equal(w.wtGit('config', 'remote.origin.pushurl', 'https://github.com/someone/else.git').status, 0), 'remote_unresolved', true],
+    // a wave never steps a detached work tree (worktree_wrong_branch): this is a run initialized by hand
+    ['a detached HEAD', {}, (w) => assert.equal(w.wtGit('checkout', '-q', '--detach').status, 0), 'head_detached', false],
+    ['a remote-tracking base', { base: 'origin/main' }, () => {}, 'base_not_a_branch', true],
+    ['a base that is no branch name', { base: 'HEAD~1' }, () => {}, 'base_not_a_branch', true],
+    // only the remote can say it has no such branch: preflight reads nothing remote; init's pin reads it (a REACHABLE remote, exit 2)
+    ['a base branch the reachable remote does not have', { base: 'release/next' }, () => {}, 'base_ref_missing', true, false],
+  ];
+  for (const [what, config, setup, code, supervised, local = true] of cases) {
+    const w = await p2Wave(t, { config });
+    setup(w);
+    const pf = await preflightOf(w);
+    if (local) assert.deepEqual([pf.base_drift_recovery.available, pf.base_drift_recovery.skipped?.code], [false, code], `${what}: preflight never claims recovery init cannot supply: ${JSON.stringify(pf.base_drift_recovery)}`);
+    if (supervised) {
+      await w.run((J) => initOp(J)?.state === 'recorded' || Boolean(J.blocked['T-1']), 6);
+      assert.equal(w.J().blocked['T-1'], undefined, `${what}: never Blocked: ${JSON.stringify(w.J().blocked)}`);
+      assert.equal(initOp(w.J()).result.outcome, 'ran', `${what}: initialized: ${JSON.stringify(initOp(w.J()).result)}`);
+    } else {
+      const r = cliInit(w);
+      assert.equal(r.status, 0, `${what}: initialized: ${r.stdout}${r.stderr}`);
+    }
+    const S = w.S();
+    assert.deepEqual([S.config.pinnedBase, S.config.succession, S.base], [undefined, undefined, undefined], `${what}: nothing supplied`);
+    const skipped = defaultsEvent(S)[0]?.skipped;
+    assert.ok(skipped?.code === code && skipped.reason, `${what}: the skip is recorded with its reason: ${JSON.stringify(defaultsEvent(S))}`);
+  }
+});
+
+test('ASTF-135 C1: main advanced after the workspace was created and its tip was never fetched: the supervisor fetches it before init, the engine verifies the pin as always, and the run follows the base', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { workspace: true, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
+  const tip = w.land({ 'docs/after-workspace.md': 'landed after the workspace was made\n' });
+  assert.notEqual(w.wtGit('cat-file', '-e', `${tip}^{commit}`).status, 0, 'precondition: the new tip is not in the repository');
+  await w.run((J) => initOp(J)?.result?.outcome === 'ran' || Boolean(J.blocked['T-1']), 4);
+  const S = w.S();
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.deepEqual([S.config.succession, S.base.sha], [{ version: 1 }, tip], 'pinned to the remote tip the engine verified, recovery supplied');
+  await w.run((J) => synced(J) || Boolean(J.blocked['T-1']));
+  assert.deepEqual([w.S().base.merge_base, w.wtSha('HEAD')], [tip, tip], 'the run follows the base before its first build');
+});
+
+test('ASTF-135 C4: a NOT-initialized dependent that init will pin follows its merged dependency on its own branch only: the caller checkout (main checked out, dirty, behind) is never written', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { workspace: true, dependency: true, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
+  w.deps.publishIdentity = () => ({ ok: true, identity: 'acme/widget' }); // the dependency's remote names the repository it was published to
+  await (await w.fx.runModule('supervisor.mjs')).tick(w.opts, w.deps); // binds the wave; T-1 waits for T-0
+  assert.equal(Object.values(w.J().ops).some((x) => x.ticket === 'T-1'), false, 'the dependent waits, not initialized');
+  writeFileSync(join(w.fx.repo, 'docs', 'in.txt'), 'the user edits main\n');
+  const caller = () => [w.o.sha('HEAD'), w.o.sha('refs/heads/main'), w.o.git('status', '--porcelain'), readFileSync(join(w.fx.repo, 'docs', 'in.txt'), 'utf8')];
+  const before = caller();
+  const tip = w.land({ 'docs/from-T-0.md': 'the merged dependency\n' }, 'T-0 merged');
+  const file = join(w.opts.stateDir, 'W-D', 'journal.json'), doc = JSON.parse(readFileSync(file, 'utf8'));
+  doc.ship_ready['T-0'] = { at_seq: 1, merge: 'merged', shipped: true, merge_commit_sha: tip, observed: 'owner_merge', publication: { pushed: { remote: 'origin' }, pr: { repo: 'acme/widget', base: 'main' } } };
+  writeFileSync(file, JSON.stringify(doc));
+  await w.run((J) => Object.values(J.ops).some((x) => x.ticket === 'T-1' && x.op === 'drive') || Boolean(J.blocked['T-1']) || Boolean(J.base_sync?.['T-1']), 6);
+  assert.deepEqual([w.J().blocked['T-1'], w.J().base_sync?.['T-1']], [undefined, undefined], 'neither Blocked nor named base_sync_failed');
+  assert.deepEqual([w.wtSha('HEAD'), w.S().base.merge_base, w.S().config.succession], [tip, tip, { version: 1 }], 'the dependent branch holds the merged dependency and is pinned on it');
+  assert.deepEqual(caller(), before, 'the caller checkout: HEAD, local main, status and the user file are untouched');
+});
+
+test('ASTF-135 C3: a planning challenge answered on the old base is never recorded for the successor candidate: the move comes first, then a fresh challenge of what is now there', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = driftWave(t);
+  await w.run(() => w.S().nodes.a.state === 'done', 12);
+  // the risk rose after START (as reclassify records it): a post-START planning challenge is owed (ASTF-140)
+  const at = w.wtSha('HEAD').slice(0, 12);
+  const line = `risk-floor: floor=STANDARD; classes=none; claimed=STANDARD; ai=STANDARD; final=STANDARD; paths=1; matched=0; base=${at}; head=planned; declaration=none`;
+  writeFileSync(w.fx.stateFile(), JSON.stringify({ ...w.S(), classification: { complexity: 'medium', severity: 'STANDARD', base: at, line, debate_attested: false } }));
+  w.art('rca-rca', { v: 1, request_id: 'post-start-1', plan_version: 'v1', plan_digest: w.S().plan_digest, verdict: 'AGREE', findings: [] });
+  const challenges = (J) => Object.values(J.ops).filter((x) => x.op === 'challenge');
+  await w.run((J) => challenges(J).length === 1); // dispatched and answered on the pinned base, not yet collected
+  assert.equal(w.S().challenges, undefined, 'precondition: the answer is not recorded yet');
+  const old = challenges(w.J())[0];
+  const tip = w.land({ 'docs/unrelated.md': 'merged by someone else\n' });
+  await w.run(() => (w.S().challenges ?? []).length === 1 || Boolean(w.J().blocked['T-1']), 20);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.equal(w.S().base.merge_base, tip, 'the run followed the base');
+  const recorded = w.S().challenges[0];
+  assert.ok(!recorded.source.startsWith(`${old.op_id} `), `the answer given on the old base is never recorded: ${recorded.source}`);
+  const used = challenges(w.J()).find((x) => recorded.source.startsWith(`${x.op_id} `));
+  assert.ok(used && used.seq_at >= w.S().succession.generations.at(-1).at_seq, 'the recorded answer was asked after the move, of the candidate on the new base');
+});
+
+test('ASTF-135 C3 (ship-ready path): a challenge owed after an accepted one-reviewer review, answered before the base moved, is collected only after the move: asked again, never recorded for the old candidate', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = driftWave(t);
+  await w.run(() => w.S().nodes.a.state === 'done', 12);
+  const at = w.wtSha('HEAD').slice(0, 12);
+  const line = `risk-floor: floor=STANDARD; classes=none; claimed=STANDARD; ai=STANDARD; final=STANDARD; paths=1; matched=0; base=${at}; head=planned; declaration=none`;
+  const classify = (complexity) => writeFileSync(w.fx.stateFile(), JSON.stringify({ ...w.S(), classification: { complexity, severity: 'STANDARD', base: at, line, debate_attested: false } }));
+  classify('low');
+  w.art('primary-original', primaryReview(w.candidate()));
+  await w.run(() => w.S().review_chain.some((r) => r.kind === 'original'), 20);
+  assert.equal(w.S().review_chain.at(-1).second_opinion_route, null, 'precondition: a light task, one reviewer');
+  classify('medium'); // raised after the review: ship-ready owes the challenge first (raisedReviewStep)
+  w.art('rca-rca', { v: 1, request_id: 'post-start-1', plan_version: 'v1', plan_digest: w.S().plan_digest, verdict: 'AGREE', findings: [] });
+  const challenges = (J) => Object.values(J.ops).filter((x) => x.op === 'challenge');
+  await w.run((J) => challenges(J).length === 1, 10);
+  assert.equal(w.S().challenges, undefined, 'precondition: answered, not recorded yet');
+  const old = challenges(w.J())[0];
+  const tip = w.land({ 'docs/unrelated.md': 'merged by someone else\n' });
+  await w.run(() => (w.S().challenges ?? []).length === 1 || Boolean(w.J().blocked['T-1']), 20);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.equal(w.S().base.merge_base, tip, 'the move came before the answer was recorded');
+  assert.ok(!w.S().challenges[0].source.startsWith(`${old.op_id} `), `the answer given on the old base is never recorded: ${w.S().challenges[0].source}`);
+});
+
+test('ASTF-135 D2: ONE RED-environment rule for a declared and a defaulted succession: preflight and wave.mjs one refuse both; init (durable placement) refuses a plan approved after the cutoff, parked and never retried as is, and runs an earlier one as approved', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const WAVE = join(dirname(fileURLToPath(import.meta.url)), 'wave.mjs');
+  const one = (w) => spawnSync(process.execPath, [WAVE, 'one', '--ticket', 'T-1', '--run-id', 'run-1', '--repo', w.wt, '--branch', BRANCH, '--dag', '.specs/plans/T-1.dag.json', '--publication', 'none'], { encoding: 'utf8' });
+  for (const declared of [false, true]) {
+    const config = { testCommands: { proof: PASS_CMD, unit: RED_TAP }, ...(declared ? { pinnedBase: { remote: 'origin' }, succession: { version: 1 } } : {}) };
+    const late = await p2Wave(t, { ...RED_RUN, startAt: '2026-12-10T00:00:00Z', config });
+    await assert.rejects(() => preflightOf(late), (e) => e.code === 'red_environment_required', `declared ${declared}: preflight`);
+    const o = one(late);
+    assert.deepEqual([o.status, JSON.parse(o.stdout).problems?.[0]?.code], [2, 'red_environment_required'], `declared ${declared}: wave.mjs one: ${o.stdout}`);
+    await late.run((J, out) => out.tickets?.['T-1']?.parked === 'init_refused', 4);
+    assert.deepEqual([initOp(late.J()).result.outcome, initOp(late.J()).result.cause], ['nothing_ran', 'red_environment_required'], `declared ${declared}: init after the cutoff`);
+    assert.equal(Object.values(late.J().ops).filter((x) => x.op === 'init').length, 1, 'parked: the same plan and DAG are never relaunched');
+    assert.equal(existsSync(late.fx.stateFile()), false);
+    const early = await p2Wave(t, { ...RED_RUN, startAt: '2026-12-01T00:00:00Z', config });
+    await early.run((J) => initOp(J)?.result?.outcome === 'ran' || Boolean(J.blocked['T-1']), 4);
+    const S = early.S();
+    assert.ok(S.durable, 'the durable placement');
+    assert.deepEqual(defaultsEvent(S).map((e) => e.skipped?.code), [declared ? 'declared' : 'red_environment_undeclared'], `declared ${declared}: an approval before the cutoff runs as approved`);
+    // declaring the environment satisfies every entry point
+    const ok = await p2Wave(t, { ...RED_RUN, startAt: '2026-12-10T00:00:00Z', config: { ...config, redEnvironment: { setup: [] } } });
+    assert.equal((await preflightOf(ok)).code, 'preflight_ok');
+    assert.equal(one(ok).status, 0, one(ok).stdout);
+  }
 });

@@ -107,7 +107,8 @@ import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
 import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
 import { readRun, nextStep, ARTIFACT_REFUSALS } from './engine-accepted.mjs';
-import { GATE_FIELDS } from './engine-dag.mjs';
+import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE } from './engine-dag.mjs';
+import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
 import { challengeOwed, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
 import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDispositions, rejectionsToRevalidate, sameContent } from './gate.mjs';
 import { openRemedy, rcaRepairs } from './engine-rca.mjs';
@@ -167,7 +168,8 @@ const RETRYABLE = new Set(['held', 'nothing_ran']);
  * changes; every other cause (a held lock, an unavailable remote, catalog or runtime, an uncoded failure) keeps its existing retry, because
  * its resolution is not visible in the worktree.
  */
-const PERMANENT_CAUSES = new Set(['worktree_mismatch', 'approval_mismatch', 'dag_unbound', 'dag_invalid', 'plan_invalid', 'bad_input', 'run_mismatch', 'run_state_malformed', 'policy_version_unsupported']);
+const PERMANENT_CAUSES = new Set(['worktree_mismatch', 'approval_mismatch', 'dag_unbound', 'dag_invalid', 'plan_invalid', 'bad_input', 'run_mismatch', 'run_state_malformed', 'policy_version_unsupported',
+  'red_environment_required']); // ASTF-135: only a corrected (re-approved) DAG changes it: parked until the plan or DAG digest moves, never retried as is
 /**
  * What such a refusal depends on besides the engine state (whose seq is in every op id): the worktree's presence, HEAD, branch, the content of
  * tracked changes, the untracked file names and the remote/branch configuration. null when any read fails (unknown: never parked).
@@ -1167,16 +1169,25 @@ async function challengeStep(J, ctx, t, S, facts) {
   // the answer's content is what is verified: key order and whitespace of a model's reply are not content (as for reviewer artifacts); nothing else is repaired
   const answerOf = (o) => { const a = o.result?.outcome === 'ran' ? agentJson(o) : null; return isObj(a) ? JSON.stringify({ v: a.v, request_id: a.request_id, plan_version: a.plan_version, plan_digest: a.plan_digest, verdict: a.verdict,
     findings: Array.isArray(a.findings) ? a.findings.map((f) => (isObj(f) ? Object.fromEntries(['id', 'status', 'severity', 'note'].filter((x) => f[x] !== undefined).map((x) => [x, f[x]])) : f)) : a.findings }) : null; };
+  // ASTF-135 (C3): an answer is of the candidate on the base it was asked on. Each attempt records that base and the run's generation;
+  // one asked before a base move (or any later generation) is never recorded for the successor candidate: it is asked again
+  const asked = { base: S.base?.merge_base ?? null, g: S.succession?.g ?? 0 };
+  const stale = (x) => isObj(x?.asked) && (x.asked.base !== asked.base || x.asked.g !== asked.g);
   let k = 0, o = null;
   // a failed or unusable attempt stays as evidence and the next generation asks again, paced
-  for (;; k++) { o = J.op(opId(repo, t.key, 'challenge', `v${round}.r${k}`)); if (o?.state === 'recorded' && !(answerOf(o) && readAnswer(S, answerOf(o)).ok)) continue; break; }
+  for (;; k++) { o = J.op(opId(repo, t.key, 'challenge', `v${round}.r${k}`)); if (o?.state === 'recorded' && (stale(o) || !(answerOf(o) && readAnswer(S, answerOf(o)).ok))) continue; break; }
   const prior = J.op(opId(repo, t.key, 'challenge', `v${round}.r${k - 1}`));
+  // ...and routine drift is recovered BEFORE a challenge is asked or its answer recorded (its generation then makes that answer stale)
+  if (!o || !live(o)) {
+    const drift = runQuiet(S) ? await baseSyncStep(J, ctx, t, S, 'challenge') : null;
+    if (drift) return drift;
+  }
   if (!o) {
-    const w = prior ? providerWait(ctx, k, prior.result.at, 'challenge') : null;
+    const w = prior && !stale(prior) ? providerWait(ctx, k, prior.result.at, 'challenge') : null; // a superseded answer is no failure: asked again at once
     if (w) return w;
     const c = pool[(at + k) % pool.length];
     const request = { v: 1, request_id: challengeRequestId(round), plan_version: `v${round}`, plan_digest: S.plan_digest };
-    return { dispatched: [await launch(J, ctx, t, { op: 'challenge', gen: `v${round}.r${k}`, bound: AGENT_BOUND_MS, route: routeOf(S, c), requested: { provider: c.provider, model: c.model }, nodeId: 'planning-challenge',
+    return { dispatched: [await launch(J, ctx, t, { op: 'challenge', gen: `v${round}.r${k}`, bound: AGENT_BOUND_MS, route: routeOf(S, c), requested: { provider: c.provider, model: c.model }, nodeId: 'planning-challenge', record: { asked },
       prompt: `You are the independent planning challenger (BRD 5.7). The run's risk rose after it started. Challenge the approved plan ${t.plan} against the requirements and the changes now in the worktree: correctness, security, completeness. Do not edit anything.\n`
         + `Reply with ONLY one compact JSON object, keys in this order: ${JSON.stringify({ ...request, verdict: 'AGREE | CHANGES_REQUESTED', findings: [{ id: 'C1', status: 'new | maintained | conceded | confirmed', severity: 'blocker | major | minor', note: '...' }] })}\n`
         + `AGREE only when no blocker or major stands. Name the affected files in each note. Earlier findings (concede or confirm each once corrected, else maintain): ${JSON.stringify(last?.findings ?? [])}` })] };
@@ -1730,6 +1741,8 @@ const SYNC_RETRY_WAITS = new Set(['base_sync_generation', 'base_conflict_deviati
 /** The engine gates that read the pinned base (RED on the base, the reassess diff, the proof, ship-ready): drift is recovered before them. */
 const BASE_GATES = Object.freeze(['gate red', 'gate reassess', 'gate prove', 'gate ship-ready']);
 const SYNC_WAIT = new Set(['succession_busy', 'lock_held', 'lock_timeout', 'succession_timeout', 'base_remote_unavailable']); // a remote read that failed once is retried, never a Block
+/** Whether nothing of the run is owed or live (a succession transition needs that; otherwise the next check point recovers the drift). */
+const runQuiet = (S) => !(S?.repairs ?? []).some((r) => ['pending', 'running'].includes(r.state)) && !(S?.attempts ?? []).some((a) => LIVE.includes(a.status));
 /** The base move of `key` in flight (not yet recorded), or null. */
 const syncOpen = (J, key) => opsOf(J, key).find((o) => o.op === SYNC_OP && o.state !== 'recorded') ?? null;
 /** The approved write paths of the run (node writes, deviation paths, RED specs): where a base conflict may be resolved. */
@@ -2012,9 +2025,8 @@ async function stepTicket(J, ctx, t) {
     // ASTF-135 (BRD 6.6): a base-dependent gate, and the first BUILD dispatch of a run, start from the CURRENT base: drift is recovered
     // first (a remote advanced to a commit not yet fetched would otherwise stop the gate before any recovery check). Only while
     // nothing of the run is owed or live (a succession transition needs that; otherwise the next check point recovers it)
-    const quiet = !(S?.repairs ?? []).some((r) => ['pending', 'running'].includes(r.state)) && !(S?.attempts ?? []).some((a) => LIVE.includes(a.status));
     const firstBuild = cmd === 'drive' && !(S?.attempts ?? []).length;
-    if (quiet && (BASE_GATES.includes(cmd) || firstBuild)) {
+    if (runQuiet(S) && (BASE_GATES.includes(cmd) || firstBuild)) {
       const drift = await baseSyncStep(J, ctx, t, S, cmd);
       if (drift) return drift;
     }
@@ -2031,6 +2043,7 @@ async function stepTicket(J, ctx, t) {
     if (again) return { parked: 'no_progress', cause: 'no_progress', op_id: again.op_id }; // ASTF-148: nor a repeated cancelled stall
     const wait = prior ? null : heldWait(ctx, g);
     if (wait) return cmd === 'init' ? { parked: 'init_refused', cause: g.last?.result?.cause ?? null, retry_after_ms: wait.retry_after_ms } : wait; // parked: the slot is released while it waits
+    if (cmd === 'init' && !prior) prefetchBase(deps, t); // ASTF-135 (C1)
     const pool = cmd === 'drive' ? secondPool(ctx, S) : [];
     const routes = cmd === 'drive' && (pool.length > 1 || ctx.secondRoutes?.length) ? ['--review-routes', pool.map(routeId).join(',')] : []; // a lone fallback model guards nothing
     return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t, [...extra, ...routes, ...(afterStall(J, t, op) ? ['--after-stall', afterStall(J, t, op)] : [])]), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }),
@@ -2104,6 +2117,31 @@ function inWorktreeFile(t, rel) {
     const p = resolve(t.worktree, rel);
     return lstatSync(p).isFile() && relative(realpathSync(t.worktree), realpathSync(p)) === relative(resolve(t.worktree), p);
   } catch { return false; }
+}
+/**
+ * ASTF-135 (C1, BRD 6.6): before init, the remote tip of the base the DAG names is fetched when it is not in the repository yet (the
+ * drift recovery's own read, base-recovery.mjs baseTip), so a base that advanced after the workspace was made is pinned at its current
+ * tip instead of holding init forever (base_remote_unavailable: "not in the local repository"). The engine's pin verification is
+ * unchanged; a failed read leaves init to refuse as always. A config.repoIdentity run reads its remote by its bound snapshot: untouched.
+ */
+function prefetchBase(deps, t) {
+  let c = null;
+  try { c = JSON.parse(readFileSync(resolve(t.worktree, t.dag), 'utf8'))?.config; } catch { return; }
+  if (!isObj(c) || c.base === 'HEAD' || !pinnableBase(c.base) || c.repoIdentity !== undefined) return;
+  deps.baseTip(t.worktree, isObj(c.pinnedBase) ? c.pinnedBase.remote : DEFAULT_PIN_REMOTE, c.base);
+}
+/**
+ * ASTF-135 (C4): whether init will pin the not-yet-initialized ticket `t`: its DAG declares config.pinnedBase, or init supplies one (the
+ * decision init itself makes, engine-base-read.mjs defaultRecovery, local reads only). A DAG that cannot be read: not pinned (the old route).
+ */
+function willPin(deps, t) {
+  if (typeof t.dag !== 'string' || !inWorktreeFile(t, t.dag)) return false;
+  let doc = null;
+  try { doc = JSON.parse(readFileSync(resolve(t.worktree, t.dag), 'utf8')); } catch { return false; }
+  if (!isObj(doc?.config) || !Array.isArray(doc.nodes)) return false;
+  if (doc.config.pinnedBase !== undefined) return true;
+  const placement = doc.config.durableRun === false || (deps.env ?? process.env).SHIP_TICKET_PLACEMENT === 'legacy' ? 'legacy' : 'durable'; // run-engine.mjs initPlacement
+  try { return defaultRecovery(t.worktree, doc, placement).applied.includes('pinnedBase'); } catch { return false; }
 }
 /** The digest of what init would approve (the plan and the DAG bytes): a corrected plan or DAG is a new init op, never a stale refusal. */
 const initDigest = (t) => {
@@ -2260,7 +2298,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
           // the remote is the dependency's own repository: its name resolves here to the same github.com repository it was published to
           let idr = { ok: false, reason: `the dependency ${d} records no repository it was published to: nothing is fetched` };
           if (typeof pub?.pr?.repo === 'string') { idr = deps.publishIdentity(dep.worktree, pub?.pushed?.remote); if (idr.ok && idr.identity.toLowerCase() !== pub.pr.repo.toLowerCase()) idr = { ok: false, reason: `remote ${pub.pushed.remote} names ${idr.identity}, the dependency was published to ${pub.pr.repo}` }; }
-          const r = idr.ok ? deps.syncBase(dep, { merge: rec?.merge_commit_sha, remote: pub?.pushed?.remote, base: pub?.pr?.base }) : { ok: false, code: 'base_sync_failed', reason: idr.reason };
+          const r = idr.ok ? deps.syncBase(dep, { merge: rec?.merge_commit_sha, remote: pub?.pushed?.remote, base: pub?.pr?.base, pinned: willPin(deps, dep) }) : { ok: false, code: 'base_sync_failed', reason: idr.reason };
           if (!r.ok) { syncFailed[k] = { code: r.code, reason: r.reason }; break; }
         }
       }
@@ -2781,10 +2819,12 @@ export function verifyRemoteBase(worktree, remote, base, mergeBase) {
  * dependency gate waits for (`dep_not_stacked`). Only a fast-forward of the dependent's OWN checked-out branch: no history is
  * rewritten, nothing is stashed, reset or forced, and an own commit, a dirty overlap or a moved branch refuses (the ticket parks
  * `base_sync_failed`; the owner's decision, nothing lost). The merge commit is fetched from the dependency's remote base only when
- * it is not already local (bounded like every remote read under the lock). Idempotent: already contained is ok.
+ * it is not already local (bounded like every remote read under the lock). Idempotent: already contained is ok. `pinned` (ASTF-135
+ * C4: init will pin this dependent, willPin): every base read of its run uses the verified pin, so the local base branch is only
+ * checked (never written: a lagging one is accepted, one with local-only commits refuses); unpinned, it is fast-forwarded as before.
  * -> { ok: true } | { ok: false, code, reason }
  */
-export function syncBase(t, { merge, remote, base }) {
+export function syncBase(t, { merge, remote, base, pinned = false }) {
   const no = (reason) => ({ ok: false, code: 'base_sync_failed', reason });
   const g = (args) => spawnSync('git', ['-C', t.worktree, ...args], { encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS,
     env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))), GIT_TERMINAL_PROMPT: '0' } }); // no GIT_DIR/GIT_INDEX_FILE/... override
@@ -2797,12 +2837,12 @@ export function syncBase(t, { merge, remote, base }) {
     const f = g(['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', remote, `refs/heads/${base}`]);
     if (f.status !== 0 || !has()) return no(`the merge commit ${merge} is not available from ${remote}/${base} (fetch exit ${f.status ?? f.error?.code})`);
   }
-  // the Engine compares the run's pinned base with the LOCAL base branch too (base_moved_local): a local `<base>` behind the merge
-  // commit is brought forward FIRST (fast-forward only), so a failure leaves the dependent unmoved and never dispatchable. A local
-  // `<base>` that already holds the merge commit (equal or ahead: the owner pulled) needs nothing. One checked out in ANOTHER work
-  // tree is advanced there only as `git pull --ff-only` would: clean, on that branch, no merge/rebase/cherry-pick/bisect in progress,
-  // never overwriting an ignored file; anything else is named and left alone.
-  const lagging = advanceLocalBase(t.worktree, base, merge); // ASTF-135: the one local-base fast-forward (base-recovery.mjs), shared with drift recovery
+  // an UNPINNED run measures from the LOCAL base branch: a local `<base>` behind the merge commit is brought forward FIRST (fast-forward
+  // only), so a failure leaves the dependent unmoved and never dispatchable. A local `<base>` that already holds the merge commit (equal
+  // or ahead: the owner pulled) needs nothing. One checked out in ANOTHER work tree is advanced there only as `git pull --ff-only` would:
+  // clean, on that branch, no merge/rebase/cherry-pick/bisect in progress, never overwriting an ignored file; anything else is named and
+  // left alone. A PINNED run (ASTF-135 C4) only refuses a local base with local-only commits, as its own base reads do (localBaseMoved).
+  const lagging = pinned ? localBaseDiverged(t.worktree, base, merge) : advanceLocalBase(t.worktree, base, merge); // base-recovery.mjs
   if (lagging) return no(lagging);
   if (g(['merge-base', '--is-ancestor', merge, `refs/heads/${t.branch}`]).status !== 0) {
     const ff = g(['merge', '--ff-only', '--no-overwrite-ignore', '--no-autostash', '--quiet', merge]);

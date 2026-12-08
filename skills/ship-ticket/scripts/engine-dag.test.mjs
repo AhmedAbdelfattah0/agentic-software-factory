@@ -98,7 +98,7 @@ test('ASTF-129: a legacy config.memoryBudgetMb keeps its old shape check but is 
 
 const BASE_CFG = { provider: 'claude', base: 'main', testCommands: { proof: { cmd: 'node', args: ['-e', ''] } } };
 const NODE = { id: 'a', promptFile: 'p', writes: ['src/a.txt'] };
-const ON = { placement: 'durable', remote: { name: 'origin', ok: true } };
+const ON = { placement: 'durable', remote: 'origin', local: null };
 
 test('ASTF-135 factoryDefaults: an eligible run gets pinnedBase { remote } and succession { version: 1 }, nothing else; the input is never mutated', async () => {
   const { factoryDefaults, validateEngineDag } = await import('./engine-dag.mjs');
@@ -112,7 +112,7 @@ test('ASTF-135 factoryDefaults: an eligible run gets pinnedBase { remote } and s
 test('ASTF-135 factoryDefaults: declared values win (a declared remote, a declared RED environment); a declared succession is used as approved', async () => {
   const { factoryDefaults } = await import('./engine-dag.mjs');
   const declared = { ...BASE_CFG, pinnedBase: { remote: 'upstream' }, redEnvironment: { setup: [{ cmd: 'npm', args: ['ci'] }] } };
-  const r = factoryDefaults(declared, [{ ...NODE, redSpecs: [{ file: 's.mjs', name: 'n' }] }], { placement: 'durable', remote: { name: 'upstream', ok: true } });
+  const r = factoryDefaults(declared, [{ ...NODE, redSpecs: [{ file: 's.mjs', name: 'n' }] }], { placement: 'durable', remote: 'upstream', local: null });
   assert.deepEqual([r.applied, r.config.pinnedBase, r.config.redEnvironment, r.config.succession], [['succession'], { remote: 'upstream' }, declared.redEnvironment, { version: 1 }]);
   assert.equal(factoryDefaults({ ...BASE_CFG, pinnedBase: { remote: 'origin' }, succession: { version: 1 } }, [NODE], ON).skipped.code, 'declared');
 });
@@ -128,7 +128,8 @@ test('ASTF-135 factoryDefaults: every skip reason leaves the config exactly as a
     ['base_unnamed', { ...BASE_CFG, base: 'HEAD' }, [NODE], ON],
     ['red_environment_undeclared', BASE_CFG, red, ON], // a node pins RED specs
     ['red_environment_undeclared', policy2Runner, [NODE], ON], // policy 2: an addendum may add RED pairs run on the DAG's RED runner
-    ['remote_unresolved', BASE_CFG, [NODE], { placement: 'durable', remote: { name: 'origin', ok: false, reason: 'no configured URL' } }],
+    ['remote_unresolved', BASE_CFG, [NODE], { ...ON, local: { code: 'remote_unresolved', reason: 'no configured URL' } }], // the pin's own local checks refused
+    ['base_not_a_branch', { ...BASE_CFG, base: 'HEAD~1' }, [NODE], ON], // a base the pinned validation never admits: never a dag_invalid at init
   ];
   for (const [code, config, nodes, at] of cases) {
     const r = factoryDefaults(config, nodes, at);
