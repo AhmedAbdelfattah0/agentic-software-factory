@@ -6,7 +6,6 @@
  */
 import { commonLogDir } from './lib/run-log-paths.mjs';
 import { readEvents } from './measure/events.mjs';
-import { recordMetrics } from './run-log.mjs';
 import { prepareWorkspace } from './workspace.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -3098,19 +3097,37 @@ test('ASTF-170: the delivery of a merged ticket is measured from what the superv
   const dir = world(t, [{ key: 'T1' }]);
   const logs = join(dir, 'metrics');
   let now = Date.parse('2026-01-01T00:00:00Z');
-  const over = { metricsDir: () => logs, now: () => (now += 1000) };
+  let ready;
+  const over = { metricsDir: () => logs, engineReady: () => ready, now: () => (now += 1000) };
   await settleAll(dir, over);
   recordOwnerMerge(dir, 'T1');
-  // no Engine SHIP_READY instant recorded (this world has a fake engine): the merge is recorded, no delivery duration is invented
-  await tick(opts(dir), worldDeps(dir, over));
-  assert.deepEqual(seen(measured(logs, 'T1')).filter((x) => x.startsWith('stage:')), []);
-  // the Engine's own milestone, an hour before: delivery is measured from it, also when the record is already merged when first seen
-  await recordMetrics(logs, 'T1', 'run-T1', [{ name: 'milestone', metrics: { label: 'measured', at: 'ship_ready' }, startedAt: '2025-12-31T23:00:00.000Z', endedAt: '2025-12-31T23:00:00.000Z' }]);
+  // the Engine's latest SHIP_READY (a later generation than the first) as the delivery starts, also when first seen already merged
+  ready = '2025-12-31T23:00:00.000Z';
   await tick(opts(dir), worldDeps(dir, over));
   await tick(opts(dir), worldDeps(dir, over));
   const rows = measured(logs, 'T1');
   assert.ok(seen(rows).includes('milestone:merged'), String(seen(rows)));
   const delivery = rows.filter((r) => r.name === 'stage' && r.metrics.stage === 'delivery');
   assert.equal(delivery.length, 1);
-  assert.ok(delivery[0].duration_ms >= 3600000);
+  assert.equal(delivery[0].duration_ms, journal(dir).report.T1.merged_at - Date.parse(ready));
+});
+
+test('ASTF-170 (real engine join): delivery is measured from the SHIP_READY the real engine logged, as the supervisor reads it', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = realWave(t);
+  await w.run((J) => Object.values(J.ops).some((o) => o.op === 'drive' && o.state === 'recorded'));
+  const cand = w.fx.candidate();
+  const primary = primaryReview(cand), second = secondOpinion(cand);
+  w.art('primary-original', primary); w.art('second-original', second);
+  w.art('reconcile-original', { kind: 'original', review_execution: 'rx-1', primary: { ...primary, reviewer_identity: 'claude:claude-strong-x' },
+    second_opinion: { ...second, route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' }, reconciliation: { dispositions: [] } });
+  await w.run((J) => Boolean(J.handed_off?.['T-1']));
+  // the merge itself is a stand-in (no GitHub here): the journal record an observed owner merge leaves
+  const file = join(w.o.stateDir, 'W-R', 'journal.json'), J = w.J();
+  J.ship_ready['T-1'] = { merge: 'merged', observed: 'owner_merge', merge_commit_sha: 'c'.repeat(40) };
+  writeFileSync(file, JSON.stringify(J));
+  await (await w.fx.runModule('supervisor.mjs')).tick(w.o, w.deps);
+  const rows = measured(commonLogDir(w.fx.repo), 'T-1');
+  const engine = rows.find((r) => r.name === 'milestone' && r.metrics.at === 'ship_ready'), delivery = rows.find((r) => r.name === 'stage' && r.metrics.stage === 'delivery');
+  assert.ok(delivery, String(seen(rows)));
+  assert.equal(Date.parse(delivery.timestamp) - delivery.duration_ms, Date.parse(engine.timestamp));
 });

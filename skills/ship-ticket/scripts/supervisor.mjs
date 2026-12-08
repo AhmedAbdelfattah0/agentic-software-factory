@@ -540,6 +540,8 @@ const defaultDeps = () => ({
   prepareAgent: prepareAgentTask, // the carrier's routing of every agent task (a seam only so a test can drift it)
   now: () => Date.now(), // hold pacing only (never an op id, never a deadline)
   metricsDir: (t) => join(commonGitDir(t.worktree), LOG_SUBDIR), // ASTF-170: where the ticket's run log lives
+  engineReady: (t) => readFileSync(enginePaths(t.worktree, t.key).log, 'utf8').split('\n').flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } })
+    .filter((r) => r.event === 'SHIP_READY' && r.run_id === t.run_id).at(-1)?.timestamp,
   publishCommand, // PR-6a: the detached publication child (git/gh are light ops: not admitted)
   hooks: undefined,
   env: process.env,
@@ -760,13 +762,16 @@ function recordFacts(J, ctx, manifest) {
       const r = ((J.doc.report ??= {})[t.key] ??= { started_at: ctx.deps.now() });
       if (ended) r.ended_at ??= ctx.deps.now();
       else delete r.ended_at;
-      // ASTF-170: the instants the delivery metrics measure, each kept as first seen; the log directory outlives the work tree
+      const read = ctx.measured?.[t.key];
+      r.metrics_dir ??= read?.dir;
+      // the SHIP_READY that is being delivered: the Engine's latest until the merge is seen (a later generation replaces an earlier one)
+      if (!r.merged_at && read?.ready) r.ready_at = read.ready;
+      // ASTF-170: the instants the delivery metrics measure; the log directory outlives the work tree
       const rec = J.doc.ship_ready[t.key];
       if (rec) {
         if (rec.merge === 'merged') { r.merged_at ??= ctx.deps.now(); if (rec.observed === 'owner_merge') r.owner_merge = true; }
         if (deliveryOf(rec).end === 'shipped') r.delivered_at ??= ctx.deps.now();
       }
-      try { r.metrics_dir ??= ctx.deps.metricsDir(t); } catch { /* no repository to record in */ }
       const S = ctx.deps.readState(t);
       if (!S) continue;
       Object.assign(r, factsOf(S));
@@ -778,14 +783,24 @@ function recordFacts(J, ctx, manifest) {
     } catch { /* a report is never a reason to stop: the fact stays unknown */ }
   }
 }
-/** ASTF-170 (BRD 20.5): record the supervisor's own measurement events from the journal. Never blocks or changes the tick. */
-async function recordSupervisorMetrics(J, manifest) {
+/** ASTF-170: what the metrics need from each ticket's repository, read before the journal is locked (and before cleanup). */
+function readForMetrics(deps, manifest) {
+  const out = {};
+  for (const t of manifest.tickets) {
+    const read = (out[t.key] = {});
+    try { read.dir = deps.metricsDir(t); } catch { /* no repository to record in */ }
+    try { read.ready = deps.engineReady(t); } catch { /* no engine log: no delivery duration */ }
+  }
+  return out;
+}
+/** ASTF-170 (BRD 20.5): record the supervisor's own measurement events from the committed journal, outside its lock. Never changes the tick. */
+async function recordSupervisorMetrics(doc, manifest) {
   for (const t of manifest.tickets) {
     try {
-      const report = J.doc.report?.[t.key];
+      const report = doc?.report?.[t.key];
       if (!report?.metrics_dir) continue;
       const usageOf = (o, provider) => extractUsage(provider, readReply(o.files.out));
-      await recordMetrics(report.metrics_dir, t.key, t.run_id, supervisorEvents(opsOf(J, t.key), report, usageOf, recordedIds(report.metrics_dir, t.key, t.run_id)));
+      await recordMetrics(report.metrics_dir, t.key, t.run_id, supervisorEvents(opsOf({ doc }, t.key), report, usageOf, recordedIds(report.metrics_dir, t.key, t.run_id)));
     } catch { /* metrics never change execution */ }
   }
 }
@@ -2650,6 +2665,8 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   const priorSupervisor = process.env[SUPERVISOR_ENV];
   process.env[SUPERVISOR_ENV] = w.manifest.wave_id; // the synchronous engine children of this tick (succeed, archive, reconcile) inherit it
   try {
+    ctx.measured = readForMetrics(deps, w.manifest);
+    let committed = null;
     const ticked = await withJournal(paths, w.manifest.wave_id, async (J) => {
       const info = processInfo(process.pid);
       J.doc.tick = { pid: process.pid, start_identity: info.startTime ?? null, deadline: armRecord(TICK_BOUND_MS, deps.armClock ?? undefined) };
@@ -2948,12 +2965,13 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       }
       reportWaits(J, ctx, w.manifest, out);
       recordFacts(J, ctx, w.manifest);
-      await recordSupervisorMetrics(J, w.manifest);
+      committed = J.doc;
       J.doc.tick = null;
       await J.commit();
       if (J.doc.defects) out.factory_defects = Object.values(J.doc.defects);
       return { code: 0, out };
     }, { hooks: deps.hooks });
+    if (committed) await recordSupervisorMetrics(committed, w.manifest); // ASTF-170: after the journal lock too
     // ASTF-172 (BRD 22.6): reports go out after the journal lock is released; they never change a ticket
     await deliverReports(stateDir, { gh: deps.reportGh, home: deps.reportHome, now: deps.now, hooks: deps.hooks });
     if (ticked.out.factory_defects) { try { ticked.out.factory_defects = Object.values(readJournal(paths, w.manifest.wave_id).defects); } catch { /* the tick's own copy */ } }

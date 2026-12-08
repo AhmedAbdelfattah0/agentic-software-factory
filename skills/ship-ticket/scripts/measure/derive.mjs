@@ -66,26 +66,26 @@ export function engineEvents(S, rows, now) {
 /**
  * The supervisor's own: the model processes it launched itself (reviewers, reconciler, RCA, diagnosis: the engine never sees them)
  * and the delivery of each ticket. `usageOf(op, provider)` reads the finished process's reported usage (or null).
- * `have` maps the event ids already in the log to their instants: a call in it is skipped before its output is read again, and
- * delivery starts at the Engine's recorded SHIP_READY (none recorded: no delivery duration). `report` is the ticket's journal
- * record: `merged_at`, `delivered_at` are the instants the supervisor first saw each.
+ * A call already in the log (`have`: its event ids) is skipped before its output is read again. `report` is the ticket's journal
+ * record: `ready_at` is the Engine's own SHIP_READY instant of what was delivered (none: no delivery duration); `merged_at` and
+ * `delivered_at` are the instants the supervisor first saw each.
  */
-export function supervisorEvents(ops, report, usageOf, have = new Map()) {
+export function supervisorEvents(ops, report, usageOf, have = new Set()) {
   const out = [], seen = new Map();
   for (const o of ops) {
     seen.set(o.op, (seen.get(o.op) ?? 0) + 1); // every op of the name in journal order, so a leg still running keeps its number
-    if (o.spec_kind !== 'agent' || o.state !== 'recorded' || !o.attempt_id || o.result?.spawn_error || !['ran', 'failed'].includes(o.result?.outcome)) continue;
+    if (o.spec_kind !== 'agent' || o.state !== 'recorded' || !o.attempt_id || o.result?.spawn_error || !['ran', 'failed', 'lost', 'timed_out'].includes(o.result?.outcome)) continue; // released: it was invoked, whatever came back
     const role = String(o.op).split('.')[0], provider = o.launched?.provider ?? o.route?.provider;
     const id = `sv-${createHash('sha256').update(`${o.op_id} ${o.attempt_id}`).digest('hex').slice(0, 32)}`;
     if (have.has(`model_call-${id}`)) continue;
     out.push(modelCall({ source: 'supervisor', id, provider, role,
       attempt: seen.get(o.op), from: iso(o.started_at), to: iso(o.result.at), usage: usageOf(o, provider) }));
   }
-  const ready = iso(have.get?.('milestone-ship_ready')), merged = iso(report?.merged_at), done = iso(report?.delivered_at);
+  const ready = iso(report?.ready_at), merged = iso(report?.merged_at), done = iso(report?.delivered_at);
   // a merge the owner made is seen at the next run, so its instant is only an upper bound
   const label = report?.owner_merge ? 'estimated' : 'measured';
   if (merged) out.push(point('milestone', { label, at: 'merged' }, merged));
-  if (ready && merged) out.push(interval('stage', { label, stage: 'delivery' }, ready, merged));
+  if (ready && merged && Date.parse(ready) <= Date.parse(merged)) out.push(interval('stage', { label, stage: 'delivery' }, ready, merged));
   if (merged && done) out.push(interval('stage', { label, stage: 'closure' }, merged, done));
   return out;
 }

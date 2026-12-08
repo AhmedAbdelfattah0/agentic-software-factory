@@ -283,6 +283,7 @@ async function locked(ctx, fn, { load = true, waitMs, prefer, foreign = false } 
   const onSignal = () => { lock.release().finally(() => process.exit(130)); };
   const signals = ctx.handleSignals === false ? [] : ['SIGINT', 'SIGTERM'];
   for (const s of signals) process.on(s, onSignal);
+  let out;
   try {
     if (load) {
       E.load();
@@ -299,14 +300,15 @@ async function locked(ctx, fn, { load = true, waitMs, prefer, foreign = false } 
       if (!E.foreign) await restoreProbe(E); // ASTF-166: no command reads a probe an interrupted gate left
       if (!E.foreign) E.observe();
     }
-    const out = await fn(E);
-    if (E.S) { if (!E.foreign) E.observe(); await E.commit(); await measure(E); }
-    return out;
+    out = await fn(E);
+    if (E.S) { if (!E.foreign) E.observe(); await E.commit(); }
   } finally { for (const s of signals) process.off(s, onSignal); await lock.release(); }
+  if (E.S) await measure(E); // ASTF-170: telemetry never runs under the ticket lock
+  return out;
 }
 
 /**
- * ASTF-170 (BRD 20.5): after the command's state is committed, record the measurement events it implies in the ticket's run log.
+ * ASTF-170 (BRD 20.5): after the command's state is committed and its lock released, record the measurement events it implies in the ticket's run log.
  * Derived from committed facts, so an interrupted command's events are recorded by the next one. It writes no engine state, and
  * no failure of it reaches the command.
  */

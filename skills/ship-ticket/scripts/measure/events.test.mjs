@@ -11,7 +11,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as ev from './events.mjs';
-import { engineEvents } from './derive.mjs';
+import { engineEvents, supervisorEvents } from './derive.mjs';
+import { recordMetrics } from '../run-log.mjs';
+import { withMeasured } from '../run-summary.mjs';
+import { evaluateRun } from '../eval.mjs';
 import { createHash } from 'node:crypto';
 import { appendLocked, quarantineLocked, sidecarPath } from '../run-log-io.mjs';
 import { buildRun } from '../run-summary.mjs';
@@ -969,6 +972,43 @@ test('ASTF-170: every derived event of an engine state with repairs, unit review
   const call = derived.find((e) => e.name === 'model_call').metrics;
   assert.deepEqual([call.duration_known, 'input_tokens' in call], [false, false], 'unknown is never zero');
   assert.doesNotMatch(JSON.stringify(derived), /secret|sentence|a unit/);
+});
+
+test('ASTF-170: an interrupted event append (end row torn, or never written) is made good by the next write: moved aside, written once', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'astf170-torn-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const events = ['build', 'review'].map((stage) => ({ name: 'stage', metrics: { label: 'measured', stage }, startedAt: T0, endedAt: T1 }));
+  const file = join(dir, 'T1.jsonl');
+  assert.equal(await recordMetrics(dir, 'T1', 'run-1', events), 2);
+  const whole = readFileSync(file);
+  const lastStartEnd = whole.lastIndexOf(0x0a, whole.length - 2) + 1;
+  for (const cut of [lastStartEnd, lastStartEnd + 20]) {
+    writeFileSync(file, whole.subarray(0, cut));
+    assert.equal(await recordMetrics(dir, 'T1', 'run-1', events), 1, `cut ${cut}`);
+    const read = ev.readEvents(readFileSync(file));
+    assert.deepEqual(read.events.map((e) => e.end.event_id), ['stage-build', 'stage-review']);
+    assert.deepEqual([read.bad, read.lost.loss_records], [[], 1]);
+    assert.equal(await recordMetrics(dir, 'T1', 'run-1', events), 0);
+  }
+});
+
+test('ASTF-170: a released reviewer that ends lost or timed out was invoked; one that never spawned or never ran was not', () => {
+  const op = (n, result) => ({ op_id: `r:T1:review.primary:${n}`, op: 'review.primary', spec_kind: 'agent', state: 'recorded', attempt_id: `a${n}`, launched: { provider: 'claude' }, started_at: Date.parse(T0), result });
+  const calls = supervisorEvents([op(1, { outcome: 'lost' }), op(2, { outcome: 'timed_out' }), op(3, { outcome: 'failed', spawn_error: 'ENOENT' }), op(4, { outcome: 'refused' })], {}, () => null);
+  assert.deepEqual(calls.map((c) => [c.metrics.attempt, c.metrics.duration_known]), [[1, false], [2, false]]);
+});
+
+test('ASTF-170: summary and eval take measured figures only where no logged interval covers them', () => {
+  const end = (name, metrics, duration_ms = 0) => ({ run_id: 'run-1', name, metrics, duration_ms });
+  const events = [end('stage', { stage: 'build' }, 500), end('stage', { stage: 'review' }, 900), end('review_verdict', { scope: 'final', round_kind: 'confirmation' }), end('repair_batch', {})];
+  const [alone] = withMeasured('T1', [], events);
+  assert.deepEqual([alone.durations.build_ms, alone.durations.review_ms, alone.counters.repair_batches.observed, alone.counters.confirmations.observed], [500, 900, 1, 1]);
+  const m = evaluateRun(alone);
+  assert.deepEqual([m.wall_ms_by_phase, m.review_repairs, m.confirmations, m.review_rounds], [{ BUILD: 500, REVIEW: 900 }, 1, 1, evaluateRun(buildRun('T1', 'run-1', [])).review_rounds]);
+  const row = (event, timestamp, extra) => ({ run_id: 'run-1', event_id: 'p', kind: 'phase', name: 'BUILD', metrics: {}, event, timestamp, ...extra });
+  const [both] = withMeasured('T1', [buildRun('T1', 'run-1', [row('start', T0), row('end', T1, { duration_ms: 60000, outcome: 'pass' })])], events);
+  assert.deepEqual([both.durations.build_ms, evaluateRun(both).wall_ms_by_phase], [60000, { BUILD: 60000, REVIEW: 900 }]);
+  assert.equal(withMeasured('T1', [], [end('milestone', { at: 'merged' })]).length, 0, 'nothing measured, nothing shown');
 });
 
 test('zero unhandled rejections across this file', () => { assert.equal(unhandled, 0); });

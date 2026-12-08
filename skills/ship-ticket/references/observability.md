@@ -20,8 +20,9 @@ Only ids, enums and numbers are written, never a reason, finding, command or out
 ids come from recorded facts, so a replay adds nothing. A log that cannot be written changes
 nothing: the next command or tick records what is missing. `review_verdict` times are when
 it was first recorded (`estimated`), and an owner merge is timed when the supervisor saw it.
-`eval.mjs report` and `summary` figures still come from `start`/`end` intervals only; they do
-not read these events. Everything below about `start`/`end` is for intervals you time yourself.
+`eval.mjs report` and `summary` take a BUILD or REVIEW duration and the repair and
+confirmation counts from these events only where no logged interval covers them; the review
+round timeline still needs logged intervals and is otherwise unknown. Everything below about `start`/`end` is for intervals you time yourself.
 
 ## Storage and privacy
 

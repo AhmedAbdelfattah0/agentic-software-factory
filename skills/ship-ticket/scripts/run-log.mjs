@@ -13,7 +13,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { aggregate, buildRun, SUMMARY_SCHEMA } from './run-summary.mjs';
+import { aggregate, buildRun, SUMMARY_SCHEMA, withMeasured } from './run-summary.mjs';
 import { CEILING_METRICS, GAP_REASONS, IDENTITY_ACTIVITIES, SKILL_REVISION, STRING_METRICS, expectedReviewRoles } from './review-intervals.mjs';
 import { CLI_EVENT_NAMES, CLOSABLE, RUN_LOG_SCHEMA as SCHEMA, committedLength, encodeEvent, encodeLoss, encodeRecords, fieldType, isEventName, readEvents, readLog } from './measure/events.mjs';
 import { appendLocked, quarantineLocked, sidecarPath } from './run-log-io.mjs';
@@ -404,9 +404,9 @@ async function appendRows(directory, ticket, records, check, { guard, suffix = '
 }
 const failOnError = (promise) => promise.catch((error) => fail(error.message));
 
-/** The event ids `runId` already has in `ticket`'s log, each with its end instant (none when it cannot be read). */
+/** The event ids `runId` already has in `ticket`'s log (none when it cannot be read). */
 export function recordedIds(directory, ticket, runId) {
-  try { return new Map(readEvents(readFileSync(logPath(directory, ticket))).events.filter((e) => e.end.run_id === runId).map((e) => [e.end.event_id, e.end.timestamp])); } catch { return new Map(); }
+  try { return new Set(readEvents(readFileSync(logPath(directory, ticket))).events.filter((e) => e.end.run_id === runId).map((e) => e.end.event_id)); } catch { return new Set(); }
 }
 /**
  * ASTF-170 (BRD 20.5): the engine's and the supervisor's own writer. `events` are derived from recorded facts (measure/derive.mjs),
@@ -418,6 +418,8 @@ export async function recordMetrics(directory, ticket, runId, events, { waitMs =
   try {
     if (isReservedTicket(ticket)) return null;
     const path = logPath(directory, ticket);
+    // the interrupted write's bytes are moved aside (never deleted) and its event is written again below
+    if (existsSync(path) && interruptedPair(readFileSync(path)).length) await moveOut(path, ticket, interruptedPair, new Date().toISOString(), waitMs);
     const key = (row) => `${row.run_id}\n${row.event_id}`;
     const have = new Set(existsSync(path) ? readEvents(readFileSync(path)).events.map((e) => key(e.end)) : []);
     const records = [], ids = [];
@@ -838,14 +840,28 @@ function pairingBreakers(lines, path) {
   return drop;
 }
 
+/** The one quarantine write: the ranges `select` names go to a sidecar, with a `log_loss` record. */
+const moveOut = (path, ticket, select, now, waitMs) => quarantineLocked(path, { select, waitMs,
+  marker: (i) => encodeRecords([encodeLoss(ticket, i, now)]), check: (after) => assertCleanLog(after, path) });
+/**
+ * ASTF-170: what an interrupted append of an event leaves: its start row as the last complete line, and perhaps a torn part of its
+ * end row. A pair is written in one write, so nothing else produces this, and every later append would refuse it.
+ */
+function interruptedPair(buf) {
+  const last = readLog(buf).lines.at(-1);
+  try {
+    const row = JSON.parse(last.text);
+    return row.event === 'start' && isEventName(row.name) ? [[last.from, buf.length]] : [];
+  } catch { return []; }
+}
+
 /** I4: move every undecodable, malformed or invalid S-04 line and a torn tail to a sidecar, with a `log_loss` record. */
 async function quarantineCommand(options) {
   const { directory } = locations(requireOption(options, 'repo'));
   const ticket = validateId('ticket', requireOption(options, 'ticket'));
   const path = logPath(directory, ticket), now = new Date().toISOString();
   if (!existsSync(path)) fail(`${path} does not exist (quarantine works on the shared log only; a legacy per-worktree log is never changed)`);
-  const info = await failOnError(quarantineLocked(path, { select: (buf) => quarantineRanges(buf, path),
-    marker: (i) => encodeRecords([encodeLoss(ticket, i, now)]), check: (after) => assertCleanLog(after, path) }));
+  const info = await failOnError(moveOut(path, ticket, (buf) => quarantineRanges(buf, path), now));
   process.stdout.write(`${JSON.stringify(info ? { quarantined: info, sidecar: sidecarPath(path, info) } : { quarantined: null })}\n`);
 }
 
@@ -910,9 +926,11 @@ function summary(options) {
   const runs = [];
   const integrityWarnings = [];
   for (const ticket of tickets) {
-    const { rows, warnings } = reportRows(loc.directory, ticket);
+    const { rows, warnings, bytes } = reportRows(loc.directory, ticket);
     integrityWarnings.push(...warnings.map((warning) => ({ ticket, ...warning })));
-    runs.push(...runsOf(ticket, rows, warnings));
+    const events = bytes ? readEvents(bytes).events.map((e) => e.end) : [];
+    runs.push(...withMeasured(ticket, runsOf(ticket, rows, warnings), events)
+      .map((run) => ({ ...run, missing_review_intervals: run.missing_review_intervals ?? missingReviewIntervals(run) })));
   }
 
   const counted = runs.map((r) => r.missing_review_intervals.count).filter(Number.isInteger);
