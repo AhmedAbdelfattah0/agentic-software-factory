@@ -1502,7 +1502,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
 
 const refusedReviews = (J, repo, t, prefix, opx) => {
   const head = opId(repo, t.key, prefix, opx);
-  return opsOf(J, t.key).filter((o) => o.op_id.startsWith(head) && /^(\.b-[0-9a-f]{40})?(\.f\d+)?(\.r\d+)?$/.test(o.op_id.slice(head.length))
+  return opsOf(J, t.key).filter((o) => o.op_id.startsWith(head) && /^(\.b-[0-9a-f]{40}(?:[0-9a-f]{24})?)?(\.f\d+)?(\.r\d+)?$/.test(o.op_id.slice(head.length))
     && o.state === 'recorded' && o.result?.outcome !== 'collected' && ARTIFACT_REFUSALS.has(o.result?.code));
 };
 const endedAt = (o) => { try { return statSync(o.files.out).mtimeMs; } catch { return NaN; } };
@@ -2642,16 +2642,19 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     // with that ticket, or moves with it (its running ops keep `liveOps` true)
     // ASTF-147: a failed provider paced by the same back-off (`parked: provider_failed`, with its retry_after_ms) is the other self-ending wait
     const parkedOf = (k) => r.out.tickets?.[k]?.parked;
-    const selfEnding = (p) => ['provider_failed', 'route_unavailable', 'ci_pending', 'environment_fault'].includes(p); // ASTF-141: a cooling writer route ends by itself too; ASTF-156: so does a corrected head's paced CI re-read; ASTF-172: and a paced environmental retry (bounded by ENVIRONMENT_RETRIES)
+    const selfEnding = (p) => ['provider_failed', 'route_unavailable', 'ci_pending', 'environment_fault', 'ci_correction_transient'].includes(p); // ASTF-141: a cooling writer route ends by itself too; ASTF-156: so does a corrected head's paced CI re-read; ASTF-172: and a paced environmental retry (bounded by ENVIRONMENT_RETRIES)
     // ASTF-135: a base move in flight waiting on the remote (a retried read) or on its own engine call is a self-ending wait too
-    const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || selfEnding(parkedOf(k)) || SYNC_RETRY_WAITS.has(r.out.tickets?.[k]?.waiting);
+    // ASTF-156 (BRD 17.4): a correction call or a CI read that keeps failing unchanged stops being a wait after the environmental retry
+    // bound: `run` returns naming it, the state is kept and the next run reads again (a check in progress, like a workflow run in progress, is active verification and keeps waiting)
+    const unchanged = (k) => { const t = r.out.tickets?.[k]; return (t?.parked === 'ci_correction_transient' && t.attempts >= ENVIRONMENT_RETRIES) || (t?.parked === 'ci_pending' && t.cause !== 'ci_running' && t.checks >= ENVIRONMENT_RETRIES); };
+    const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || (selfEnding(parkedOf(k)) && !unchanged(k)) || SYNC_RETRY_WAITS.has(r.out.tickets?.[k]?.waiting);
     const slotHold = (k) => (r.out.tickets?.[k]?.held !== undefined && r.out.tickets[k].held !== 'admission' ? r.out.tickets[k].held : r.out.held?.[k]);
     const decided = (k) => (['blocked_dep', 'waiting_owner', 'failed', 'corrupt'].includes(r.out.decisions?.[k]) ? r.out.decisions[k] : null); // not stepped: its readiness decision names why
     const per = Object.fromEntries(keys.map((k) => [k, end(k) ?? (dl(k)?.wait ? `delivering:${dl(k).wait}` : waits(k) ? 'held' : parkedOf(k) ? `parked:${parkedOf(k)}` : slotHold(k) ? `held:${slotHold(k)}` : unsure(k).length ? 'ambiguous' : decided(k) ? `waiting:${decided(k)}` : 'running')]));
     const reasons = Object.fromEntries(keys.map((k) => [k, doc?.blocked?.[k] ? { code: doc.blocked[k].code, reason: doc.blocked[k].reason }
       : dl(k) ? dl(k).why ?? null
       : rec(k) && rec(k).shipped !== true ? { merge: rec(k).merge ?? null, validation: rec(k).validation ?? null, reasons: rec(k).reasons ?? null, failures: rec(k).failures ?? null }
-        : waits(k) ? { held: parkedOf(k) === 'ci_pending' ? 'ci_pending' : parkedOf(k) === 'environment_fault' ? 'environment' : selfEnding(parkedOf(k)) ? 'provider' : 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
+        : waits(k) ? { held: parkedOf(k) === 'ci_pending' ? 'ci_pending' : parkedOf(k) === 'environment_fault' ? 'environment' : parkedOf(k) === 'ci_correction_transient' ? 'ci_correction' : selfEnding(parkedOf(k)) ? 'provider' : 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
         : decided(k) && !parkedOf(k) && !slotHold(k) ? { decision: decided(k) }
         : slotHold(k) && !parkedOf(k) ? { held: slotHold(k) }
         : parkedOf(k) ? { parked: r.out.tickets[k].parked, reason: r.out.tickets[k].reason ?? null, cause: r.out.tickets[k].cause ?? null,

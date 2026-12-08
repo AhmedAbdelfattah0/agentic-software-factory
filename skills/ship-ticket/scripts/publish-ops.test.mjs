@@ -131,6 +131,7 @@ if (c2 === 'edit') { // ASTF-156: the body of a recorded PR is updated for a fol
   log({ kind: 'gh:edit', argv: a });
   const p = st.prs.find((x) => x.number === Number(a[2]));
   if (!p) { process.stderr.write('no pull request found'); process.exit(1); }
+  if (pub.drop_edit && !fs.existsSync(path.join(W, 'dropped'))) { fs.writeFileSync(path.join(W, 'dropped'), '1'); process.exit(1); } // the edit never lands (once)
   p.body = fs.readFileSync(flag('body-file'), 'utf8');
   save();
   process.stdout.write(p.url + '\\n');
@@ -1972,8 +1973,8 @@ test('ASTF-156: the PR of a follow-up candidate is the ticket\'s recorded PR: ad
   assert.deepEqual([blind.outcome, blind.code, count(w.dir, 'gh:edit'), count(w.dir, 'gh:create')], ['refused', 'pr_body_mismatch', 1, 1]);
 });
 
-test('ASTF-156: the supervisor republishes a corrected candidate as ONE follow-up commit on the published head, pushed fast-forward to the SAME PR', { skip: SKIP }, async (t) => {
-  const w = pubWorld(t, { pub: { track_head: true } });
+test('ASTF-156: the supervisor republishes a corrected candidate as ONE follow-up commit on the published head, pushed fast-forward to the SAME PR; a body edit that did not land is proven so and made again', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { pub: { track_head: true, drop_edit: true } });
   await settleAll(w.dir);
   // this fake gh serves no CI reads: the hand-off record stands in for the red head routed to recovery (merge-ops.test.mjs): it is removed
   const Jd = journal(w.dir); delete Jd.ship_ready.T1; writeFileSync(journalFile(w.dir), JSON.stringify(Jd));
@@ -1989,6 +1990,7 @@ test('ASTF-156: the supervisor republishes a corrected candidate as ONE follow-u
   assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), head, 'fast-forwarded');
   assert.ok(pushes(w.dir).every((p) => !p.argv.some((a) => /^(-f|--force.*|\+.*)$/.test(a))));
   assert.deepEqual(ghState(w.dir).prs.map((p) => [p.number, p.headRefOid]), [[100, head]], 'the SAME PR');
+  assert.deepEqual([count(w.dir, 'gh:edit'), J.blocked], [2, {}], 'the lost edit was made again, once');
   assert.equal(count(w.dir, 'gh:create'), 1);
   assert.equal(J.ship_ready.T1.publication.pr.number, 100);
 });

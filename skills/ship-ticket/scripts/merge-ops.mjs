@@ -725,7 +725,8 @@ export function captureCi(gh, repo, head, dir) {
   failed.sort();
   const red = { checks: [...latest.values()].filter((x) => x.head_sha === head && x.status === 'completed' && RED_CONCLUSIONS.includes(x.conclusion)),
     runs: [...newest.values()].filter((r) => r.status === 'completed' && RED_CONCLUSIONS.includes(r.conclusion)) };
-  return { ok: true, snapshot, classification: classifySnapshot(snapshot), incomplete, failed, names: [...new Set(all.map((c) => c.name))], red };
+  return { ok: true, snapshot, classification: classifySnapshot(snapshot), incomplete, failed, names: [...new Set(all.map((c) => c.name))], red,
+    active: [...latest.values()].some((x) => x.head_sha === head && x.status === 'in_progress') }; // ASTF-156: external verification at work (queued is not)
 }
 
 const LOG_JOBS_MAX = 5, LOG_TAIL_BYTES = 16 * 1024;
@@ -953,7 +954,8 @@ export async function runMerge(input, inputFile, io = {}) {
   const req = pr ? requiredChecks(gh, input.repo, pr.base?.ref) : null;
   let obligations; // the deploy coupling's obligations once read and determined (ASTF-154), recorded on every later result
   let ciRead = null; // ASTF-156: the evidence of a hard CI red (ciEvidence), recorded on every later result
-  const res = (o) => out({ ...o, protection: req?.protection ?? null, ...(obligations ? { deploy_obligations: obligations } : {}), ...(ciRead ? { ci_evidence: ciRead } : {}) });
+  let ciActive = false;
+  const res = (o) => out({ ...o, protection: req?.protection ?? null, ...(obligations ? { deploy_obligations: obligations } : {}), ...(ciRead ? { ci_evidence: ciRead } : {}), ...(ciActive ? { ci_active: true } : {}) });
   if (req && req.rules === null) failures.push(pending('rules_unreadable', `rules ${req.protection.rules}; branch ${req.protection.branch}`)); // transient or malformed: a provider wait
   if (req?.merge_queue) failures.push(hard('merge_queue_unsupported', 'the base branch requires a merge queue: a queued merge is not a confirmed merge'));
   const B1 = S ? recordedBase(S, input.base) : null;
@@ -976,6 +978,7 @@ export async function runMerge(input, inputFile, io = {}) {
   }
   const ci = captureCi(gh, input.repo, input.head_sha, `${inputFile}.ci`);
   failures.push(...(ci.ok ? ciFailures(ci.snapshot, ci.classification, input.head_sha, { ...ci, required: req?.required ?? [] }) : [pending('ci_unreadable', ci.reason)]));
+  ciActive = ci.ok && ci.active === true;
   // ASTF-156: a hard red of this head carries its evidence (the capture stays beside the input): CI recovery reads it, never GitHub
   if (ci.ok && failures.some((f) => f.code === 'ci_failed')) ciRead = ciEvidence(gh, input.repo, `${inputFile}.ci`, ci);
   const B = S ? recordedBase(S, input.base) : null;
@@ -1267,6 +1270,10 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   const recover = (ev, recheck) => ciRecover(J, ctx, t, S, pub, ev, { recheck,
     rerun: ({ runs, trigger }) => ctx.launch(J, ctx, t, { op: RERUN_OP, gen: `h${pub.head_sha}`, argv: [process.execPath, MERGE_OPS_SCRIPT, 'rerun'], direct: true,
       input: { schema: INPUT_SCHEMA, mode: 'rerun', repo: pub.repo, head_sha: pub.head_sha, runs, ticket: { key: t.key, worktree: t.worktree, run_id: t.run_id } }, record: { trigger } }) });
+  // ASTF-156 + ASTF-135: a red head on a base that ALSO moved belongs to neither route alone: the run follows the base first (its new head
+  // gets fresh CI, which recovery then judges), so it is never a terminal record. The red capture stays with its op
+  const hardOf = (fs) => (fs ?? []).filter((f) => f?.kind !== 'pending');
+  const drifted = (fs) => hardOf(fs).some((f) => f?.code === 'base_moved') && hardOf(fs).every((f) => BASE_DRIFT_CODES.has(f?.code) || f?.code === 'ci_failed');
   if (ctx.strategy !== 'automatic') { // Owner Merge (the default): validate a published PR, record, never merge
     // a wave without publication keeps the pre-PR-6b record exactly; nothing to validate
     // ASTF-143 (PO 2026-12-03): Manual SHIPPED = the PR published and its required CI passed, ready for the owner's handover. No
@@ -1280,6 +1287,8 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     const failures = v.result?.outcome === 'validated' && Array.isArray(v.result.failures) ? v.result.failures : null;
     const handoff = () => write({ merge: 'awaiting_owner_merge', shipped: failures !== null && failures.every((f) => OWNER_MERGE_PRECONDITIONS.has(f?.code)),
       validation: failures !== null ? { failures } : `not validated: ${v.result?.outcome ?? 'unknown'}`, ...(Array.isArray(v.result?.deploy_obligations) ? { deploy_obligations: v.result.deploy_obligations } : {}) });
+    if (v.state === 'recorded' && S?.config?.succession !== undefined && failures?.some((f) => f?.code === 'ci_failed') && drifted(failures.filter((f) => !OWNER_MERGE_PRECONDITIONS.has(f?.code))))
+      return { parked: 'base_moved', op_id: v.op_id, reason: 'the base moved under a red head: the run follows it (routine base drift) before any CI correction' };
     // ASTF-156: a TERMINAL refusal (a closed PR, a moved head, a moved base: any hard failure that is neither CI's red nor the owner's
     // merge precondition) is the owner's hand-off at once, before EITHER CI wait (a run in progress, a corrected head's pending CI)
     if (v.state === 'recorded' && !hardRed(failures, true) && (failures ?? []).some((f) => f?.kind === 'hard' && f.code !== 'ci_failed' && !OWNER_MERGE_PRECONDITIONS.has(f.code))) return handoff();
@@ -1301,7 +1310,7 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     // the Factory itself just produced); an ordinary head keeps the pre-existing hand-off (ASTF-143)
     const corrected = Object.values(J.doc.ops).some((o) => o.ticket === key && o.op === CORRECT_OP && o.result?.outcome === 'recorded');
     const unsettled = (failures ?? []).filter((f) => f?.kind === 'pending' && CI_PENDING.has(f.code));
-    if (corrected && unsettled.length) return pacedRecheck(J, ctx, key, pub.head_sha, { code: 'ci_pending', parked: 'ci_pending', reason: unsettled.map((f) => f.code).join(', ') }, revalidate);
+    if (corrected && unsettled.length) return pacedRecheck(J, ctx, key, pub.head_sha, { code: v.result?.ci_active === true ? 'ci_running' : 'ci_pending', parked: 'ci_pending', reason: `CI of the corrected head ${pub.head_sha} has not concluded (${unsettled.map((f) => f.code).join(', ')}). Nothing is cancelled or re-requested: check it on the host, then run again` }, revalidate);
     return handoff();
   }
   const cov = coverage(ctx.manifest, t, S);
@@ -1315,8 +1324,6 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   // supervisor's base re-validation at owner_publish recovers it (a successor generation, then a new head and a new merge op)
   // a pending reading (a wait) decides nothing; `pr_not_mergeable` only describes the OLD head against the moved base, which the new
   // generation's head replaces: confirmed drift plus those is recovered too
-  const hardOf = (fs) => (fs ?? []).filter((f) => f?.kind !== 'pending');
-  const drifted = (fs) => hardOf(fs).some((f) => f?.code === 'base_moved') && hardOf(fs).every((f) => BASE_DRIFT_CODES.has(f?.code));
   if (last?.outcome === 'prevented' && S?.config?.succession !== undefined && drifted(last.failures))
     return { parked: 'base_moved', op_id: cur.op_id, reason: 'the base moved under the merge: the run follows it (routine base drift) before a new merge' };
   if (last?.outcome === 'prevented' && hardRed(last.failures)) return recover(cur, async () => ({ merging: await launchChild(MERGE_OP, `h${pub.head_sha}.a${attempts.length + 1}`, 'automatic') }));

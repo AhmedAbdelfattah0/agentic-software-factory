@@ -16,7 +16,7 @@ import { join, dirname, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { coverage, publicationOf, engineFailures, prFailures, ciFailures, migrationFailures, workflowCoupling, deployCoupling, mergeArgv, reconcileMerge,
   runMerge, runProbe, ghRunner, verifyDeployments, deploymentOwed, nodeStateOf, INPUT_SCHEMA, RISK_LABEL_CLASSES, workflowEvents, manualOnly, requiredEnvironments, mergeStep } from './merge-ops.mjs';
-import { tick, sweep, run, main as supervisorMain, deliveryOf } from './supervisor.mjs';
+import { tick, sweep, run, main as supervisorMain, deliveryOf, ENVIRONMENT_RETRIES } from './supervisor.mjs';
 import { withJournal, journalPaths, opId } from './supervisor-journal.mjs';
 import { makeWorld, worldDeps, opts, journal, journalFile, writeState, setClock, WAVE_ID } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
@@ -791,7 +791,17 @@ test('ASTF-135 round 2: a prevention that a confirmed base move explains (base_m
   const both = [h('base_moved'), h('pr_not_mergeable'), { code: 'deploy_coupling_unreadable', kind: 'pending', detail: null }];
   assert.deepEqual([(await step(both, true)).r.parked, (await step(both, true)).rec], ['base_moved', undefined], 'recovered: no terminal record');
   assert.equal((await step(both, false)).rec?.merge, 'prevented', 'without succession: the owner\'s, as before');
-  assert.equal((await step([h('base_moved'), h('ci_failed')], true)).rec?.merge, 'prevented', 'a failure the move does not explain stays terminal');
+  // ASTF-156: a red head on a moved base follows the base first, in either delivery mode; its new head's CI decides
+  const red = [h('base_moved'), h('ci_failed')];
+  assert.deepEqual([(await step(red, true)).r.parked, (await step(red, true)).rec], ['base_moved', undefined]);
+  const manual = async (failures) => {
+    const id = `r:T1:merge.validate:h${H}.v`;
+    const J = { doc: { ops: { [id]: { op_id: id, ticket: 'T1', op: 'merge.validate', gen: `h${H}.v`, state: 'recorded', result: { outcome: 'validated', failures } } }, ship_ready: {}, blocked: {} }, commit: async () => {} };
+    const r = await mergeStep(J, { strategy: 'manual', manifest: { merge_strategy: 'manual', tickets: [t] }, repo: () => 'r' }, t, { seq: 3, config: { succession: { version: 1 } } }, published);
+    return [r.parked, J.doc.ship_ready.T1];
+  };
+  assert.deepEqual(await manual([...red, h('mergeable_state:behind')]), ['base_moved', undefined]);
+  assert.equal((await step([h('base_moved'), h('head_moved')], true)).rec?.merge, 'prevented', 'a failure the move does not explain stays terminal');
   assert.equal((await step([h('pr_not_mergeable')], true)).rec?.merge, 'prevented', 'not mergeable without a confirmed base move stays terminal');
 });
 
@@ -2367,17 +2377,14 @@ test('ASTF-156 interruption: a correction call whose engine record landed but wh
   assert.deepEqual([J.ship_ready.T1?.shipped, res.out.tickets?.T1], [true, 'shipped'], JSON.stringify(res.out));
 });
 
-test('ASTF-156 interruption: a correction call that did not land (a held engine lock) is paced and made again under the SAME op: one deviation; a re-request whose child died after the POST is never sent again', { skip: SKIP, timeout: 300000 }, async (t) => {
+test('ASTF-156 interruption: a correction call that did not land (a held engine lock) is paced and made again under the SAME op within ONE run: one deviation; a re-request whose child died after the POST is never sent again', { skip: SKIP, timeout: 300000 }, async (t) => {
   let now = 1_000_000, held = 0;
   const r = await redWave(t);
   const lock = (tk, input) => { if (!held++) throw Object.assign(new Error('run-engine: lock_held'), { code: 'lock_held' }); return r.deviate(tk, input); };
-  const first = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r, { deviate: lock, now: () => now }));
-  const c = () => ciOps(r.dir, 'ci.deviate');
-  assert.deepEqual([first.out.tickets?.T1, c().length, c()[0].state, c()[0].transient, r.calls.length], ['parked:ci_correction_transient', 1, 'intent', 1, 0], JSON.stringify(first.out));
+  const done = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r, { deviate: lock, now: () => (now += 10_000) })); // the clock moves in steps below the 60 s back-off: `run` waits it out itself, no second `run`
+  const c = ciOps(r.dir, 'ci.deviate');
+  assert.deepEqual([done.out.tickets?.T1, c.length, c[0].state, c[0].transient, c[0].result?.outcome, held, r.calls.length], ['shipped', 1, 'recorded', 1, 'recorded', 2, 1], JSON.stringify(done.out));
   assert.deepEqual(journal(r.dir).blocked, {}, 'a held lock is never a Block');
-  now += 24 * 60 * 60 * 1000;
-  const done = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r, { deviate: lock, now: () => now }));
-  assert.deepEqual([done.out.tickets?.T1, c().length, c()[0].state, c()[0].result?.outcome, r.calls.length], ['shipped', 1, 'recorded', 'recorded', 1], JSON.stringify(done.out));
   // the re-request child is killed after its POST landed: recorded per run from its markers (unconfirmed, never `requested`), never replayed
   const green = { check_runs: [ciCheck(501, HEAD, 'failure'), ciCheck(503, HEAD, 'success')], runs: [{ id: 900, name: 'ci', run_attempt: 2, status: 'completed', head_sha: HEAD, conclusion: 'success' }],
     jobs: { '900-1': [ciJob(501, 900, HEAD, 'failure', false)], '900-2': [ciJob(503, 900, HEAD, 'success', true, 2)] } };
@@ -2387,6 +2394,44 @@ test('ASTF-156 interruption: a correction call that did not land (a held engine 
   assert.deepEqual([rr.length, rr[0].state, rr[0].result?.outcome, rr[0].result?.runs], [1, 'recorded', 'unconfirmed', [{ run: 900, outcome: 'unconfirmed' }]], JSON.stringify(rr.map((o) => o.result)));
   assert.equal(ghPosts(k.world, /rerun$/).length, 1, 'one POST: an op whose child died is never replayed');
   assert.deepEqual([res.out.tickets?.T1, journal(k.dir).ship_ready.T1?.shipped], ['shipped', true], JSON.stringify(res.out));
+});
+
+test('ASTF-156 (BRD 17.4): a correction call that NEVER succeeds ends `run` after the retry bound, nothing lost; a later run with the lock free ships', { skip: SKIP, timeout: 300000 }, async (t) => {
+  // BRD 17.4: a call that NEVER succeeds ends `run` by production logic after the retry bound; once the lock is free the next run ships
+  const s = await redWave(t);
+  let stuck = true, tries = 0, clock = 1_000_000;
+  const never = (tk, input) => { if (stuck) { tries++; throw Object.assign(new Error('run-engine: lock_held'), { code: 'lock_held' }); } return s.deviate(tk, input); };
+  const held3 = await supervisorMain(['run', ...CLI(s.dir)], ciDeps(s, { deviate: never, now: () => (clock += 10_000) }));
+  assert.deepEqual([held3.code, held3.out.outcome, held3.out.tickets?.T1, tries], [2, 'stalled', 'parked:ci_correction_transient', ENVIRONMENT_RETRIES], JSON.stringify(held3.out));
+  assert.deepEqual([journal(s.dir).blocked, ciOps(s.dir, 'ci.deviate')[0].state], [{}, 'intent'], 'nothing is lost or Blocked');
+  assert.match(JSON.stringify(held3.out.reasons.T1), /lock_held.*run again/, 'the cause and the next action are named');
+  stuck = false;
+  clock += 24 * 60 * 60 * 1000;
+  const freed = await supervisorMain(['run', ...CLI(s.dir)], ciDeps(s, { deviate: never, now: () => (clock += 10_000) }));
+  assert.deepEqual([freed.out.tickets?.T1, s.calls.length, ciOps(s.dir, 'ci.deviate').length], ['shipped', 1, 1], JSON.stringify(freed.out));
+});
+
+test('ASTF-156 (BRD 17.4): a corrected head whose required check is never reported ends `run` after the retry bound', { skip: SKIP, timeout: 300000 }, async (t) => {
+  // the same bound for a corrected head whose required check is never reported
+  const absent = { check_runs: [], runs: [{ id: 902, name: 'ci', run_attempt: 1, status: 'completed', head_sha: HP(2), conclusion: 'success' }], jobs: { '902-1': [] } };
+  const u = await redWave(t, { world: redWorld({ post: [absent] }) });
+  let at = 1_000_000;
+  const unseen = await supervisorMain(['run', ...CLI(u.dir)], ciDeps(u, { now: () => (at += 30_000) }));
+  assert.match(JSON.stringify(unseen.out.reasons.T1), /has not concluded.*run again/, JSON.stringify(unseen.out.reasons));
+  assert.deepEqual([unseen.out.outcome, unseen.out.tickets?.T1, journal(u.dir).ci_recovery?.T1?.checks >= ENVIRONMENT_RETRIES], ['stalled', 'parked:ci_pending', true], JSON.stringify(unseen.out));
+});
+
+test('ASTF-156 (BRD 17.4): a corrected head whose external check is IN PROGRESS past the retry bound keeps being waited on: ONE run ships it', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const busy = { check_runs: [ciCheck(504, HP(2), null, 0, 'in_progress')], runs: [{ id: 902, name: 'ci', run_attempt: 1, status: 'completed', head_sha: HP(2), conclusion: 'success' }], jobs: { '902-1': [] } };
+  const r = await redWave(t, { world: redWorld({ post: [busy] }) });
+  let seen = 0;
+  const sleep = async () => {
+    await quiet(r.dir);
+    const w = journal(r.dir)?.ci_recovery?.T1;
+    if (w?.checks > ENVIRONMENT_RETRIES && !seen) { seen = w.checks; setWorld(r.dir, 'T1', postOf(2)); writeFileSync(r.world, readFileSync(r.world, 'utf8').replaceAll(HP(2), r.h2)); }
+  };
+  const res = await supervisorMain(['run', ...CLI(r.dir)], ciDeps(r, { sleep, now: ticking() }));
+  assert.deepEqual([seen > ENVIRONMENT_RETRIES, journal(r.dir).ci_recovery?.T1?.code, res.out.tickets?.T1], [true, 'ci_running', 'shipped'], JSON.stringify(res.out));
 });
 
 test('ASTF-156 (Manual): a precondition of the owner\'s merge (a required merge queue) never hides a red from recovery; a closed PR is never routed', { skip: SKIP, timeout: 300000 }, async (t) => {

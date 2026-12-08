@@ -328,7 +328,7 @@ export async function ciRecover(J, ctx, t, S, pub, ev, io) {
   if (c?.state === 'recorded' && c.result?.outcome === 'refused') return block(c.result.code ?? 'ci_correction_refused', c.result.reason ?? 'the engine refused the correction', { op_id: cid });
   if (c?.state === 'intent' && Number.isFinite(c.last_at)) { // a held lock or a timeout before: paced on the existing back-off, then made again (idempotent by id)
     const w = ctx.providerWait(ctx, c.transient ?? 1, c.last_at, 'ci_deviate');
-    if (w) return { parked: 'ci_correction_transient', code: c.last_code ?? null, retry_after_ms: w.retry_after_ms };
+    if (w) return { parked: 'ci_correction_transient', code: c.last_code ?? null, retry_after_ms: w.retry_after_ms, attempts: c.transient ?? 1, cause: c.last_code ?? null, reason: unrecorded(H, c.last_reason) };
   }
   const held = ctx.reservedBy?.(key, shape.paths); // as deviateStep: nothing is recorded while another ticket holds a named path
   if (held) return { parked: 'held_reservation', by: held, paths: shape.paths };
@@ -348,13 +348,15 @@ export async function ciRecover(J, ctx, t, S, pub, ev, io) {
   } catch (err) {
     if (err.fault) throw err; // ASTF-171: the engine crashed, it refused nothing: the unsettled call is made again
     if (DEVIATE_TRANSIENT.has(err.code)) { // a held lock or a timeout: it may have taken effect; the engine state decides next time
-      await J.update(cid, { transient: (c.transient ?? 0) + 1, last_at: ctx.deps.now(), last_code: err.code });
-      return { parked: 'ci_correction_transient', code: err.code };
+      await J.update(cid, { transient: (c.transient ?? 0) + 1, last_at: ctx.deps.now(), last_code: err.code, last_reason: String(err.message ?? '').slice(0, 300) });
+      return { parked: 'ci_correction_transient', code: err.code, attempts: (c.transient ?? 0) + 1, cause: err.code, reason: unrecorded(H, err.message) };
     }
     await J.move(cid, 'recorded', { result: { outcome: 'refused', code: err.code ?? 'ci_correction_refused', reason: String(err.message ?? '').slice(0, 500) } });
     return block(err.code ?? 'ci_correction_refused', err.message, { op_id: cid });
   }
 }
+
+const unrecorded = (head, why) => `the CI correction of ${head} is not recorded yet: ${String(why ?? 'no reason read').slice(0, 300)}. Nothing is lost and no process is ended: let the holder finish, or check it, then run again`;
 
 /** settle() of an interrupted correction call: recorded when the engine holds its deviation, else left for ciRecover (idempotent by id). */
 export async function settleCorrection(J, S, o) {

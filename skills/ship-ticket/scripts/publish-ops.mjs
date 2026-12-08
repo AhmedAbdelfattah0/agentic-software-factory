@@ -501,7 +501,10 @@ export async function publishStep(J, ctx, t, S, n, sup) {
   const pushedBefore = OID.test(priorPush?.oid ?? '') ? priorPush.oid : null;
   // a base move made AFTER that push has its own head (which carries it); otherwise the pushed commit is the branch head
   const moved = typeof genHead === 'string' && OID.test(genHead) ? genHead : null;
-  const head = pushedBefore && (!moved || git(t.worktree, ['merge-base', '--is-ancestor', moved, pushedBefore], 30000).status === 0) ? pushedBefore : moved;
+  const after = pushedBefore && moved ? git(t.worktree, ['merge-base', '--is-ancestor', moved, pushedBefore], 30000).status : null;
+  // only Git's own yes or no decides: an unreadable ancestry creates no op (its spec would keep a guessed parent for good)
+  if (after !== null && after !== 0 && after !== 1) return { parked: 'ancestry_unreadable', reason: `git merge-base --is-ancestor exit ${after}` };
+  const head = pushedBefore && (!moved || after === 0) ? pushedBefore : moved;
   const bind = { worktree: t.worktree, ticket: t.key, branch: target.branch, merge_base: target.merge_base, candidate: pre.candidate,
     ...(head && head !== target.merge_base ? { parent: head, ...(head === pushedBefore ? { prior_oid: head } : {}) } : {}),
     base_ref: target.base, // ASTF-135: every child re-reads the base before each remote write (a moved base never gets published on)
@@ -639,6 +642,8 @@ async function reprobe(J, ctx, o, sup) {
   if (p.state !== 'recorded') return o;
   const r = p.result ?? {};
   if (r.outcome === 'match') return J.move(o.op_id, 'recorded', { result: { outcome: 'published', how: 'probe', via: p.op_id, ...(r.facts ?? {}) } });
+  // ASTF-156: the follow-up body edit proven not applied: this attempt is closed and the next generation makes the (guarded) edit
+  if (r.outcome === 'unapplied') return J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', via: p.op_id } });
   if (r.outcome === 'refused') { // a refusal, not a count: the probe and the Block in ONE commit; the op stays ambiguous
     blockIn(J, o.ticket, r.code ?? 'publish_refused', `${o.op_id} stays ambiguous: its probe ${p.op_id} refused ${r.code}`, { op_id: o.op_id });
     return probeOnce(J, o, `${p.op_id}: refused ${r.code}`);
@@ -767,10 +772,16 @@ function successorPr(mode, s, prs, url) {
   if (p.headRefOid !== s.oid) return mode === 'probe' ? { outcome: 'inconclusive' } : { outcome: 'waiting', code: 'pr_head_pending', reason: `PR #${n} still shows ${p.headRefOid}, the pushed head is ${s.oid}` };
   const live = bodyDigest(p.body ?? '');
   if (live === s.body_sha256) return { outcome: mode === 'probe' ? 'match' : 'adopted', facts: facts(p) };
-  if (mode === 'probe') return { outcome: 'inconclusive' };
+  // a probe that reads the recorded predecessor body proves the edit did not land (a crash before it): a new attempt may make it
+  if (mode === 'probe') return live === s.prior_body_sha256 ? { outcome: 'unapplied' } : { outcome: 'inconclusive' };
   if (typeof s.prior_body_sha256 !== 'string' || live !== s.prior_body_sha256) return { outcome: 'refused', code: 'pr_body_mismatch', reason: `PR #${n}'s body is neither the recorded evidence body (sha256 ${s.prior_body_sha256 ?? 'not recorded'}) nor this candidate's: it is never overwritten` };
   const late = actProofRefusal(s) ?? baseWait(s, url); // B59: re-read IMMEDIATELY before the edit; ASTF-135: and the base
   if (late) return late;
+  // read the PR again right before the write: a body edited during the checks above is not overwritten
+  const now = listPrs(s);
+  if (!now.ok) return { outcome: 'waiting', code: 'pr_list_unavailable', reason: 'gh pr list failed' };
+  const cur = now.prs.find((x) => ours(x) && x.number === n);
+  if (cur?.state !== 'OPEN' || cur.headRefOid !== s.oid || bodyDigest(cur.body ?? '') !== live) return { outcome: 'waiting', code: 'pr_changed', reason: `PR #${n} changed while this publication was checking it` };
   writeDurable(s.act_file, { op: 'pr', edit: n, repo: `${s.owner}/${s.repo}`, oid: s.oid, body_sha256: s.body_sha256 });
   const e = gh(['pr', 'edit', String(n), '--repo', `github.com/${s.owner}/${s.repo}`, '--body-file', s.body_file], s.worktree);
   const after = listPrs(s);
