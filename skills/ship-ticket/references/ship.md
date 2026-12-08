@@ -154,8 +154,12 @@ The commit contains:
 - documentation changes;
 - the ticket-keyed session-log entry.
 
+Before anything is handed over or published, SHIP_READY is re-validated against the current base: on a succession run the
+supervisor recovers routine base drift first, and the generation that records it invalidates SHIP_READY until RED, the proof and
+(after a review) one fresh review are renewed on the new base ([execution-harness.md](execution-harness.md), Routine base drift).
 The supervisor creates this one commit itself (`publishStep`'s commit op), not the model: only when HEAD is still the recorded
-merge base on the ticket branch and the work tree's candidate id, computed with the engine's own helper, IS the reviewed candidate.
+merge base on the ticket branch (or, after a base move of a branch that already carried commits, the generation's merge commit,
+whose tree is exactly the merge base's) and the work tree's candidate id, computed with the engine's own helper, IS the reviewed candidate.
 It stages the whole work tree (so the pinned exclusions, the plan and the session log, ride in it), commits once with the approved
 plan's title (closing keywords defused) and checks the content again right after (`bindContent`). A work tree that is not the
 reviewed candidate is never committed: the ticket parks `awaiting_commit` naming it. The repository's own commit hooks run as
@@ -263,8 +267,8 @@ check is a previously declared degradation, not a check to poll forever.
   approved write set (any letter case), an existing file outside it (only new files are added), a
   RED spec on a run that cannot re-establish RED, a correction spanning nodes, and no progress (the
   same head red again, an RCA naming no changed approach, or a repeat of the RCA'd failure). Status:
-  seeded fake-provider tests only, not live-qualified; the follow-up commit itself waits on
-  ASTF-135's parent rule. Delivery on the default config (no `config.pinnedBase`, no
+  seeded fake-provider tests only, not live-qualified. The follow-up commit's parent is the
+  commit this ticket last pushed (or the head of a base move made after it). Delivery on the default config (no `config.pinnedBase`, no
   `config.auditRecord`): every original review records the second opinion's verdict, and the review
   freeze records the merge base it reviewed (the supervisor binds each review leg to the merge base it
   was launched on: a base that moved before collection gets fresh reviewers). A second opinion that said FAIL does not by itself refuse delivery:
@@ -279,7 +283,8 @@ check is a previously declared degradation, not a check to poll forever.
   advanced base or a branch that absorbed unreviewed commits is refused (`base_moved`,
   `range_moved`). On a
   run with `config.succession` the `correction` generation (execution-harness.md "Base and
-  candidate succession", seeded test P4-15) remains an alternative route. A cause already on the
+  candidate succession", seeded test P4-15) remains an alternative route (`init` supplies it by default where the run is eligible, execution-harness.md
+  "Routine base drift"). A cause already on the
   base branch is diagnosed external here; its repair is a separate corrective run
   ([SKILL.md](../SKILL.md) "Standing corrective authority", not yet operational: its plan still
   needs `ExitPlanMode` approval). A security finding or any other owner-reserved class stays

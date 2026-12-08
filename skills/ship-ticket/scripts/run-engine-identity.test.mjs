@@ -261,15 +261,15 @@ test('R6 the same rewind at the confirmation is base_moved_remote; after an owne
   assert.equal(fx.readState().ship_ready.base.sha, x1);
 });
 
-test('R8 a pinned run without securityPolicy: a local base branch moved after the review is base_moved_local at ship-ready (the gap before S-28a)', { skip: WIN_SKIP }, (t) => {
+test('R8 a pinned run without securityPolicy: a local base branch moved after the review onto commits the pin lacks is base_moved_local at ship-ready (the gap before S-28a); one merely behind the pin is accepted (ASTF-135)', { skip: WIN_SKIP }, (t) => {
   const { fx, o } = idFx(t);
   started(fx);
   ok(fx.gate('review', passReview('rx-1', candidate(fx))));
-  const pinned = fx.readState().base.merge_base;
-  o.git('branch', '-f', 'main', 'main~1');
+  const pinned = fx.readState().base.merge_base, parent = o.sha(`${pinned}~1`);
+  o.git('branch', '-f', 'main', o.git('commit-tree', `${pinned}^{tree}`, '-p', parent, '-m', 'diverged local base')); // a sibling of the pin
   const r = refused(fx.gate('ship-ready', {}), 'base_moved_local');
   assert.equal(r.out.expected, pinned);
-  assert.equal(r.out.observed, o.sha('main'));
+  assert.equal(r.out.observed, parent);
   o.git('branch', '-f', 'main', pinned);
   ok(fx.gate('ship-ready', {}), 'the local base reset, it passes');
 });
@@ -388,7 +388,8 @@ test('[I12] P1 a proof command that re-points origin is identity_changed at ship
 });
 
 test('[I12] P1 a proof command that moves the local base branch is base_moved_local at ship-ready: the proof is dropped', { skip: WIN_SKIP }, (t) => {
-  const { fx } = proofFx(t, ['branch', '-f', 'main', 'main~1']);
+  const { fx, o } = proofFx(t, ['branch', '-f', 'main', 'sibling']); // the proof moves main onto commits the pin lacks (ASTF-135: merely behind is accepted)
+  o.git('branch', 'sibling', o.git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD~1', '-m', 'diverged local base'));
   started(fx);
   ok(fx.gate('review', passReview('rx-1', candidate(fx))));
   refused(fx.gate('ship-ready', {}), 'base_moved_local');
@@ -706,7 +707,7 @@ test('[I27] [I30] A2-6 the snapshot read: NUL-separated values, every scope, esc
 
 // ------------------------------------------------------------------ reassess with the flag on: S-12's ONE base check, by the snapshot
 
-test('[I28] A2-7 flag-on reassess, TICKET-B topology: a stale local main is base_moved_local before any security work, never the REAPPROVAL latch', { skip: WIN_SKIP }, (t) => {
+test('[I28] A2-7 flag-on reassess, TICKET-B topology: a stale local main (behind the pin) is accepted: reassess measures from the pin, never the REAPPROVAL latch (ASTF-135)', { skip: WIN_SKIP }, (t) => {
   const { fx, o } = secFx(t, { feature: false });
   const oldMain = o.sha('main');
   const tip = o.upstream(26);
@@ -715,11 +716,10 @@ test('[I28] A2-7 flag-on reassess, TICKET-B topology: a stale local main is base
   o.git('branch', '-q', '--set-upstream-to=origin/main', 'feature');
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
-  const r = refused(fx.gate('reassess', {}), 'base_moved_local');
-  assert.deepEqual([r.out.expected, r.out.observed, r.out.judgment_point], [tip, oldMain, true]);
+  assert.equal(fx.readState().base.merge_base, tip);
+  assert.equal(fx.gate('reassess', {}).out.code, 'reassessed', 'the 26 upstream files never count: the candidate is measured from the pin');
   assert.equal(fx.readState().security?.reapproval, undefined, 'not latched');
-  o.git('branch', '-f', 'main', 'origin/main');
-  assert.equal(fx.gate('reassess', {}).out.code, 'reassessed', 'non-latching: the reset local base reassesses');
+  assert.equal(o.sha('main'), oldMain, 'the local main was never touched');
 });
 
 test('[I29] A2-8 flag-on reassess: a remote rewound below the pin is base_moved_remote; a merged advanced base is base_moved_local; both non-latching', { skip: WIN_SKIP }, (t) => {

@@ -111,8 +111,11 @@
  * DEFINITE provider refusal (a real non-zero exit, no timeout or signal, an allow-listed GitHub message: GITHUB_MERGE_REFUSALS)
  * confirmed by a read (open, unmerged, same head) is benign: `provider_refused`, the marker removed, the SAME op waits with
  * the provider message in its record. A timeout, transport or rate-limit error, or unknown message stays ambiguous.
- * RESIDUAL: base renewal (PR-4b's successor generation) is not wired into this merge step, so a moved base is prevented
- * here, not revalidated ("repaired or revalidated" is partly true).
+ * BASE RENEWAL (ASTF-135): this step still never merges onto a moved base (`prevented: base_moved`, the op kept as history). On a
+ * succession run the supervisor re-validates the base at `owner_publish` BEFORE this step runs again (supervisor.mjs baseSyncStep):
+ * the moved base becomes a successor generation, SHIP_READY is renewed, and publication and this step run for the new head under
+ * the generation's own op ids. RESIDUAL: a run without config.succession, or an unreadable remote at that check, keeps the
+ * prevented record (the owner's), and an EXTERNAL merge between the last check and `gh pr merge` is the accepted residual above.
  *
  * reconcileMerge is ADAPTED from github/gh-aw d524e73976c150b58866318a480c51c70c927b9e
  * actions/setup/js/merge_pull_request_evidence.cjs (MIT License, Copyright GitHub, Inc.): ESM, injected client and logger;
@@ -145,6 +148,8 @@ export const PROBE_OP = 'merge.probe';
 export const VALIDATE_OP = 'merge.validate';
 export { RERUN_OP }; // ASTF-156: the one re-request of a red head whose runner never started (ci-recovery.mjs owns the name)
 /** ASTF-143: validation failures that are the owner's merge preconditions, not missing assurance: a PR left with only these is SHIPPED. */
+/** ASTF-135: the merge failures a confirmed base move explains (the old head against the moved base): recovered, never terminal. */
+const BASE_DRIFT_CODES = new Set(['base_moved', 'pr_not_mergeable']);
 const OWNER_MERGE_PRECONDITIONS = new Set(['mergeable_state:blocked', 'mergeable_state:behind', 'migration_order_pending', 'merge_method_unavailable', 'merge_queue_unsupported']);
 const OPS = new Set([MERGE_OP, PROBE_OP, VALIDATE_OP, RERUN_OP]);
 export const INPUT_SCHEMA = 'ship-ticket-merge-input-v2'; // v2 (ASTF-154): no `scope`; a v1 input is refused (merge_input_invalid)
@@ -1306,6 +1311,14 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   const cur = attempts.at(-1);
   const last = cur?.state === 'recorded' ? cur.result : null;
   if (last?.outcome === 'needs_owner_authority') return write({ merge: 'needs-owner-authority', reasons: last.failures.filter((f) => f.kind === 'authority').map((f) => f.code), failures: last.failures });
+  // ASTF-135: a succession run prevented ONLY because the base moved is not terminal: nothing is written, the ticket stays stepped and the
+  // supervisor's base re-validation at owner_publish recovers it (a successor generation, then a new head and a new merge op)
+  // a pending reading (a wait) decides nothing; `pr_not_mergeable` only describes the OLD head against the moved base, which the new
+  // generation's head replaces: confirmed drift plus those is recovered too
+  const hardOf = (fs) => (fs ?? []).filter((f) => f?.kind !== 'pending');
+  const drifted = (fs) => hardOf(fs).some((f) => f?.code === 'base_moved') && hardOf(fs).every((f) => BASE_DRIFT_CODES.has(f?.code));
+  if (last?.outcome === 'prevented' && S?.config?.succession !== undefined && drifted(last.failures))
+    return { parked: 'base_moved', op_id: cur.op_id, reason: 'the base moved under the merge: the run follows it (routine base drift) before a new merge' };
   if (last?.outcome === 'prevented' && hardRed(last.failures)) return recover(cur, async () => ({ merging: await launchChild(MERGE_OP, `h${pub.head_sha}.a${attempts.length + 1}`, 'automatic') }));
   if (['prevented', 'head_moved', 'refused'].includes(last?.outcome)) return write({ merge: 'prevented', op_id: cur.op_id, failures: last.failures ?? [] });
   if (last?.outcome === 'nothing_ran' && cur.failures) return { blocked: J.doc.blocked[key] ?? null }; // written with its Block (publishLaunchFailed)

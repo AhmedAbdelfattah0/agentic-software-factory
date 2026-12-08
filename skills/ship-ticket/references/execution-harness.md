@@ -405,12 +405,12 @@ recording an obligation does not enforce deployment. Section 3b status rules are
 obligation as the route for a deferred future-stage row; every other row must be verified or shown not applicable by evidence
 (there is no waiver route, BRD 7.4).
 
-**Base and candidate succession** (PR-4b, S3-min: `config.succession: { version: 1 }`, opt-in, UNQUALIFIED;
+**Base and candidate succession** (PR-4b, S3-min: `config.succession: { version: 1 }`, supplied by `init` by default where the run is eligible (ASTF-135, see Routine base drift) or declared ([plan.md](plan.md));
 `scripts/engine-succession.mjs`). A succession run needs `config.pinnedBase` and the durable placement, and no
 `config.repoIdentity`. A moved merge base or an in-scope change after the review freeze becomes a successor generation in
 the same run (`run-engine.mjs succeed --input <record>`, record `{ kind: base|correction|mode, reason, paths?, rca? }`)
 instead of a new run. On a succession run the same route can repair a red CI found after SHIP_READY, the commit and the push (seeded test P4-15; a
-correction outside every node's writes is refused, P4-15b); the supervisor's own recovery of a red CI on any run is the recorded deviation of ASTF-156 (ship.md "CI and external failures"). It is opt-in and UNQUALIFIED: use it on approved qualification runs until a live run has qualified it; it needs the prerequisites above. `succeed --plan true` names the transition the work tree asks for and writes nothing; `succeed
+correction outside every node's writes is refused, P4-15b); the supervisor's own recovery of a red CI on any run is the recorded deviation of ASTF-156 (ship.md "CI and external failures"). Supervised DAGs declare it; its routine base move is exercised end to end through the supervisor on a real engine and origin (`supervisor-base-drift.test.mjs`, ASTF-135; no live production run yet); it needs the prerequisites above. `succeed --plan true` names the transition the work tree asks for and writes nothing; `succeed
 --prepare true`, run before a rebase, retains the current HEAD. A correction or mode record must name exactly the changed
 paths, all inside some node's writes (`succession_out_of_scope` otherwise; a `ui` run's own design-parity artifact, exact path, also counts: a correction may cover it for a real content correction, never to record a review result, which goes in the REVIEW event); a mode-only change is kind `mode`; no record
 gives `succession_record_missing`. The predecessor stays authoritative until the successor's one state commit: the
@@ -462,6 +462,89 @@ is refused (`red_helper_dependency`). Completed node outputs, attempts, the revi
 kept; unit evidence is rebound through its own binding, and each unit the generation invalidates gets one re-check and
 unit re-review that are not counted against the `unitRecheckCeiling` allowance nor as invalidations.
 
+**Routine base drift** (ASTF-135, BRD 6.6, 9.9, 15.4, 15.5, 18.7; `scripts/base-recovery.mjs`, the supervisor's `basesync` op). It is
+available BY DEFAULT: `init` (on every path, supervised or by hand) supplies `config.pinnedBase: { remote }` and
+`config.succession: { version: 1 }` to a run that declares no succession when the run is durable, has no `config.repoIdentity`,
+names its base branch in `config.base`, passes the pin's own local checks (`engine-base-read.mjs defaultRecovery`: the remote, the
+declared `pinnedBase.remote` else `origin`, names one URL and no push URL of another repository; HEAD is on a branch; the base is
+a branch name, not a remote-tracking ref such as `origin/main`), and either declares `config.redEnvironment` or can never run RED
+(no node pins `redSpecs`, and no policy-2 RED runner an addendum could use). A declared value always wins. The supplied values
+live in the run's `S.config` (with the matching policy version), never in the DAG bytes, the plan or START, so nothing is
+re-approved. A SUPPLIED pin never stops an approved run: its refusal at `init` is a recorded skip (the run starts as approved,
+without recovery), and a base branch the reachable remote does not have (`ls-remote --exit-code` exit 2) is `base_ref_missing`.
+Only a remote that cannot be read, or whose tip is not fetched, refuses `init` (`base_remote_unavailable`, retried by the
+supervisor, never recorded as a skip); before `init` the supervisor fetches the tip of the base named by a DAG that passes
+init's own binding check (`engine-dag.mjs dagBinding`: its digest in the approved narrative, or in exactly one DAG_BOUND of the
+run), with the same `baseTip` read, so a base that advanced after the workspace was made is pinned at its current tip. Every
+base fetch (that one, a base move's, a dependent's merge commit: `base-recovery.mjs fetchObjects`) fetches objects only, from the
+remote's one configured URL with an empty refmap and no FETCH_HEAD: no configured refspec ever moves a ref. A plan approved before
+`RECOVERY_DEFAULTS_CUTOFF` is ADMITTED exactly as before this change (the DAG as written, its own base: every refusal it had, none
+added), and what init supplies is applied only after admission, and a supplied pin only where the test-kinds declaration is the
+same at the pin as at that base (the same blob, or absent at both; else `declaration_differs_at_pin`); a later approval is admitted on the effective config and the
+pinned base. A pin is never supplied where a local base branch the ticket branch was cut from carries commits the remote lacks
+(a pinned run's reassess would refuse it, `base_local_diverged`). `init` records `FACTORY_DEFAULTS` with
+what it supplied, or the reason it supplied nothing (`declared`, `legacy_placement`, `repo_identity`, `base_unnamed`,
+`base_not_a_branch`, `head_detached`, `red_environment_undeclared`, `remote_unresolved`, `base_ref_missing`, `base_unverified`,
+`base_local_diverged`, `declaration_differs_at_pin`).
+`preflight` reports the same decision as `base_drift_recovery` (a missing remote branch is found only by `init`'s pin read).
+One predicate (`lib/red-environment.mjs`) decides whether a run that follows its base, declared or supplied, owes
+`config.redEnvironment`: `preflight` and `wave.mjs one` refuse such a plan (`red_environment_required`), and `init` refuses it
+only for a START after `RECOVERY_DEFAULTS_CUTOFF` (`engine-dag.mjs`; parked as permanent: only a re-approved DAG changes it), so an
+earlier approval runs as approved and is never re-approved.
+A ticket branch needs no upstream: the pin is the commit the remote's one URL names. A run initialized before this change keeps
+its recorded `S.config` and is never converted: one pinned at `init` (ASTF-131) runs on its pinned runtime copy; one without
+`S.runtime` runs on the installed engine, which reads its recorded config and supplies nothing after `init`. On a
+succession run the supervisor recovers a moved base itself, with no owner RETRY and no new approval. It checks the remote base tip
+(`ls-remote`, fetched when absent) only at check points: the first BUILD dispatch and each base-dependent gate (`gate red`, `gate
+reassess`, `gate prove`, `gate ship-ready`) while nothing of the run is owed or live, before the first leg of a final review is
+launched (a review whose legs already ran finishes on the base they saw), at `owner_publish` before anything is handed over or published (so SHIP_READY is
+re-validated against the current base every tick until the hand-off, which also catches an Automatic merge `prevented: base_moved`
+before the merge is armed again; a merge `prevented` only by `base_moved` on a succession run writes no terminal record), and for a dependent initialized on the old base whose dependency has merged (formerly
+`base_sync_failed`). A dependent NOT yet initialized that `init` will pin is moved onto its merged dependency by a fast-forward of
+its own branch only (`syncBase` with `pinned`; the local base branch is only checked for local-only commits, never written); an
+unpinned one keeps the local-base fast-forward. A planning challenge (ASTF-140) is a check point too: drift is recovered before a
+challenge is asked or its answer recorded, and each attempt records the base and generation it was asked on, so an answer given
+before a move is never recorded for the successor candidate (it is asked again, unpaced); on a succession run an answer is
+recorded only after a successful read shows the base unchanged (an unreadable base is the retryable wait `challenge_base_unverified`, never a `run()` stall). A tip that is the pinned one is no drift; an unreadable remote leaves the engine's own base checks in charge.
+Every check runs before anything is written (planSync writes git objects only): the work tree is read as tree T (a temporary index,
+`add -A`) and merged with `git merge-tree --write-tree --merge-base=<old base> <new tip> T` into tree R, and the ticket alone is
+Blocked, nothing moved, on `base_rewound` (the old base is not an ancestor of the tip: a force-push or rewind is not routine),
+`base_drift_protected_change` (an uncommitted change outside the approved writes that the incoming change touches),
+`base_conflict_outside_scope` (a conflict outside the approved writes), `base_conflict_unsupported` (a conflict git leaves without
+markers: binary, modify/delete, rename or type), `base_sync_staged_change` (staging that differs from both HEAD and the work tree,
+which the index reset would lose; re-checked on resume), `base_sync_local_base` (a local base branch carrying commits the new base
+lacks, checked before anything moves and again before the work tree moves; a local base merely behind it is left as it is) and `base_sync_would_overwrite` (the move would add a path
+over an untracked or ignored file: `read-tree -m -u` overwrites an ignored file silently, so this is checked explicitly). Then
+`succeed --prepare true` retains the current head, T, R and the new head N are journaled and pinned under run-private refs, and the
+Git step applies the move: native two-tree `read-tree -m -u` from what the work tree holds to R, the branch moved by
+compare-and-swap to N (the tip itself when nothing is committed; otherwise a merge commit `commit-tree <tip>^{tree} -p HEAD -p <tip>`,
+so a pushed branch stays a fast-forward), the index set to N (the task delta stays uncommitted). The user's local base branch and checkout are never
+written: every base read of a pinned run uses the pin, so a local base behind it is accepted (`localBaseMoved`), and the review
+is given the verified merge base as its range. `succeed` then records the `{ kind: base }` generation: RED, the proof and SHIP_READY are
+renewed by the normal gates, and a review already on the chain is renewed by the ONE fresh review the generation authorizes, never
+retained. A conflict inside the approved writes is applied with its markers and recorded as corrective work through the existing
+deviation route (`run-engine deviate`, one per owning node, brief under the run's supervisor directory); the supervisor drives it,
+refuses review dispatch and publication while it is open (from the journaled conflict list, after a restart too), Blocks
+`base_conflict_unresolved` when the work ends with a file still exactly as git merged it or with a conflict marker line left, and, after a review, records the
+resolution with `succeed` again so the fresh review sees the resolved candidate. Each phase of the op is recorded (checked,
+prepared, staged, applied, generation, deviated, done); a kill at any point resumes from the journal and the actual Git and engine
+state (the Git step merges what the work tree holds with R over T, so a half-applied tree, a moved branch or a reset index all
+complete; anything else in the way refuses). Publication after a base generation is keyed by the generation (`c<X>.g<g>`: an
+unrelated move keeps the candidate id), the SHIP commit may sit on the generation's merge commit (a descendant of the merge base
+with exactly its tree, `publish_parent_unrecognized` otherwise), the push is a plain fast-forward and the PR an earlier generation of
+the ticket opened is reused, its body renewed (`gh pr edit`, never another PR); every publication child (any run) reads the base
+again right before its remote write and waits (`base_moved` / `base_unreadable`, no effect) when it moved; once a move is recorded,
+the predecessor generation's publication or merge ops still waiting are recorded `superseded`. A wave without publication
+re-validates SHIP_READY the same way before the hand-off: behind the supervision claim, a fresh base check is required, the
+hand-off is recorded in the journal (`handed_off`) and the run is then the owner's (a regressed engine state is the supervisor's
+again); a drift it finds is followed by the ticket's own step. Every base move runs through a claimed, fault-handled ticket path. The Git step needs git 2.40 or later (`merge-tree --merge-base`;
+`base_sync_git_unsupported` otherwise). A merge prevented by `base_moved` (with, at most, `pr_not_mergeable` of the old head) is
+not terminal on a succession run. A run without `config.succession` (one `init` could not supply it to, or one initialized
+before it did) cannot follow its base in-run (its RED would need D-RED's base export and its review a generation): at
+`owner_publish` a moved base parks it `base_drift_needs_succession`, naming the recorded `FACTORY_DEFAULTS` reason (never handed
+over, published or merged stale; the owner rebases and RETRYs). A ticket
+already handed over under Owner Merge is the owner's (its work tree is cleaned after the hand-off). Recovery on a busy base can repeat at each check point (telemetry, no limiter).
+
 **DAG** (`ship-ticket-engine-dag-v1`, `{schema, config, nodes}`). Unknown fields
 are refused, never dropped.
 
@@ -483,7 +566,8 @@ are refused, never dropped.
   node `risk` for `gate ship-ready`), `acceptanceIds`, `unitRecheckCeiling` and `unitReview` (opt-in; [units.md](units.md)),
   `durableRun` (S1: absent or `{ version: 1 }` is the default durable run; `false` is the escape hatch to the legacy
   per-worktree placement, see Files), `stagePolicy` (PR-3: exactly `{ version: 1 }`, opt-in; see Stage obligations),
-  `succession` and `redEnvironment` (PR-4b: opt-in; see Base and candidate succession). Billing is
+  `succession` and `redEnvironment` (PR-4b; `succession` is supplied by `init` by default where eligible, `redEnvironment` is declared
+  by any durable DAG whose RED should follow a moved base; see Base and candidate succession and Routine base drift). Billing is
   `subscription`: the engine CLI has no API-billing switch, so every dispatch of a DAG with
   `billing: "api"` is refused (`dispatch refused: api billing requires allowApiBilling`) by design;
   `allowApiBilling` exists only for a library caller the user authorized.
@@ -492,7 +576,7 @@ are refused, never dropped.
   `phase` (`BUILD|PROVE|SHIP`; REPAIR is never a node: the engine dispatches repairs from review
   records only, so a REPAIR node is `dag_invalid`), `role` (`builder|repair|evidence`),
   `evidence`, `redSpecs` (`{ file, name, kind? }`; `kind` is a `*-spec` risk-evidence kind this spec proves), and the opt-in `unit`, `acceptance`, `checks` (see [units.md](units.md)); `redBaseline`
-  (PR-4b, succession runs only: `[{ path, harness }]`, a designed baseline harness for a file the candidate adds).
+  (PR-4b, read on succession runs only, declarable on any durable DAG without `repoIdentity`: `[{ path, harness }]`, a designed baseline harness for a file the candidate adds).
 - `acceptance` and `config.acceptanceIds` are legal on a DAG without units; [units.md](units.md) applies only when a node has `unit`.
 
 `status` prints the compact `ship-ticket-engine-status-v1` view, including
@@ -730,8 +814,9 @@ Limits:
   in `run-engine.mjs` and one in `run-engine-record.test.mjs`. Resolve each by keeping both sides.
   The candidate's `skill_revision`, recorded at enrollment, duplicates `skill_commit`.
 
-**Pinned base (S-12, opt-in).** A DAG with `config.pinnedBase: { remote: "<name>" }` (exactly that
-shape, never defaulted, bound by the DAG digest) pins the run's base at `init`. The base branch is
+**Pinned base (S-12).** A DAG with `config.pinnedBase: { remote: "<name>" }` (exactly that
+shape, bound by the DAG digest when declared; `init` supplies it with succession by default where eligible, see Routine base
+drift) pins the run's base at `init`. The base branch is
 `config.base` when it names a branch, else the default branch the remote names
 (`git ls-remote --symref <remote> HEAD`). Its commit is the one the remote names now
 (`git ls-remote`), never a local ref. The state records
@@ -746,20 +831,23 @@ files into the candidate, and the first `gate reassess` recorded a permanent REA
 - `remote_ambiguous`: several `remote.<name>.url` values, several push URLs, or a push URL that is
   neither the fetch URL nor the same repository (checked whatever host the fetch URL names).
 - `base_unverified`: no configured URL for the remote (git would read the bare name as a local path,
-  such as an in-tree `origin` directory), a detached HEAD, a ticket branch with no upstream, or no
-  history shared with the remote base.
+  such as an in-tree `origin` directory), a detached HEAD, or no history shared with the remote base
+  (a ticket branch needs no upstream, ASTF-135: the Factory creates and publishes it without one).
 - `base_remote_unavailable`: offline, no such remote or branch, no default branch, or the remote
   commit not fetched yet.
 
-A local `config.base` branch whose merge base with HEAD differs from the pinned one is reported as an
-advisory `BASE_LOCAL_DIVERGED` event, and the run proceeds.
+A local `config.base` branch that carries commits the pin lacks (local-only or diverged) is reported as an
+advisory `BASE_LOCAL_DIVERGED` event, and the run proceeds. One merely BEHIND the pin (its tip an ancestor of the
+pinned merge base: a checkout not pulled yet) is accepted everywhere (ASTF-135): every base read of the run uses the
+pin, never the local ref.
 
 `gate reassess` re-reads the remote first. None of its refusals latches (`S.security` is not
 written), and each is a judgment point:
 - `base_remote_unavailable`: fetch and retry.
 - `base_moved_remote`: the remote base no longer descends from the pinned commit (a force-push).
 - `base_moved_local` with `expected` (the pinned merge base) and `observed`: either the local base
-  branch disagrees (reset it, or the owner decides, then retry), or the branch merged or rebased
+  branch carries commits the pin lacks (reset it, or the owner decides, then retry; a local base merely behind
+  the pin is not refused), or the branch merged or rebased
   onto another base mid-run. In that case, archive the run and start a new one, which pins again
   (on a `config.succession` run: record a successor generation instead, see Base and candidate succession).
   The pin is never moved silently.

@@ -29,7 +29,7 @@
  * ship_ready.base stays the freeze sha); `status` is an advisory read of the configured URL (OD-10), not the snapshot.
  */
 import { repoIdentityOn } from './engine-dag.mjs';
-import { underHardenedGit, wellFormedBase, localMergeBase, movedRoute } from './engine-base-read.mjs';
+import { underHardenedGit, wellFormedBase, localBaseMoved, movedRoute } from './engine-base-read.mjs';
 import { verifyBase, authGit } from './engine-base.mjs';
 import { identityRecord, validIdentityRecord } from './github-identity.mjs';
 
@@ -140,8 +140,8 @@ export function verifyFrozenBase(E, recorded, record) {
     const moved = (observed, reason) => no('base_moved_local', [reason], { expected: B.merge_base, observed });
     if (v.base.merge_base !== B.merge_base) return moved(v.base.merge_base, `merge-base(HEAD, ${B.remote}/${B.ref}) is ${v.base.merge_base}, not the pinned ${B.merge_base}: `
       + `the branch merged or rebased onto another base during the run; ${movedRoute(S)}`);
-    const local = localMergeBase(root, S.config);
-    if (local !== undefined && local !== B.merge_base) return moved(local, `merge-base(HEAD, local ${S.config.base}) is ${local ?? 'none'}, not the pinned ${B.merge_base}: `
+    const lagOrMoved = localBaseMoved(root, S.config, B.merge_base); // ASTF-135: a local base merely behind the pin is accepted
+    if (lagOrMoved) return moved(lagOrMoved.observed, `merge-base(HEAD, local ${S.config.base}) is ${lagOrMoved.observed ?? 'none'}, not the pinned ${B.merge_base} (the local base carries commits the pin lacks): `
       + `reset the local base branch (git fetch ${B.remote}; git branch -f ${S.config.base} ${B.remote}/${B.ref}) or the owner decides, then retry`);
     return { ok: true, base: { remote: B.remote, identity: B.identity, ref: B.ref, sha: v.base.remote_head, merge_base: B.merge_base } };
   });
