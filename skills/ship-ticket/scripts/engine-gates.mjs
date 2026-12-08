@@ -18,7 +18,7 @@ import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { retryEvent, securityEvents, classedAuthority, actorClass } from './engine-authority.mjs';
 import { deviationReview, applyDeviationRows, standingObjectiveFail } from './engine-deviation.mjs'; // ASTF-133
-import { surfaceClaims, declaredInputs, droppedKey, recordPending, securityRowsRefusal as declRowsRefusal, applySecurityRows, omissionRefusal, unjudgedRefusal, checkMissingRefusal, checkUnprovenRefusal, checkSpecs, checkResults, unverifiedChecks } from './engine-security-decl.mjs'; // ASTF-134
+import { claimsOn, surfaceClaims, declaredInputs, droppedKey, recordPending, securityRowsRefusal as declRowsRefusal, applySecurityRows, omissionRefusal, unjudgedRefusal, checkMissingRefusal, checkUnprovenRefusal, checkSpecs, checkResults, unverifiedChecks } from './engine-security-decl.mjs'; // ASTF-134
 import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
@@ -311,7 +311,7 @@ async function reviewGate(E, given, candidate) {
     if (input.kind === 'original') v.record.security_coverage = coverageOf(sec);
     if (input.kind === 'original') disputes = naDisputes(input, sec);
     // B3: every dropped pair's citation must exist (with its :symbol) in the candidate the review (or its confirmation) judges.
-    const cited = ['original', 'confirmation'].includes(input.kind) ? citationRefusal(sec) : null; // R2: a repair may have removed it
+    const cited = ['original', 'confirmation'].includes(input.kind) ? citationRefusal(sec, E.S) : null; // R2: a repair may have removed it
     if (cited) return cited;
   }
   // ASTF-166: the post-BUILD adversarial examination; a FAIL row's probe must fail on this candidate before it counts
@@ -432,14 +432,19 @@ function unitShipRefusal(E) {
 }
 
 /** Ship-ready's security conjuncts on one security context (checked before the proof and again after it). */
-const shipSecurityRefusal = (S, sec) => securityRefusal(sec) ?? reassessRefusal(S, sec) ?? disputedRefusal(S, sec) ?? omissionRefusal(S) ?? unjudgedRefusal(S) ?? citationRefusal(sec) ?? coverageRefusal(S, sec);
+const shipSecurityRefusal = (S, sec) => securityRefusal(sec) ?? reassessRefusal(S, sec) ?? disputedRefusal(S, sec) ?? omissionRefusal(S) ?? unjudgedRefusal(S) ?? citationRefusal(sec, S) ?? coverageRefusal(S, sec);
+
+const claimCited = (sec, c) => sec.sp.verifyCitations({ policy: 3, surfaces: [{ boundary_id: 'claim', path: c.split(':')[0], evidence: { claim: c } }] }, { root: sec.root }).ok;
 
 /**
  * B3/R2: a format-3 block's citations must exist (with their :symbol) in the candidate work tree (`sec.root`). Run at the
  * original review and again at ship-ready (before and after the proof), so a repair that deletes a cited file or symbol
  * never ships. Null for a format-2 block.
  */
-export function citationRefusal(sec) {
+export function citationRefusal(sec, S) {
+  // ASTF-199: a claim's citation is re-read on the candidate too (a rebase can remove the cited code under an unchanged diff)
+  const gone = (S?.security?.reassessed?.declared?.claims ?? []).filter(c => !claimCited(sec, c.no_boundary));
+  if (gone.length) return gateNo('citation_missing', gone.map(c => `${c.signal_id}: the claim's citation ${c.no_boundary} no longer verifies`));
   if (sec.block?.policy !== 3) return null;
   const cited = sec.sp.verifyCitations(sec.block, { root: sec.root });
   return cited.ok ? null : gateNo(cited.code, cited.reasons ?? []);
@@ -1041,13 +1046,13 @@ async function reassessGate(E, input, candidate) {
   const dropped = () => new Set((S.security?.dropped ?? []).map(x => x.key));
   // ASTF-199: the claims that a signalled file is no boundary, checked against this candidate
   const claims = surfaceClaims(S, { read: (p) => { try { return readFileSync(join(E.ctx.repoRoot, p)); } catch { return null; } },
-    cited: (c) => sec.sp.verifyCitations({ policy: 3, surfaces: [{ boundary_id: 'claim', path: c.split(':')[0], evidence: { claim: c } }] }, { root: E.ctx.repoRoot }).ok });
-  const outdated = () => (claims.stale.size ? { stale: [...claims.stale].map(k => `${k}:${S.security.claims[k]}`).sort() } : {});
+    cited: (c) => claimCited(sec, c) });
+  const outdated = () => (claims.changed.length ? { stale: claims.changed } : {});
   let decl = declaredInputs(S, { approved, input, dropped: dropped(), stale: claims.stale });
   const run = (d) => sec.sp.reassess({ plan, catalog: sec.catalog, inventory: { candidate_id: candidate, surfaces: [...(input.surfaces ?? []), ...d.surfaces] },
     // PR-3: a stage run's declared artifacts (exact .specs/ paths of the RETAINED approved line) are inside the Design Contract
     changed: { contract_paths: [...designContract(Object.values(S.nodes)), ...requiredArtifacts(S.risk_labels, S.ticket), ...(S.stage ? retainedStagePolicy(S).artifacts : [])], files: changedFiles(E, E.candidatePaths ?? []) },
-    classifications: [...(input.classifications ?? []), ...d.classifications], addenda: sec.events.addenda.map(a => ({ pairs: a.pairs.map(pairKey) })), notSurfaces: d.classifications.map(c => c.signal_id).filter(id => claims.ids.has(id)) });
+    classifications: [...(input.classifications ?? []), ...d.classifications], addenda: sec.events.addenda.map(a => ({ pairs: a.pairs.map(pairKey) })), notSurfaces: claimsOn(S) ? d.classifications.filter(c => c.no_boundary !== undefined).map(c => c.signal_id) : [] });
   let res = run(decl);
   const unreadable = (r) => !r.ok && INPUT_REFUSALS.includes(r.code);
   if (unreadable(res) && (decl.surfaces.length || decl.classifications.length) && !unreadable(run({ surfaces: [], classifications: [] }))) {
@@ -1076,13 +1081,15 @@ async function reassessGate(E, input, candidate) {
     }
     // ASTF-134: a format-3 signalling path with no surface at it is owed a declared surface: the same correction as an unclassified signal
     if (res.code === 'surface_inventory_incomplete' && declarationsOnRun(S) && Array.isArray(res.gaps)) {
-      recordPending(S, candidate, { kind: 'unclassified', ...outdated(), signals: res.gaps.flatMap(g => g.kinds.map(k => `${k}@${g.path}`)), paths: res.gaps.map(g => g.path) });
+      recordPending(S, candidate, { kind: 'unclassified', ...outdated(), signals: claimsOn(S) ? res.gaps.flatMap(g => g.kinds.map(k => `${k}@${g.path}`)) : res.gaps.map(g => `inventory-gap@${g.path}`), paths: res.gaps.map(g => g.path) });
       return gateNo(res.code, res.reasons, { gaps: res.gaps });
     }
     if (['plan_block_missing', 'plan_block_invalid'].includes(res.code)) return gateNo('security_pairs_mismatch', res.reasons, { judgment_point: true });
     if (['catalog_missing', 'catalog_invalid'].includes(res.code)) return gateNo('catalog_unavailable', res.reasons, { judgment_point: true });
     return gateNo(res.code, res.reasons ?? []);
   }
+  const relied = used.classifications.filter(c => claimsOn(S) && c.no_boundary !== undefined && declaredUsed.classifications.includes(c.signal_id));
+  if (relied.length) declaredUsed.claims = relied.map(c => ({ signal_id: c.signal_id, reason: c.reason, no_boundary: c.no_boundary })); // ASTF-199
   S.security ??= {};
   if (res.outcome === 'REAPPROVAL') {
     if (declarationsOnRun(S)) recordPending(S, candidate, null); // ASTF-134: the owner's (BRD 7.2): nothing for the Factory to add

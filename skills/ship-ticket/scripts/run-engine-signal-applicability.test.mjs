@@ -82,6 +82,7 @@ test('A1 a dependency update with ordinary tests under apps/api/ reaches SHIP_RE
   const S = fx.readState();
   assert.deepEqual(S.local_proof.spec_results.filter(r => r.status === 'pass').map(r => r.name).sort(), [...fx.ids].sort(), 'exactly the approved parsing-boundary controls');
   assert.deepEqual(S.security.reassessed.declared.surfaces, []);
+  assert.deepEqual(S.review_chain.at(-1).claims.map(c => c.signal_id).sort(), SIGNALS, 'the verdicts are bound to the claims judged');
   assert.ok(!runStateEvents(fx.planFile).some(e => e.event === 'SECURITY_ADDENDUM'));
 });
 
@@ -158,4 +159,27 @@ test('A7 supervised: the unclaimed signals go to a builder, never to the owner',
   }
   const S = fx.readState();
   assert.ok((S.deviations ?? []).some(d => d.id.startsWith('sec-classify-') && d.authorized_by.startsWith('factory')), J(Jd()?.blocked));
+});
+
+test('A8 [S205] a reason-only classification never inherits the evidence of a dropped claim', { skip: WIN_SKIP }, (t) => {
+  const bad = CLAIMS.map(c => ({ ...c, facts: { no_such_fact: true } }));
+  const fx = apiRun(t, { impl: build([...bad, depClaim]), again: { write: { 'apps/web/note.txt': 'x' }, report: { security: { classifications: CLAIMS.map(({ signal_id, reason }) => ({ signal_id, reason })) } } } });
+  toBuilt(fx);
+  const file = join(fx.root, 'dev.json');
+  writeFileSync(file, J({ id: 'dev-again', node: 'impl', brief: fx.prompt('again'), objective: fx.readState().plan_digest, authorized_by: 'factory', reason: 'look again' }));
+  ok(fx.cli('deviate', { input: file }));
+  ok(fx.cli('drive'));
+  const r = refused(fx.gate('reassess', {}), 'reassess_unclassified');
+  assert.deepEqual([...r.out.unclassified].sort(), SIGNALS);
+});
+
+test('A9 [S206] a cited symbol removed after the reassessment stops review; a repeated bad claim is the same request', { skip: WIN_SKIP }, (t) => {
+  const fx = apiRun(t, { impl: build([...CLAIMS, depClaim]) });
+  toBuilt(fx);
+  ok(fx.gate('reassess', {}));
+  writeFileSync(join(fx.repo, SERVER), "export const other = 1;\n");
+  const r = fx.gate('review', review(fx, { security_rows: secRows([depClaim.signal_id, ...SIGNALS]) }));
+  assert.notEqual(r.status, 0, r.stdout);
+  refused(fx.gate('reassess', {}), 'reassess_unclassified');
+  assert.equal(fx.readState().security.pending.stale, undefined, 'no file changed under a claim: the request keeps its identity');
 });

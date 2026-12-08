@@ -89,21 +89,22 @@ const claimKey = (source, c) => `${source}|${c.signal_id}`;
 
 /**
  * gate reassess: check every claim against the candidate. `read(path)` returns the file's bytes or null; `cited(citation)` says
- * whether it names real code. Records the digest each claim was first used with. -> { stale: Set, ids: Set }
+ * whether it names real code. Records the digest each claim was first used with. -> { stale: Set (claim keys that no longer count),
+ * changed: [signal@digest] of the files that changed under a claim (a new request, never one an unchanged file repeats) }
  */
 export function surfaceClaims(S, { read, cited }) {
-  const stale = new Set(), ids = new Set();
-  if (!claimsOn(S)) return { stale, ids };
+  const stale = new Set(), changed = new Set();
+  if (!claimsOn(S)) return { stale, changed: [] };
   for (const [source, c] of claimSources(S)) {
     if (c.no_boundary === undefined) continue;
     const key = claimKey(source, c), bytes = read(c.signal_id.slice(c.signal_id.indexOf('@') + 1));
     const now = bytes === null ? 'absent' : createHash('sha256').update(bytes).digest('hex');
     S.security ??= {};
     const was = (S.security.claims ??= {})[key] ??= now;
+    if (was !== now) changed.add(`${c.signal_id}:${now}`);
     if (was !== now || !nonEmpty(c.reason) || !cited(c.no_boundary)) stale.add(key);
   }
-  for (const c of declaredInputs(S, { stale }).classifications) if (c.no_boundary !== undefined) ids.add(c.signal_id);
-  return { stale, ids };
+  return { stale, changed: [...changed].sort() };
 }
 
 /** The identity of a declared item reassess could not read (S.security.dropped). */
@@ -225,6 +226,8 @@ export function securityRowsRefusal(S, input, rows) {
  */
 export function applySecurityRows(S, input, rows, record) {
   if (!securitySubjects(S, input?.kind) || !Array.isArray(rows)) return;
+  const claims = S.security?.reassessed?.declared?.claims; // ASTF-199: the verdicts are on exactly these claims
+  if (claims) record.claims = claims;
   record.security_rows = rows.map(r => ({ subject: r.subject, outcome: r.outcome, evidence: r.evidence, ...(r.paths ? { paths: [...r.paths] } : {}) }));
   S.security ??= {};
   const open = (paths, seq = S.seq ?? 0) => { const list = (S.security.omissions ??= []); const o = { id: `om-${list.length + 1}`, review_execution: input.review_execution, candidate_id: record.candidate_id ?? null, paths: [...paths], seq }; list.push(o); return o; };
@@ -275,7 +278,8 @@ export function unjudgedRefusal(S) {
   const last = (S?.review_chain ?? []).filter(r => ['original', 'confirmation'].includes(r.kind)).at(-1);
   const row = (subject) => (last?.security_rows ?? []).find(x => x.subject === subject);
   const r = S?.security?.reassessed?.declared;
-  const open = [...(r?.surfaces ?? []).map(id => `surface:${id}`), ...(r?.classifications ?? []).map(id => `classification:${id}`), ...(checksOn(S) ? CHECK_CATEGORIES.map(c => `check:${c}`) : [])].filter(k => row(k)?.outcome !== 'PASS');
+  const reworded = (r?.claims ?? []).filter(c => !(last?.claims ?? []).some(x => JSON.stringify(x) === JSON.stringify(c))).map(c => `classification:${c.signal_id}`);
+  const open = [...(r?.surfaces ?? []).map(id => `surface:${id}`), ...(r?.classifications ?? []).map(id => `classification:${id}`), ...(checksOn(S) ? CHECK_CATEGORIES.map(c => `check:${c}`) : [])].filter(k => row(k)?.outcome !== 'PASS' || reworded.includes(k));
   return open.length ? no('security_unjudged', open.map(k => `${k} is relied on, but the latest review ${last?.review_execution ?? '(none)'} did not judge it on this candidate`)) : null;
 }
 
