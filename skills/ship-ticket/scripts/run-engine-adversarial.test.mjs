@@ -192,7 +192,8 @@ process.stdin.on('end', () => {
     const probe = invent ? { file: 'test/invented.test.mjs', name: 'x', source: "import test from 'node:test';\ntest('x', () => {});\n" } : ${JSON.stringify(PROBE)};
     out = { reviewer_identity: 'x', candidate_id: cand, reviewed_paths: ['src/ledger.mjs'], reasoned_exclusions: [],
       coverage_partitions: [{ identity: 'x', owned: ['src/'], outcome: bad ? 'FAIL' : 'PASS' }], acceptance_criteria: [{ criterion: 'AC1', outcome: bad ? 'FAIL' : 'PASS', evidence: 'ran it' }],
-      rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/ledger.mjs:1' }], parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED', security_outcome: 'PASS',
+      // ASTF-167: the quality rows exactly as the supervisor's brief names them (none when the brief does not ask)
+      rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/ledger.mjs:1' }, ...(/Quality rows \(BRD 13\)/.test(prompt) ? ['UNIVERSAL', 'AI-FM', 'TEST', 'DOC'].filter((x) => prompt.includes('"' + x + '"')).map((subject_id) => ({ subject_id, outcome: 'PASS', evidence: 'walked ' + subject_id })) : [])], parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED', security_outcome: 'PASS',
       findings: bad ? [{ id: 'F1', severity: 'major', path: 'src/ledger.mjs' }] : [], overflow: false, outcome: bad ? 'FAIL' : 'PASS',
       adversarial_rows: subjects.map((s) => (s === 'partial-failure' && noProbe ? { subject: s, outcome: 'FAIL', evidence: 'a claim with no probe' }
         : s === 'repeat-concurrency' && bad ? { subject: s, outcome: 'FAIL', evidence: 'a repeated operation is added twice', probe }

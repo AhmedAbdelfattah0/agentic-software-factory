@@ -4,6 +4,7 @@
  * fake `claude` CLI on PATH, and helpers that drive the REAL engine CLI (`node run-engine.mjs`).
  */
 import { examSubjects, ALL_SUBJECTS } from './engine-adversarial.mjs';
+import { QUALITY_SUBJECTS, qualityRowsOn } from './engine-quality.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, realpathSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -227,6 +228,9 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
     try { S = fx.readState(); } catch { return input; }
     // ASTF-166: an original review owes the adversarial examination: a test that names no rows gets a PASS row per subject
     if (input.kind === 'original' && input.adversarial_rows === undefined && examSubjects(S) && !fx.noExamRows) input = { ...input, adversarial_rows: examRows() };
+    // ASTF-167: a test whose rule rows replace the default gets a PASS quality row for each it does not name (an empty list is left as the test's subject)
+    const rr = input.primary?.rule_rows;
+    if (input.kind === 'original' && qualityRowsOn(S) && !fx.noQualityRows && Array.isArray(rr) && rr.length) input = { ...input, primary: { ...input.primary, rule_rows: [...rr, ...qualityRows().filter((q) => !rr.some((r) => r?.subject_id === q.subject_id))] } };
     if (!(S?.authority_model === 2 && S.config?.securityPolicy === 2)) return input;
     const given = input.security_rows;
     if (given !== undefined && !Array.isArray(given)) return input;
@@ -486,7 +490,7 @@ export const primaryReview = (candidate, over = {}) => ({ reviewer_identity: 'op
   reviewed_paths: ['src/a.txt'], reasoned_exclusions: [],
   coverage_partitions: [{ identity: 'opus:review', owned: ['src/'], outcome: 'PASS' }],
   acceptance_criteria: [{ criterion: 'AC1', outcome: 'PASS', evidence: 'run-engine.test.mjs' }],
-  rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }],
+  rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }, ...qualityRows()],
   parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED', security_outcome: 'PASS',
   findings: [], overflow: false, outcome: 'PASS', adversarial_rows: examRows(), ...over }); // a supervised primary carries its own rows (ASTF-166)
 
@@ -511,4 +515,6 @@ export const confirmReview = (rx, candidate) => ({ review_execution: rx, kind: '
   primary: { reviewer_identity: 'opus:review', candidate_id: candidate, checked_findings: ['F1'], outcome: 'PASS', evidence: 'F1 fixed' } });
 
 /** ASTF-166: a PASS adversarial row for every subject (a row of the other classification tier is accepted). */
+/** ASTF-167: the quality rows an original review of a new run owes (engine-quality.mjs), PASS with evidence. */
+export function qualityRows() { return QUALITY_SUBJECTS.map((subject_id) => ({ subject_id, outcome: 'PASS', evidence: `fixture: the reviewer walked ${subject_id} against the diff` })); }
 export function examRows() { return ALL_SUBJECTS.map((subject) => ({ subject, outcome: 'PASS', evidence: 'fixture: the reviewer examined the built behaviour' })); }

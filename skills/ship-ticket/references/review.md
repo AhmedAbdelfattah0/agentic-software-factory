@@ -206,7 +206,16 @@ and rule-catalogue work:
 - inspect behavior, edge cases, errors and regression risk;
 - walk every applicable stack-reference rule plus the separate `AI-FM` and
   `UNIVERSAL` rows;
-- include `TEST` and `DOC` rows when their surfaces changed;
+- include `TEST` and `DOC` rows when their surfaces changed. On a run that
+  records `quality_rows` (every new run, ASTF-167) the engine refuses an
+  original whose `rule_rows` lack exactly one row each with `subject_id`
+  `UNIVERSAL`, `AI-FM`, `TEST` and `DOC`; `UNIVERSAL` and `AI-FM` are never
+  `NOT_APPLICABLE`, and `TEST` or `DOC` is not `NOT_APPLICABLE` when a changed
+  path is a test file (the test-kind globs, a test directory segment) or a
+  documentation file (`.md`/`.mdx`/`.rst`/`.adoc`, a `docs/` segment). That
+  path floor only adds obligations; a docstring change still owes its `DOC` row;
+- treat size and complexity figures as signals to investigate: a quality `FAIL`
+  names the demonstrated harm and its evidence (BRD 13.3, 13.11);
 - for UI, perform the complete parity comparison against the pinned reference;
 - for trust boundaries, review the static control trace and frozen runtime attack
   evidence without rerunning attacks;

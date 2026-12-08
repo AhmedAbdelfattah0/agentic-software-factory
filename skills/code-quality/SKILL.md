@@ -235,8 +235,10 @@ Rules:
   the offending mode named. These catch what NG-* rules can't: the model's own biases.
 - **One `UNIVERSAL` row is always in force**: walk
   `references/universal-principles.md` against the diff — naming, function
-  size, SOLID smells, DRY, complexity ceilings, YAGNI — and report it like any
-  other rule, with evidence, or FAIL naming the principle.
+  size, SOLID smells, DRY, complexity signals, YAGNI — and report it like any
+  other rule, with evidence, or FAIL naming the principle and the demonstrated
+  harm. Size and complexity figures are signals to investigate, never a FAIL by
+  themselves (a long cohesive function passes; a short wrong one fails).
 - **Code with no stack reference** reports the `UNIVERSAL` and `AI-FM` rows
   plus one row per rule of the project's `.code-quality.md`, each with evidence.
 - **Scope discipline**: the pass verifies the diff, not the repo — pre-existing violations in

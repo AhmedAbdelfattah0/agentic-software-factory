@@ -539,7 +539,7 @@ test('R15 flag off, byte replay: v1 and v5 (pinned, GitHub origin) runs give the
       const outs = [];
       const step = (r) => { assert.ok([0, 2].includes(r.status), r.stdout + r.stderr); outs.push(JSON.parse(r.stdout)); };
       step(run('init', { dag: fx.dagFile }));
-      fx.editState((s) => { delete s.adversarial; }); // the replay predates the examination (ASTF-166)
+      fx.editState((s) => { delete s.adversarial; delete s.quality_rows; }); // the replay predates the examination (ASTF-166)
       if (fx.readState().config.earlyChecks) asLegacyRun(fx); // the replay is of a run without the ASTF-126 default
       step(run('drive'));
       step(gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
