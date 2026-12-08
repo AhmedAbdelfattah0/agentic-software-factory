@@ -1431,6 +1431,7 @@ test('ASTF-126: a failure count beside the failures is not identity; alone it is
   assert.notDeepEqual(sig('4 tests failed'), sig('3 tests failed'));
   assert.notDeepEqual(sig('FAIL expected 0x12, received 0x13'), sig('FAIL expected 0x12, received 0x14'));
   assert.notDeepEqual(sig('FAIL a\nError 404 from /x'), sig('FAIL a\nError 500 from /x'), 'a status code is a result, not a total');
+  assert.notDeepEqual(sig('not ok 1 - keeps a\nnot ok 2 - failed 404 requests'), sig('not ok 1 - keeps a\nnot ok 2 - failed 500 requests'), 'a test name is not a total');
   assert.notDeepEqual(sig('FAIL CRC32 received 0xcafebabe'), sig('FAIL CRC32 received 0xfeedface'));
   assert.deepEqual(sig('ERROR 00:00:00,101 refused'), sig('ERROR 00:00:00,102 refused'));
 });

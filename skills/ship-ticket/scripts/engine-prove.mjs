@@ -248,8 +248,11 @@ const INCIDENTAL = [[/\x1b\[[0-9;]*[A-Za-z]/g, ''], [/\d{4}-\d\d-\d\d[T ][\d:.,]
   [/(\/private)?\/(tmp|var\/folders)\/\S+|\b[A-Z]:\\\S*\\Temp\\\S+/g, '#tmp'], [/(\.[a-z]\w{0,4}|<\w+>|\w*file|localhost|\d+\.\d+\.\d+\.\d+|\[::1?\]):\d+(:\d+)?\b/gi, '$1:#'], [/:\d+:\d+\b|\bline \d+/gi, ':#'],
   [/(\.[a-z]\w{0,4})\(\d+,\d+\)/gi, '$1(#)'], [/^\s*\d+:\d+(?=\s)/, '#:#'], [/^(\s*(?:not )?ok) \d+/, '$1'], [/\b\d+ (passed|passing|skipped|total)\b/g, '# $1'], [/\b(pid|port|seed)([ =:]+)\d+/gi, '$1$2#']];
 // a totals line of any runner carries a failure COUNT ("1 failed", "2 errors", "Failures: 1", "# fail 2"). It moves whenever a failure is
-// added, so beside the individual failure lines it identifies nothing. (A singular "Error 404" is a result, not a count.)
-const TOTALS = /\b\d+\s+(tests?\s+)?(fail(ed|ing|ures?|s)?|errors?)\b|\b(failures|errors|failed|fail)\b\s*[:=]?\s*\d+\b/i;
+// added, so beside the individual failure lines it identifies nothing. A line that reports ONE test (TAP, a marker, a path) is never a
+// total, whatever its name says ("not ok 1 - failed 404 requests").
+const TOTALS = /\b\d+\s+(tests?\s+)?(fail(ed|ing|ures?|s)?|errors?)\b|\b(failures|errors|failed)\s*[:=]\s*\d+\b|^(#|ℹ) fail \d+/i;
+const ONE_TEST = /^(not ok\b|[✗✖✕×●]|--- FAIL|FAIL(ED)? \S)|::/;
+const totalsLine = (l) => TOTALS.test(l) && !ONE_TEST.test(l);
 const FAILURE_LINE = /fail|error|not ok|[✗✖✕×●]|\breceived\b[^:]{0,20}:|\bactual:|\bgot\b.*\bwant\b|assert|expected|exception|panic|traceback/i;
 /**
  * ASTF-126 (BRD 12.11, 17.4): the identity of WHAT a failing check reported: its failure lines (every line when none looks like one),
@@ -258,7 +261,7 @@ const FAILURE_LINE = /fail|error|not ok|[✗✖✕×●]|\breceived\b[^:]{0,20}:
  */
 export function failureSignature(text, repoRoot) {
   const lines = (repoRoot ? String(text).split(repoRoot).join('.') : String(text)).split(/\r?\n/).map((l) => INCIDENTAL.reduce((x, [re, to]) => x.replace(re, to), l).replace(/\s+/g, ' ').trim()).filter(Boolean);
-  const found = lines.filter((l) => FAILURE_LINE.test(l)), detail = found.filter((l) => !TOTALS.test(l));
+  const found = lines.filter((l) => FAILURE_LINE.test(l)), detail = found.filter((l) => !totalsLine(l));
   const failures = detail.length ? detail : found; // a runner that prints only a count is judged on the count
   return lines.length ? [...new Set((failures.length ? failures : lines).map((l) => sha(l).slice(-16)))].sort().slice(0, 500).join(' ') : null;
 }
