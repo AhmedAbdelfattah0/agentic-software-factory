@@ -1172,7 +1172,7 @@ export async function adopt(ctx) {
   }, { waitMs: ADOPT_LOCK_WAIT_MS });
 }
 
-const GATE_REFUSALS = new Set(['worktree_mismatch', 'durable_state_missing', 'state_placement_ambiguous', 'lock_held', 'lock_foreign_host', 'lock_malformed', 'no_state', 'policy_version_unsupported', 'test_kinds_state_missing', 'multi_entry_unsupported_v0', 'base_state_missing', 'identity_state_missing', 'early_checks_state_missing', 'stage_state_missing', 'stage_state_invalid', 'host_claims_state_missing', 'host_claim_required', 'succession_state_missing', 'runtime_mismatch', 'runtime_unavailable']);
+const GATE_REFUSALS = new Set(['worktree_mismatch', 'durable_state_missing', 'state_placement_ambiguous', 'lock_held', 'lock_foreign_host', 'lock_malformed', 'no_state', 'policy_version_unsupported', 'test_kinds_state_missing', 'multi_entry_unsupported_v0', 'base_state_missing', 'identity_state_missing', 'early_checks_state_missing', 'stage_state_missing', 'stage_state_invalid', 'host_claims_state_missing', 'host_claim_required', 'succession_state_missing', 'runtime_mismatch', 'runtime_unavailable', 'state_unreadable']);
 
 /** W3-record GATE line bounds: reasons keeps its first AUDIT_REASONS_MAX strings, each cut to AUDIT_TEXT_MAX characters. */
 export const AUDIT_REASONS_MAX = 20;
@@ -1399,7 +1399,7 @@ if (isEntrypoint(import.meta.url, { pinned: false })) { // ASTF-131: hands over 
   const argv = process.argv.slice(2);
   // ASTF-131: a pinned run (and every init) is served by its pinned copy, in this process (engine-runtime.mjs pinnedEngine).
   // A gate reports a runtime refusal as every other gate refusal (exit 2, judgment point); other commands exit 1.
-  const refused = (e) => (argv[0] === 'gate' && ['runtime_unavailable', 'runtime_mismatch'].includes(e?.code)
+  const refused = (e) => (argv[0] === 'gate' && ['runtime_unavailable', 'runtime_mismatch', 'state_unreadable', 'state_placement_ambiguous'].includes(e?.code)
     ? { stdout: JSON.stringify({ gate: argv[1], ...gateNo(e.code, [e.message], { judgment_point: true }) }, null, 2) + '\n', stderr: '', code: 2 }
     : { stdout: errorOut(e), stderr: `run-engine: ${e?.message}\n`, code: 1 });
   Promise.resolve().then(() => pinnedEngine(argv, import.meta.url, { skillCommit }))
