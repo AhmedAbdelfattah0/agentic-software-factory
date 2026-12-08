@@ -88,6 +88,11 @@ if (b.sleeper) {
   const s = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
   writeFileSync(b.sleeper, String(s.pid)); s.unref();
 }
+if (b.waiter) { // ASTF-168 (the ASTF-135 incident): a polling loop in the worker's group, waiting for text that never comes
+  const w = spawn('sh', ['-c', 'echo ok > out.log; until grep -q "^ok 1" out.log; do sleep 0.2; done'], { cwd: ROOT, stdio: 'ignore' });
+  writeFileSync(b.waiter, String(w.pid)); w.unref();
+}
+if (b.noSummary) process.exit(0); // ASTF-168: ends without the result it was expected to print
 if (b.holdStdout) {
   const h = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: ['ignore', 'inherit', 'ignore'] });
   writeFileSync(b.holdStdout, String(h.pid)); h.unref();
