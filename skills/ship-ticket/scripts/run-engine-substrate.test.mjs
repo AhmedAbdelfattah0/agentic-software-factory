@@ -383,6 +383,10 @@ test('both placements present for one ticket: every engine command refuses (stat
   const r = fx.cli('status');
   assert.equal(r.status, 1);
   assert.match(r.stderr, /state_placement_ambiguous/);
+  const g = spawnSync(process.execPath, [ENGINE_CLI, 'gate', 'prove', '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1'], { encoding: 'utf8', env: fx.env, timeout: 60000 });
+  assert.equal(g.status, 2, g.stderr); // ASTF-190: a gate reports it as every other gate refusal
+  const v = JSON.parse(g.stdout);
+  assert.deepEqual([v.gate, v.ok, v.code, v.judgment_point], ['prove', false, 'state_placement_ambiguous', true]);
 });
 
 // ---------------------------------------------------------------- m8: archive --retire ordering
