@@ -65,19 +65,16 @@ test('a deviation row that omitted something cannot PASS', () => {
   const S = { deviations: [{ id: 'd1' }] };
   const row = (extra) => deviationGateRefusal(S, 'review', { kind: 'original' }, [{ id: 'd1', outcome: 'PASS', evidence: 'e', ...extra }]);
   assert.equal(row({}), null);
-  assert.equal(row({ omitted: ['the proof'] })?.code, 'deviation_review_missing');
+  assert.equal(row({ omitted: ['the proof'] })?.code, 'incomplete_contract');
 });
 
-test('the correction is asked once per failure: no progress Blocks it, a regression after a passing proof is asked again', () => {
-  const rec = (seq, extra = {}) => ({ id: `p${seq}`, seq, candidate_id: X, merge_base: 'm', failed: [{ name: 'control api:C1', class: 'verification' }], ...extra });
-  const S = (proof_failures, deviations = []) => ({ authority_model: 2, config: { securityPolicy: 2, controlCoverage: [] }, nodes: { a: { writes: ['src'] } }, security: {},
-    local_proof: { candidate_id: X }, proof_failures, deviations, repairs: [] });
-  const first = securityRequest(S([rec(1)]));
+test('the correction is asked once per failure: the same one again is no progress; after a fully verified proof it is asked afresh', () => {
+  const S = ({ seq = 1, clean = 0, deviations = [] } = {}) => ({ authority_model: 2, config: { securityPolicy: 2, controlCoverage: [] }, nodes: { a: { writes: ['src'] } },
+    security: { proof_clean: clean, pending: { kind: 'proof', failed: ['control api:C1'], failure: 'p1', candidate_id: X, seq } }, deviations, repairs: [] });
+  const first = securityRequest(S());
   assert.match(first.id, /^sec-proof-a-/);
   const done = [{ id: first.id, seq: 2 }];
-  assert.equal(securityRequest(S([rec(1)], done)), null, 'its work is done: the next proof speaks');
-  assert.ok(securityRequest(S([rec(1, { superseded_by: 'p3' }), rec(3)], done)).blocked, 'the same failure again: no progress');
-  const regressed = securityRequest(S([rec(1, { resolved_seq: 3 }), rec(5)], done));
-  assert.notEqual(regressed.id, first.id);
-  assert.equal(securityRequest(S([rec(1)], [{ id: 'sec-check-a-x', seq: 4 }])), null, 'another correction came after the failure');
+  assert.equal(securityRequest(S({ deviations: done })), null, 'its work is done: the next proof speaks');
+  assert.ok(securityRequest(S({ seq: 3, deviations: done })).blocked, 'the same failure again, nothing verified in between');
+  assert.notEqual(securityRequest(S({ seq: 5, clean: 1, deviations: done })).id, first.id, 'a regression after a verified proof');
 });

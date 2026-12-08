@@ -46,13 +46,17 @@ export function securityOutcomes(S, { candidate, pairs = [], dropped = [], specs
   const chain = S.review_chain ?? [], last = chain.at(-1);
   const accepted = last?.outcome === 'PASS' && last.candidate_id === candidate;
   const exam = chain.filter(r => r.kind === 'original').at(-1);
-  const found = chain.filter(r => r.kind === 'original').flatMap(r => (r.adversarial_rows ?? []).filter(x => x.outcome === 'FAIL').map(x => x.subject));
+  const defects = chain.filter(r => r.kind === 'original').flatMap(r => (r.adversarial_rows ?? []).filter(x => x.outcome === 'FAIL'));
+  const found = defects.map(x => x.subject);
   const examined = (exam?.adversarial_rows ?? []).map(r => {
     const name = `examination ${r.subject}`;
     if (r.outcome === 'NOT_APPLICABLE') return row(name, { outcome: 'NOT_APPLICABLE', justification: r.evidence });
     if (!accepted) return row(name, { outcome: r.outcome === 'FAIL' ? 'FAILED' : 'NOT_VERIFIED', evidence: r.evidence });
     if (!found.includes(r.subject)) return row(name, { outcome: 'PASSED', evidence: r.evidence });
-    const probe = r.probe && S.adversarial_verified?.candidate_id === candidate ? `probe ${r.probe.file} "${r.probe.name}" passes; ` : 'no probe, the reviewer\'s judgment; ';
+    const ran = S.adversarial_verified?.candidate_id === candidate ? S.adversarial_verified.probes ?? [] : [];
+    const first = defects.findLast(x => x.subject === r.subject);
+    const probe = first?.probe && ran.includes(first.probe.file) ? `probe ${first.probe.file} "${first.probe.name}" passes; `
+      : `reviewer judgment on finding ${first?.finding ?? 'of the examination'}; `;
     return row(name, { outcome: 'FIXED_AND_VERIFIED', evidence: `${probe}${last.kind} review ${last.review_execution} of this candidate` });
   });
   return [...controls, ...checks, ...na, ...examined];

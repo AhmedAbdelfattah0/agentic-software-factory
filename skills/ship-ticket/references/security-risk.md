@@ -541,14 +541,15 @@ evidence. `FAILED` and `NOT_VERIFIED` never ship.
 
 When the proof does not pass a control or a mandatory check, the supervisor records a factory deviation
 (`sec-proof-<node>-<hash>`) whose builder fixes the cause; the changed candidate is reviewed and proven again. The same
-failure after that work Blocks the ticket (`security_no_progress`).
+failure after that work, with no fully verified proof in between, Blocks the ticket (`security_no_progress`). One owner's
+failures are corrected per round.
 
 A dispute of a dropped pair that a confirmation or ship-ready refuses (`security_na_disputed`) is owed the same way: the
 next `gate reassess` owes the disputed pairs as added controls (`addendum_required`), and their specs, add-only addendum and
 implementation follow.
 
-A defect the examination found without a probe is labelled `FIXED_AND_VERIFIED` on the reviewer's judgment (the confirmation
-of the review's fix findings); the row's evidence says so.
+An examination FAIL row without a probe names its fix finding in `finding` (`adversarial_rows_unbacked` otherwise); it is
+labelled `FIXED_AND_VERIFIED` on the confirmation of that finding, the reviewer's judgment, and the row's evidence says so.
 
 A review, or any of its rows, that carries a non-empty `omitted` and says PASS is refused: what was left out is not verified.
 

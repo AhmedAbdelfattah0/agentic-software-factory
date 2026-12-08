@@ -142,7 +142,7 @@ test('A10 a probed defect stays owed across a later original until it is withdra
 
 test('A4 a weak test is reported as a test-effectiveness finding and blocks delivery until it is repaired', { skip: SKIP }, (t) => {
   const fx = built(t, { 'src/ledger.mjs': FIXED });
-  const weak = { subject: 'test-effectiveness', outcome: 'FAIL', evidence: 'test/ledger.test.mjs applies one operation only: it passes with or without idempotency' };
+  const weak = { subject: 'test-effectiveness', outcome: 'FAIL', evidence: 'test/ledger.test.mjs applies one operation only: it passes with or without idempotency', finding: 'F1' };
   ok(fx.gate('review', examine(fx, [weak])));
   assert.equal(fx.readState().review_chain[0].adversarial_rows.find((r) => r.subject === 'test-effectiveness').outcome, 'FAIL');
   assert.equal(fx.readState().repairs.length, 1);

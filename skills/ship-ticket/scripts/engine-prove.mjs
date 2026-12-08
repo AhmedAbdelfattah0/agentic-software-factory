@@ -276,7 +276,6 @@ export function proofHoldRefusal(E, inputs, input = {}) {
     E.proofRerun = hold; // consumed by consumeRerun once the proof has run (a refusal before or during the run spends nothing)
     return null;
   }
-  hold.held_seq = S.seq; // ASTF-164: asked again on the same code (securityRequest reads it: work done that changed nothing)
   const failed = hold.failed.filter(f => f.class === 'verification').map(f => `${f.name} (${f.timed_out ? 'timed out' : `exit ${f.exit_code}`}${f.error_code ? `, ${f.error_code}` : ''})`);
   return gateNo(last ? 'proof_remediation_required' : 'proof_failure_unresolved', [
     `proof failure ${hold.id} on this code (candidate ${hold.candidate_id}, merge base ${hold.merge_base}) is unresolved: ${failed.join(', ')}; the failing proof is not re-run on unchanged code`,

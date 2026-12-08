@@ -21,7 +21,7 @@
  */
 import { createHash } from 'node:crypto';
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
-import { note, isObj, under, securityOn } from './engine-dag.mjs';
+import { note, isObj, under, securityOn, openFailure } from './engine-dag.mjs';
 import { omits } from './gate.mjs';
 import { classedAuthority, securityEvents } from './engine-authority.mjs';
 
@@ -292,6 +292,9 @@ export function unjudgedRefusal(S) {
 
 // ---- the supervisor's read: what to record next ------------------------------------------------------------------------
 
+/** ASTF-164: the refusals a failed or incomplete proof gives. */
+export const PROOF_REFUSALS = new Set(['missing_local_proof', 'control_unproven', 'proof_failed', 'proof_failure_unresolved', 'proof_remediation_required', 'proof_entry_timeout', 'security_check_unproven']);
+
 /**
  * ASTF-164 (BRD 14.8, 14.9): the security rows of a proof failure ('control <boundary>:<control>', 'check <category>', or the
  * command that is a check's source): mandatory evidence that is Failed or Not Verified.
@@ -301,36 +304,26 @@ export function securityFailures(S, rec) {
   return (rec?.failed ?? []).filter(f => f.class === 'verification' && (/^(control|check) /.test(f.name) || commands.has(f.name))).map(f => f.name);
 }
 /**
- * ASTF-164: a security verification the latest proof did not pass is the Factory's to resolve: corrective work through the same
- * deviation channel. The same failure after that work (a new record, or the gate holding the unchanged code) is no progress.
+ * ASTF-164: a gate that refused over a security verification of THIS candidate records it as owed (the channel `checks` uses), so
+ * the supervisor reads what is owed now, never the proof history. A diagnosed re-run not yet spent is not owed work.
  */
-function proofRequest(S, ask) {
-  const rec = (S.proof_failures ?? []).findLast(r => !r.superseded_by && !r.rerun && r.failed.some(f => f.class === 'verification'));
-  if (!rec || (S.local_proof?.candidate_id ?? rec.candidate_id) !== rec.candidate_id) return null;
-  if (rec.diagnoses?.length && rec.diagnoses.every(d => d.classification === 'transient_infrastructure')) return null; // a diagnosed re-run is due
+export function owedProof(S, candidate, mergeBase) {
+  if (!declarationsOn(S)) return;
+  const rec = openFailure(S, candidate, mergeBase);
+  if (!rec || (rec.diagnoses?.length && rec.diagnoses.every(d => d.classification === 'transient_infrastructure'))) return;
   const failed = [...new Set(securityFailures(S, rec))].sort();
-  if (!failed.length) return null;
-  const seq = Math.max(rec.seq, rec.held_seq ?? 0);
-  // another correction recorded since: the code is about to change, so the next proof speaks first
-  if ((S.deviations ?? []).some(d => d.seq > seq && !d.id.startsWith('sec-proof-'))) return null;
-  // the same failure on a new merge base, or again after a proof that passed it, is a new request, not "no progress" on the old one
-  const passes = (S.proof_failures ?? []).filter(r => r.resolved_seq && securityFailures(S, r).some(n => failed.includes(n))).length;
-  const node = fixerOf(S, failed);
-  return ask(seq, `${failed.join(', ')} (${rec.candidate_id})`, `sec-proof-${node}-${h([failed, rec.merge_base ?? null, passes])}`, { node,
-    reason: `mandatory security verification did not pass (${failed.join(', ')}): the builder fixes the cause and the proof runs again`,
-    brief_text: [`NODE=sec-proof-${node}`, '# ship-ticket security remediation',
-      `The proof of this change did not pass this mandatory security verification: ${JSON.stringify(failed)} (proof failure ${rec.id}).`,
-      'Find the cause and fix it: implement or repair the control, or repair the verification so that it really runs. Never skip, weaken or stub a verification: an independent reviewer judges the change. A file you must change outside your write set goes in needs_outside_ownership.', ''].join('\n') });
+  // beside the recorded reassessment (the code did not change); what the checks channel already owes comes first
+  if (failed.length && !(S.security?.pending && S.security.pending.kind !== 'proof')) (S.security ??= {}).pending = { kind: 'proof', failed, failure: rec.id, candidate_id: candidate, seq: S.seq ?? 0 };
 }
-/** The node that implements what failed: the owner of a declared surface of the boundary, else the node built on the spec node. */
-function fixerOf(S, failed) {
-  // a check that did not pass is its spec's to repair: the owner of that file
-  const specFile = failed.map(n => /^check (\w+)/.exec(n)?.[1]).filter(Boolean).flatMap(c => checkSource(S, c)?.specs ?? [])[0]?.file;
-  if (specFile && failed.every(n => !n.startsWith('control ')) && ownerOf(S, specFile)) return ownerOf(S, specFile);
-  const boundaries = new Set(failed.map(n => /^control (.+):[^:]+$/.exec(n)?.[1]).filter(Boolean));
-  const declared = decls(S).flatMap(d => d.surfaces).find(x => boundaries.has(x.boundary_id));
+/** The node that repairs `name`: a check's spec file owner; a control's declared boundary owner, else the node built on its spec node. */
+function fixerOf(S, name) {
+  const category = /^check (\w+)/.exec(name)?.[1];
+  const specFile = category && checkSource(S, category)?.specs?.[0]?.file;
+  if (specFile && ownerOf(S, specFile)) return ownerOf(S, specFile);
+  const boundary = /^control (.+):[^:]+$/.exec(name)?.[1];
+  const declared = decls(S).flatMap(d => d.surfaces).find(x => x.boundary_id === boundary);
   const ids = Object.keys(S.nodes ?? {});
-  const specNode = securityEvents(S).pairs.find(p => boundaries.has(p.boundary))?.node ?? S.config?.controlCoverage?.[0]?.node;
+  const specNode = securityEvents(S).pairs.find(p => p.boundary === boundary)?.node ?? S.config?.controlCoverage?.[0]?.node;
   return (declared && ownerOf(S, declared.path)) ?? ids.findLast(id => (S.nodes[id].deps ?? []).includes(specNode)) ?? specNode ?? ids[0];
 }
 
@@ -352,7 +345,7 @@ export function securityRequest(S) {
     return { blocked: `${id} was recorded and its work done, yet the reassessment still owes ${what}`, deviation: id };
   };
   const p = S.security?.pending;
-  if (!p) return proofRequest(S, ask) ?? omissionRequest(S, ask);
+  if (!p) return omissionRequest(S, ask);
   if (p.kind === 'unclassified') {
     const paths = [...new Set(p.paths)];
     const node = ownerOf(S, paths[0]) ?? Object.keys(S.nodes)[0];
@@ -362,6 +355,15 @@ export function securityRequest(S) {
       brief_text: [`NODE=sec-classify-${node}`, '# ship-ticket security classification',
         `gate reassess raised these security signals that no surface or classification covers: ${JSON.stringify(p.signals)}.`,
         `Examine each path. For a new or changed trust boundary, declare it as a surface (boundary_id, kind, path, principals). A signal that is not a boundary gets a classification with its reason and cited facts. ${claimsOn(S) ? `${NOT_A_BOUNDARY} ` : ''}Declare them in your ship-ticket-report under "security": { "surfaces": [...], "classifications": [...] }. Never declare away a real boundary: an independent reviewer judges every declaration against the code.`, ''].join('\n') });
+  }
+  if (p.kind === 'proof') { // one owner's failures per round; the next proof returns the rest
+    const node = fixerOf(S, p.failed[0]), mine = p.failed.filter(n => fixerOf(S, n) === node);
+    // no progress is the same failure with no fully verified proof since (S.security.proof_clean counts those)
+    return ask(p.seq, `${mine.join(', ')} (${p.candidate_id})`, `sec-proof-${node}-${h([mine, S.security.proof_clean ?? 0])}`, { node,
+      reason: `mandatory security verification did not pass (${mine.join(', ')}): the builder fixes the cause and the proof runs again`,
+      brief_text: [`NODE=sec-proof-${node}`, '# ship-ticket security remediation',
+        `The proof of this change did not pass this mandatory security verification: ${JSON.stringify(mine)} (proof failure ${p.failure}).`,
+        'Find the cause and fix it: implement or repair the control, or repair the verification so that it really runs. Never skip, weaken or stub a verification: an independent reviewer judges the change. A file you must change outside your write set goes in needs_outside_ownership.', ''].join('\n') });
   }
   if (p.kind === 'checks') {
     const node = S.config?.controlCoverage?.[0]?.node ?? Object.keys(S.nodes)[0];
@@ -381,7 +383,7 @@ export function securityRequest(S) {
     const all = [...p.delta_pairs].sort();
     const node = ownerOfPair(all[0]);
     const delta = all.filter(k => ownerOfPair(k) === node);
-    const tag = delta[0].slice(0, delta[0].lastIndexOf(':'));
+    const tag = delta[0].slice(0, delta[0].lastIndexOf(':')).replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 60); // a deviation id is a safe name (a boundary id may be 'POST /orders')
     // the specs: a declaration (of any later attempt) naming a spec for every delta pair
     const specOf = new Map();
     for (const d of decls(S).filter(x => x.node)) for (const c of d.controls) if (!specOf.has(`${c.boundary}:${c.control}`)) specOf.set(`${c.boundary}:${c.control}`, { node: d.node, specs: c.specs }); // a node-less declaration names no spec owner
