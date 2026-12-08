@@ -26,7 +26,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { POSIX, fixture, withOrigin, passReview, failReview, confirmReview } from './engine-test-fixture.mjs';
+import { POSIX, fixture, withOrigin, passReview, failReview, confirmReview, asLegacyRun } from './engine-test-fixture.mjs';
 import { findingRecurrence } from './gate.mjs';
 import { validateEngineDag } from './engine-dag.mjs';
 import { tmpDir } from './lib/test-tmp.test-helper.mjs';
@@ -80,8 +80,9 @@ const succeed = (fx, input, flags = {}) => {
 /** The registered worktrees of the fixture repo (the RED base worktree is removed on every exit path). */
 const worktrees = (o) => o.git('worktree', 'list', '--porcelain').split('\n').filter(l => l.startsWith('worktree ')).length;
 /** init, drive r, RED (on the base worktree), drive impl, original PASS review, ship-ready. */
-function shipped(fx, durable = true) {
+function shipped(fx, durable = true, { legacy = false } = {}) {
   ok(fx.cli('init', { dag: fx.dagFile }), 'init');
+  if (legacy) asLegacyRun(fx);
   ok(fx.cli('drive'), 'drive r');
   ok(fx.gate('red', { node: 'r', command: 'unit' }), 'RED');
   const d = fx.cli('drive');
@@ -108,17 +109,21 @@ function baseMoves(fx, o, files, { commit = true } = {}) {
 }
 // ---------------------------------------------------------------------------
 
-test('P4-1 base move after the freeze: in-run generation, RED renewed on the new base, generation-authorized review, proof re-run; 0 restarts', { skip: SKIP }, (t) => {
+for (const legacy of [false, true]) test(`P4-1${legacy ? ' legacy run' : ''} base move after the freeze: in-run generation, RED renewed on the new base, generation-authorized review, proof re-run; 0 restarts`, { skip: SKIP }, (t) => {
   const { fx, o } = run(t);
-  const before = shipped(fx);
-  assert.equal(before.policy_version, 417, 'a succession run records the succession twin of the pinned durable row (17 + 400)');
+  const before = shipped(fx, true, { legacy });
+  assert.equal(before.policy_version, legacy ? 417 : 517, 'a succession run records the succession twin of the pinned durable row (17 + 400, + 100 early checks)');
   assert.equal(before.gates.red.r.parser, 2, 'the RED evidence names the parser that read it');
   const redOut = readFileSync(join(fx.repo, '.git', 'ai-skills', 'ship-ticket', 'runs', 'T-1', 'attempts', `${before.gates.red.r.attempt_id}.out`), 'utf8');
   assert.ok(/\n {4}\.\.\.\n/.test(redOut) && /Skipped lines/.test(redOut), 'the 348 shape: the runner output carries the 4-space elision line, and RED was accepted');
   assert.equal(before.gates.red.r.base_tree.commit, before.base.merge_base, 'RED ran in a worktree of the approved base, not on the candidate');
   assert.equal(worktrees(o), 1, 'the RED base worktree is removed after RED');
   const newTip = baseMoves(fx, o, { 'upstream/f1.txt': 'merged predecessor\n' });
-  refused(fx.gate('ship-ready', {}), 'candidate_mismatch'); // the candidate against the OLD pin now carries the base delta
+  if (!legacy) {
+    refused(fx.gate('ship-ready', {}), 'prove_required'); // the candidate against the OLD pin now carries the base delta: it was never proven
+    fx.gate('prove', {});
+  }
+  refused(fx.gate('ship-ready', {}), 'candidate_mismatch'); // and proving it does not make it the reviewed one
   const p = succeed(fx, undefined, { plan: 'true' });
   ok(p, 'plan');
   assert.deepEqual([p.out.transition.kind, p.out.transition.base_moved, p.out.transition.review_required], ['base', true, true]);
@@ -166,8 +171,9 @@ test('P4-1 base move after the freeze: in-run generation, RED renewed on the new
   ok(ship, 'ship-ready on the new base');
   assert.equal(ship.out.code, 'ship_ready');
   S = stateOf(fx);
-  assert.equal(S.local_proof.base_commit, newTip, 'the proof is bound to the new base');
-  assert.equal(S.local_proof.generation, 1);
+  assert.equal(legacy ? S.local_proof.base_commit : S.local_proof.inputs.merge_base, newTip, 'the proof is bound to the new base');
+  if (legacy) assert.equal(S.local_proof.generation, 1);
+  else assert.deepEqual([S.early_checks.base_commit, S.local_proof.generation], [newTip, S.prove_generation.id]);
   assert.equal(S.review_chain.filter(r => r.kind === 'retry').length, 0, 'no RETRY record');
   const planText = readFileSync(fx.planFile, 'utf8');
   assert.equal((planText.match(/"event":"START"/g) ?? []).length, 1, '0 restarts: still the one START');
@@ -540,7 +546,7 @@ test('P4-10 guards: a run without the flag keeps the frozen route, refusals and 
   const simple = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { value } from '../src/impl.mjs';\ntest('fails on assertion', () => { assert.equal(value(), 2); });\n";
   const { fx: legacy348 } = run(t, { config: PIN });
   ok(legacy348.cli('init', { dag: legacy348.dagFile }));
-  assert.equal(stateOf(legacy348).policy_version, 17, 'a pinned durable run without the flag keeps its version');
+  assert.equal(stateOf(legacy348).policy_version, 117, 'a pinned durable run without the flag keeps its version');
   ok(legacy348.cli('drive'));
   legacy348.noExamRows = true; // the byte-pinned refusal names only the field under test
   refused(legacy348.gate('red', { node: 'r', command: 'unit' }), 'non_assertion_failure'); // the frozen parser refuses the 348 shape
@@ -554,6 +560,8 @@ test('P4-10 guards: a run without the flag keeps the frozen route, refusals and 
   assert.equal(S0.gates.red.r.parser, undefined, 'the frozen RED evidence has no parser field');
   refused(succeed(fx, { kind: 'base', reason: 'x' }), 'succession_off');
   baseMoves(fx, o, { 'upstream/f1.txt': 'x\n' });
+  refused(fx.gate('ship-ready', {}), 'prove_required');
+  fx.gate('prove', {});
   refused(fx.gate('ship-ready', {}), 'candidate_mismatch'); // frozen: only an owner RETRY review or a new run continues
   const nodes = [{ id: 'a', writes: ['src/a.txt'], promptFile: 'p' }];
   const dag = (config) => ({ schema: 'ship-ticket-engine-dag-v1', config: { provider: 'claude', timeoutMs: 120000, ...config }, nodes });
@@ -672,7 +680,7 @@ test('P4-12 composition: stage obligations (PR-3) survive a generation; an early
   assert.deepEqual(S.stage, stageBefore, 'the outstanding obligation record is preserved, untouched');
   ok(fx.gate('red', { node: 'r', command: 'unit' }));
   const cand = candidate(fx, S);
-  refused(fx.gate('review', passReview('rx2', cand, { generation: 1 })), 'prove_required'); // the old base's prove never carries over
+  refused(fx.gate('review', passReview('rx2', cand, { generation: 1 }), { prove: false }), 'prove_required'); // the old base's prove never carries over
   ok(fx.gate('prove', {}), 'prove on the new base');
   ok(fx.gate('review', passReview('rx2', cand, { generation: 1 })), 'generation review');
   const ship = fx.gate('ship-ready', {});
@@ -1557,10 +1565,12 @@ function ciCorrection(t, config = SUCCESSION) {
 // runs after a done repair on a succession run, the same RED re-validation that every other spec edit already gets.
 
 /** init, RED, impl, an original FAIL whose repair rewrites the RED spec with `repaired`, the repair, and its CONFIRM. */
-function repairedSpec(t, repaired) {
+function repairedSpec(t, repaired, { legacy = false } = {}) {
   const { fx } = run(t, { behaviour: { r: { write: { 'spec/red.test.mjs': spec() } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } },
     fix: { write: { 'spec/red.test.mjs': repaired } } } });
-  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.gate('red', { node: 'r', command: 'unit' })); ok(fx.cli('drive'));
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  if (legacy) asLegacyRun(fx);
+  ok(fx.cli('drive')); ok(fx.gate('red', { node: 'r', command: 'unit' })); ok(fx.cli('drive'));
   ok(fx.gate('review', failReview('rx1', candidate(fx, stateOf(fx)), 'spec/red.test.mjs', fx.prompt('fix'))), 'round 1 FAIL on the RED spec');
   assert.equal(fx.cli('drive').out.repairs[0].state, 'done', 'the repair edited the RED spec');
   ok(fx.gate('review', confirmReview('rx1', candidate(fx, stateOf(fx)))), 'CONFIRM PASS');
@@ -1588,13 +1598,25 @@ test('P4-16 SCRUM-124 sequence: a repaired RED spec is renewed on the approved b
 test('P4-16b the repaired spec no longer fails on the base: the engine re-run is refused, RED stays unbound and nothing ships', { skip: SKIP }, (t) => {
   // rows(1) equals rows(value()) on the base (value() is 1): the repaired spec passes without the implementation, so it proves nothing
   const vacuous = spec().replace('rows(2)', 'rows(1)');
-  const fx = repairedSpec(t, vacuous);
+  // ASTF-126: legacy run. In a new run this spec also fails on the candidate, so the CONFIRM is refused (P4-16b new run)
+  const fx = repairedSpec(t, vacuous, { legacy: true });
   const d = fx.cli('drive');
   assert.equal(d.out.judgments[0]?.code, 'red_invalidated', d.stdout);
   assert.doesNotMatch(d.out.judgments[0].reason, /red_accepted/, 'the vacuous spec is not accepted as RED: ' + d.stdout);
   const ship = fx.gate('ship-ready', {});
   assert.notEqual(ship.status, 0, 'a spec that does not fail on the base never ships as RED evidence: ' + ship.stdout);
   assert.notEqual(ship.out?.code, 'ship_ready');
+});
+
+test('P4-16b new run: a repaired spec that fails on the candidate never reaches the CONFIRM and nothing ships', { skip: SKIP }, (t) => {
+  const { fx } = run(t, { behaviour: { r: { write: { 'spec/red.test.mjs': spec() } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } },
+    fix: { write: { 'spec/red.test.mjs': spec().replace('rows(2)', 'rows(1)') } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.gate('red', { node: 'r', command: 'unit' })); ok(fx.cli('drive'));
+  ok(fx.gate('review', failReview('rx1', candidate(fx, stateOf(fx)), 'spec/red.test.mjs', fx.prompt('fix'))));
+  assert.equal(fx.cli('drive').out.repairs[0].state, 'done');
+  assert.equal(fx.gate('prove', {}).out?.code, 'proof_failed');
+  refused(fx.gate('review', confirmReview('rx1', candidate(fx, stateOf(fx))), { prove: false }), 'prove_required');
+  assert.notEqual(fx.gate('ship-ready', {}).status, 0);
 });
 
 test('P4-16c one repair rewrites the specs of TWO RED nodes: both are re-validated on the approved base by the next drive, ship-ready follows', { skip: SKIP }, (t) => {

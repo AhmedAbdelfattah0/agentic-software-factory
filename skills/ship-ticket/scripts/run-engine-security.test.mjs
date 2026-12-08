@@ -37,7 +37,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { POSIX, fixture, passReview, failReview, confirmReview, primaryReview, runStateEvents, runLogEvents, codes, BEGIN, END, narrativeDigest } from './engine-test-fixture.mjs';
+import { POSIX, fixture, passReview, failReview, confirmReview, primaryReview, runStateEvents, runLogEvents, codes, BEGIN, END, narrativeDigest, asLegacyRun } from './engine-test-fixture.mjs';
 import * as DAG from './engine-dag.mjs';
 import * as BRIEF from './brief.mjs';
 // The one cutoff constant (never a copy of its value here: it is finalized at merge).
@@ -113,6 +113,14 @@ function built(fx) {
   return fx;
 }
 const proofRuns = (fx) => fx.readState().attempts.filter(a => a.kind === 'proof').length;
+/** ASTF-126: the pairs `gate prove` names as unproven (the predicate ship-ready reports as `missing`). */
+const unprovenIn = (r) => r.out.reasons.flatMap(x => /^control (.+) is not proven by this proof/.exec(x)?.[1] ?? []).sort();
+/** An unproven candidate is neither reviewed nor shipped. */
+const heldBeforeReview = (fx, rx = 'rx-1') => {
+  refused(fx.gate('review', secReview(fx, rx), { prove: false }), 'prove_required');
+  assert.notEqual(fx.gate('ship-ready', {}).status, 0);
+  assert.ok(!runStateEvents(fx.planFile).some(e => e.event === 'SHIP_READY'));
+};
 /** A retired waiver line exactly as an older engine honoured it (trusted, owner-signed, this candidate); it now changes nothing. */
 const LEGACY_WAIVER = RETIRED_AUTHORITY_EVENTS[1];
 const waiver = (fx, id, over = {}) => { const [b, c] = [id.slice(0, id.lastIndexOf(':')), id.slice(id.lastIndexOf(':') + 1)];
@@ -227,17 +235,18 @@ test('[S6] [S7] policy 2 end to end: RED, reassess, review rows, first ship-read
   assert.ok(runStateEvents(fx.planFile).some(e => e.event === 'SHIP_READY'));
 });
 
-test('[S7] [S6] C8/C10 a skipped pair spec: the first ship-ready runs the proof then refuses naming only that pair; no proof loop', { skip: WIN_SKIP }, (t) => {
+test('[S7] [S6] C8/C10 a skipped pair spec: prove refuses naming only that pair; REVIEW and ship-ready are held without a proof loop', { skip: WIN_SKIP }, (t) => {
   const fx0 = secFx(t);
   const skipped = fx0.ids[3];
   const fx = built(secFx(t, { implWrites: { 'src/skip.txt': skipped } }));
-  ok(fx.gate('review', secReview(fx, 'rx-1')));
-  const first = refused(fx.gate('ship-ready', {}), 'control_unproven');
-  assert.deepEqual(first.out.missing, [`${skipped}-spec`]);
+  const first = refused(fx.gate('prove', {}), 'control_unproven');
+  assert.deepEqual(unprovenIn(first), [skipped]);
   assert.equal(proofRuns(fx), 1, 'the proof ran on the first call');
   assert.equal(fx.readState().local_proof.spec_results.find(x => x.name === skipped).status, 'skip');
-  refused(fx.gate('ship-ready', {}), 'control_unproven');
-  assert.equal(proofRuns(fx), 1, 'a proven-by-exit-code candidate is not re-run');
+  heldBeforeReview(fx);
+  assert.equal(proofRuns(fx), 1, 'neither gate re-runs the proof');
+  refused(fx.gate('prove', {}), 'proof_failure_unresolved');
+  assert.equal(proofRuns(fx), 1, 'nor does a second prove of the unchanged candidate (no proof loop)');
 });
 
 test('[S11] C11 a pair spec whose bytes changed since RED never proves the pair', { skip: WIN_SKIP }, async (t) => {
@@ -258,11 +267,10 @@ test('C11 (CLI) rewriting the spec file after RED is refused', { skip: WIN_SKIP 
     repair_prompt_file: fx.prompt('fix') }), 'FAIL accepted');
   ok(fx.cli('drive'), 'the repair rewrites the spec');
   ok(fx.gate('reassess', {}), 'reassess the repaired candidate');
-  const repaired = fx.candidate();
-  ok(fx.gate('review', { ...confirmReview('rx-1', repaired), second_opinion: { route: 'codex', reviewer_identity: 'codex:gpt', candidate_id: repaired,
-    checked_findings: ['F1'], outcome: 'PASS', evidence: 'F1 fixed' } }), 'confirmation');
-  const r = refused(fx.gate('ship-ready', {}), 'control_unproven');
-  assert.equal(r.out.missing.length, fx.ids.length, r.stdout);
+  const r = refused(fx.gate('prove', {}), 'control_unproven');
+  assert.equal(unprovenIn(r).length, fx.ids.length, r.stdout);
+  refused(fx.gate('review', confirmReview('rx-1', fx.candidate()), { prove: false }), 'prove_required');
+  assert.notEqual(fx.gate('ship-ready', {}).status, 0);
 });
 
 test('C11 (CLI) the spec file rewritten straight after the review is refused by the freeze: post_freeze_drift', { skip: WIN_SKIP }, (t) => {
@@ -282,12 +290,12 @@ test('[S19] a pair spec suppressed at import (process.exit(0)) behind a same-nam
   const fx = built(secFx(t, { testCommands: { unit: both }, implWrites: { 'src/hook.mjs': 'process.exit(0);\n' },
     behaviour: { api: { write: { [SPEC_FILE]: spec, [DECOY]: decoy } } } }));
   assert.deepEqual(Object.keys(fx.readState().gates.red), ['api'], 'RED was accepted on the spec\'s located assertion failures');
-  ok(fx.gate('review', secReview(fx, 'rx-1')));
-  const r = refused(fx.gate('ship-ready', {}), 'control_unproven');
-  assert.deepEqual([...r.out.missing].sort(), fx.ids.map(id => `${id}-spec`).sort());
+  const r = refused(fx.gate('prove', {}), 'control_unproven');
+  assert.deepEqual(unprovenIn(r), [...fx.ids].sort());
   const S = fx.readState();
   assert.ok(S.local_proof.commands.every(c => c.result === 'pass'), 'the proof command itself exits 0');
   assert.ok(S.local_proof.spec_results.every(x => x.status === 'missing'), J(S.local_proof.spec_results));
+  heldBeforeReview(fx);
 });
 
 test('[S21] a formatted proof whose output was truncated proves no pair spec (unparsed): control_unproven', { skip: WIN_SKIP }, (t) => {
@@ -300,9 +308,9 @@ test('[S21] a formatted proof whose output was truncated proves no pair spec (un
   const loud = { cmd: process.execPath, args: ['--test', `--test-reporter=${reporter}`, SPEC_FILE], format: 'tap' };
   const fx = secFx(t, { testCommands: { unit: UNIT, loud } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.gate('red', { node: 'api', command: 'unit' })); ok(fx.cli('drive')); ok(fx.gate('reassess', {}));
-  ok(fx.gate('review', secReview(fx, 'rx-1')));
-  const r = refused(fx.gate('ship-ready', {}), 'control_unproven');
-  assert.equal(r.out.missing.length, fx.ids.length);
+  const r = refused(fx.gate('prove', {}), 'control_unproven');
+  assert.equal(unprovenIn(r).length, fx.ids.length);
+  heldBeforeReview(fx);
   const S = fx.readState();
   assert.ok(S.attempts.some(a => a.kind === 'proof' && a.node === 'loud' && a.envelope?.truncated === true), 'the loud proof was truncated');
   assert.ok(S.local_proof.commands.every(c => c.result === 'pass'), 'every proof command exits 0');
@@ -314,21 +322,22 @@ test('[S28] a proof command that moves config.base (an empty commit, candidate u
   const move = { cmd: process.execPath, args: ['-e', "require('child_process').execFileSync('git',"
     + "['-c','user.name=t','-c','user.email=t@example.com','commit','-q','--allow-empty','-m','moved'])"] };
   const fx = built(secFx(t, { testCommands: { unit: UNIT, move } }));
-  ok(fx.gate('review', secReview(fx, 'rx-1')));
   const head = () => spawnSync('git', ['rev-parse', 'HEAD'], { cwd: fx.repo, encoding: 'utf8' }).stdout.trim();
   const [before, cand] = [head(), fx.candidate()];
   assert.equal(fx.readState().gates.red.api.base_commit, before, 'RED was accepted against the current base');
-  refused(fx.gate('ship-ready', {}), 'proof_inputs_changed');
+  refused(fx.gate('prove', {}), 'proof_inputs_changed');
   assert.notEqual(head(), before, 'the proof moved the base');
   assert.equal(fx.candidate(), cand, 'the candidate is unchanged');
   const S = fx.readState();
   assert.equal(S.local_proof.candidate_id, null, 'a proof whose base moved while it ran is bound to nothing (before ASTF-125: bound, then control_unproven)');
   assert.deepEqual(S.local_proof.dropped, ['proof_inputs_changed']);
   assert.equal(S.ship_ready, undefined);
+  heldBeforeReview(fx);
 });
 
-test('[S28] ASTF-125: a base commit AFTER SHIP_READY (candidate unchanged) re-runs the proof; its old spec_results prove no pair', { skip: WIN_SKIP }, (t) => {
+for (const legacy of [false, true]) test(`[S28] ASTF-125${legacy ? ' legacy run' : ''}: a base commit AFTER SHIP_READY (candidate unchanged) re-runs the proof; its old spec_results prove no pair`, { skip: WIN_SKIP }, (t) => {
   const fx = built(secFx(t, { testCommands: { unit: UNIT } }));
+  if (legacy) asLegacyRun(fx);
   ok(fx.gate('review', secReview(fx, 'rx-1')));
   ok(fx.gate('ship-ready', {}));
   const S0 = fx.readState();
@@ -341,11 +350,12 @@ test('[S28] ASTF-125: a base commit AFTER SHIP_READY (candidate unchanged) re-ru
   assert.equal(fx.candidate(), cand, 'the candidate is unchanged');
   const r = refused(fx.gate('ship-ready', {}), 'control_unproven');
   assert.ok(proofRuns(fx) > runs, 'the proof ran again: the recorded spec_results were not reused');
-  assert.deepEqual([...r.out.missing].sort(), fx.ids.map(id => `${id}-spec`).sort(), 'RED is bound to the old base: every pair unproven');
-  assert.equal(fx.readState().events.filter(e => e.type === 'PROOF_INPUTS_CHANGED').length, 1);
+  assert.deepEqual(legacy ? [...r.out.missing].sort() : unprovenIn(r), fx.ids.map(id => (legacy ? `${id}-spec` : id)).sort(), 'RED is bound to the old base: every pair unproven');
+  if (legacy) assert.equal(fx.readState().events.filter(e => e.type === 'PROOF_INPUTS_CHANGED').length, 1);
+  else assert.equal(fx.readState().prove_generation.ok, false, 'the refreshed prove generation failed');
 });
 
-test('[S38] a proof command that rewrites the catalog the engine loads is not shipped on the stale reassessment: reassess_stale, no ship_ready', { skip: WIN_SKIP }, async (t) => {
+test('[S38] a proof command that rewrites the catalog the engine loads at gate prove leaves REVIEW and ship-ready refused (reassess_stale, then security_reapproval)', { skip: WIN_SKIP }, async (t) => {
   // The engine loads a byte-identical copy of the installed catalog (the ctx.catalogFile seam); the proof's last
   // command appends a newline to it: still a valid catalog, another digest, outside the repo (candidate unchanged).
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'catalog-proof-')));
@@ -354,6 +364,32 @@ test('[S38] a proof command that rewrites the catalog the engine loads is not sh
   copyFileSync(new URL('../../vapt/controls.json', import.meta.url), copy);
   const rewrite = { cmd: process.execPath, args: ['-e', `require('fs').appendFileSync(${J(copy)}, '\\n')`] };
   const fx = built(secFx(t, { testCommands: { unit: UNIT, rewrite } }));
+  const cand = fx.candidate();
+  const on = async (gate, input) => (await fx.engine()).gate({ ...fx.ctx({ catalogFile: copy }), gate, input });
+  await on('prove', {}); // ASTF-126: the proof runs here
+  assert.notEqual(SP.catalogDigest(readFileSync(copy)), CATALOG.digest, 'the proof rewrote the catalog');
+  assert.equal(proofRuns(fx), 2, 'the proof ran (both commands)');
+  assert.equal(fx.candidate(), cand, 'the candidate is unchanged');
+  assert.equal((await on('review', secReview(fx, 'rx-1'))).code, 'reassess_stale');
+  assert.equal((await on('ship-ready', {})).ok, false);
+  assert.equal((await on('reassess', {})).code, 'security_reapproval', 'another catalog is the owner\'s decision');
+  assert.equal((await on('review', secReview(fx, 'rx-1'))).ok, false);
+  assert.equal((await on('ship-ready', {})).ok, false);
+  assert.equal(fx.readState().ship_ready, undefined, 'no ship_ready on a catalog the reassessment never saw');
+  assert.equal(fx.readState().review_chain.length, 0);
+  assert.ok(!runStateEvents(fx.planFile).some(e => e.event === 'SHIP_READY'));
+});
+
+test('[S38] legacy run: a ship-ready proof command that rewrites the catalog the engine loads is not shipped on the stale reassessment: reassess_stale, no ship_ready', { skip: WIN_SKIP }, async (t) => {
+  // The engine loads a byte-identical copy of the installed catalog (the ctx.catalogFile seam); the proof's last
+  // command appends a newline to it: still a valid catalog, another digest, outside the repo (candidate unchanged).
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'catalog-proof-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const copy = join(dir, 'controls.json');
+  copyFileSync(new URL('../../vapt/controls.json', import.meta.url), copy);
+  const rewrite = { cmd: process.execPath, args: ['-e', `require('fs').appendFileSync(${J(copy)}, '\\n')`] };
+  const fx = built(secFx(t, { testCommands: { unit: UNIT, rewrite } }));
+  asLegacyRun(fx);
   ok(fx.gate('review', secReview(fx, 'rx-1')));
   const cand = fx.candidate();
   const r = await (await fx.engine()).gate({ ...fx.ctx({ catalogFile: copy }), gate: 'ship-ready', input: {} });
@@ -495,6 +531,8 @@ test('[S15] review and ship-ready need a reassessment of the current tuple (reas
 test('[S18] a repair touching a pair spec file needs the second-opinion confirmation', { skip: WIN_SKIP }, (t) => {
   const fx0 = secFx(t);
   const fx = built(secFx(t, { behaviour: { fix: { write: { [SPEC_FILE]: specText(fx0.ids) + '// reviewed\n' } } } }));
+  // ASTF-126: legacy run. In a new run the rewritten spec's pairs are unprovable before the confirmation (C11 above)
+  asLegacyRun(fx);
   const cand = fx.candidate();
   const review = secReview(fx, 'rx-1', { primary: { outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', path: SPEC_FILE }] } });
   ok(fx.gate('review', { ...review, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', approach: 'fix it' }] },
@@ -626,6 +664,20 @@ test('[S8] [S5] a trusted addendum adds a pair that needs its own addendum RED, 
   ok(fx.gate('red', { node: 'api', command: 'unit' }));
   ok(fx.cli('drive'));
   ok(fx.gate('reassess', {}));
+  const r = refused(fx.gate('prove', {}), 'control_unproven');
+  assert.deepEqual(unprovenIn(r), ['payments:VAPT-ABUSE-04'], 'no addendum RED yet');
+  assert.ok(fx.readState().local_proof.spec_results.some(x => x.name === ADD_SPEC.name && x.status === 'pass'));
+  heldBeforeReview(fx);
+});
+
+test('[S8] [S5] legacy run: a trusted addendum adds a pair that needs its own addendum RED, a row and a passing spec', { skip: WIN_SKIP }, (t) => {
+  const fx = addFx(t);
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  fx.appendRunState(ADDENDUM);
+  ok(fx.gate('red', { node: 'api', command: 'unit' }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('reassess', {}));
+  asLegacyRun(fx); // the review row rule and ship-ready's own missing list
   refused(fx.gate('review', secReview(fx, 'rx-1')), 'incomplete_contract'); // no row for the addendum pair
   ok(fx.gate('review', secReview(fx, 'rx-1', { ids: [...fx.ids, 'payments:VAPT-ABUSE-04'] })));
   const r = refused(fx.gate('ship-ready', {}), 'control_unproven');
@@ -644,6 +696,8 @@ test('[S5] the addendum RED is taken against its own spec before the implementat
   assert.equal(fx.readState().gates.red.extra, undefined);
   ok(fx.cli('drive'));
   ok(fx.gate('reassess', {}));
+  ok(fx.gate('prove', {}));
+  refused(fx.gate('review', secReview(fx, 'rx-1')), 'incomplete_contract'); // no row for the addendum pair
   ok(fx.gate('review', secReview(fx, 'rx-1', { ids: [...fx.ids, 'payments:VAPT-ABUSE-04'] })));
   ok(fx.gate('ship-ready', {}));
 });
@@ -696,16 +750,18 @@ for (const kind of ['SECURITY_ADDENDUM']) { // ASTF-133: the retired waiver has 
   test(`[S10] C5 ${kind} appended while a proof runs is untrusted: ${code} (judgment); a distinct owner re-append is honoured`, { skip: WIN_SKIP }, (t) => {
     const ev = ADDENDUM;
     const fx = built(secFx(t, { ...extraNode, testCommands: { unit: UNIT, proof: appendingProof(ev) } }));
-    ok(fx.gate('review', secReview(fx, 'rx-1')));
-    fx.gate('ship-ready', {}); // the proof appends the event while its attempt is live
+    fx.gate('prove', {}); // the proof appends the event while its attempt is live
     assert.ok(fx.readState().authority.untrusted.some(u => JSON.parse(u.line).event === kind), J(fx.readState().authority));
-    const r = refused(fx.gate('ship-ready', {}), code);
+    const r = refused(fx.gate('review', secReview(fx, 'rx-1'), { prove: false }), code);
     assert.equal(r.out.judgment_point, true);
+    assert.notEqual(fx.gate('ship-ready', {}).status, 0);
     const planted = runStateEvents(fx.planFile).find(e => e.event === kind);
     fx.appendRunState({ ...planted, reason: `${planted.reason} (re-appended once nothing was live)` });
-    const after = fx.gate('ship-ready', {});
+    const after = fx.gate('review', secReview(fx, 'rx-1'), { prove: false });
     assert.notEqual(after.out.code, code, after.stdout);
-    assert.equal(after.out.code, 'reassess_stale', 'the trusted addendum moved the addendum set');
+    assert.equal(after.out.code, 'prove_required', after.stdout);
+    assert.match(after.stdout, /control payments:VAPT-ABUSE-04 is not proven/, 'the now-trusted addendum added its pair, which the earlier proof never proved');
+    refused(fx.gate('ship-ready', {}), 'reassess_stale'); // and moved the addendum set
   });
 
   test(`[S10] C5 ${kind} first seen in a rewritten RUN-STATE block is untrusted: ${code}`, { skip: WIN_SKIP }, (t) => {
@@ -733,14 +789,15 @@ test('ASTF-133 (a): a legacy waiver for an unproven pair, planted while the proo
   const skipped = secFx(t).ids[3], [boundary, control] = [skipped.slice(0, skipped.lastIndexOf(':')), skipped.slice(skipped.lastIndexOf(':') + 1)];
   const ev = { run_id: 'run-1', event: LEGACY_WAIVER, boundary, control, candidate: '__CAND__', policy_version: 2, authorized_by: 'owner', reason: 'accepted risk' };
   const fx = built(secFx(t, { ...extraNode, implWrites: { 'src/skip.txt': skipped }, testCommands: { unit: UNIT, proof: appendingProof(ev) } }));
-  ok(fx.gate('review', secReview(fx, 'rx-1')));
   const planted = () => runStateEvents(fx.planFile).some(e => e.event === LEGACY_WAIVER);
   assert.equal(planted(), false, 'not there before the proof');
-  const first = refused(fx.gate('ship-ready', {}), 'control_unproven'); // the proof appends the line while its attempt is live
+  const first = refused(fx.gate('prove', {}), 'control_unproven'); // the proof appends the line while its attempt is live
   assert.equal(planted(), true, 'appended by the live proof');
-  assert.deepEqual(first.out.missing, [`${skipped}-spec`], first.stdout);
-  const again = refused(fx.gate('ship-ready', {}), 'control_unproven'); // and with the line already in RUN-STATE
-  assert.deepEqual(again.out.missing, first.out.missing, again.stdout);
+  assert.deepEqual(unprovenIn(first), [skipped], first.stdout);
+  const failure = fx.readState().proof_failures.at(-1).id; // and with the line already in RUN-STATE, a diagnosed re-run
+  const again = refused(fx.gate('prove', { proof_diagnosis: { failure, classification: 'transient_infrastructure', diagnosis: 'a re-run to read the line', remediation: 'none' } }), 'control_unproven');
+  assert.deepEqual(unprovenIn(again), unprovenIn(first), again.stdout);
+  heldBeforeReview(fx);
 });
 
 test('[S10] C5 a worker that appends a SECURITY_ADDENDUM or a retired waiver line is an ownership violation and never honoured', { skip: WIN_SKIP }, (t) => {

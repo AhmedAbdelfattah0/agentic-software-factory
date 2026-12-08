@@ -1,6 +1,7 @@
 /**
- * S5 (P5a, STAB stabilization): the pre-review `gate prove` and its early checks, active only with the digest-bound opt-in
- * `config.earlyChecks { version: 1 }` (engine-dag.mjs earlyChecksOn). A run without it never reaches this module's decisions.
+ * S5 (P5a, STAB stabilization): the pre-review `gate prove` and its early checks, active with
+ * `config.earlyChecks { version: 1 }` (engine-dag.mjs earlyChecksOn), which `init` sets on every new run (ASTF-126). A run
+ * started without it never reaches this module's decisions.
  *
  * Old path replaced (CONSOLIDATED §6.1 P5 row / §14.1 S5): `runProof` was reachable only from ship-ready, after REVIEW
  * (engine-gates.mjs shipReadyGate), and repository checks ran only at commit time, so 342's secret surfaced after SHIP_READY and a
@@ -83,7 +84,7 @@ async function runEarlyAttempt(E, node, command, timeoutMs, sink = null) {
   try {
     // forensic: false -> the launcher never writes the `.out` copy (a secrets scanner echoes the secret), so no refusal,
     // crash or interruption can leave scanner output on disk; the decision reads only the in-memory frame.
-    const launch = await runnerDeps(E).spawnRunner({ attempt_id: a.attempt_id, command, forensic: false, env: earlyEnv(proofEnv(E.ctx.env ?? process.env)) }); // B02: the digested environment
+    const launch = await runnerDeps(E).spawnRunner({ attempt_id: a.attempt_id, command, forensic: false, diagnostics: true, env: earlyEnv(proofEnv(E.ctx.env ?? process.env)) }); // B02: the digested environment
     Object.assign(a, { pid: launch.pid, pgid: launch.pgid, leader_start: leaderStart(launch.pgid), status: 'running' });
     armAttempt(E.S, a, timeoutMs, E.ctx.deadlineClock); // S1: durable run only (D10: `timeoutMs` is the recorded estimate)
     await E.commit();
@@ -241,6 +242,29 @@ export function recordProofFailure(E, rec, rows, inputs, phase) {
   return rec;
 }
 
+// What differs between two runs of the same failure: times, durations, addresses, generated ids, temp paths, source positions.
+const INCIDENTAL = [[/\x1b\[[0-9;]*[A-Za-z]/g, ''], [/\d{4}-\d\d-\d\d[T ][\d:.,]+(Z|[+-]\d\d:?\d\d)?/g, '#time'], [/\b\d\d:\d\d:\d\d([.,]\d+)?\b/g, '#time'],
+  [/duration_ms:?\s*[\d.]+|\b\d+(\.\d+)?\s?(ms|µs|ns|s|sec|secs|seconds|m|min)\b/g, '#dur'], [/0x[0-9a-f]{12,}|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{13,}\b|\b(?=[a-f]*\d)(?=\d*[a-f])[0-9a-f]{7,}\b|\b1\d{9}(\d{3})?\b/gi, '#id'],
+  [/(\/private)?\/(tmp|var\/folders)\/\S+|\b[A-Z]:\\\S*\\Temp\\\S+/g, '#tmp'], [/(\.[a-z]\w{0,4}|<\w+>|\w*file|localhost|\d+\.\d+\.\d+\.\d+|\[::1?\]):\d+(:\d+)?\b/gi, '$1:#'], [/:\d+:\d+\b|\bline \d+/gi, ':#'],
+  [/(\.[a-z]\w{0,4})\(\d+,\d+\)/gi, '$1(#)'], [/^\s*\d+:\d+(?=\s)/, '#:#'], [/^(\s*(?:not )?ok) \d+/, '$1'], [/\b\d+ (passed|passing|skipped|total)\b/g, '# $1'], [/\b(pid|port|seed)([ =:]+)\d+/gi, '$1$2#']];
+// a totals line of any runner carries a failure COUNT ("1 failed", "2 errors", "Failures: 1", "# fail 2"). It moves whenever a failure is
+// added, so beside the individual failure lines it identifies nothing. A line that reports ONE test (TAP, a marker, a path) is never a
+// total, whatever its name says ("not ok 1 - failed 404 requests").
+const TOTALS = /\b\d+\s+(tests?\s+)?(fail(ed|ing|ures?|s)?|errors?)\b|\b(failures|errors|failed)\s*[:=]\s*\d+\b|^(#|ℹ) fail \d+/i;
+const ONE_TEST = /^(not ok\b|[✗✖✕×●]|--- FAIL|FAIL(ED)? \S)|::/;
+const totalsLine = (l) => TOTALS.test(l) && !ONE_TEST.test(l);
+const FAILURE_LINE = /fail|error|not ok|[✗✖✕×●]|\breceived\b[^:]{0,20}:|\bactual:|\bgot\b.*\bwant\b|assert|expected|exception|panic|traceback/i;
+/**
+ * ASTF-126 (BRD 12.11, 17.4): the identity of WHAT a failing check reported: its failure lines (every line when none looks like one),
+ * incidental differences removed, order and repetition ignored, as one short digest per line (at most 500). Only digests are kept: no
+ * output text reaches state, logs or reports.
+ */
+export function failureSignature(text, repoRoot) {
+  const lines = (repoRoot ? String(text).split(repoRoot).join('.') : String(text)).split(/\r?\n/).map((l) => INCIDENTAL.reduce((x, [re, to]) => x.replace(re, to), l).replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const found = lines.filter((l) => FAILURE_LINE.test(l)), detail = found.filter((l) => !totalsLine(l));
+  const failures = detail.length ? detail : found; // a runner that prints only a count is judged on the count
+  return lines.length ? [...new Set((failures.length ? failures : lines).map((l) => sha(l).slice(-16)))].sort().slice(0, 500).join(' ') : null;
+}
 /**
  * B59: THE write site of an attempt's failure. Called with the raw result before the runner is retired (so no later refusal,
  * judgment or crash can come first), it adds the row to the run's record (`sink.rec`, opened on the first failure) and commits.
@@ -249,7 +273,9 @@ export function recordProofFailure(E, rec, rows, inputs, phase) {
 export async function recordResult(E, sink, name, a, result) {
   if (!result || (result.exitCode === 0 && !result.timedOut)) return;
   const never = (typeof result.error === 'string' && !result.error_code) || (result.error_code && a.pid === undefined) || typeof result.spawn_error === 'string';
-  sink.rec = recordProofFailure(E, sink.rec, [{ name, exit_code: result.exitCode ?? null, ...(result.timedOut ? { timed_out: true } : {}),
+  // ASTF-126: what the check reported, repository path ignored: the evidence of whether a correction changed anything
+  const output = failureSignature(`${result.stdout ?? ''}\n${result.diagnostics ?? ''}`, E.ctx?.repoRoot);
+  sink.rec = recordProofFailure(E, sink.rec, [{ name, ...(output ? { output } : {}), exit_code: result.exitCode ?? null, ...(result.timedOut ? { timed_out: true } : {}),
     ...(result.error ? { error: result.error } : {}), ...(result.error_code ? { error_code: result.error_code } : {}), ...(result.spawn_error ? { spawn_error: result.spawn_error } : {}), attempt_id: a.attempt_id,
     class: never ? 'infrastructure' : 'verification' }], sink.inputs, sink.phase);
   await E.commit();
@@ -422,7 +448,6 @@ export async function proveGate(E, input, candidate, hooks) {
   for (const c of timedOut) reasons.push(`proof entry ${c.name} timed out at its ${c.timeout_ms} ms deadline: a failure like any other (B59): remediate the code, or diagnose it transient_infrastructure to re-run it with its dependency closure`);
   for (const c of commands.filter(x => x.result !== 'pass' && x.timed_out !== true)) reasons.push(`proof entry ${c.name} failed (exit ${c.exit_code})`);
   if (!commands.length) reasons.push('the DAG declares no testCommands entry: nothing proves the candidate');
-  for (const n of before.unresolved) reasons.push(`proof entry ${n}: its executable did not resolve (missing, not executable, or Windows), so this proof cannot bind a REVIEW`);
   // Security policy 2: the same predicate ship-ready applies (control_unproven): every effective pair spec must be
   // 'pass' in this proof with its RED still binding; a skipped, missing or truncated spec result is not a pass.
   const unproven = securityOn(S) ? await hooks.unprovenControls(E, candidate) : [];
@@ -457,9 +482,19 @@ export async function proveRefusal(E, candidate, hooks) {
   else if (!EARLY_OK.includes(ec.result)) why.push(...earlyReasons(ec));
   if (why.length) return gateNo('prove_required', [`config.earlyChecks: REVIEW needs a passing pre-review prove of this candidate: ${why.join('; ')}`]);
   if (!proven(S, candidate)) why.push(`no passing proof of candidate ${candidate} (run gate prove)`);
-  else if (!sameInputs(S.local_proof.inputs, proofInputs(E, candidate))) why.push('the proof inputs (base, environment or a command identity) changed since prove: run gate prove again');
+  else if (!sameBinding(S.local_proof.inputs, proofInputs(E, candidate))) // an unfingerprinted executable (Windows, execute-only) binds its review and is re-run at ship-ready
+    why.push('the proof inputs (base, environment or a command identity) changed since prove: run gate prove again');
   else if (securityOn(S)) for (const p of await hooks.unprovenControls(E, candidate)) why.push(`control ${p} is not proven by the prove of this candidate`);
   return why.length ? gateNo('prove_required', [`config.earlyChecks: REVIEW needs a passing pre-review prove of this candidate: ${why.join('; ')}`]) : null;
+}
+
+/**
+ * ASTF-126: whether a passing prove of THIS candidate stands but its merge base or environment moved (another session, a rebase that
+ * kept the delta): ship-ready then proves again itself, as it re-runs a moved proof, instead of refusing for good.
+ */
+export function proveMoved(E, candidate) {
+  const S = E.S, ec = S.early_checks;
+  return earlyChecksPassed(S, candidate) && (ec.base_commit !== mergeBase(E) || ec.environment_digest !== environmentDigest(E));
 }
 
 /**

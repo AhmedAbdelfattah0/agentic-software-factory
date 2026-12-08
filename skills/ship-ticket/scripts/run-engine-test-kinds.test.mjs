@@ -23,7 +23,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { fixture, passReview, failReview, confirmReview, narrativeDigest, BEGIN, END } from './engine-test-fixture.mjs';
+import { fixture, passReview, failReview, confirmReview, narrativeDigest, BEGIN, END, asLegacyRun } from './engine-test-fixture.mjs';
 import { legacyPlacement } from './engine-test-fixture.mjs';
 // S1: this file pins frozen bytes (goldens, policy version numbers, origin/main differentials): its runs use the
 // documented legacy escape hatch (config.durableRun: false). The durable default is covered by run-engine-substrate.test.mjs.
@@ -63,7 +63,7 @@ const FLOOR = (base) => `risk-floor: floor=STANDARD; classes=none; claimed=STAND
 /**
  * The fake runner: the args of the qualified invocation; the files after the four fixed args (none: every test/ file). Titles
  * are `test('<title>'`; a title holding `[fails]` fails. Control file $FAKE_VITEST: commit (git commit --allow-empty during
- * the run), survivor (a detached child keeps fd 3 open), exit (forced exit code). Each run appends its args to <ctl>.log.
+ * the run), survivor (a detached child keeps fd 3 open), exit (forced exit code), passFull ([fails] passes the full-suite run). Each run appends its args to <ctl>.log.
  */
 const FAKE_VITEST = `#!/usr/bin/env node
 const fs = require('fs'), path = require('path'), cp = require('child_process');
@@ -74,7 +74,7 @@ const out = argv.find(a => a.startsWith('--outputFile=')).slice('--outputFile='.
 let files = argv.slice(4);
 if (!files.length) files = fs.existsSync('test') ? fs.readdirSync('test').filter(f => /\\.test\\./.test(f)).map(f => 'test/' + f) : [];
 const testResults = files.map(f => { const abs = path.resolve(f), text = fs.readFileSync(abs, 'utf8');
-  const cases = [...text.matchAll(/test\\('([^']*)'/g)].map(m => ({ ancestorTitles: [], fullName: m[1], title: m[1], status: m[1].includes('[fails]') ? 'failed' : 'passed', duration: 1, failureMessages: [], meta: {} }));
+  const cases = [...text.matchAll(/test\\('([^']*)'/g)].map(m => ({ ancestorTitles: [], fullName: m[1], title: m[1], status: m[1].includes('[fails]') && !(ctl.passFull && argv.length === 4) ? 'failed' : 'passed', duration: 1, failureMessages: [], meta: {} }));
   return { name: abs, status: cases.some(c => c.status === 'failed') ? 'failed' : 'passed', message: '', assertionResults: cases }; });
 const failed = testResults.filter(s => s.status === 'failed').length;
 if (ctl.commitEdit) { fs.appendFileSync('test/a.test.ts', '// edited by the runner\\n'); cp.execFileSync('git', ['add', '-A'], { stdio: 'ignore' }); }
@@ -238,21 +238,21 @@ test('[AC5] row 2: every opt-in carrier, valid or near-miss, without config.test
   const fx = fixture(t, { commit: true, narrativeExtra: `${FLOOR('0'.repeat(40))}\n` });
   ok(fx.cli('init', { dag: fx.dagFile }), 'a risk-floor record line alone does not opt in');
   const S = fx.readState();
-  assert.deepEqual([S.policy_version, S.test_kinds], [1, undefined]);
+  assert.deepEqual([S.policy_version, S.test_kinds], [101, undefined]); // ASTF-126: +100
 });
 
 test('[AC5] active init binds S.test_kinds with policy_version 2; a partial activation state is test_kinds_state_missing (row 8)', (t) => {
   const fx = tkFx(t);
   ok(fx.cli('init', { dag: fx.dagFile }));
   const S = fx.readState();
-  assert.equal(S.policy_version, 2);
+  assert.equal(S.policy_version, 102); // ASTF-126: +100
   assert.deepEqual(Object.keys(S.test_kinds).sort(), ['base_sha', 'bound', 'declaration', 'entry', 'floor', 'freeze_evidence', 'policy', 'records', 'refused', 'tests'].sort());
   assert.deepEqual([S.classification.complexity, S.classification.severity], ['medium', /final=ELEVATED/.test(S.test_kinds.floor.line) ? 'ELEVATED' : 'STANDARD'], 'ASTF-138: both dimensions are bound at init, for every run (complexity defaults to medium)');
   assert.equal(S.test_kinds.base_sha, fx.base);
   assert.deepEqual(Object.keys(S.test_kinds.bound.kinds), ['negative']);
   assert.equal(S.test_kinds.entry, 'unit');
   const good = readFileSync(fx.stateFile());
-  for (const edit of [(s) => { delete s.test_kinds; }, (s) => { s.policy_version = 1; }, (s) => { delete s.config.testKinds; }]) {
+  for (const edit of [(s) => { delete s.test_kinds; }, (s) => { s.policy_version = 101; }, (s) => { delete s.config.testKinds; }]) {
     writeFileSync(fx.stateFile(), good); fx.editState(edit);
     const st = fx.cli('status');
     assert.equal(st.status, 1); assert.match(st.stderr, /test_kinds_state_missing/);
@@ -361,16 +361,22 @@ test('[AC6] inactive differential: a run that declares nothing gives the same st
     const outs = [];
     let n = 0;
     const gate = (kind, input) => { const f = join(fx.root, `in-${++n}.json`); writeFileSync(f, J(input)); return run(`gate ${kind}`, { input: f }); };
-    const first = run('init', { dag: fx.dagFile });
-    fx.editState((s) => { delete s.adversarial; }); // the replay predates the examination (ASTF-166)
-    for (const r of [first, run('drive'), gate('review', passReview('rx-1', fx.candidate())), gate('ship-ready', {}), run('status')]) {
+    // ASTF-126: both engines run it as a run recorded without config.earlyChecks (the base engine may predate the default)
+    const init = () => { const r = run('init', { dag: fx.dagFile }); if (r.status !== 0) return r;
+      fx.editState((s) => { delete s.adversarial; }); // the replay predates the examination (ASTF-166)
+      if (fx.readState().config.earlyChecks) asLegacyRun(fx); return r; };
+    for (const r of [init(), run('drive'), gate('review', passReview('rx-1', fx.candidate())), gate('ship-ready', {}), run('status')]) {
       assert.ok([0, 2].includes(r.status), r.stdout + r.stderr); outs.push(JSON.parse(r.stdout));
     }
-    const st = fx.readState(); if (cli !== mainCli || st.local_proof?.inputs) { assert.match(st.local_proof?.inputs?.merge_base ?? '', /^[0-9a-f]{40}$/, 'this engine records the proof inputs'); delete st.local_proof.inputs; } if (cli !== mainCli || st.authority_model !== undefined) { assert.equal(st.authority_model, 2, 'this engine records the authority model'); delete st.authority_model; } // ASTF-133: the base engine may predate authority_model // ASTF-125: the base engine may predate local_proof.inputs
-    // ASTF-156: this engine adds two keys origin/main's has not: every original's second_opinion_outcome, and an unpinned freeze's merge_base
-    // each key is stripped from whichever engine has it (origin/main has both since ASTF-156 merged)
-    { for (const r of [...(st.review_chain ?? []), ...outs.map((o) => o?.record).filter(Boolean)].filter((r) => r.kind === 'original')) { if (cli !== mainCli) assert.ok(Object.hasOwn(r, 'second_opinion_outcome'), 'the original records the verdict'); delete r.second_opinion_outcome; }
-      if (st.freeze && Object.hasOwn(st.freeze, 'merge_base')) { assert.equal(st.base, undefined, 'only an unpinned run'); assert.match(st.freeze.merge_base, /^[0-9a-f]{40}$/); delete st.freeze.merge_base; } }
+    let st = fx.readState(); if (cli !== mainCli || st.local_proof?.inputs) { assert.match(st.local_proof?.inputs?.merge_base ?? '', /^[0-9a-f]{40}$/, 'this engine records the proof inputs'); delete st.local_proof.inputs; } if (cli !== mainCli || st.authority_model !== undefined) { assert.equal(st.authority_model, 2, 'this engine records the authority model'); delete st.authority_model; } // ASTF-133: the base engine may predate authority_model // ASTF-125: the base engine may predate local_proof.inputs
+    // ASTF-156 adds two keys (every original's second_opinion_outcome, an unpinned freeze's merge_base); the base engine may predate them,
+    // so this engine must record them and both sides drop them
+    const originals = [...(st.review_chain ?? []), ...outs.map((o) => o?.record).filter(Boolean)].filter((r) => r.kind === 'original');
+    for (const r of originals) { if (cli !== mainCli) assert.ok(Object.hasOwn(r, 'second_opinion_outcome'), 'the original records the verdict'); delete r.second_opinion_outcome; }
+    if (st.freeze && Object.hasOwn(st.freeze, 'merge_base')) { assert.equal(st.base, undefined, 'only an unpinned run'); assert.match(st.freeze.merge_base, /^[0-9a-f]{40}$/); delete st.freeze.merge_base; }
+    // ASTF-126 removed the PROVE repair-batch counter; the base engine may still record it
+    const dropped = (v) => JSON.parse(J(v), (k, x) => (k === 'prove_repair_batches' ? undefined : x));
+    if (cli === mainCli) { st = dropped(st); outs.splice(0, outs.length, ...dropped(outs)); }
     return { outs: normal(outs, fx.root), state: normal(st, fx.root), log: normal(readFileSync(fx.engineLog(), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)), fx.root) };
   };
   const before = scenario(mainCli), after = scenario(join(SCRIPTS, 'run-engine.mjs'));
@@ -412,9 +418,11 @@ test('[AC2] end to end: F1 passes; a repair deleting the test is refused at F4; 
   assert.match(f4.out.reasons[0], /kind:negative/);
   assert.equal(protectedOf(fx.readState()), beforeF4, 'F4 refusal: the five fields unchanged (no confirmation recorded)');
   // S1 runs before the proof and before gateShipReady: the same missing kind refuses ship-ready, no proof, ship_ready unchanged
+  const proofs = () => fx.readState().attempts.filter(a => a.kind === 'proof').length;
+  const proved = proofs(); // ASTF-126: the pre-review proofs of the two candidates
   refused(fx.gate('ship-ready', {}), 'missing_test_kinds', 'S1');
   assert.equal(protectedOf(fx.readState()), beforeF4, 'S1 refusal: five fields and ship_ready unchanged');
-  assert.equal(fx.readState().attempts.filter(a => a.kind === 'proof').length, 0, 'S1 refuses before the proof');
+  assert.equal(proofs(), proved, 'S1 refuses before any proof');
   // recovery (rev 5 section 1b): restore the test, owner RETRY, a new independent original review
   put(fx.repo, 'test/a.test.ts', NEG);
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'owner' });
@@ -433,6 +441,7 @@ test('[AC3] a runner that commits (config.base=HEAD) during the F1 run: that cal
   const fx = tkFx(t, { testCommands: { unit: ENTRY, chk: { cmd: process.execPath, args: ['-e', ''] } }, nodes: [{ id: 'a', writes: ['test', 'src'], unit: 'u1', checks: ['chk'] }] });
   ready(fx);
   assert.equal(fx.cli('status').out.units.u1.state, 'verified', 'unit evidence verified before the gate');
+  ok(fx.gate('prove', {})); // ASTF-126: the runner commits only in the F1 evidence run below
   fx.control({ commit: true });
   const before = protectedOf(fx.readState());
   const r = refreshThen(fx, 'review', passReview('rx-1', fx.candidate()), 'F1 with a committing runner');
@@ -459,28 +468,48 @@ test('[AC4] F1 -> F4 -> S1 on an unchanged identity runs the runner once; the pr
   assert.equal(S.ship_ready.candidate_id, ship.out.candidate_id);
 });
 
-test('[AC S2] a proof that edits and commits a covered file (config.base=HEAD: the legacy candidate does not move) is caught by S2; the proof binds to nothing', { skip: NOT_DARWIN }, (t) => {
+test('[AC S2] legacy run: a ship-ready proof that edits and commits a covered file is caught by S2; the proof binds to nothing', { skip: NOT_DARWIN }, (t) => {
   const fx = tkFx(t);
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
-  git(fx.repo, 'add', '-A'); assert.equal(git(fx.repo, 'commit', '-q', '-m', 'built').status, 0); // the candidate is committed: base=HEAD sees no diff
+  asLegacyRun(fx); // its proof runs at ship-ready, where S2 is the guard
+  git(fx.repo, 'add', '-A'); assert.equal(git(fx.repo, 'commit', '-q', '-m', 'built').status, 0);
   ok(fx.gate('reassess', {}));
   ok(refreshThen(fx, 'review', passReview('rx-1', fx.candidate()), 'F1'));
   fx.control({ commitEdit: true });
   const c0 = fx.candidate();
-  const r = refused(fx.gate('ship-ready', {}), 'candidate_moved', 'S2');
+  refused(fx.gate('ship-ready', {}), 'candidate_moved', 'S2');
   assert.equal(fx.candidate(), c0, 'the legacy candidate (base=HEAD) did not move: only the evidence identity shows the edit');
   const S = fx.readState();
   assert.deepEqual([S.local_proof.candidate_id, S.local_proof.dropped], [null, ['candidate_moved']]);
   assert.equal(S.ship_ready, undefined);
-  void r;
+});
+
+test('[AC S2] a proof that edits and commits a covered file (config.base=HEAD: the legacy candidate does not move) binds nothing', { skip: NOT_DARWIN }, (t) => {
+  const fx = tkFx(t);
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  git(fx.repo, 'add', '-A'); assert.equal(git(fx.repo, 'commit', '-q', '-m', 'built').status, 0); // the candidate is committed: base=HEAD sees no diff
+  ok(fx.gate('reassess', {}));
+  fx.control({ commitEdit: true });
+  const c0 = fx.candidate();
+  refused(fx.gate('prove', {}), 'proof_inputs_changed', 'S2'); // ASTF-126: the proof runs here, and its commit moved config.base
+  assert.equal(fx.candidate(), c0, 'the legacy candidate (base=HEAD) did not move: only the evidence identity shows the edit');
+  const S = fx.readState();
+  assert.deepEqual([S.local_proof.candidate_id, S.local_proof.dropped], [null, ['proof_inputs_changed']]);
+  assert.equal(S.ship_ready, undefined);
+  fx.control({});
+  assert.notEqual(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }).status, 0, 'no review on a dropped proof');
+  assert.notEqual(fx.gate('ship-ready', {}).status, 0);
+  assert.equal(fx.readState().ship_ready, undefined);
 });
 
 test('[R4 AMD-P5r-1] a live attempt refuses the evidence run (evidence_unquiet, nothing runs); after a crash resume reconciles an evidence attempt as a runner and the gate proceeds', { skip: NOT_DARWIN }, (t) => {
   const fx = ready(tkFx(t));
+  ok(fx.gate('prove', {})); // ASTF-126
+  const ran = fx.runnerRuns().length;
   fx.editState((s) => { s.attempts.push({ attempt_id: 'att-crashed', kind: 'evidence', node: 'unit', status: 'running', pid: 999999, pgid: 999999, quiesced: false }); });
   const before = protectedOf(fx.readState());
   refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'evidence_unquiet');
-  assert.equal(fx.runnerRuns().length, 0, 'nothing ran beside a live attempt');
+  assert.equal(fx.runnerRuns().length, ran, 'nothing ran beside a live attempt');
   assert.equal(protectedOf(fx.readState()), before);
   ok(fx.cli('resume'), 'resume settles the crashed evidence attempt through the runner path (RUNNER_KINDS)');
   const a = fx.readState().attempts.find((x) => x.attempt_id === 'att-crashed');
@@ -492,6 +521,8 @@ test('[R4 AMD-P5r-1] a live attempt refuses the evidence run (evidence_unquiet, 
 
 test('[R4] a detached survivor holding the report channel: runner_survivor reaches the gate and state (judgment point) and is never retried on the same bytes', { skip: NOT_DARWIN }, (t) => {
   const fx = ready(tkFx(t));
+  ok(fx.gate('prove', {})); // ASTF-126: the survivor appears in the F1 evidence run
+  const ran = fx.runnerRuns().length;
   fx.control({ survivor: true });
   const before = protectedOf(fx.readState());
   const r = refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'runner_survivor');
@@ -502,7 +533,7 @@ test('[R4] a detached survivor holding the report channel: runner_survivor reach
   assert.deepEqual(S.test_kinds.records, {}, 'no record');
   fx.control({});
   refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'runner_survivor', 'the same bytes are not re-run');
-  assert.equal(fx.runnerRuns().length, 1);
+  assert.equal(fx.runnerRuns().length, ran + 1);
   assert.equal(protectedOf(fx.readState()), before);
   S = fx.readState();
   assert.equal(S.events.filter(e => e.type === 'TEST_KINDS_REFUSED').length, 1);
@@ -510,7 +541,13 @@ test('[R4] a detached survivor holding the report channel: runner_survivor reach
 
 test('[R4] non-darwin: channel_unsupported is a typed, stored refusal (native on Linux, ctx.platform linux on darwin); nothing is accepted and nothing re-runs', { skip: WIN_SKIP }, async (t) => {
   const fx = ready(tkFx(t));
-  const call = async () => (await fx.engine()).gate({ ...fx.ctx(DARWIN ? { platform: 'linux' } : {}), gate: 'review', input: passReview('rx-1', fx.candidate()) });
+  const on = async (gate, input) => (await fx.engine()).gate({ ...fx.ctx(DARWIN ? { platform: 'linux' } : {}), gate, input });
+  // ASTF-126: a new run cannot even prove without the channel, so it is never reviewed
+  assert.equal((await on('prove', {})).code, 'proof_failed');
+  assert.equal((await on('review', passReview('rx-1', fx.candidate()))).code, 'prove_required');
+  assert.equal(fx.readState().review_chain.length, 0);
+  asLegacyRun(fx); // the stored typed refusal of F1 itself is reached by a run recorded without config.earlyChecks
+  const call = () => on('review', passReview('rx-1', fx.candidate()));
   const r = await call();
   assert.deepEqual([r.ok, r.code, r.judgment_point], [false, 'channel_unsupported', true]);
   const S = fx.readState();
@@ -524,9 +561,12 @@ test('[R4] non-darwin: channel_unsupported is a typed, stored refusal (native on
 
 test('[R7] a failing runner is evidence_run_failed (never "missing"), stored per identity, and RED refuses an evidence runner (it never substitutes)', { skip: NOT_DARWIN }, (t) => {
   const fx = ready(tkFx(t, { behaviour: { a: { write: { 'test/a.test.ts': "test('rejects [kind:negative] [fails]', () => {});\n" } } } }));
+  fx.control({ passFull: true }); // ASTF-126: the full-suite proof passes; the F1 evidence run of the changed file fails
+  ok(fx.gate('prove', {}));
+  const ran = fx.runnerRuns().length;
   refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'evidence_run_failed');
   refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'evidence_run_failed', 'no redundant run on the same bytes');
-  assert.equal(fx.runnerRuns().length, 1);
+  assert.equal(fx.runnerRuns().length, ran + 1);
   refused(fx.gate('red', { node: 'a', command: 'unit' }), 'runner_unsupported');
   // a changed candidate runs again (the stored refusal is bound to the identity)
   put(fx.repo, 'test/a.test.ts', NEG);

@@ -14,8 +14,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSpec } from './provider-env.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
 import { resolvePinned, isSelf } from './engine-runtime.mjs';
+import { earlyChecksPassed } from './engine-prove.mjs';
+import { baseCandidate } from './engine-base-read.mjs';
 
 export const POSIX = process.platform !== 'win32';
+/** ASTF-126: make an initialized run one recorded without config.earlyChecks (a run started before it became the default). */
+export const asLegacyRun = (fx) => fx.editState((S) => { delete S.config.earlyChecks; S.policy_version -= 100; });
 export const BEGIN = '<!-- RUN-STATE:BEGIN -->';
 export const END = '<!-- RUN-STATE:END -->';
 export const CLAUDE_OUT = JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'OK',
@@ -179,7 +183,8 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
     schema: 'ship-ticket-engine-dag-v1',
     config: { provider: 'claude', modelMap: {}, permissionMode: 'acceptEdits', billing: 'subscription', width: 2,
       memoryBudgetMb: 4096, timeoutMs: 10000, budget: null, candidateExclusions: ['.specs/plans/T-1.md', 'session-log.md'],
-      testCommands: {}, base: commit ? 'HEAD' : 'main', ...config,
+      // ASTF-126: a run needs a native proof before its review; a test of the missing one passes testCommands: {}
+      testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } }, base: commit ? 'HEAD' : 'main', ...config,
       // ASTF-165: a policy-2 fixture answers the mandatory checks with its first command (a no-op one when it has none) unless the
       // test states its own
       ...(config.securityPolicy === 2 && !('securityChecks' in config) && !(config.stagePolicy && !Object.keys(config.testCommands ?? {}).length) ? checkDefaults(config.testCommands ?? {}) : {}) },
@@ -224,6 +229,18 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
       .filter(s => !(given ?? []).some(r => r?.subject === s));
     return { ...input, security_rows: [...(given ?? []), ...want.map(subject => ({ subject, outcome: 'PASS', evidence: 'fixture: the reviewer examined the diff and the verification' }))] };
   };
+  /**
+   * ASTF-126: a new run proves before it is reviewed, as the supervisor does (engine `next`: prove_owed). A test whose subject is
+   * the refusal itself passes `{ prove: false }`.
+   */
+  const proveFirst = (raw) => {
+    let input = raw;
+    if (typeof raw === 'string') try { input = JSON.parse(raw); } catch { return; }
+    if (!['original', 'confirmation'].includes(input?.kind)) return;
+    let S, c;
+    try { S = fx.readState(); c = baseCandidate(repo, S, S.pinned_exclusions).candidate_id; } catch { return; }
+    if (S.config?.earlyChecks && c && !earlyChecksPassed(S, c)) fx.gate('prove', {});
+  };
   const fx = {
     root, repo, dagFile, dagDigest, planFile, env, warmedUp,
     ctx: (extra = {}) => ({ repoRoot: repo, ticket: 'T-1', runId: 'run-1', dagFile, env, verifySubscription: () => true,
@@ -260,6 +277,7 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
     },
     /** `run-engine.mjs gate <kind> --input <file>` with `input` written to a temp file. */
     gate: (kind, input, opts) => {
+      if (kind === 'review' && opts?.prove !== false) proveFirst(input);
       const file = join(root, `gate-input-${++inputSeq}.json`);
       writeFileSync(file, typeof input === 'string' ? input : JSON.stringify(withOmissionsRow(kind, input)));
       return fx.cli(`gate ${kind}`, { input: file }, opts);

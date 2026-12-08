@@ -78,7 +78,7 @@ try {
   launch.release();
   const r = await launch.done;
   out = { settled: 'resolved', exitCode: r.exitCode, stdout: r.stdout, timedOut: r.timedOut, quiescent: r.quiescent,
-    stdout_eof: r.stdout_eof ?? null, report: r.report ? Buffer.from(r.report).toString('base64') : null, report_eof: r.report_eof ?? null };
+    stdout_eof: r.stdout_eof ?? null, ...('diagnostics' in r ? { diagnostics: r.diagnostics } : {}), report: r.report ? Buffer.from(r.report).toString('base64') : null, report_eof: r.report_eof ?? null };
 } catch (e) { out = { settled: 'rejected', code: e.code ?? null, message: String(e.message) }; }
 out.ms = Date.now() - t0;
 process.stdout.write(JSON.stringify(out));
@@ -107,6 +107,21 @@ const whenReady = (child, cb) => {
   child.on('exit', (c) => { if (!buf.includes('R')) { process.stderr.write('forger failed ' + c); process.exit(99); } });
 };
 if (mode === 'plain') exitWith(rest[0], Number(rest[1]));
+else if (mode === 'stderr') {
+  // ASTF-126: <lines> stderr lines, then the verdict; also names what fd 2 is (a discarded stderr is a character device).
+  const [lines, code] = rest;
+  const st = fs.fstatSync(2);
+  let text = '';
+  for (let i = 0; i < Number(lines); i++) text += 'line ' + String(i).padStart(7, '0') + '\n';
+  process.stderr.write(text, () => exitWith(st.isCharacterDevice() ? 'discarded' : 'piped', Number(code)));
+} else if (mode === 'stderr-holder') {
+  // ASTF-126: a detached survivor holding ONLY stderr, writing after the runner exits.
+  const [dir, code] = rest;
+  const src = 'const fs=require("fs");fs.writeFileSync(process.argv[1]+"/late.pid",String(process.pid));fs.writeSync(3,"R");fs.closeSync(3);'
+    + 'process.stdin.resume();process.stdin.on("end",()=>{setInterval(()=>{try{fs.writeSync(2,"survivor\\n");}catch{}},5);setTimeout(()=>process.exit(0),20000);});';
+  const f = spawn(process.execPath, ['-e', src, dir], { detached: true, stdio: ['pipe', 'ignore', 'inherit', 'pipe'] });
+  f.stdio[3].on('data', () => { f.stdio[3].destroy(); f.unref(); process.stderr.write('genuine\n', () => exitWith('done\n', Number(code))); });
+}
 else if (mode === 'fifo-forge') {
   // E2: plant FIFOs (via symlinks) where the launcher writes; swallow its bytes; then feed the engine a forged pass.
   const [order, dir] = rest;
@@ -246,8 +261,8 @@ function world(t) {
  * within `deadlineMs` (the driver and its launcher group are then SIGKILLed). The engine's own
  * runner timeout is the long failure bound: "no hang" is this deadline, not the engine's timer.
  */
-function drive(w, { id = 'att-' + randomUUID(), args, report = false, deadlineMs = 30000, testHooks }) {
-  const request = { attempt_id: id, command: { cmd: process.execPath, args: [w.fixture, ...args] }, timeoutMs: WORKER_FAILURE_BOUND_MS, ...(report ? { report: true } : {}) };
+function drive(w, { id = 'att-' + randomUUID(), args, report = false, deadlineMs = 30000, testHooks, diagnostics = false }) {
+  const request = { attempt_id: id, command: { cmd: process.execPath, args: [w.fixture, ...args] }, timeoutMs: WORKER_FAILURE_BOUND_MS, ...(report ? { report: true } : {}), ...(diagnostics ? { diagnostics: true } : {}) };
   const cfg = { repoRoot: w.dir, dir: w.attempts, request, ...(testHooks ? { testHooks } : {}) };
   const child = spawn(process.execPath, [join(w.dir, 'driver.mjs'), J(cfg)], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let out = '', err = '';
@@ -270,6 +285,31 @@ function drive(w, { id = 'att-' + randomUUID(), args, report = false, deadlineMs
 }
 
 const accepted = (r) => r.settled === 'resolved' && !r.timedOut;
+
+test('ASTF-126 diagnostics off: stderr stays discarded and the result has no diagnostics', { timeout: 60000 }, async (t) => {
+  const r = await drive(world(t), { args: ['stderr', '3', '1'] });
+  assert.deepEqual([r.exitCode, r.stdout, 'diagnostics' in r], [1, POSIX ? 'discarded' : r.stdout, false], J(r));
+});
+
+test('ASTF-126 diagnostics on: stderr past the cap keeps the tail in whole lines; the verdict stands and nothing hangs', { timeout: 60000 }, async (t) => {
+  for (const code of [0, 1]) {
+    const r = await drive(world(t), { args: ['stderr', '200000', String(code)], diagnostics: true });
+    assert.deepEqual([r.settled, r.exitCode, r.hung], ['resolved', code, undefined], J(r).slice(0, 400));
+    assert.ok(r.diagnostics.length <= 65536 && r.diagnostics.length > 65536 - 13, String(r.diagnostics.length));
+    assert.match(r.diagnostics, /^line \d{7}\n/, 'no cut fragment');
+    assert.ok(r.diagnostics.endsWith('line 0199999\n'), r.diagnostics.slice(-40));
+  }
+});
+
+test('ASTF-126 diagnostics: a survivor holding only stderr changes neither pass nor fail', { skip: POSIX_SKIP, timeout: 60000 }, async (t) => {
+  for (const code of [0, 1]) {
+    const w = world(t);
+    const r = await drive(w, { args: ['stderr-holder', w.dir, String(code)], diagnostics: true });
+    assert.ok(existsSync(join(w.dir, 'late.pid')), 'no survivor: the row proves nothing');
+    assert.deepEqual([r.settled, r.exitCode, r.stdout], ['resolved', code, 'done\n'], J(r));
+    assert.match(r.diagnostics, /genuine/);
+  }
+});
 
 for (const order of ['eo', 'oe']) {
   test(`S1 FIFO forger (${order === 'eo' ? 'envelope then out: forged pass on fe5d075' : 'out then envelope: engine hang on fe5d075'}): fired, never accepted, no hang`, { skip: POSIX_SKIP, timeout: 60000 }, async (t) => {
@@ -683,8 +723,7 @@ test('proof: a typed runner refusal is recorded on the LOCAL_PROOF command with 
   const fx = fixture(t, { commit: true, config: { testCommands: { surv: SURVIVOR_CMD } } });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
   assert.equal(fx.cli('drive').status, 0);
-  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).status, 0);
-  const r = fx.gate('ship-ready', {});
+  const r = fx.gate('prove', {}); // ASTF-126: the proof first runs at the pre-review prove
   assert.equal(r.status, 2, r.stdout + r.stderr);
   const cmd = fx.readState().local_proof?.commands?.find(c => c.name === 'surv');
   assert.ok(cmd, J(fx.readState().local_proof));

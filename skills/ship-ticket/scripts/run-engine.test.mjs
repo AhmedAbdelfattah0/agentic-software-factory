@@ -845,11 +845,11 @@ test('a PASS review opens no REPAIR, even when the run log has a REVIEW start', 
 
 /**
  * Defensive checks of the engine's REPAIR authorization on records the CLI can no longer produce
- * (a legacy verdict-shaped record, a spent review round, a third PROVE batch). They seed state on
+ * (a legacy verdict-shaped record, a spent review round, the removed 'prove' repair kind). They seed state on
  * purpose: the supported path (gate review -> repair) is covered end to end by R9 in
  * run-engine-repair.test.mjs, and these prove `authorize` still fails closed on anything else.
  */
-test('defensive: a legacy record, a spent REVIEW repair and a third PROVE batch are refused before any spawn', async (t) => {
+test('defensive: a legacy record, a spent REVIEW repair and a removed PROVE-kind repair are refused before any spawn', async (t) => {
   const seeded = async (chain, rounds, repairs) => {
     const fx = fixture(t, { nodes: STAGED, behaviour: STAGED_BEHAVIOUR });
     await (await fx.engine()).init(fx.ctx());
@@ -870,7 +870,7 @@ test('defensive: a legacy record, a spent REVIEW repair and a third PROVE batch 
   assert.equal(spent.r.rounds.review_repairs['review-1'], 1, 'counters are never reset');
   const prove = await seeded([], { prove_repair_batches: 2, review_repairs: {} },
     (pf) => [{ id: 'repair-1', kind: 'prove', writes: ['src/a.txt'], promptFile: pf, state: 'pending' }]);
-  assert.ok(codes(prove.r).includes('round_limit'));
+  assert.ok(codes(prove.r).includes('repair_unauthorized'), JSON.stringify(prove.r.judgments));
   assert.equal(prove.r.rounds.prove_repair_batches, 2);
   for (const x of [legacy, spent, prove]) assert.equal(x.spy.calls.length, 0, 'nothing launched');
 });

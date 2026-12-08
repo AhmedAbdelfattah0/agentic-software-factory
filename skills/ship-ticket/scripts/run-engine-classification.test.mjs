@@ -85,6 +85,7 @@ test('a review accepted as light is not enough once the task is reclassified up:
   const fx = built(classed(t, { decl: true, attested: true, nodes: [{ id: 'a', writes: ['src/a.txt'] }] }));
   ok(fx.gate('review', oneReview(fx)));
   mkdirSync(join(fx.repo, 'src/auth'), { recursive: true }); writeFileSync(join(fx.repo, 'src/auth/late.txt'), 'late');
+  ok(fx.gate('prove', {})); // ASTF-126: the moved candidate is proved, so ship-ready reaches the review obligations
   const s = fx.gate('ship-ready', {});
   assert.equal(s.status, 2);
   assert.ok(s.out.reasons.includes('second_review_missing') || s.out.reasons.includes('candidate_mismatch'), s.stdout);

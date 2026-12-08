@@ -40,7 +40,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, copyFileSync, chmodSync, mkdirSync, statSync, utimesSync, openSync, writeSync, closeSync, symlinkSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { POSIX, fixture, passReview } from './engine-test-fixture.mjs';
+import { POSIX, fixture, passReview, asLegacyRun } from './engine-test-fixture.mjs';
 import * as prove from './engine-prove.mjs';
 import * as SP from './security-plan.mjs';
 
@@ -63,7 +63,7 @@ function policy2() {
 const gitIn = (repo) => (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: repo, encoding: 'utf8' });
 
 /** A driven, reviewed run whose base is the committed fixture (config.base HEAD) and whose delta is the node's write. */
-function reviewedRun(t, { policy = 1, command = PROOF, base, before = () => {} } = {}) {
+function reviewedRun(t, { policy = 1, command = PROOF, base, before = () => {}, legacy = false } = {}) {
   const p = policy === 2 ? policy2() : { config: {} };
   const fx = fixture(t, { commit: true, ...p, config: { width: 1, testCommands: { unit: command }, ...(base ? { base } : {}), ...p.config } });
   const git = gitIn(fx.repo);
@@ -71,6 +71,7 @@ function reviewedRun(t, { policy = 1, command = PROOF, base, before = () => {} }
   before(fx, git);
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0, 'init');
   assert.equal(fx.cli('drive').status, 0, 'drive');
+  if (legacy) asLegacyRun(fx);
   if (policy === 2) assert.equal(fx.gate('reassess', {}).out?.code, 'reassessed');
   assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'review_accepted');
   return { fx, git };
@@ -102,10 +103,10 @@ for (const policy of [1, 2]) {
     const r = fx.gate('ship-ready', {});
     assert.equal(r.status, 2, r.stdout + r.stderr);
     assert.equal(r.out?.ok, false);
-    assert.ok(r.out?.reasons?.includes('missing_local_proof'), JSON.stringify(r.out));
+    assert.equal(r.out?.code, 'proof_failed', JSON.stringify(r.out)); // ASTF-126: ship-ready proves the moved base itself
     assert.equal(proofs(fx), 2, 'the proof ran again on the moved base');
     const S = fx.readState();
-    assert.equal(S.events.filter(e => e.type === 'PROOF_INPUTS_CHANGED').length, 1);
+    assert.equal(S.events.filter(e => e.type === 'PROVE_STARTED').length, 2, 'the re-run is its own recorded prove generation');
     assert.equal(S.local_proof.commands[0].result, 'fail', 'the re-run proof failed on the new base');
     assert.equal(S.local_proof.inputs.base_commit, head(git), 'the proof records the base it ran on');
     assert.notEqual(head(git), firstBase);
@@ -154,12 +155,17 @@ test('B3 stale, missing and wrong-candidate proof evidence is never reused', { s
 
 test('B4 a proof command that moves the base while it runs binds nothing and records no SHIP_READY', { skip: WIN_SKIP }, (t) => {
   const mover = { cmd: 'git', args: ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'proof moves the base'] };
-  const { fx } = reviewedRun(t, { command: mover });
+  const fx = fixture(t, { commit: true, config: { width: 1, testCommands: { unit: mover } } });
+  const git = gitIn(fx.repo);
+  git('add', '-A'); git('commit', '-qm', 'fixture base');
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0, 'init');
+  assert.equal(fx.cli('drive').status, 0, 'drive');
   const X = fx.candidate();
-  const r = fx.gate('ship-ready', {});
+  const r = fx.gate('prove', {}); // ASTF-126: the first run of the proof is the pre-review prove
   assert.equal(r.out?.ok, false, JSON.stringify(r.out));
   assert.equal(r.out?.code, 'proof_inputs_changed');
   assert.equal(fx.candidate(), X);
+  assert.equal(fx.gate('ship-ready', {}).out?.ok, false);
   const S = fx.readState();
   assert.equal(S.local_proof.candidate_id, null);
   assert.deepEqual(S.local_proof.dropped, ['proof_inputs_changed']);
@@ -183,6 +189,55 @@ test('B5 sameBinding: base, environment and command identity each break it; miss
 
 test('B6 a named-branch base: a rebase onto an unmoved base tip that breaks the proof moves the merge base: re-run and refused', { skip: WIN_SKIP }, (t) => {
   const { fx, git } = reviewedRun(t, { base: 'main', before: (fx, git) => {
+    git('branch', '-M', 'main'); git('checkout', '-qb', 'feat');
+    git('checkout', '-q', 'main'); baseCommit(fx, git, 'poison.txt'); git('checkout', '-q', 'feat'); // main is ahead: it already breaks the proof
+  } });
+  const tip = git('rev-parse', 'main').stdout.trim();
+  const X = fx.candidate();
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready', 'the ticket tree (without the base tip) proves green');
+  assert.equal(proofs(fx), 1);
+  const ff = git('merge', '-q', '--ff-only', 'main');
+  assert.equal(ff.status, 0, ff.stderr);
+  assert.equal(git('rev-parse', 'main').stdout.trim(), tip, 'the base tip did not move');
+  assert.equal(fx.candidate(), X, 'the delta did not change');
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.ok, false, JSON.stringify(r.out));
+  assert.equal(r.out?.code, 'proof_failed', JSON.stringify(r.out));
+  assert.equal(proofs(fx), 2, 'the proof ran again on the new merge base');
+  assert.equal(fx.readState().local_proof.inputs.merge_base, tip);
+});
+
+for (const policy of [1, 2]) {
+  test(`B1 legacy run, policy ${policy} (P2, C5): a base commit after SHIP_READY that breaks the proof re-runs it and refuses; an unchanged tuple reuses once`, { skip: WIN_SKIP }, (t) => {
+    const { fx, git } = reviewedRun(t, { policy, legacy: true });
+    const X = fx.candidate();
+    const first = fx.gate('ship-ready', {});
+    assert.equal(first.out?.code, 'ship_ready', JSON.stringify(first.out));
+    assert.equal(proofs(fx), 1);
+    const firstBase = head(git);
+
+    const again = fx.gate('ship-ready', {});
+    assert.equal(again.out?.code, 'ship_ready', JSON.stringify(again.out));
+    assert.equal(proofs(fx), 1, 'an unchanged (candidate, base, environment, commands) tuple reuses the proof');
+
+    baseCommit(fx, git, 'poison.txt');
+    assert.equal(fx.candidate(), X, 'the base moved, the delta (candidate id) did not');
+    const r = fx.gate('ship-ready', {});
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.equal(r.out?.ok, false);
+    assert.ok(r.out?.reasons?.includes('missing_local_proof'), JSON.stringify(r.out));
+    assert.equal(proofs(fx), 2, 'the proof ran again on the moved base');
+    const S = fx.readState();
+    assert.equal(S.events.filter(e => e.type === 'PROOF_INPUTS_CHANGED').length, 1);
+    assert.equal(S.local_proof.commands[0].result, 'fail', 'the re-run proof failed on the new base');
+    assert.equal(S.local_proof.inputs.base_commit, head(git), 'the proof records the base it ran on');
+    assert.notEqual(head(git), firstBase);
+    assert.equal(lastShipGate(S).ok, false, 'the latest ship-ready decision refused (publish/merge/accepted read it)');
+  });
+}
+
+test('B6 legacy run: a named-branch base: a rebase onto an unmoved base tip that breaks the proof moves the merge base: re-run and refused', { skip: WIN_SKIP }, (t) => {
+  const { fx, git } = reviewedRun(t, { legacy: true, base: 'main', before: (fx, git) => {
     git('branch', '-M', 'main'); git('checkout', '-qb', 'feat');
     git('checkout', '-q', 'main'); baseCommit(fx, git, 'poison.txt'); git('checkout', '-q', 'feat'); // main is ahead: it already breaks the proof
   } });
@@ -225,15 +280,15 @@ for (const viaPath of [false, true]) {
     assert.equal(first.out?.code, 'ship_ready', JSON.stringify(first.out));
     assert.deepEqual(fx.readState().local_proof.inputs.unresolved, ['unit'], 'the executable exec runs did not resolve (unreadable)');
     assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
-    assert.equal(proofs(fx), 2, 'an unfingerprinted executable is run again, never reused');
+    assert.equal(proofs(fx), 3, 'prove and both ship-readys: an unfingerprinted executable is run again, never reused');
   });
 }
 
 test('B9 invocation identifiers are neither bound nor passed to the proof; configuration is passed and bound', { skip: WIN_SKIP }, (t) => {
   const leaks = "['PWD','OLDPWD','SHLVL','CLAUDE_CODE_SESSION_ID','CODEX_TOOL_CALL_ID','CLAUDECODE','TERM_SESSION_ID','CMUX_PANEL_ID','AI_SKILLS_HOST_CLAIM_OP'].some(k => k in process.env)";
-  const { fx } = reviewedRun(t, { command: { cmd: process.execPath, args: ['-e', `process.exit(${leaks} || process.env.CLAUDE_CODE_USE_BEDROCK !== '1' ? 1 : 0)`] } });
-  Object.assign(fx.env, { CLAUDE_CODE_USE_BEDROCK: '1', PWD: '/a', OLDPWD: '/b', SHLVL: '1', _: '/x', CLAUDE_CODE_SESSION_ID: 's1', CODEX_TOOL_CALL_ID: 'c1',
-    CLAUDECODE: '1', TERM_SESSION_ID: 't1', CMUX_PANEL_ID: 'p1', AI_SKILLS_HOST_CLAIM_OP: 'op-1' });
+  const { fx } = reviewedRun(t, { command: { cmd: process.execPath, args: ['-e', `process.exit(${leaks} || process.env.CLAUDE_CODE_USE_BEDROCK !== '1' ? 1 : 0)`] },
+    before: (fx) => Object.assign(fx.env, { CLAUDE_CODE_USE_BEDROCK: '1', PWD: '/a', OLDPWD: '/b', SHLVL: '1', _: '/x', CLAUDE_CODE_SESSION_ID: 's1', CODEX_TOOL_CALL_ID: 'c1',
+      CLAUDECODE: '1', TERM_SESSION_ID: 't1', CMUX_PANEL_ID: 'p1', AI_SKILLS_HOST_CLAIM_OP: 'op-1' }) });
   assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready', 'the identifiers never reach the command; the configuration does');
   Object.assign(fx.env, { PWD: '/c', OLDPWD: '/d', SHLVL: '3', _: '/y', CLAUDE_CODE_SESSION_ID: 's2', CODEX_TOOL_CALL_ID: 'c2', TERM_SESSION_ID: 't2', CMUX_PANEL_ID: 'p2',
     AI_SKILLS_HOST_CLAIM_OP: 'op-2' }); // host-admit gives every invocation its own claim op id
@@ -246,7 +301,7 @@ test('B9 invocation identifiers are neither bound nor passed to the proof; confi
   assert.deepEqual(Object.keys(kept).sort(), ['ANTHROPIC_API_KEY', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'PATH']);
 });
 
-test('B10 config.earlyChecks: a base commit declaring a failing early check (delta unchanged) needs a fresh prove, which fails', { skip: WIN_SKIP }, (t) => {
+test('B10 config.earlyChecks: a base commit declaring a failing early check (delta unchanged) is proved afresh at ship-ready, which fails', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true, config: { earlyChecks: { version: 1 }, testCommands: { unit: PROOF } },
     behaviour: { a: { write: { 'src/a.txt': 'token = SECRET-abc123\n' } } } });
   const git = gitIn(fx.repo);
@@ -263,8 +318,7 @@ test('B10 config.earlyChecks: a base commit declaring a failing early check (del
   git('add', '.ship-ticket', 'tools'); git('commit', '-qm', 'base declares early checks');
   assert.equal(fx.candidate(), X, 'the delta is unchanged');
   const r = fx.gate('ship-ready', {});
-  assert.equal(r.out?.code, 'prove_required', JSON.stringify(r.out));
-  assert.equal(fx.gate('prove', {}).out?.code, 'early_check_failed', 'the newly declared check runs and finds the secret');
+  assert.equal(r.out?.code, 'early_check_failed', 'the newly declared check runs and finds the secret: ' + JSON.stringify(r.out));
 });
 
 test('B11 ASTF-124 kept: a stale prove (config.earlyChecks) does not hide an owed leaf RED', { skip: WIN_SKIP }, (t) => {
