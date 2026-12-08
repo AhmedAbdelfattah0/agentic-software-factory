@@ -115,8 +115,8 @@ test('markers (unit): carrier verifyApproval refuses an unparsed brace line and 
   assert.throws(() => verifyApproval(root, approval), /exactly one/);
 });
 
-/** Proof runner that applies `plantSrc` to the plan once per fixture (a flag file outside the repo). */
-const proofPlanting = (plantSrc) => ({ cmd: process.execPath, args: ['-e', `const fs=require('fs');if(!fs.existsSync('../planted')){fs.writeFileSync('../planted','');`
+/** Proof runner that, once armed (fx.env.PLANT), applies `plantSrc` to the plan once per fixture (a flag file outside the repo). */
+const proofPlanting = (plantSrc) => ({ cmd: process.execPath, args: ['-e', `const fs=require('fs');if(process.env.PLANT&&!fs.existsSync('../planted')){fs.writeFileSync('../planted','');`
   + `const P='.specs/plans/T-1.md';fs.writeFileSync(P,(${plantSrc})(fs.readFileSync(P,'utf8')));}`] });
 
 for (const v of MARKERS) {
@@ -124,7 +124,8 @@ for (const v of MARKERS) {
     const fx = fixture(t, { commit: true, config: { testCommands: { proof: proofPlanting(v.plant) } } });
     ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
     ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-    const r = fx.gate('ship-ready', {});
+    fx.env.PLANT = '1'; // another environment: `gate prove` runs the proof again, and this run plants
+    const r = fx.gate('prove', {});
     assert.equal(r.status, 2, `the planting command is refused: ${r.stdout}${r.stderr}`);
     assert.ok(authority(fx).untrusted.some(u => JSON.parse(u.line).event === 'RETRY'), `classified at plant time: ${J(authority(fx))}`);
     const pre = fx.cli('resume');
@@ -167,11 +168,12 @@ test('N1 (D10) a proof runner that completed with a valid result but whose group
   // now leaves at once (the spent-judgment clearing stays covered by the mark test below and run-engine-review3 B).
   const fx = fixture(t, { commit: true, config: { testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
-  const { gate } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
-  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-  const r = await (await fx.engine()).gate(fx.ctx({ groupAlive: () => null, gate: 'ship-ready', input: {} }));
+  // ASTF-131: the run is pinned by its CLI init; ASTF-126: the proof runs at `gate prove`
+  const r = await (await fx.engine()).gate(fx.ctx({ groupAlive: () => null, gate: 'prove', input: {} }));
   assert.equal(r.ok, true, J(r));
   assert.deepEqual(fx.readState().judgments, []);
+  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
+  ok(fx.gate('ship-ready', {}), 'ship-ready is not dead-ended');
   assert.ok(fx.readState().attempts.some(a => a.kind === 'proof' && a.status === 'exited' && a.leftover_process));
 });
 

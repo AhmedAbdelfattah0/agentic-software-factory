@@ -231,7 +231,7 @@ function open(ctx, prefer) {
         || (Object.hasOwn(E.S, 'succession') && !successionOn(E.S)))
         throw coded('succession_state_missing', `policy_version ${E.S.policy_version}, config.succession and the succession state disagree: a partial succession run is never resumed`);
       for (const [k, v] of Object.entries({ builders: [], telemetry_degraded: [], locks: {}, repairs: [], outbox: [] })) E.S[k] ??= v;
-      E.S.rounds ??= { prove_repair_batches: 0, review_repairs: {} };
+      E.S.rounds ??= { review_repairs: {} };
       // commit() never persists an unretired attempt, so one on disk predates the `quiesced` field.
       const legacy = unretired(E.S);
       // ASTF-173 (BRD 18, 23.4): never deleted; it is retired whole (every byte kept in the archive) and its work adopted by a new run
@@ -708,16 +708,18 @@ async function initLocked(ctx, placement) {
       authority_model: 2, // ASTF-133: authorized_by is a classed declaration (engine-authority.mjs authorizes)
       adversarial: 1, // ASTF-166: the original review examines the built behaviour; ship-ready requires the record
       ...(dag.config.securityPolicy === 2 ? { security_checks: 1, security_applicability: 1 } : {}), // ASTF-165: mandatory checks need a verified source
-      dag_file: resolve(ctx.dagFile), created_at: new Date().toISOString(), seq: 0, config: dag.config,
+      // ASTF-126 (BRD 9.5, 11.1): every NEW run proves natively before its first review. The default is applied here, never written
+      // into the approved DAG (its bytes and digest are unchanged); a run recorded without it keeps its own semantics on resume.
+      dag_file: resolve(ctx.dagFile), created_at: new Date().toISOString(), seq: 0, config: { ...dag.config, earlyChecks: { version: 1 } },
       pinned_exclusions: [...dag.config.candidateExclusions], risk_labels: [...new Set([...dag.config.riskLabels, ...dag.nodes.flatMap(n => n.risk)])],
       nodes: Object.fromEntries(dag.nodes.map(n => [n.id, { ...n, state: 'pending', attempts: 0, retries: 0, fps: null }])),
       attempts: [], events: [], judgments: [], outbox: [], usage: [], freeze: null, review_chain: [], repairs: [], builders: [],
-      rounds: { prove_repair_batches: 0, review_repairs: {} }, confirmation: null, gates: { red: {} }, locks: {}, telemetry_degraded: [],
+      rounds: { review_repairs: {} }, confirmation: null, gates: { red: {} }, locks: {}, telemetry_degraded: [],
       ...(dag.nodes.some(n => n.unit !== undefined) ? { unit_checks: Object.fromEntries([...new Set(dag.nodes.map(n => n.unit).filter(u => u !== undefined))]
         .map(u => [u, { evidence: null, stale: false, invalidations: 0, causes: [] }])) } : {}),
       ...(dag.config.unitReview === true ? { unit_reviews: Object.fromEntries([...new Set(dag.nodes.map(n => n.unit).filter(u => u !== undefined))]
         .map(u => [u, { chain: [] }])) } : {}),
-      ...newRunPolicy(ctx, testKinds !== null, obligations, pin !== null, repoIdentityOn(dag), E.P.placement === 'durable', earlyChecksOn(dag),
+      ...newRunPolicy(ctx, testKinds !== null, obligations, pin !== null, repoIdentityOn(dag), E.P.placement === 'durable', true,
         { stage: stage !== null, hostClaims: hostClaimRequiredOn(dag), succession: successionOn(dag) }), ...(testKinds ? { test_kinds: testKinds } : {}),
       ...(E.P.placement === 'durable' ? { durable: { version: 1, worktree: worktreeTop(ctx.repoRoot) } } : {}), ...(stage ? { stage: initialStage(stage.policy) } : {}),
       ...(successionOn(dag) ? { succession: { g: 0, generations: [], head: headOid(ctx.repoRoot) } } : {}) }; // PR-4b
@@ -1226,7 +1228,7 @@ export async function gate(ctx) {
       if (unbound.length) return { gate: ctx.gate, candidate_id: null, ...unapplied(input, gateNo(unbound[0].code, unbound.map(j => j.reason), { judgment_point: true }), false) };
       if (ctx.gate === 'review' && input.units_consumed !== undefined && !unitReviewOn(E.S)) throw coded('bad_input', 'gate review: units_consumed needs a DAG with config.unitReview');
       if ((ctx.gate === 'reassess' || input.addendum !== undefined) && !securityOn(E.S)) throw coded('bad_input', `gate ${ctx.gate}: needs a DAG with config.securityPolicy 2`);
-      if (ctx.gate === 'prove' && !earlyChecksOn(E.S)) throw coded('bad_input', 'gate prove: needs a DAG with config.earlyChecks { version: 1 } (S5)');
+      if (ctx.gate === 'prove' && !earlyChecksOn(E.S)) throw coded('bad_input', 'gate prove: needs a run with config.earlyChecks { version: 1 } (S5; every new run has it)');
       await deliver(E);
       reconcileReviews(E);
       const c = baseCandidate(ctx.repoRoot, E.S, E.S.pinned_exclusions);
@@ -1234,6 +1236,7 @@ export async function gate(ctx) {
       // SHIP conjunction (Wave 3.5, seeded seed 20): a done node whose declared input or output drifted is not done.
       const drifted = ctx.gate === 'ship-ready' ? drift(E, { mutate: false }) : [];
       const evBefore = E.S.events?.length ?? 0;
+      E.nodeDrift = () => drift(E, { mutate: false }); // ASTF-126: ship-ready reads it again after any proof it ran itself
       E.securityRows = secRowsGiven ? ctx.input.security_rows : undefined; // ASTF-134: judged inside the review gate
       E.deviationRows = rowsGiven ? ctx.input.deviation_rows : undefined; // ASTF-133: judged inside the review gate (engine-gates.mjs reviewGate)
       E.adversarialRows = examGiven ? ctx.input.adversarial_rows : undefined; // ASTF-166: likewise

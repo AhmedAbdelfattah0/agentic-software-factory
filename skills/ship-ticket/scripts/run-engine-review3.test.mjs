@@ -35,7 +35,7 @@ import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { init, drive, gate } from './run-engine.mjs';
 import { POSIX, fixture, codes, runStateEvents, waitUntil, passReview, failReview, confirmReview,
-  primaryReview, secondOpinion } from './engine-test-fixture.mjs';
+  primaryReview, secondOpinion, asLegacyRun } from './engine-test-fixture.mjs';
 import { WORKER_FAILURE_BOUND_MS, writeBeforeTimer, groupGone } from './test-wait.test-helper.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment';
@@ -93,8 +93,7 @@ test('B (D10) a proof runner that completed with a valid result but whose group 
   ok(fx.cli('init', { dag: fx.dagFile }));
   const { gate } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   ok(fx.cli('drive'));
-  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-  const r = await (await fx.engine()).gate(fx.ctx({ gate: 'ship-ready', input: {}, groupAlive: () => null }));
+  const r = await (await fx.engine()).gate(fx.ctx({ gate: 'prove', input: {}, groupAlive: () => null })); // ASTF-126: the proof runs here
   assert.equal(r.ok, true, JSON.stringify(r));
   const s = fx.readState();
   const a = s.attempts.find(x => x.kind === 'proof');
@@ -103,6 +102,8 @@ test('B (D10) a proof runner that completed with a valid result but whose group 
   assert.equal(a.leftover_process?.pgid, a.pgid, 'the leftover is recorded as a note on the attempt');
   assert.ok(!s.judgments.some(j => j.code === 'quiescence_unknown'), JSON.stringify(s.judgments));
   assert.ok(s.events.some(e => e.type === 'LOCAL_PROOF'), 'the completed result is accepted');
+  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
+  ok(fx.gate('ship-ready', {}), 'the recorded proof ships');
 });
 
 test('B a proof runner WITHOUT a valid result whose group cannot be proven gone keeps today\'s strictness: no LOCAL_PROOF, quiescence_unknown', { skip: WIN_SKIP }, async (t) => {
@@ -110,8 +111,7 @@ test('B a proof runner WITHOUT a valid result whose group cannot be proven gone 
   ok(fx.cli('init', { dag: fx.dagFile }));
   const { gate } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   ok(fx.cli('drive'));
-  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-  const r = await (await fx.engine()).gate(fx.ctx({ gate: 'ship-ready', input: {}, groupAlive: () => null }));
+  const r = await (await fx.engine()).gate(fx.ctx({ gate: 'prove', input: {}, groupAlive: () => null }));
   assert.equal(r.ok, false, JSON.stringify(r));
   assert.equal(r.code, 'quiescence_unknown');
   assert.equal(r.judgment_point, true);
@@ -122,6 +122,7 @@ test('B a proof runner WITHOUT a valid result whose group cannot be proven gone 
   const a = s.attempts.find(x => x.kind === 'proof');
   assert.notEqual(a.status, 'exited');
   assert.equal(a.leftover_process, undefined);
+  refused(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }), 'prove_required');
   assert.deepEqual(shipReadyEvents(fx), []);
 });
 
@@ -152,6 +153,9 @@ test('B a RED runner WITHOUT a valid result whose group survives keeps today\'s 
   const a = s.attempts.find(x => x.kind === 'gate-red');
   assert.notEqual(a.status, 'exited');
   assert.equal(s.locks['db:test'], a.attempt_id, 'the resource stays locked');
+  refused(fx.gate('prove', {}), 'prove_unquiet'); // ASTF-126: an unquiesced runner blocks the proof, so review and ship-ready
+  refused(fx.gate('ship-ready', {}), 'prove_required');
+  asLegacyRun(fx); // a legacy run reaches the ship-ready reason itself
   assert.ok(fx.gate('ship-ready', {}).out.reasons.includes('attempts_live'), 'an unquiesced runner blocks ship-ready');
 });
 
@@ -162,14 +166,16 @@ test('C a proof command that edits the excluded plan narrative never yields SHIP
     args: ['-e', "require('fs').appendFileSync('.specs/plans/T-1.md', '\\nedited by proof\\n')"] } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
-  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-  const r = fx.gate('ship-ready', {});
+  const r = fx.gate('prove', {}); // ASTF-126: the proof runs here
   refused(r, 'approval_mismatch');
   assert.equal(r.out.judgment_point, true);
   assert.deepEqual(shipReadyEvents(fx), [], 'no SHIP_READY after the proof drifted the approval');
   const s = fx.readState();
   assert.equal(s.ship_ready ?? null, null);
   assert.notEqual(s.local_proof?.candidate_id, fx.candidate(), 'the drifted proof is not reusable');
+  assert.notEqual(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }).status, 0, 'no review on a drifted proof');
+  assert.notEqual(fx.gate('ship-ready', {}).status, 0);
+  assert.deepEqual(shipReadyEvents(fx), []);
 });
 
 test('C a proof command that edits the bound DAG never yields SHIP_READY', { skip: WIN_SKIP }, async (t) => {
@@ -177,12 +183,14 @@ test('C a proof command that edits the bound DAG never yields SHIP_READY', { ski
     args: ['-e', "const f = require('path').join(process.cwd(), '..', 'dag.json'); require('fs').appendFileSync(f, '\\n')"] } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
-  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-  const r = fx.gate('ship-ready', {});
+  const r = fx.gate('prove', {}); // ASTF-126: the proof runs here
   refused(r, 'dag_mismatch');
   const s = fx.readState();
   assert.ok(!(s.local_proof?.candidate_id === fx.candidate()), 'the drifted proof is dropped');
   assert.equal(s.ship_ready ?? null, null);
+  assert.notEqual(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }).status, 0, 'no review on a drifted proof');
+  assert.notEqual(fx.gate('ship-ready', {}).status, 0);
+  assert.deepEqual(shipReadyEvents(fx), []);
 });
 
 // ------------------------------------------------------------------ D repair starts from the freeze
@@ -285,6 +293,9 @@ test('F10 ship-ready refuses a live attempt left by a crashed engine and an open
   assert.ok(await waitUntil(() => fx.runs('h').length > 0, 15000));
   engine.kill('SIGKILL');
   await new Promise(r => engine.once('exit', r));
+  refused(fx.gate('ship-ready', {}), 'prove_required');
+  refused(fx.gate('prove', {}), 'prove_unquiet'); // ASTF-126: nothing proves beside a live attempt
+  asLegacyRun(fx); // a legacy run reaches the ship-ready reason itself
   const r = fx.gate('ship-ready', {});
   assert.equal(r.status, 2, r.stdout);
   assert.ok(r.out.reasons.includes('attempts_live'), r.stdout);

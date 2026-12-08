@@ -62,6 +62,11 @@ function drive(fx) {
 }
 const phaseOf = (v, p) => v.phases.find(x => x.phase === p);
 const step = (n) => ({ phase: n.out?.phase, action: n.out?.action, cmd: n.out?.command?.cmd ?? null, role: n.out?.role ?? null });
+/** ASTF-126: `next` names the pre-review prove before a review; run it. */
+function proveNamed(fx, opts) {
+  assert.deepEqual(step(next(fx, opts)), { phase: 'REVIEW', action: 'run', cmd: 'gate prove', role: null });
+  ok(fx.gate('prove', {}));
+}
 /** A STOP: exit 2, action stop, the code, and no command. */
 function stopped(n, code, phase) {
   assert.equal(n.status, 2, n.stdout + n.stderr);
@@ -131,6 +136,7 @@ for (const audit of [false, true]) {
     ok(d2.r);
     assert.equal(d2.r.out.outcome, 'done');
 
+    proveNamed(fx, { last: d2.file });
     n = next(fx, { last: d2.file });
     ok(n);
     assert.deepEqual(step(n), { phase: 'REVIEW', action: 'dispatch', cmd: 'gate review', role: 'reviewer' });
@@ -211,6 +217,7 @@ test('T2 when the last BUILD node owes RED and only a PROVE node waits on it, th
   assert.equal(after.out.facts.settle_with.cmd, 'drive', 'RED is no longer owed: a drive can now finish');
   const d2 = drive(fx);
   assert.equal(d2.r.out.outcome, 'done');
+  proveNamed(fx, { last: d2.file });
   assert.deepEqual(step(next(fx, { last: d2.file })), { phase: 'REVIEW', action: 'dispatch', cmd: 'gate review', role: 'reviewer' });
 });
 
@@ -255,6 +262,8 @@ test('T3 an accepted FAIL original is not acceptance; the repair and its confirm
 
   const d2 = drive(fx); // dispatches the finding-bound repair
   ok(d2.r);
+  assert.equal(phaseOf(view(fx, { last: d2.file }).out, 'REVIEW').code, 'prove_owed');
+  proveNamed(fx, { last: d2.file }); // the repaired candidate is proved before its confirmation
   assert.equal(phaseOf(view(fx, { last: d2.file }).out, 'REVIEW').code, 'confirmation_owed');
   // PR-5 (S7a): a recorded repair owes its targeted confirmation, which next now names (dispatch), no longer a stop
   const conf = next(fx, { last: d2.file });
@@ -311,11 +320,13 @@ test('T5 next never re-names a gate that refused; the same key twice with no pro
   const c = fx.candidate();
   ok(fx.gate('review', passReview('rx-1', c)));
   writeFileSync(fx.flag, '');
-  assert.equal(fx.gate('ship-ready', {}).out?.code, 'missing_local_proof');
+  assert.equal(spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'base moves'], { cwd: fx.repo }).status, 0);
+  assert.equal(fx.candidate(), c);
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'proof_failed'); // ASTF-126: ship-ready proves the moved base itself
   let n = next(fx, { last: d.file });
   stopped(n, 'gate_refused', 'SHIP_READY');
   assert.equal(n.out.stop_class, 'refused');
-  assert.deepEqual(n.out.facts.key, { candidate_id: c, gate: 'ship-ready', code: 'missing_local_proof', subject: 'run' });
+  assert.deepEqual(n.out.facts.key, { candidate_id: c, gate: 'ship-ready', code: 'proof_failed', subject: 'run' });
   assert.match(n.out.facts.at[0], /engine\.jsonl:\d+$/, 'the key\'s candidate comes from the engine log row');
   // B59 (ASTF-183): the failed proof is held on the unchanged candidate: the next refusals carry proof_failure_unresolved
   assert.equal(fx.gate('ship-ready', {}).out?.code, 'proof_failure_unresolved');
@@ -381,6 +392,7 @@ test('T9 after the drive, a moved plan narrative or DAG is an owner stop and a d
   ok(fx.gate('red', { node: 'r', command: 'unit' }));
   const d = drive(fx);
   assert.equal(d.r.out.outcome, 'done');
+  proveNamed(fx, { last: d.file });
   assert.equal(step(next(fx, { last: d.file })).action, 'dispatch', 'control: fresh, the reviewer dispatch is named');
   const edit = (file, from, to) => { const before = readFileSync(file); writeFileSync(file, before.toString('utf8').replace(from, to)); return () => writeFileSync(file, before); };
   for (const [name, apply, code] of [['E1 plan narrative edited after approval', () => edit(fx.planFile, 'Approved narrative.', 'Edited after approval.'), 'approval_mismatch'],
@@ -528,9 +540,12 @@ test('T6 a cancelled RED-bearing node owes no RED: next goes on to review instea
   assert.match(refusedMark.stderr, /mark_obligation_owed/);
   fx.editState((S) => { delete S.authority_model; });
   ok(fx.cli('mark', { node: 'r', transition: 'pending->cancelled', reason: 'descoped by the owner' }));
+  mkdirSync(join(fx.repo, 'src'), { recursive: true });
+  writeFileSync(join(fx.repo, 'src', 'p.txt'), 'x'); // the cancelled spec passes, so the pre-review prove can
   const d = drive(fx);
   assert.equal(d.r.out.outcome, 'done');
   assert.equal(phaseOf(view(fx, { last: d.file }).out, 'RED').state, 'not_applicable');
+  proveNamed(fx, { last: d.file });
   assert.deepEqual(step(next(fx, { last: d.file })), { phase: 'REVIEW', action: 'dispatch', cmd: 'gate review', role: 'reviewer' });
 });
 
@@ -591,6 +606,7 @@ test('T10 policy 2: next walks RED, drive, gate reassess, review and ship-ready 
   const v = view(fx, { last: d2.file }).out;
   assert.equal(phaseOf(v, 'REASSESS').state, 'accepted');
   evidenceHolds(fx, phaseOf(v, 'REASSESS').evidence);
+  proveNamed(fx, { last: d2.file });
   n = next(fx, { last: d2.file });
   assert.deepEqual(step(n), { phase: 'REVIEW', action: 'dispatch', cmd: 'gate review', role: 'reviewer' });
   ok(fx.gate('review', fx.review('rx-1')));
@@ -607,6 +623,7 @@ test('T10 policy 2: a reassessment of another candidate, or one taken before a t
   ok(fx.gate('red', { node: 'api' }));
   const d = drive(fx);
   ok(fx.gate('reassess', {}));
+  proveNamed(fx, { last: d.file });
   assert.equal(step(next(fx, { last: d.file })).cmd, 'gate review');
 
   writeFileSync(join(fx.repo, 'docs', 'note.txt'), 'moved'); // owned by no node: a new candidate, no drift
