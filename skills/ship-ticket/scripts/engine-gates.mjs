@@ -658,7 +658,10 @@ async function shipReadyGate(E, input, candidate) {
   const checks = v.ok ? checkResults(S, S.local_proof) : [];
   const exam = v.ok ? examSummary(S) : [];
   // ASTF-151: a deferred stage the project runs now (the change or a moved base added it) is never signed off as future work
-  const available = v.ok && S.stage ? availabilityRefusal(retainedStagePolicy(S), E.ctx.repoRoot, idShip?.base?.merge_base ?? S.base?.merge_base ?? 'HEAD') : null;
+  const b = idShip?.base ?? S.base;
+  const available = v.ok && S.stage ? availabilityRefusal(retainedStagePolicy(S), E.ctx.repoRoot, b?.merge_base ? [b.merge_base, b.tip] : ['HEAD']) : null;
+  // a failed read is not a verdict on the plan: it throws, so the step is retried instead of latching a refusal
+  if (available?.code === 'stage_availability_unreadable') throw Object.assign(new Error(`${available.code}: ${available.message}`), { code: available.code });
   if (available) return gateNo(available.code, [available.message], { judgment_point: true });
   // PR-3: a config.stagePolicy run binds (or re-binds, keyed by row) its open stage obligations to this candidate; SHIP_READY covers the merge stage only.
   const stage = v.ok && S.stage ? shipStage(S, candidate, idShip?.base?.merge_base ?? S.base?.merge_base ?? null) : null;

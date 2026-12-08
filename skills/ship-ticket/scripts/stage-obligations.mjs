@@ -141,8 +141,10 @@ const executable = (cmd, root, env = process.env, platform = process.platform) =
 
 const WORKFLOWS = '.github/workflows';
 const BEFORE_MERGE = /\b(pull_request|pull_request_target|merge_group)\b/;
-// a job `if:` that keeps it off pull requests: it belongs to a later stage
-const AFTER_MERGE = /refs\/(heads|tags)\/|event_name\s*==\s*'(push|release|schedule|workflow_dispatch)'|event_name\s*!=\s*'pull_request'/;
+// one `&&` term of a job `if:` that no open pull request satisfies
+const LATER_TERM = /^\(?\s*(github\.ref\s*==\s*'refs\/(heads|tags)\/[^']*'|github\.ref_name\s*==\s*'[^']*'|startsWith\(\s*github\.ref\s*,\s*'refs\/(heads|tags)\/[^']*'\s*\)|github\.event_name\s*==\s*'(push|release|schedule|workflow_dispatch)'|github\.event_name\s*!=\s*'pull_request'|github\.event\.pull_request\.merged(\s*==\s*true)?)\s*\)?$/;
+// only a plain conjunction with such a term is a later stage: an `||`, a negation or anything unrecognised stays available
+const laterOnly = (condition) => { const c = condition.replace(/^\$\{\{|\}\}$/g, '').trim(); return !c.includes('||') && c.split('&&').some(t => LATER_TERM.test(t.trim())); };
 const HIDES_STAGE = /^(environment_unresolved|environment_not_line_start|remote_reusable_workflow)/;
 const uncomment = (l) => l.replace(/(^|\s)#.*$/, '');
 const scalar = (v) => v.trim().replace(/^(["'])(.*)\1$/, '$2');
@@ -170,7 +172,14 @@ function jobsOf(lines) {
   }
   return jobs.map(j => {
     const child = j.lines[0]?.match(/^\s*/)[0].length;
-    const field = (k) => { const m = j.lines.map(l => new RegExp(`^ {${child}}(["']?)${k}\\1\\s*:(.*)$`).exec(l)).find(Boolean); return m ? scalar(m[2]) : null; };
+    const field = (k) => { // a plain, quoted or block (`>` / `|`) scalar
+      const at = j.lines.findIndex(l => new RegExp(`^ {${child}}(["']?)${k}\\1\\s*:`).test(l));
+      if (at < 0) return null;
+      const value = scalar(j.lines[at].replace(/^[^:]*:/, ''));
+      const deeper = [];
+      for (const l of j.lines.slice(at + 1)) { if (l.trim() && l.match(/^\s*/)[0].length <= child) break; deeper.push(l.trim()); }
+      return /^[>|][+-]?$/.test(value) || !value ? deeper.join(' ').trim() : value;
+    };
     return { names: [j.id, field('name')].filter(Boolean), text: j.lines.join('\n'), inline: j.rest !== '', condition: field('if'), uses: field('uses') };
   });
 }
@@ -183,7 +192,8 @@ function readStages(files, out) {
     if (!jobs) { out.unknown.push(`${file}: jobs unreadable`); continue; }
     for (const j of jobs) {
       if (j.inline) { out.unknown.push(`${file}: job ${j.names[0]} unreadable`); continue; }
-      if (j.condition && AFTER_MERGE.test(j.condition)) continue;
+      if (j.condition && laterOnly(j.condition)) continue;
+      if (/^\s*environment\s*:\s*[&*]|^\s*name\s*:\s*\*/m.test(j.text)) out.unknown.push(`${file}: job ${j.names[0]} names an aliased value`);
       for (const n of j.names) out.checks.add(n.toLowerCase());
       const c = workflowCoupling(j.text);
       for (const e of c.environments) out.environments.add(e.toLowerCase());
@@ -203,35 +213,42 @@ function workTreeWorkflows(root) {
   return Object.fromEntries(names.filter(isWorkflow).map(n => [`${WORKFLOWS}/${n}`, readFileSync(join(root, WORKFLOWS, n), 'utf8')]));
 }
 function committedWorkflows(root, ref) {
-  const list = gitOut(root, ['ls-tree', '-r', '-z', '--name-only', ref, '--', WORKFLOWS]);
-  if (list === null) throw coded('stage_availability_unknown', `the workflows of ${ref} cannot be read`);
+  const list = gitOut(root, ['ls-tree', '-z', '--name-only', ref, '--', `${WORKFLOWS}/`]);
+  if (list === null) throw coded('stage_availability_unreadable', `the workflows of ${ref} cannot be read`);
   return Object.fromEntries(list.split('\0').filter(isWorkflow).map(p => {
     const text = gitOut(root, ['cat-file', 'blob', `${ref}:${p}`]);
-    if (text === null) throw coded('stage_availability_unknown', `${p} of ${ref} cannot be read`);
+    if (text === null) throw coded('stage_availability_unreadable', `${p} of ${ref} cannot be read`);
     return [p, text];
   }));
 }
 
+/** Whether the plan's `check` is the job `name`, a matrix leg of it, or an expansion of its computed name. */
+function isCheck(check, name) {
+  if (check === name || check.startsWith(`${name} (`)) return true;
+  const fixed = name.split(/\$\{\{.*?\}\}/);
+  return fixed.length > 1 && fixed.some(p => p.trim()) && new RegExp(`^${fixed.map(p => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`).test(check);
+}
+
 /**
- * Whether the project makes a deferred stage available in this run, read from BOTH its base commit (so the change cannot
- * remove a stage to defer it) and its work tree: preflight, init and every SHIP_READY ask again, nothing is stored.
+ * Whether the project makes a deferred stage available in this run, read from BOTH its base commits (merge base and target
+ * tip: the change cannot remove a stage to defer it) and its work tree: preflight, init and every SHIP_READY ask again, nothing is stored.
  * A deferral is refused when its stage is `local` (every run executes locally), its stage or environment is an environment a
  * pull-request (or merge-queue) workflow job names, or its check is such a job's id or name. A job conditioned onto a branch,
  * tag or non-pull-request event is a later stage. What those workflows cannot show (a remote reusable workflow, a computed
  * environment, unreadable jobs) is `stage_availability_unknown`, never absent. Returns { code, message } or null.
  * Bound: workflow files only (no other CI system), and a plan name that matches no workflow name is taken as declared.
  */
-export function availabilityRefusal(policy, repoRoot, base = 'HEAD') {
+export function availabilityRefusal(policy, repoRoot, bases = ['HEAD']) {
   if (!policy.deferred.length) return null;
   const local = policy.deferred.filter(d => d.stage.toLowerCase() === 'local').map(d => d.row);
   if (local.length) return { code: 'stage_deferral_invalid', message: `row(s) ${local.join(', ')} defer the local stage: every run executes locally` };
   const seen = { checks: new Set(), environments: new Set(), unknown: [] };
   try {
-    if (gitOut(repoRoot, ['rev-parse', '--verify', '--quiet', `${base}^{commit}`]) !== null) readStages(committedWorkflows(repoRoot, base), seen);
+    for (const ref of new Set(bases.filter(Boolean))) readStages(committedWorkflows(repoRoot, ref), seen);
     readStages(workTreeWorkflows(repoRoot), seen);
-  } catch (e) { return { code: 'stage_availability_unknown', message: e.message }; }
+  } catch (e) { return { code: 'stage_availability_unreadable', message: e.message }; }
   const has = (set, v) => set.has(v.trim().toLowerCase());
-  const present = policy.deferred.filter(d => has(seen.environments, d.stage) || has(seen.environments, d.environment) || has(seen.checks, policy.rows.find(r => r.id === d.row).check));
+  const present = policy.deferred.filter(d => has(seen.environments, d.stage) || has(seen.environments, d.environment) || [...seen.checks].some(n => isCheck(policy.rows.find(r => r.id === d.row).check.trim().toLowerCase(), n)));
   if (present.length) return { code: 'stage_deferral_invalid', message: `row(s) ${present.map(d => `${d.row} (${d.stage})`).join(', ')}: the project's pull-request workflows run this stage or check, so it is verified before merge, never deferred` };
   if (seen.unknown.length) return { code: 'stage_availability_unknown', message: `cannot tell which stages the pull-request workflows run: ${[...new Set(seen.unknown)].join('; ')}` };
   return null;

@@ -274,6 +274,34 @@ test('[ASTF-151] a genuine later stage stays deferrable: a push-only deployment,
   assert.equal((await pf(planned(t, STAGED(), { 'ci.yml': guarded }))).code, 'preflight_ok');
 });
 
+test('[ASTF-151] only a condition that surely keeps a job off pull requests makes it a later stage', { skip: WIN_SKIP }, async (t) => {
+  const { availabilityRefusal } = await SO();
+  const fx = planned(t, STAGED());
+  const policy = { deferred: STAGED().deferred, rows: STAGED().rows };
+  const run = (cond) => { workflow(fx, `on: [push, pull_request]\njobs:\n  e2e:\n    if: ${cond}\n    environment: staging\n`); return availabilityRefusal(policy, fx.repo)?.code ?? null; };
+  for (const c of ["github.ref != 'refs/heads/main'", "github.event_name == 'pull_request' || github.ref == 'refs/heads/main'", "!startsWith(github.ref, 'refs/tags/')"])
+    assert.equal(run(c), 'stage_deferral_invalid', c);
+  for (const c of ['github.event.pull_request.merged == true', "${{ github.event_name == 'push' && success() }}", ">-\n      github.event_name == 'push'"])
+    assert.equal(run(c), null, c);
+  workflow(fx, 'on: pull_request\njobs:\n  t:\n    name: Browser (${{ matrix.b }})\n');
+  assert.equal(availabilityRefusal({ ...policy, rows: [{ id: 'R1', check: 'Browser (chromium)' }] }, fx.repo)?.code, 'stage_deferral_invalid', 'a matrix leg');
+  assert.equal(availabilityRefusal(policy, fx.repo, ['0'.repeat(40)])?.code, 'stage_availability_unreadable', 'an unreadable base is never absent');
+});
+
+test('[ASTF-151] an open obligation travels with the ship record and holds the tracker closure', async () => {
+  const { settleDelivery } = await import('./deploy-ops.mjs');
+  const { deliveryOf } = await import('./supervisor.mjs');
+  const { mergeStep } = await import('./merge-ops.mjs');
+  const t = { key: 'T-1', run_id: 'run-T-1' };
+  const J = { doc: { ops: { m: { op_id: 'm', ticket: 'T-1', op: 'merge', result: { outcome: 'merged', merge_commit_sha: 'a'.repeat(40), deploy_obligations: [] } } }, ship_ready: {} }, commit: async () => {} };
+  await mergeStep(J, { repo: () => 'r' }, t, { seq: 3, stage: { obligations: [{ row: 'R1', deferred_stage: 'production', tracker_ref: 'TRK-1', status: 'open' }] } });
+  const rec = J.doc.ship_ready['T-1'];
+  assert.deepEqual(rec.obligations_open, [{ row: 'R1', stage: 'production', follow_up: 'TRK-1' }]);
+  const r = await settleDelivery(J, {}, 'T-1');
+  assert.deepEqual(r, { delivery: 'obligation_open', tracker: null });
+  assert.deepEqual(deliveryOf({ ...rec, cleanup: { outcome: 'cleaned' } }), { end: 'owner', why: { obligations: rec.obligations_open } });
+});
+
 test('[ASTF-151] availability the repository does not show is refused, never read as absent; a plan with no deferral is unaffected', { skip: WIN_SKIP }, async (t) => {
   for (const text of ['on: pull_request\njobs:\n  x:\n    uses: org/repo/.github/workflows/y.yml@v1\n', 'on: pull_request\njobs:\n  x:\n    environment: ${{ vars.TARGET }}\n'])
     await rejects(pf(planned(t, STAGED(), { 'ci.yml': text })), 'stage_availability_unknown');

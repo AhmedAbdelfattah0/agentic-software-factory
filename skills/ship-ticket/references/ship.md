@@ -115,7 +115,9 @@ concurrently, then join once:
   defers to a later stage is an OPEN obligation, not an exception and not a
   waiver. SHIP_READY carries it in `obligations_open` and covers the merge stage
   only. Nothing marks it verified, and it is closed only through the follow-up
-  ticket its tracker or trigger names, by that ticket's own acceptance. Every
+  ticket its tracker or trigger names, by that ticket's own acceptance, and this
+  ticket's tracker item stays open while an obligation is open (the run ends
+  naming it; it never announces `tracker_due`). Every
   other row keeps the rule above, including any current-stage row, which can
   never be deferred. A legacy waiver line in RUN-STATE accepts nothing, and a
   SHIP_READY an older engine accepted under one is never published. The PR
