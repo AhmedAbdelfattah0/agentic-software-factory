@@ -12,7 +12,6 @@ import { createHash } from 'node:crypto';
 import { POSIX, fixture, passReview, primaryReview, runStateEvents, waitUntil } from './engine-test-fixture.mjs';
 import * as SP from './security-plan.mjs';
 import { parseWorkerReport } from './worker-report.mjs';
-import { reopenClaims } from './engine-security-decl.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment (known limit N7)';
 const J = JSON.stringify;
@@ -195,11 +194,3 @@ test('A9 cited code that goes away is a new correction request', { skip: WIN_SKI
   assert.equal(fx.readState().security.pending.stale.length, SIGNALS.length, 'a citation that verified before is a new request');
 });
 
-test('A10 [S206] a base move reads the claims again; a reassessment without claims is kept', () => {
-  const claimed = { security: { reassessed: { declared: { claims: [CLAIMS[0]] } } } };
-  reopenClaims(claimed);
-  assert.equal(claimed.security.reassessed, undefined);
-  const plain = { security: { reassessed: { declared: { classifications: [] } } } };
-  reopenClaims(plain);
-  assert.ok(plain.security.reassessed);
-});

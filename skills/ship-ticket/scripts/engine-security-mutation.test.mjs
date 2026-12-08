@@ -126,8 +126,6 @@ export const SECURITY_MUTANTS = [
     from: '|| rejected.has(claimsOn(S) && c.no_boundary !== undefined ? claimId(c) : c.signal_id) ', to: '' },
   { tag: 'S205', name: 'a reason-only classification inherits another claim\'s evidence', file: 'engine-gates.mjs',
     from: 'd.classifications.filter(c => c.no_boundary !== undefined).map', to: 'd.classifications.map' },
-  { tag: 'S206', name: 'a base move keeps a reassessment that relies on claims', file: 'engine-security-decl.mjs',
-    from: 'if (S.security?.reassessed?.declared?.claims) delete', to: 'if (false) delete' },
   { tag: 'S42', name: 'block format 3: the selection digest does not cover the surfaces (facts, citations, path, principals)', file: 'security-plan.mjs',
     from: 'surfaces: v3.surfaces, ', to: '' },
   { tag: 'S43', name: 'select: an unknown (or false) change fact is lowered by a surface', file: 'security-plan.mjs',

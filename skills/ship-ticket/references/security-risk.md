@@ -246,7 +246,7 @@ closed by a claim `{ signal_id, reason, no_boundary: <path[:symbol]> }`, from th
 input cannot make one. A claim counts only when all of these hold:
 
 - it has a reason and its citation names real code in the candidate (read at each
-  reassessment; a base generation drops a reassessment that relies on claims, so it is read again);
+  reassessment; after a base move the generation's fresh review judges it on the new base);
 - the signalled file has the bytes it had when the claim was first used (a later edit
   reopens the signal, and a fresh claim or a surface is owed);
 - the independent reviewer PASSes its `classification:<signal_id>` row on the candidate,
