@@ -66,7 +66,7 @@ import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerO
 // ASTF-131: the digest of the code this process runs, taken as the module is evaluated: an update of the files after this
 // point can never pass the runtime guard or be pinned for a run this code initializes.
 registerOwn(import.meta.url);
-import { commonLogDir, samePath } from './lib/run-log-paths.mjs';
+import { LOG_SUBDIR, samePath } from './lib/run-log-paths.mjs';
 import { engineEvents } from './measure/derive.mjs';
 import { recordMetrics } from './run-log.mjs';
 import { observe, resolveSweepClock } from './lib/deadline.mjs';
@@ -313,7 +313,7 @@ async function locked(ctx, fn, { load = true, waitMs, prefer, foreign = false } 
 async function measure(E) {
   try {
     const rows = (io.readIfExists(E.P.log) ?? '').split('\n').flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
-    await recordMetrics(commonLogDir(E.ctx.repoRoot), E.S.ticket, E.S.run_id, engineEvents(E.S, rows, Date.now()));
+    await recordMetrics(join(io.commonGitDir(E.ctx.repoRoot), LOG_SUBDIR), E.S.ticket, E.S.run_id, engineEvents(E.S, rows, Date.now()));
   } catch { /* metrics never change execution */ }
 }
 

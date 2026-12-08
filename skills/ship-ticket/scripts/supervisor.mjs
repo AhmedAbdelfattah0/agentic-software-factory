@@ -117,7 +117,7 @@ import { openRemedy, rcaRepairs } from './engine-rca.mjs';
 import { unitRemedy } from './engine-unit-review.mjs'; // ASTF-137
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider, routeCandidates, routeId, chooseRoute } from './carrier.mjs';
 import { extractUsage, reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
-import { commonLogDir } from './lib/run-log-paths.mjs';
+import { LOG_SUBDIR } from './lib/run-log-paths.mjs';
 import { supervisorEvents } from './measure/derive.mjs';
 import { recordMetrics, recordedIds } from './run-log.mjs';
 import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './engine-io.mjs';
@@ -539,7 +539,7 @@ const defaultDeps = () => ({
   observeMerge: (input, env) => runProbe(input, { gh: ghRunner(env) }), // ASTF-157: the owner-merge observation (merge-ops' read-only probe, in process)
   prepareAgent: prepareAgentTask, // the carrier's routing of every agent task (a seam only so a test can drift it)
   now: () => Date.now(), // hold pacing only (never an op id, never a deadline)
-  metricsDir: (t) => commonLogDir(t.worktree), // ASTF-170: where the ticket's run log lives
+  metricsDir: (t) => join(commonGitDir(t.worktree), LOG_SUBDIR), // ASTF-170: where the ticket's run log lives
   publishCommand, // PR-6a: the detached publication child (git/gh are light ops: not admitted)
   hooks: undefined,
   env: process.env,
@@ -763,7 +763,6 @@ function recordFacts(J, ctx, manifest) {
       // ASTF-170: the instants the delivery metrics measure, each kept as first seen; the log directory outlives the work tree
       const rec = J.doc.ship_ready[t.key];
       if (rec) {
-        r.ready_at ??= ctx.deps.now();
         if (rec.merge === 'merged') { r.merged_at ??= ctx.deps.now(); if (rec.observed === 'owner_merge') r.owner_merge = true; }
         if (deliveryOf(rec).end === 'shipped') r.delivered_at ??= ctx.deps.now();
       }

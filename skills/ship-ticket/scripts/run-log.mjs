@@ -404,9 +404,9 @@ async function appendRows(directory, ticket, records, check, { guard, suffix = '
 }
 const failOnError = (promise) => promise.catch((error) => fail(error.message));
 
-/** The event ids `runId` already has in `ticket`'s log (none when it cannot be read). */
+/** The event ids `runId` already has in `ticket`'s log, each with its end instant (none when it cannot be read). */
 export function recordedIds(directory, ticket, runId) {
-  try { return new Set(readEvents(readFileSync(logPath(directory, ticket))).events.filter((e) => e.end.run_id === runId).map((e) => e.end.event_id)); } catch { return new Set(); }
+  try { return new Map(readEvents(readFileSync(logPath(directory, ticket))).events.filter((e) => e.end.run_id === runId).map((e) => [e.end.event_id, e.end.timestamp])); } catch { return new Map(); }
 }
 /**
  * ASTF-170 (BRD 20.5): the engine's and the supervisor's own writer. `events` are derived from recorded facts (measure/derive.mjs),

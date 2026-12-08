@@ -6,6 +6,7 @@
  */
 import { commonLogDir } from './lib/run-log-paths.mjs';
 import { readEvents } from './measure/events.mjs';
+import { recordMetrics } from './run-log.mjs';
 import { prepareWorkspace } from './workspace.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -2677,6 +2678,10 @@ test('ASTF-152 V-01: a single task is a batch of one: the Engine takes it from a
   const entry = await (await fx.runModule('supervisor.mjs')).run(o, { ...deps, runPaceMs: 50 });
   assert.deepEqual([entry.code, entry.out.outcome, entry.out.tickets['T-1']], [2, 'settled', 'ship_ready'], JSON.stringify(entry.out)); // `run` ends at the hand-over and adds no stage
   assert.equal(Object.values(J().ops).length, ops.length, 'a later `run` repeats nothing');
+  // ASTF-170: the same driver run, from init, left the whole metric set with no run-log command
+  const rows = measured(commonLogDir(fx.repo), 'T-1');
+  for (const want of ['milestone:plan_approved', 'milestone:ship_ready', 'stage:build', 'stage:review', 'model_call:engine', 'model_call:supervisor', 'gate_call:prove', 'review_verdict:original'])
+    assert.ok(seen(rows).includes(want), `${want} in ${seen(rows)}`);
 });
 
 // ------------------------------------------------------------------------------------------------- ASTF-152: `run` waits for what is waiting, and releases the run
@@ -3096,11 +3101,16 @@ test('ASTF-170: the delivery of a merged ticket is measured from what the superv
   const over = { metricsDir: () => logs, now: () => (now += 1000) };
   await settleAll(dir, over);
   recordOwnerMerge(dir, 'T1');
+  // no Engine SHIP_READY instant recorded (this world has a fake engine): the merge is recorded, no delivery duration is invented
+  await tick(opts(dir), worldDeps(dir, over));
+  assert.deepEqual(seen(measured(logs, 'T1')).filter((x) => x.startsWith('stage:')), []);
+  // the Engine's own milestone, an hour before: delivery is measured from it, also when the record is already merged when first seen
+  await recordMetrics(logs, 'T1', 'run-T1', [{ name: 'milestone', metrics: { label: 'measured', at: 'ship_ready' }, startedAt: '2025-12-31T23:00:00.000Z', endedAt: '2025-12-31T23:00:00.000Z' }]);
   await tick(opts(dir), worldDeps(dir, over));
   await tick(opts(dir), worldDeps(dir, over));
   const rows = measured(logs, 'T1');
   assert.ok(seen(rows).includes('milestone:merged'), String(seen(rows)));
   const delivery = rows.filter((r) => r.name === 'stage' && r.metrics.stage === 'delivery');
   assert.equal(delivery.length, 1);
-  assert.ok(delivery[0].duration_ms > 0);
+  assert.ok(delivery[0].duration_ms >= 3600000);
 });
