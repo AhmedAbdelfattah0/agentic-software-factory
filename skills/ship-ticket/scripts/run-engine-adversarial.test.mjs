@@ -3,7 +3,7 @@
 // the cause, and ship-ready runs it again.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, writeFileSync, symlinkSync, rmSync, lstatSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync, symlinkSync, rmSync, lstatSync, linkSync, mkdirSync } from 'node:fs';
 import { owedProbes } from './engine-adversarial.mjs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -264,3 +264,24 @@ for (const [label, committed, recorded, restored] of [
     if (restored) assert.equal(readFileSync(join(fx.repo, PROBE.file), 'utf8'), committed);
   });
 }
+
+test('A12 restore never writes into a shared inode, never deletes a directory, and is not misled by a sibling', { skip: SKIP }, (t) => {
+  const fx = built(t);
+  const left = (original) => fx.editState((S) => { S.adversarial_overlay = { file: 'test/ledger.test.mjs', original: original && Buffer.from(original).toString('base64'), created: null }; });
+  const file = join(fx.repo, 'test/ledger.test.mjs'), outside = join(fx.repo, '..', 'shared.txt');
+  t.after(() => rmSync(outside, { force: true }));
+  writeFileSync(outside, 'untouched');
+  rmSync(file);
+  linkSync(outside, file);
+  mkdirSync(join(fx.repo, 'test/_'));
+  left(ORDINARY);
+  ok(fx.cli('drive'));
+  assert.equal(readFileSync(outside, 'utf8'), 'untouched');
+  assert.equal(readFileSync(file, 'utf8'), ORDINARY, 'a sibling named _ does not stop the restore');
+  rmSync(file);
+  mkdirSync(file);
+  writeFileSync(join(file, 'sentinel'), 'keep');
+  left(null);
+  fx.cli('drive');
+  assert.equal(readFileSync(join(file, 'sentinel'), 'utf8'), 'keep');
+});
