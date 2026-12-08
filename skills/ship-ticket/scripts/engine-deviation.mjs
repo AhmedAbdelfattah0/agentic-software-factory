@@ -390,10 +390,11 @@ export function exactFor(S, node = null) {
 export function owns(S, p, allowed, work = null, node = null) {
   const exact = node ? exactFor(S, node) : exactPaths(S); // a repair keeps every grant exact, an inherited one included
   const named = new Set();
-  for (let ids = work ? [work] : []; ids.length;) { // a replacement keeps the exact names of the work it replaced
-    const d = (S?.deviations ?? []).find(x => x.work === ids[0]);
+  const chain = new Set(work ? [work] : []); // a replacement keeps the exact names of the work it replaced (a Set grows while walked)
+  for (const id of chain) {
+    const d = (S?.deviations ?? []).find(x => x.work === id);
     for (const p of d?.paths ?? []) named.add(p);
-    ids = [...ids.slice(1), ...(d?.replaces ?? []).filter(x => x !== d.node && x !== ids[0])];
+    for (const x of d?.replaces ?? []) chain.add(x);
   }
   return allowed.some(w => (exact.has(w) || named.has(w) ? p === w : under(p, [w])));
 }

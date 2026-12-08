@@ -230,7 +230,7 @@ function recordOutcome(E, a, item, env) {
       for (const [id, keys, later] of sharedRebinds(S, item.id, changed)) { // ASTF-196
         const now = io.fingerprints(E.ctx.repoRoot, keys);
         if (!later) Object.assign(S.nodes[id].fps, now);
-        else if (keys.some(k => S.nodes[id].fps[k] !== now[k])) S.nodes[id].state = 'stale'; // overwritten: it writes again in this drive
+        else if (keys.some(k => S.nodes[id].fps[k] !== now[k])) for (const x of closure(S, [id])) { if (S.nodes[x].state === 'done') S.nodes[x].state = 'stale'; } // overwritten: it, and what needs it, run again in this drive
       }
     }
     else {
@@ -716,8 +716,8 @@ export async function dispatchNodes(E, transient, { onIdle, hold } = {}) {
   if (limit) {
     const waits = deviationWaits(S);
     const work = (id) => S.repairs.filter(r => r.kind === 'deviation' && r.state === 'pending' && S.deviations.find(d => d.id === r.deviation).node === id).flatMap(r => workBlockers(S, r.deviation));
-    const unit = (x) => (S.deviations?.length && S.nodes[x].unit ? Object.keys(S.nodes).filter(k => S.nodes[k].unit === S.nodes[x].unit) : []); // verified only whole
-    for (const id of limit) for (const x of [...(S.nodes[id].deps ?? []), ...(waits.get(id) ?? []), ...work(id)]) for (const y of [x, ...unit(x)]) limit.add(y);
+    const unit = (x, id) => (S.deviations?.length && S.nodes[x].unit && S.nodes[x].unit !== S.nodes[id].unit ? Object.keys(S.nodes).filter(k => S.nodes[k].unit === S.nodes[x].unit) : []); // verified only whole
+    for (const id of limit) for (const x of [...(S.nodes[id].deps ?? []), ...(waits.get(id) ?? []), ...work(id)]) for (const y of [x, ...unit(x, id)]) limit.add(y);
   }
   const running = new Map();
   const waiting = new Set(); // ASTF-141: a node whose routes are all unavailable waits for a later drive, never spins in this one

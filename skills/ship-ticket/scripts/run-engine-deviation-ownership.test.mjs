@@ -228,3 +228,26 @@ test('replacement work waits for and keeps exactly the paths it inherits; a live
   assert.equal(owns(S, 'src/own/new/x.js', ['src/own/new'], 'deviation-2'), false);
   assert.deepEqual(inFlightShared(S), ['src/p']);
 });
+
+test('corrective work does not run while the writer it follows has failed', { skip: WIN_SKIP, timeout: 120000 }, (t) => {
+  const shared = 'src/shared.txt';
+  const fx = run(t, { shared, bWrites: shared });
+  fx.behave({ a: { write: { 'src/a.txt': 'a1' } }, b: { exit: 1 }, c: { write: { 'src/c.txt': 'c1' } }, d: { write: { 'src/d.txt': 'd1' } }, fix: { write: { [shared]: 'fix' } } });
+  assert.equal(fx.cli('drive', { until: 'a' }).status, 0);
+  assert.equal(record(fx, { id: 'dev-fix', node: 'a', paths: [shared], brief: fx.prompt('fix') }).status, 0);
+  fx.cli('drive');
+  assert.deepEqual([fx.readState().nodes.b.state, fx.runs('fix').length], ['failed', 0]);
+});
+
+test('a node overwritten by the writer it follows takes its dependents with it in the same drive', { skip: WIN_SKIP, timeout: 120000 }, (t) => {
+  const shared = 'src/gen/x.txt';
+  const fx = run(t, { shared, bWrites: 'src/gen' });
+  assert.equal(record(fx, { id: 'dev-a', node: 'a', paths: [shared] }).status, 0);
+  fx.behave({ a: { write: { 'src/a.txt': 'a1', [shared]: 'from-b+a' } }, b: { write: { [shared]: 'from-b' } }, c: { write: { 'src/c.txt': 'c1' } }, d: { write: { 'src/d.txt': 'd1' } } });
+  assert.equal(fx.cli('drive').status, 0);
+  fx.editState((S) => { S.nodes.d.deps = ['a']; }); // d needs a (the DAG file keeps the approved order; only this run's schedule is probed)
+  writeFileSync(join(fx.repo, 'src/c.txt'), 'changed outside');
+  assert.equal(fx.cli('drive').status, 0);
+  assert.deepEqual(states(fx.readState()), ALL_DONE);
+  assert.equal(fx.runs('d').length, 2);
+});
