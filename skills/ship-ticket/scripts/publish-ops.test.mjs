@@ -25,6 +25,7 @@ import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTi
 const FORMER_NOTHING_RAN_LIMIT = 4;
 import { pinBaseRecord, baseCandidate } from './engine-base-read.mjs';
 import { planNarrativeDigest } from './engine-dag.mjs';
+import { planSync, applySync } from './base-recovery.mjs';
 import { durablePaths } from './lib/run-placement.mjs';
 import { CODEX_ROUTE, makeWorld, worldDeps, opts, effects, journal, journalFile, readState, writeState, WAVE_ID } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
@@ -115,6 +116,9 @@ const moveHead = (head) => { // a cooperating process fast-forwards the remote b
 if (c2 === 'list') {
   log({ kind: 'gh:list', argv: a });
   if (pub.move_on_list && !fs.existsSync(path.join(W, 'moved'))) moveHead(flag('head'));
+  if (pub.track_head) for (const p of st.prs) if (p.state === 'OPEN') { // as GitHub does: a push to the head branch moves the PR's head (ASTF-135)
+    const ls = spawnSync(${JSON.stringify(realGit)}, ['ls-remote', path.join(W, 'remote.git'), 'refs/heads/' + p.headRefName], { encoding: 'utf8' });
+    const oid = (ls.stdout.split('\\t')[0] || '').trim(); if (oid) p.headRefOid = oid; }
   const out = st.prs.filter((p) => !(st.hidden[p.number] > 0));
   for (const k of Object.keys(st.hidden)) if (st.hidden[k] > 0) st.hidden[k] -= 1;
   save();
@@ -138,6 +142,14 @@ if (c2 === 'create') {
   save();
   if (pub.lost_create) { fs.writeFileSync(path.join(W, 'killed'), 'gh:create'); process.kill(process.ppid, 'SIGKILL'); }
   process.stdout.write(url + '\\n');
+  process.exit(0);
+}
+if (c2 === 'edit') { // ASTF-135: only the reused PR's body
+  log({ kind: 'gh:edit', argv: a });
+  const p = st.prs.find((x) => x.number === Number(a[2]));
+  if (!p) { process.stderr.write('no such pull request'); process.exit(1); }
+  p.body = fs.readFileSync(flag('body-file'), 'utf8');
+  save();
   process.exit(0);
 }
 process.exit(2);
@@ -327,7 +339,7 @@ test('source: publication never forces, never merges, never runs a shell; no tag
   assert.ok(/`\$\{s\.oid\}:refs\/heads\/\$\{s\.branch\}`/.test(code), 'the push refspec is the exact OID to the exact ref');
   assert.ok(code.includes('`--title=${s.title}`') && code.includes("'--body-file'"), 'the title is one argv element; the body a file');
   assert.ok(code.includes("'--no-follow-tags', '--recurse-submodules=no'"), 'tags and submodules never ride the push');
-  assert.equal((code.match(/'--repo', `github\.com\/\$\{s\.owner\}\/\$\{s\.repo\}`/g) ?? []).length, 2, 'gh list and create name the host: GH_HOST cannot redirect');
+  assert.equal((code.match(/'--repo', `github\.com\/\$\{s\.owner\}\/\$\{s\.repo\}`/g) ?? []).length, 3, 'gh list, create and the reused PR\'s edit (ASTF-135) name the host: GH_HOST cannot redirect');
   const sup = readFileSync(join(HERE, 'supervisor.mjs'), 'utf8');
   assert.ok(!/localHead|authGit|spawnSync\(\s*'git'/.test(sup.slice(sup.indexOf('async function stepTicket'), sup.indexOf('// ---------------------------------------------------------------------------------------------------- tick'))), 'no git under the journal lock in stepTicket');
 });
@@ -374,6 +386,82 @@ test('Owner Merge + publication: adopt the SHIP commit, push it once (non-force)
   assert.deepEqual([ps.remote, ps.identity, ps.branch, ps.oid, ps.candidate, ps.ship_ready_seq], ['origin', IDENTITY, 'feat/T1', w.commit, w.X, 8]);
   assert.deepEqual(byOp.push.publish_spec.exclusions, ['.specs/plans/T1.md', 'session-log.md'], 'exactly S.pinned_exclusions: no manifest plan path or session log is added');
   assert.deepEqual([rs.owner, rs.repo, rs.branch, rs.base, rs.oid, rs.title, rs.identity], ['acme', 'widget', 'feat/T1', 'main', w.commit, 'T1: Widget: add a', IDENTITY]);
+});
+
+test('ASTF-135: after a routine base move of a PUBLISHED branch, the next generation publishes on the merge commit: a fast-forward push, the ONE PR reused (its body renewed), keyed by the generation', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { pub: { track_head: true } });
+  let J = await settleAll(w.dir);
+  assert.equal(J.ship_ready.T1.publication.pr.number, 100, 'generation 0 published');
+  // the base moves on the remote; the supervisor's Git step follows it (base-recovery.mjs): the pushed SHIP commit is kept, the new
+  // branch head is a merge commit with the new base's tree, the task delta stays uncommitted on top
+  const seed = join(w.dir, 'seed');
+  sh(seed, 'pull', '-q', w.bare, 'main');
+  writeFileSync(join(seed, 'NEWS.md'), 'another change\n');
+  sh(seed, 'add', '-A'); sh(seed, 'commit', '-q', '-m', 'another change'); sh(seed, 'push', '-q', w.bare, 'main');
+  const tip = sh(seed, 'rev-parse', 'HEAD');
+  sh(w.wt, 'fetch', '-q', 'origin', 'main');
+  const p = planSync(w.wt, { branch: 'feat/T1', oldBase: w.base, newBase: tip, writes: ['src'], head: true });
+  assert.equal(p.ok, true, JSON.stringify(p));
+  const a = applySync(w.wt, { ...p, branch: 'feat/T1' });
+  assert.equal(a.ok, true, JSON.stringify(a));
+  const N = sh(w.wt, 'rev-parse', 'HEAD');
+  assert.deepEqual([sh(w.wt, 'rev-parse', `${N}^1`), sh(w.wt, 'rev-parse', `${N}^2`), sh(w.wt, 'rev-parse', `${N}^{tree}`)], [w.commit, tip, sh(w.wt, 'rev-parse', `${tip}^{tree}`)], 'a merge commit of the pushed head and the new base, with the base tree');
+  // the engine's base generation (what `succeed` records), the fresh review and SHIP_READY of the SAME candidate on the new base
+  const mb = { remote: 'origin', identity: IDENTITY, ref: 'main', sha: tip, merge_base: tip };
+  const X = baseCandidate(w.wt, { config: { pinnedBase: { remote: 'origin' }, base: 'main' }, base: mb }, ['.specs/plans/T1.md', 'session-log.md']).candidate_id;
+  assert.equal(X, w.X, 'an unrelated base move keeps the candidate id: only the generation tells the publications apart');
+  const S = readState(w.dir, 'T1');
+  writeState(w.dir, 'T1', { ...S, seq: 20, events: [...S.events, { seq: 19, type: 'GATE', gate: 'ship-ready', ok: true, code: 'ship_ready' }], base: { ...mb, pinned_at_seq: 12 },
+    succession: { g: 1, generations: [{ g: 1, kind: 'base', review_required: true, git: { new_head: N } }] },
+    review_chain: [...S.review_chain, { review_execution: 'rx-g1', kind: 'original', outcome: 'PASS', candidate_id: X, generation: 1, second_opinion_route: 'codex', second_opinion_outcome: 'PASS' }],
+    freeze: { candidate: X, base: mb, seq: 15 }, local_proof: { candidate_id: X, commands: [{ name: 'unit', result: 'pass', exit_code: 0 }] }, ship_ready: { candidate_id: X, seq: 19, base: mb } });
+  const doc = JSON.parse(readFileSync(journalFile(w.dir), 'utf8'));
+  delete doc.ship_ready.T1; // the generation-0 hand-off no longer holds (the re-validation before publication superseded it)
+  writeFileSync(journalFile(w.dir), JSON.stringify(doc));
+  J = await settleAll(w.dir);
+  assert.deepEqual(J.blocked, {});
+  const gen1 = Object.values(J.ops).filter((o) => o.spec_kind === 'publish' && o.op_id.endsWith(`:c${X}.g1`));
+  assert.deepEqual(gen1.map((o) => [o.op, o.result?.outcome]).sort(), [['commit', 'published'], ['pr', 'published'], ['push', 'published']], 'the generation publishes under its own op ids');
+  const S2 = gen1.find((o) => o.op === 'commit').result.commit;
+  assert.deepEqual([sh(w.wt, 'rev-parse', `${S2}^`), sh(w.wt, 'rev-list', '--count', '--parents', '-n', '1', S2).split(' ').length], [N, 1], 'the SHIP commit sits on the merge commit');
+  assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), S2, 'pushed');
+  assert.equal(spawnSync(REAL_GIT, ['-C', w.wt, 'merge-base', '--is-ancestor', w.commit, S2]).status, 0, 'a fast-forward of what was pushed');
+  assert.ok(pushes(w.dir).every((e) => !e.argv.some((a) => /^(-f|--force.*|\+.*)$/.test(a))), 'never forced');
+  assert.deepEqual([count(w.dir, 'gh:create'), count(w.dir, 'gh:edit')], [1, 1], 'the ONE PR is reused, its body renewed');
+  const pr = ghState(w.dir).prs;
+  assert.deepEqual(pr.map((x) => [x.number, x.headRefOid]), [[100, S2]]);
+  assert.match(pr[0].body, /rx-g1/, 'the body names the generation\'s review');
+  assert.equal(J.ship_ready.T1.publication.pr.number, 100);
+  assert.equal(J.ship_ready.T1.publication.commit, S2);
+});
+
+for (const succession of [true, false]) test(`ASTF-135 review #4 / round 2 #2: ${succession ? 'a succession' : 'a default-config'} run's push child reads the base again right before the push: a moved base is a no-effect WAIT (no marker, nothing pushed), never a stale publication`, { skip: SKIP }, async (t) => {
+  const w = pubWorld(t);
+  const S0 = readState(w.dir, 'T1');
+  if (succession) writeState(w.dir, 'T1', { ...S0, config: { ...S0.config, succession: { version: 1 } } });
+  const seed = join(w.dir, 'seed');
+  writeFileSync(join(seed, 'NEWS.md'), 'moved\n');
+  sh(seed, 'add', '-A'); sh(seed, 'commit', '-q', '-m', 'the base moves'); sh(seed, 'push', '-q', w.bare, 'main');
+  const unread = { baseTip: () => ({ ok: false, code: 'base_tip_unreadable', reason: 'test: only the child reads the base here' }) };
+  const J = await runTicks(w.dir, 6, unread);
+  const push = Object.values(J.ops).find((o) => o.op === 'push');
+  assert.ok(push, JSON.stringify(Object.values(J.ops).map((o) => [o.op, o.state])));
+  assert.equal(push.wait?.cause, 'base_moved', JSON.stringify(push));
+  assert.equal(existsSync(push.files.act), false, 'no act marker: provably nothing written');
+  assert.deepEqual([pushes(w.dir).filter((e) => !e.argv.includes('ls-remote')).length, remoteRef(w.bare, 'refs/heads/feat/T1'), J.blocked], [0, null, {}]);
+});
+
+test('ASTF-135: a SHIP commit parent with content of its own is never accepted (only the merge base, or a descendant with exactly its tree)', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  writeFileSync(join(w.wt, 'EXTRA.md'), 'unreviewed\n');
+  sh(w.wt, 'add', 'EXTRA.md'); sh(w.wt, 'commit', '-q', '-m', 'content of its own');
+  const own = sh(w.wt, 'rev-parse', 'HEAD');
+  const S = readState(w.dir, 'T1');
+  writeState(w.dir, 'T1', { ...S, succession: { g: 1, generations: [{ g: 1, kind: 'base', git: { new_head: own } }] } });
+  const J = await settleAll(w.dir);
+  assert.equal(J.blocked.T1?.code, 'publish_parent_unrecognized', JSON.stringify(J.blocked));
+  assert.deepEqual([pushes(w.dir).length, count(w.dir, 'gh:create')], [0, 0]);
+  assert.equal(sh(w.wt, 'rev-parse', 'HEAD'), own, 'nothing committed');
 });
 
 test('reachability: a ticket the ENGINE reports ship_ready (SHIP_READY in RUN-STATE) is still published; without publication it is not stepped', { skip: SKIP }, async (t) => {

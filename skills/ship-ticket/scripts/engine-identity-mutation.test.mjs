@@ -75,7 +75,7 @@ export const IDENTITY_MUTANTS = [
   { tag: 'I20', name: 'reassess (flag on): S-12\'s base check re-reads the remote instead of taking the snapshot',
     edits: [{ file: GATES, from: '  const baseNo = pinnedBaseRefusal(E, idNo?.record);', to: '  const baseNo = pinnedBaseRefusal(E);' }] },
   { tag: 'I21', name: 'init: pinBaseRecord re-reads the URL despite the snapshot (good->evil->good pins evil under acme)',
-    edits: [{ file: BASE, from: '    const u = snap !== undefined ? { ok: true, url: snap.url } : remoteUrl(root, remote);', to: '    const u = remoteUrl(root, remote);' }] },
+    edits: [{ file: BASE, from: '  const u = snap !== undefined ? { ok: true, url: snap.url } : remoteUrl(root, remote);', to: '  const u = remoteUrl(root, remote);' }] }, // ASTF-135: in localPin, the pin's local checks
   { tag: 'I22', name: 'the push URL is parsed loosely (a port or another form passes when the slug matches)',
     edits: [{ file: GH, from: '  const a = strictGithub(url), b = push === null ? null : strictGithub(push);',
       to: "  const a = strictGithub(url), b = push === null ? null : (strictGithub(push) ?? { slug: String(push).toLowerCase().replace(/^ssh:\\/\\/[^@]*@/, '').replace(/:\\d+\\//, '/').replace(/\\.git$/, '') });" }] },

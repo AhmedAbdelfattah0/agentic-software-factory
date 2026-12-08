@@ -35,7 +35,7 @@ import { isEntrypoint } from './harness.mjs';
 import { truncatedOutputs } from './run-summary.mjs';
 import { eventLine, RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 import * as io from './engine-io.mjs';
-import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note, normDigest, sha, runStateEvents, gateInput,
+import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note, normDigest, sha, runStateEvents, gateInput, dagBinding,
   BEGIN, END, legacyApproval, securityOn, pairKey, auditOn, evidenceEntries, flatEntry, baseRef, pinnedBaseOn, dagReadWriteConflicts } from './engine-dag.mjs';
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
 import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent, subscribed } from './engine-attempts.mjs';
@@ -50,7 +50,8 @@ import { archiveRoot, readArchive, windowRefusal, sourceRefusal, adoptable, appl
 import { redChanges } from './engine-attempts.mjs';
 import { repoIdentityOn, earlyChecksOn, hostClaimRequiredOn, widthAdvisory } from './engine-dag.mjs';
 import { repoIdentityVersion, earlyChecksVersion, stageVersion, hostClaimVersion, successionVersion } from './engine-policy.mjs';
-import { successionOn, isObj } from './engine-dag.mjs';
+import { successionOn, isObj, REDENV_ADVICE, redEnvironmentMissing, recoveryDefaultsLegacy, namedBase } from './engine-dag.mjs';
+import { defaultRecovery, suppliedPin, sameFileAt } from './engine-base-read.mjs';
 import { succeed as succeedGeneration, headOid, transitionPhase } from './engine-succession.mjs'; // PR-4b
 import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal, stageBindingRefusal } from './stage-obligations.mjs';
 import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2: the CLI entry check only (main), never the library
@@ -497,6 +498,10 @@ async function bindStage(ctx, config, nodes, narrative, text) {
  * format-3 block the obligation matrix and inventory completeness), callable BEFORE approval: no lock, no state, no
  * START and no write. It also refuses a node that reads what a transitive dependent writes (dag_read_write_dependency,
  * STAB-410 F-9), a check init never runs. A DAG without config.securityPolicy is refused (security_policy_required: no START approves it).
+ * ASTF-135: a RED-capable DAG whose run follows its base (config.succession declared, or supplied by init) and declares no
+ * config.redEnvironment is refused (red_environment_required; init applies the same rule only to a START after RECOVERY_DEFAULTS_CUTOFF,
+ * so an approved plan is never re-approved for it); otherwise base_drift_recovery reports what init will supply, from the same local
+ * checks (a base branch the remote lacks is found only by init's pin read, which records it as a skip).
  * ctx: { repoRoot, ticket, dagFile, planFile?, catalogFile? }. Returns the obligation matrix, or throws a coded refusal.
  */
 export async function preflight(ctx) {
@@ -518,7 +523,14 @@ export async function preflight(ctx) {
   if (!m.ok) throw coded(m.code, `the §3a obligation matrix does not verify: ${(m.reasons ?? []).join('; ')}`);
   const stage = await bindStage(ctx, dag.config, dag.nodes, narrative, text);
   const wa = widthAdvisory(dag.config, dag.nodes); // Phase 0 G2: advisory only, never a refusal
-  return { ok: true, code: 'preflight_ok', writes: 'none', ...(wa ? { width_advisory: wa } : {}), block_format: block.policy, effective_pairs: block.pairs.length,
+  // ASTF-135 (BRD 6.6, 15.4): a NEW plan whose run follows its base (succession declared, or supplied by init) and can run RED declares
+  // how a checkout of its base is prepared for RED (the one predicate, lib/red-environment.mjs); init applies it only to a START after
+  // RECOVERY_DEFAULTS_CUTOFF (an already-approved plan is never re-approved for it)
+  const placement = initPlacement(ctx);
+  if (redEnvironmentMissing(doc.config, doc.nodes, { placement })) throw coded('red_environment_required', REDENV_ADVICE);
+  const recovery = defaultRecovery(ctx.repoRoot, doc, placement); // ASTF-135: what init will supply (the same decision init makes)
+  return { ok: true, code: 'preflight_ok', writes: 'none', ...(wa ? { width_advisory: wa } : {}),
+    base_drift_recovery: recovery.skipped ? { available: false, skipped: recovery.skipped } : { available: true, supplied: recovery.applied }, block_format: block.policy, effective_pairs: block.pairs.length,
     dropped_pairs: (block.na_pairs ?? []).length, counts: m.counts, matrix_digest: m.matrix_digest, matrix: m.matrix,
     ...(stage ? { stage: { policy_digest: stage.policy.policy_digest, merge_stage: stage.policy.merge_stage, stages: stage.policy.stages,
       obligations: stage.policy.deferred.map(d => d.row),
@@ -627,7 +639,26 @@ async function initLocked(ctx, placement) {
     try { raw = readFileSync(ctx.dagFile); } catch { throw coded('dag_invalid', 'dagFile unreadable'); }
     let doc;
     try { doc = JSON.parse(raw); } catch { throw coded('dag_invalid', 'DAG is not JSON'); }
-    const dag = validateEngineDag(doc, { ticket: ctx.ticket });
+    validateEngineDag(doc, { ticket: ctx.ticket }); // the approved DAG as written
+    // ASTF-135 (D2): the RED-environment rule of preflight, for a plan approved after it existed (earlier ones run as approved)
+    if (redEnvironmentMissing(doc.config, doc.nodes, { placement: E.P.placement }) && !recoveryDefaultsLegacy(start)) throw coded('red_environment_required', REDENV_ADVICE);
+    // ASTF-135: routine base-drift recovery by default. The effective config (the approved one plus what factoryDefaults supplies) is
+    // what every later step and S.config read, so the policy version and the state agree; the DAG bytes, the plan and START are untouched.
+    let defaults = defaultRecovery(ctx.repoRoot, doc, E.P.placement);
+    // D1: a SUPPLIED pin's refusal is a recorded skip (the run starts as approved, without recovery), never a stop, except an
+    // unreadable remote, which is thrown and retried (suppliedPin). A declared pin is read below, as it always was.
+    const supply = () => {
+      if (!defaults.applied.includes('pinnedBase')) return null;
+      const tried = suppliedPin(ctx.repoRoot, defaults.config);
+      if (tried.skip) defaults = { config: doc.config, applied: [], skipped: tried.skip };
+      return tried.pin ?? null;
+    };
+    // F2: a plan approved before recovery was the default is ADMITTED exactly as it was before (the DAG as written, its own base: every
+    // refusal it had, and no new one); what init supplies is applied only after admission. A later approval is admitted on the
+    // effective config and the pinned base it will run on.
+    const asWritten = recoveryDefaultsLegacy(start);
+    let supplied = asWritten ? null : supply();
+    let dag = validateEngineDag({ ...doc, config: asWritten ? doc.config : defaults.config }, { ticket: ctx.ticket }); // the admitted config
     const dagDigest = sha(raw);
     const narrative = text.slice(0, text.indexOf(BEGIN)) + text.slice(text.indexOf(END));
     await bindSecurity(ctx, dag.config, dag.nodes, start, text, narrative);
@@ -637,8 +668,21 @@ async function initLocked(ctx, placement) {
     // identity_unbound when it names no repository on github.com (nothing written); the pin is then read by that snapshot only
     const idBound = repoIdentityOn(dag) ? bindIdentity(ctx.repoRoot, dag.config.pinnedBase.remote) : null;
     if (idBound && !idBound.ok) throw coded(idBound.code, idBound.reasons.join('; '));
-    const pin = pinnedBaseOn(dag) ? pinBaseRecord(ctx.repoRoot, dag.config, idBound?.record) : null; // before the declaration read: it reads at the base
+    let pin = supplied ?? (pinnedBaseOn(dag) ? pinBaseRecord(ctx.repoRoot, dag.config, idBound?.record) : null); // before the declaration read: it reads at the base
     const testKinds = await bindTestKinds(ctx, dag.config, text, pin ? { base: pin.base, config: dag.config } : null);
+    // F2: an earlier approval, admitted as written: only now is what init supplies applied (a supplied pin read now, its skip recorded)
+    if (asWritten && defaults.applied.length) {
+      supplied = supply();
+      // the one base-reading admission (the test-kinds declaration) must read the same at the pin as it did at admission: else the run
+      // would go on under a requirement it was never admitted with (or without one it was refused for), so it stays unpinned
+      const { DECLARATION_PATH } = supplied ? await import('./test-kinds.mjs') : {};
+      const admittedAt = namedBase(dag.config) ?? 'HEAD'; // where bindTestKinds read it above (unpinned)
+      if (supplied && !sameFileAt(ctx.repoRoot, DECLARATION_PATH, admittedAt, supplied.base.merge_base)) {
+        defaults = { config: doc.config, applied: [], skipped: { code: 'declaration_differs_at_pin', reason: `${DECLARATION_PATH} at the pinned base ${supplied.base.merge_base} is not the one at ${admittedAt}, which admitted this approval` } };
+        supplied = null;
+      }
+      if (defaults.skipped === null) { dag = validateEngineDag({ ...doc, config: defaults.config }, { ticket: ctx.ticket }); pin = supplied ?? pin; }
+    }
     // ASTF-139 (BRD 5.7): the planning debate a plan owes is verified HERE, whatever the entry point: the same start-check debate verification
     const debate = debateEvidence(text, start, { repo: ctx.repoRoot });
     if (debate.errors.length) throw coded(debate.errors[0].code, debate.errors.map((e) => e.message).join('; '));
@@ -647,9 +691,7 @@ async function initLocked(ctx, placement) {
     // records low but is sensitive, or has no readable record, cannot start implementation without verified evidence (BRD 5.7)
     const facts = { config: dag.config, nodes: Object.fromEntries(dag.nodes.map((n) => [n.id, n])) };
     if (classObligations(classification, facts).debate && !debate.attested) throw coded('planning_debate_missing', 'this plan owes a planning debate (BRD 5.7: no explicit low + STANDARD classification, or a sensitive DAG) and has no verified evidence');
-    const bound = events.filter(e => e.event === 'DAG_BOUND' && e.run_id === ctx.runId);
-    const listed = narrative.includes(dagDigest) || narrative.includes(dagDigest.replace(/^sha256:/, 'sha256-'));
-    const binding = listed ? 'plan' : bound.length === 1 && normDigest(bound[0].dag_digest) === dagDigest ? 'dag_bound' : null;
+    const binding = dagBinding(text, events, ctx.runId, dagDigest); // the one binding check (the supervisor's pre-init read uses it too)
     if (!binding) throw coded('dag_unbound', 'the DAG digest is neither in the approved plan nor in exactly one DAG_BOUND of this run');
     // ASTF-165: a check the plan names no source for is added as a spec during the run, which only a formatted runner can report. A
     // project whose runner has no supported format names a command for each check instead (with no command at all nothing ships).
@@ -674,6 +716,9 @@ async function initLocked(ctx, placement) {
         { stage: stage !== null, hostClaims: hostClaimRequiredOn(dag), succession: successionOn(dag) }), ...(testKinds ? { test_kinds: testKinds } : {}),
       ...(E.P.placement === 'durable' ? { durable: { version: 1, worktree: worktreeTop(ctx.repoRoot) } } : {}), ...(stage ? { stage: initialStage(stage.policy) } : {}),
       ...(successionOn(dag) ? { succession: { g: 0, generations: [], head: headOid(ctx.repoRoot) } } : {}) }; // PR-4b
+    // ASTF-135: what init supplied (or why it supplied nothing): the record a parked drift names. A legacy (per-worktree) run, the
+    // frozen-byte escape hatch, records nothing: it stays byte for byte the run it was before
+    if (E.P.placement === 'durable') note(E.S, 'FACTORY_DEFAULTS', defaults.skipped ? { applied: [], skipped: defaults.skipped } : { applied: defaults.applied, skipped: null });
     if (pin) {
       note(E.S, 'BASE_PINNED', { ...pin.base });
       E.S.base = { ...pin.base, pinned_at_seq: E.S.seq };

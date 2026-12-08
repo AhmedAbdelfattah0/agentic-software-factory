@@ -561,10 +561,14 @@ test('P4-10 guards: a run without the flag keeps the frozen route, refusals and 
   assert.throws(() => validateEngineDag(dag({ ...PIN, durableRun: false, succession: { version: 1 } })), /succession needs/);
   assert.throws(() => validateEngineDag(dag({ ...PIN, repoIdentity: true, succession: { version: 1 } })), /no config.repoIdentity/);
   assert.throws(() => validateEngineDag(dag({ ...PIN, succession: { version: 2 } })), /exactly \{ version: 1 \}/);
-  assert.throws(() => validateEngineDag(dag({ ...PIN, redEnvironment: { setup: [] } })), /redEnvironment needs config.succession/);
+  // ASTF-135: a RED environment (and a redBaseline) may be declared where init supplies succession (a durable run without repoIdentity)
+  assert.ok(validateEngineDag(dag({ redEnvironment: { setup: [] } })));
+  assert.throws(() => validateEngineDag(dag({ ...PIN, durableRun: false, redEnvironment: { setup: [] } })), /redEnvironment needs config.succession/);
+  assert.throws(() => validateEngineDag(dag({ ...PIN, repoIdentity: true, redEnvironment: { setup: [] } })), /redEnvironment needs config.succession/);
   assert.throws(() => validateEngineDag(dag({ ...SUCCESSION, redEnvironment: { setup: [{ cmd: '' }] } })), /redEnvironment must be exactly/);
   assert.throws(() => validateEngineDag(dag({ ...SUCCESSION, redEnvironment: { setup: [], link: true } })), /redEnvironment must be exactly/);
-  assert.throws(() => validateEngineDag({ ...dag(PIN), nodes: [{ ...nodes[0], redSpecs: [{ file: 's.mjs', name: 'n' }], redBaseline: [{ path: 'a', harness: 'b' }] }] }), /redBaseline needs config.succession/);
+  assert.throws(() => validateEngineDag({ ...dag({ ...PIN, durableRun: false }), nodes: [{ ...nodes[0], redSpecs: [{ file: 's.mjs', name: 'n' }], redBaseline: [{ path: 'a', harness: 'b' }] }] }), /redBaseline needs config.succession/);
+  assert.ok(validateEngineDag({ ...dag(PIN), nodes: [{ ...nodes[0], redSpecs: [{ file: 's.mjs', name: 'n' }], redBaseline: [{ path: 'a', harness: 'b' }] }] }));
   assert.ok(validateEngineDag(dag(SUCCESSION)));
   assert.ok(validateEngineDag(dag({ ...SUCCESSION, durableRun: { version: 1 } })));
 });
@@ -1490,8 +1494,16 @@ test('D13-4 a ui run: the artifact plus an in-scope node write is recorded; the 
 // again, a follow-up commit pushed without force. Nothing here runs CI (the project's CI is outside the engine): the "CI fix"
 // is the edit an orchestrator makes after reading a red CI result.
 
-test('P4-15 P4-15b a CI-driven correction after SHIP_READY, the commit and the push: correction generation, renewed proof, fresh review, ship-ready, fast-forward follow-up push; no owner RETRY; a CI fix outside every node\'s writes is refused', { skip: SKIP }, (t) => {
-  const { fx, o } = run(t, { nodes: [{ id: 'r', writes: ['spec/red.test.mjs'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] },
+test('P4-15 P4-15b a CI-driven correction after SHIP_READY, the commit and the push: correction generation, renewed proof, fresh review, ship-ready, fast-forward follow-up push; no owner RETRY; a CI fix outside every node\'s writes is refused', { skip: SKIP }, (t) => ciCorrection(t));
+// ASTF-135: the same correction on a run whose recovery init SUPPLIED (the DAG declares only its RED environment): the base has not moved, so
+// the correction re-reviews and republishes fast-forward exactly as on a declared succession run; the default never blocks it
+test('ASTF-135 P4-15 on a defaulted run: a CI correction re-reviews and republishes on the same branch, base unmoved', { skip: SKIP }, (t) => {
+  const fx = ciCorrection(t, { redEnvironment: { setup: [] } });
+  const S = stateOf(fx);
+  assert.deepEqual([S.config.pinnedBase, S.config.succession, S.events.find((e) => e.type === 'FACTORY_DEFAULTS').applied], [{ remote: 'origin' }, { version: 1 }, ['pinnedBase', 'succession']]);
+});
+function ciCorrection(t, config = SUCCESSION) {
+  const { fx, o } = run(t, { config, nodes: [{ id: 'r', writes: ['spec/red.test.mjs'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] },
     { id: 'impl', deps: ['r'], writes: ['src'] }],
     behaviour: { r: { write: { 'spec/red.test.mjs': spec() } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } } } });
   const before = shipped(fx);
@@ -1535,7 +1547,8 @@ test('P4-15 P4-15b a CI-driven correction after SHIP_READY, the commit and the p
   mkdirSync(join(fx.repo, 'other'), { recursive: true });
   writeFileSync(join(fx.repo, 'other', 'broken-elsewhere.mjs'), 'export const fixed = true;\n');
   refused(succeed(fx, { kind: 'correction', reason: 'CI blocker outside the ticket', paths: ['other/broken-elsewhere.mjs'] }), 'succession_out_of_scope');
-});
+  return fx;
+}
 
 // ---------------------------------------------------------------------------
 // SCRUM-124 pilot defect: a review REPAIR that edits a RED spec, accepted and CONFIRMed, left RED unbound with nothing to renew it
