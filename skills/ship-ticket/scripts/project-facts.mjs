@@ -3,7 +3,8 @@
  * ASTF-162 (BRD 3.3, 3.4): what project discovery found, kept for the next task. One JSON file per repository,
  * `<git-common-dir>/ai-skills/ship-ticket/project-facts.json`: shared by every work tree, never inside one.
  *
- * Each fact records the repository-relative paths it was read from and what they held then:
+ * Each fact records the repository-relative paths it was read from and what they held when it was read (`capture`,
+ * read-only, taken before reading them; `put` does not store a fact whose paths changed since):
  *   a file       its blob id (the work tree's bytes, unfiltered);
  *   a directory  the names directly in it (tracked or not ignored), so an added or removed file is seen;
  *   nothing      `absent`, so a path that appears is seen.
@@ -12,7 +13,8 @@
  * No lock: a concurrent `put` can drop another's fact, which is then discovered again.
  *
  * Usage: project-facts.mjs get --repo <dir>
- *        project-facts.mjs put --repo <dir> --file <json: [{ id, value, sources: [path, ...] }]>
+ *        project-facts.mjs capture --repo <dir> --path <p> [--path <p> ...]
+ *        project-facts.mjs put --repo <dir> --file <json: [{ id, value, sources: <what capture returned> }]>
  */
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -82,7 +84,7 @@ export function getFacts(repo) {
     for (const [path, was] of sources) {
       let now = null;
       try { now = stateOf(root, citedPath(path)); } catch { /* unreadable now: stale */ }
-      if (now !== was) changed.push({ path, why: now === 'absent' ? 'missing' : was === 'absent' ? 'appeared' : 'changed' });
+      if (now !== was) changed.push({ path, why: why(was, now) });
     }
     if (changed.length || !sources.length) stale.push({ id, changed });
     else facts[id] = { value: f.value, sources: sources.map(([p]) => p) };
@@ -90,27 +92,45 @@ export function getFacts(repo) {
   return { schema: FACTS_SCHEMA, file, facts, stale };
 }
 
-/** Adds or replaces the given facts, each bound to what its sources hold now. Every other fact is kept. */
+/** What each path holds now, to be handed back to `put` with the value read from it. Reads only. */
+export function captureSources(repo, paths) {
+  const root = rootOf(repo);
+  return { schema: FACTS_SCHEMA, sources: Object.fromEntries(paths.map(citedPath).map((p) => [p, stateOf(root, p)])) };
+}
+
+const why = (was, now) => (now === 'absent' ? 'missing' : was === 'absent' ? 'appeared' : 'changed');
+
+/**
+ * Adds or replaces the given facts, each bound to the states captured before its value was read. A fact whose sources no
+ * longer hold them is not stored (`changed`: capture and read again). Every other fact is kept.
+ */
 export async function putFacts(repo, entries) {
   if (!Array.isArray(entries)) throw new Error('facts must be a JSON array of { id, value, sources }');
-  const root = rootOf(repo), file = factsFile(repo), facts = new Map(Object.entries(load(file)));
+  const root = rootOf(repo), file = factsFile(repo), facts = new Map(Object.entries(load(file))), stored = [], changed = [];
   for (const e of entries) {
     if (!SAFE_ID.test(e?.id ?? '') || e.value === undefined) throw new Error('each fact needs a safe id and a value');
-    if (!Array.isArray(e.sources) || !e.sources.length) throw new Error(`fact ${e.id} cites no source: it could never become stale`);
-    facts.set(e.id, { value: e.value, sources: Object.fromEntries(e.sources.map(citedPath).map((p) => [p, stateOf(root, p)])) });
+    const sources = e.sources && typeof e.sources === 'object' && !Array.isArray(e.sources) ? Object.entries(e.sources) : null;
+    if (!sources) throw new Error(`fact ${e.id}: sources is the object \`capture\` returned, path to state`);
+    if (!sources.length) throw new Error(`fact ${e.id} cites no source: it could never become stale`);
+    const moved = sources.flatMap(([p, was]) => { const now = stateOf(root, citedPath(p)); return now === was ? [] : [{ path: p, why: why(was, now) }]; });
+    if (moved.length) { changed.push({ id: e.id, changed: moved }); continue; }
+    facts.set(e.id, { value: e.value, sources: Object.fromEntries(sources.map(([p, was]) => [citedPath(p), was])) });
+    stored.push(e.id);
   }
-  await writeStateAtomic(file, { schema: FACTS_SCHEMA, facts: Object.fromEntries(facts) });
-  return { schema: FACTS_SCHEMA, file, stored: entries.map((e) => e.id) };
+  if (stored.length) await writeStateAtomic(file, { schema: FACTS_SCHEMA, facts: Object.fromEntries(facts) });
+  return { schema: FACTS_SCHEMA, file, stored, changed };
 }
 
 export async function main(argv) {
   const [cmd, ...rest] = argv;
   const flags = {};
-  for (let i = 0; i < rest.length; i += 2) flags[rest[i].replace(/^--/, '')] = rest[i + 1];
+  for (let i = 0; i < rest.length; i += 2) (flags[rest[i].replace(/^--/, '')] ??= []).push(rest[i + 1]);
   const keys = Object.keys(flags).sort().join(',');
-  if (cmd === 'get' && keys === 'repo' && flags.repo) return getFacts(flags.repo);
-  if (cmd === 'put' && keys === 'file,repo' && flags.repo && flags.file) return putFacts(flags.repo, JSON.parse(readFileSync(flags.file, 'utf8')));
-  throw new Error('usage: project-facts.mjs get --repo <dir> | put --repo <dir> --file <facts.json>');
+  const one = (k) => flags[k]?.length === 1 && flags[k][0];
+  if (cmd === 'get' && keys === 'repo' && one('repo')) return getFacts(one('repo'));
+  if (cmd === 'capture' && keys === 'path,repo' && one('repo') && flags.path.every(Boolean)) return captureSources(one('repo'), flags.path);
+  if (cmd === 'put' && keys === 'file,repo' && one('repo') && one('file')) return putFacts(one('repo'), JSON.parse(readFileSync(one('file'), 'utf8')));
+  throw new Error('usage: project-facts.mjs get --repo <dir> | capture --repo <dir> --path <p>... | put --repo <dir> --file <facts.json>');
 }
 
 if (isEntrypoint(import.meta.url, { pinned: false })) {

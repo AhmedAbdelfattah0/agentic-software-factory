@@ -239,5 +239,5 @@ test('ASTF-162: understand.md reads the discovery cache first and refreshes only
   has(understand, 'discover only what is `stale` or not there yet');
   has(understand, 'deployment, git and branching conventions');
   has(understand, 'The cache holds data only, never an approval');
-  has(understand, '`put` writes, so run it as the first action after plan approval, before any source edit');
+  has(understand, '`put` writes, so run it as the first action after plan approval, before any source edit'); has(understand, 'it is always read live and never cached'); has(understand, 'Before reading the files a fact comes from, run `capture --repo <worktree> --path <p>...`');
 });

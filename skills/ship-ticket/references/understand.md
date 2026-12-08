@@ -205,11 +205,17 @@ A parity check against a *moving* reference passes vacuously.
 **Read what earlier tasks discovered first:** `node scripts/project-facts.mjs get
 --repo <worktree>`. Use the `facts` it returns without rediscovering them;
 discover only what is `stale` or not there yet. `get` only reads, so it runs inside
-Plan Mode; `put` writes, so run it as the first action after plan approval, before
-any source edit (it binds each fact to what its sources hold at that moment):
-`put --repo <worktree> --file <json outside the worktree>`, with `[{ "id", "value", "sources" }]`.
+Plan Mode. Before reading the files a fact comes from, run `capture --repo <worktree>
+--path <p>...` (read-only too) and keep the `sources` it prints. `put` writes, so run
+it as the first action after plan approval, before any source edit:
+`put --repo <worktree> --file <json outside the worktree>`, with
+`[{ "id", "value", "sources" }]`. It does not store a fact whose sources changed
+since the capture (`changed`): capture and read those again.
 Facts cover the stack, the commands, CI and verification, deployment, git and
-branching conventions, and the repository's instructions. `sources` are the
+branching conventions, and the repository's instructions. What comes from Git
+metadata or the host (the remote and its default branch, existing branches, branch
+protection) has no file to invalidate it: it is always read live and never cached.
+The captured paths are the
 repository paths the fact was read from: the files themselves, each directory
 where a new file would change the answer (the CI configuration's directory; `.`
 for which manifests and instruction files exist), and a file looked for and not
