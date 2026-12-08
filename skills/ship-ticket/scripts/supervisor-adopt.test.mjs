@@ -255,6 +255,12 @@ test('ASTF-173 the composite shape: a hand-driven approved run is taken over in 
   assert.equal(Object.values(J.ops).some((o) => /review.*\.f\d/.test(o.op_id)), false, 'no review was refused');
   assert.equal(S.base.merge_base, h.tip);
   assert.deepEqual([S.ship_ready.candidate_id, S.local_proof.candidate_id], [cand, cand]);
+  // ASTF-166 (BRD 10): this run owes the post-BUILD adversarial examination (S.adversarial 1): the taken-over run's ONE original review
+  // performed it on the built candidate, the record is in the review chain and SHIP_READY carries it (never skipped by the take-over)
+  assert.equal(S.adversarial, 1);
+  const examinedRows = new Map(S.review_chain[0].adversarial_rows.map((r) => [r.subject, r.outcome]));
+  for (const subject of ['inputs-boundaries', 'repeat-concurrency', 'partial-failure', 'authority-integrity', 'test-effectiveness']) assert.equal(examinedRows.get(subject), 'PASS', `owed subject ${subject} examined`);
+  assert.ok(S.adversarial_verified?.candidate_id === cand, 'ship-ready verified the examination for this candidate');
   // publication (BRD 15.6): the branch and its one open PR reused, fast-forward only, hand commits ancestors of what is published
   const rec = J.ship_ready['T-1'].publication;
   assert.equal(rec.candidate, cand);
