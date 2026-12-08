@@ -95,7 +95,7 @@ export function examRefusal(S, root, input, rows) {
   if (failed.length && !(input.primary?.outcome === 'FAIL' && fixes.length))
     return { ...no('adversarial_rows_unbacked', [`adversarial row(s) ${failed.map((r) => r.subject).join(', ')} FAIL: the primary must FAIL with a finding to fix`]), subjects: failed.map((r) => r.subject) };
   // ASTF-164 (BRD 14.8, 19.7): a defect no probe shows names the finding whose confirmed fix verifies it
-  const unlinked = failed.filter((r) => (r.probe === undefined && (r.subject === EFFECTIVENESS || !probeRunner(S.config))) && !fixes.some((d) => d.finding_id === r.finding));
+  const unlinked = failed.filter((r) => (r.probe === undefined && (r.subject === EFFECTIVENESS || !probeRunner(S.config))) && !(fixes.some((d) => d.finding_id === r.finding) && [...(input.primary?.findings ?? []), ...(input.second_opinion?.findings ?? [])].some((x) => x?.id === r.finding)));
   if (unlinked.length) return { ...no('adversarial_rows_unbacked', [`adversarial row(s) ${unlinked.map((r) => r.subject).join(', ')} FAIL without a probe: name the finding to fix in "finding"`]), subjects: unlinked.map((r) => r.subject) };
   if (!probeRunner(S.config)) return null;
   for (const r of failed) {

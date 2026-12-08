@@ -18,7 +18,7 @@ import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { retryEvent, securityEvents, classedAuthority, actorClass } from './engine-authority.mjs';
 import { deviationReview, applyDeviationRows, standingObjectiveFail, openDeviations } from './engine-deviation.mjs'; // ASTF-133
-import { claimsOn, surfaceClaims, declaredInputs, droppedKey, recordPending, securityRowsRefusal as declRowsRefusal, applySecurityRows, omissionRefusal, unjudgedRefusal, owedProof, securityFailures, PROOF_REFUSALS, checkMissingRefusal, checkUnprovenRefusal, checkSpecs, checkResults, unverifiedChecks } from './engine-security-decl.mjs'; // ASTF-134
+import { claimsOn, surfaceClaims, declaredInputs, droppedKey, recordPending, securityRowsRefusal as declRowsRefusal, applySecurityRows, omissionRefusal, unjudgedRefusal, owedProof, PROOF_REFUSALS, checkMissingRefusal, checkUnprovenRefusal, checkSpecs, checkResults, unverifiedChecks } from './engine-security-decl.mjs'; // ASTF-134
 import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
@@ -412,10 +412,6 @@ export async function runProof(E, { only = null, resolved = null, failures = nul
     try { rows = await failedControls(E, failures.inputs.candidate_id, commands, spec_results, never); }
     catch (e) { rows = [{ name: 'controls', exit_code: null, error: `control evaluation failed: ${e.message}`, class: 'verification' }]; }
     if (rows.length) failures.rec = recordProofFailure(E, failures.rec, rows, failures.inputs, failures.phase);
-    // ASTF-164: a complete run with every security verification passed: a later failure is a new one, not "no progress" on an old one
-    if (securityOn(E.S) && !never.size && !securityFailures(E.S, { failed: [...rows, ...commands.filter(c => c.result !== 'pass').map(c => ({ name: c.name, class: 'verification' }))] }).length) {
-      (E.S.security ??= {}).proof_clean = (E.S.security.proof_clean ?? 0) + 1;
-    }
     consumeRerun(E); // the run is complete: a diagnosed re-run is spent
   }
   await E.commit();
@@ -1187,7 +1183,9 @@ async function failedControls(E, candidate, commands, spec_results, never = new 
 /** ASTF-164: a ship-ready or prove refusal over this candidate's security verification is recorded as owed work. */
 const owing = (gate) => async (E, input, candidate) => {
   const v = await gate(E, input, candidate);
-  if (!v.ok && PROOF_REFUSALS.has(v.code)) owedProof(E.S, candidate, E.S.local_proof?.inputs?.merge_base);
+  // a gate that accepted verified every mandatory control and check: a later failure is a new one, not "no progress" on an old one
+  if (v.ok && securityOn(E.S)) (E.S.security ??= {}).proof_clean = (E.S.security.proof_clean ?? 0) + 1;
+  else if (PROOF_REFUSALS.has(v.code)) owedProof(E.S, candidate, E.S.local_proof?.inputs?.merge_base);
   return v;
 };
 

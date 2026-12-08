@@ -293,7 +293,7 @@ export function unjudgedRefusal(S) {
 // ---- the supervisor's read: what to record next ------------------------------------------------------------------------
 
 /** ASTF-164: the refusals a failed or incomplete proof gives. */
-export const PROOF_REFUSALS = new Set(['missing_local_proof', 'control_unproven', 'proof_failed', 'proof_failure_unresolved', 'proof_remediation_required', 'proof_entry_timeout', 'security_check_unproven']);
+export const PROOF_REFUSALS = new Set(['missing_local_proof', 'control_unproven', 'proof_failed', 'proof_failure_unresolved', 'proof_remediation_required', 'proof_entry_timeout', 'early_check_failed', 'security_check_unproven']);
 
 /**
  * ASTF-164 (BRD 14.8, 14.9): the security rows of a proof failure ('control <boundary>:<control>', 'check <category>', or the
@@ -318,7 +318,9 @@ export function owedProof(S, candidate, mergeBase) {
 /** The node that repairs `name`: a check's spec file owner; a control's declared boundary owner, else the node built on its spec node. */
 function fixerOf(S, name) {
   const category = /^check (\w+)/.exec(name)?.[1];
-  const specFile = category && checkSource(S, category)?.specs?.[0]?.file;
+  const specs = (category && checkSource(S, category)?.specs) || [];
+  const passed = (x) => (S.local_proof?.spec_results ?? []).some(r => r.file === x.file && r.name === x.name && r.status === 'pass');
+  const specFile = (specs.find(x => !passed(x)) ?? specs[0])?.file;
   if (specFile && ownerOf(S, specFile)) return ownerOf(S, specFile);
   const boundary = /^control (.+):[^:]+$/.exec(name)?.[1];
   const declared = decls(S).flatMap(d => d.surfaces).find(x => x.boundary_id === boundary);
@@ -357,9 +359,10 @@ export function securityRequest(S) {
         `Examine each path. For a new or changed trust boundary, declare it as a surface (boundary_id, kind, path, principals). A signal that is not a boundary gets a classification with its reason and cited facts. ${claimsOn(S) ? `${NOT_A_BOUNDARY} ` : ''}Declare them in your ship-ticket-report under "security": { "surfaces": [...], "classifications": [...] }. Never declare away a real boundary: an independent reviewer judges every declaration against the code.`, ''].join('\n') });
   }
   if (p.kind === 'proof') { // one owner's failures per round; the next proof returns the rest
+    if (S.local_proof?.candidate_id !== p.candidate_id) return null; // the code or its base moved since: the next proof speaks
     const node = fixerOf(S, p.failed[0]), mine = p.failed.filter(n => fixerOf(S, n) === node);
     // no progress is the same failure with no fully verified proof since (S.security.proof_clean counts those)
-    return ask(p.seq, `${mine.join(', ')} (${p.candidate_id})`, `sec-proof-${node}-${h([mine, S.security.proof_clean ?? 0])}`, { node,
+    return ask(p.seq, `${mine.join(', ')} (${p.candidate_id})`, `sec-proof-${node.slice(0, 40)}-${h([node, mine, S.security.proof_clean ?? 0])}`, { node,
       reason: `mandatory security verification did not pass (${mine.join(', ')}): the builder fixes the cause and the proof runs again`,
       brief_text: [`NODE=sec-proof-${node}`, '# ship-ticket security remediation',
         `The proof of this change did not pass this mandatory security verification: ${JSON.stringify(mine)} (proof failure ${p.failure}).`,
@@ -383,7 +386,7 @@ export function securityRequest(S) {
     const all = [...p.delta_pairs].sort();
     const node = ownerOfPair(all[0]);
     const delta = all.filter(k => ownerOfPair(k) === node);
-    const tag = delta[0].slice(0, delta[0].lastIndexOf(':')).replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 60); // a deviation id is a safe name (a boundary id may be 'POST /orders')
+    const tag = delta[0].slice(0, delta[0].lastIndexOf(':')).replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 40); // a deviation id is a safe name (a boundary id may be 'POST /orders')
     // the specs: a declaration (of any later attempt) naming a spec for every delta pair
     const specOf = new Map();
     for (const d of decls(S).filter(x => x.node)) for (const c of d.controls) if (!specOf.has(`${c.boundary}:${c.control}`)) specOf.set(`${c.boundary}:${c.control}`, { node: d.node, specs: c.specs }); // a node-less declaration names no spec owner

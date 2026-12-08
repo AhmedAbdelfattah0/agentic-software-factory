@@ -55,7 +55,8 @@ export function securityOutcomes(S, { candidate, pairs = [], dropped = [], specs
     if (!found.includes(r.subject)) return row(name, { outcome: 'PASSED', evidence: r.evidence });
     const ran = S.adversarial_verified?.candidate_id === candidate ? S.adversarial_verified.probes ?? [] : [];
     const first = defects.findLast(x => x.subject === r.subject);
-    const probe = first?.probe && ran.includes(first.probe.file) ? `probe ${first.probe.file} "${first.probe.name}" passes; `
+    const withdrawn = chain.some(x => (x.adversarial_rows ?? []).some(w => (w.withdraws ?? []).includes(first?.probe?.file)));
+    const probe = first?.probe && !withdrawn && ran.includes(first.probe.file) ? `probe ${first.probe.file} "${first.probe.name}" passes; `
       : `reviewer judgment on finding ${first?.finding ?? 'of the examination'}; `;
     return row(name, { outcome: 'FIXED_AND_VERIFIED', evidence: `${probe}${last.kind} review ${last.review_execution} of this candidate` });
   });
