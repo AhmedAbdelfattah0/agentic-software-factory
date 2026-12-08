@@ -270,7 +270,7 @@ test('[ASTF-173] a v1 state from before quiescence tracking (legacy placement) i
   const ad = fx.cli('adopt', { from: ar.out.archive }, { runId: 'run-2' });
   assert.equal(ad.status, 0, ad.stdout + ad.stderr);
   assert.deepEqual(ad.out.adoption.adopted, ['a']);
-  assert.equal(fx.readState().policy_version, 1, 'the adopting run keeps its own recorded version');
+  assert.equal(fx.readState().policy_version, 101, 'the adopting run keeps its own recorded version (a new run: core 1 + 100)');
 });
 
 test('[AC2] the carrier refuses to authorize a REPAIR from the engine state of an unsupported run', async (t) => {

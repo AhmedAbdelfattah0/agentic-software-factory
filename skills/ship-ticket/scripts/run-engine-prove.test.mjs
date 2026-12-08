@@ -81,7 +81,7 @@ test('E1 [342] the declared working-tree secrets check fails `gate prove` before
   assert.ok(files.some(f => f.endsWith('.envelope.json')), 'the attempt files were looked at');
   assert.deepEqual(files.filter(f => readFileSync(f, 'utf8').includes('SECRET-abc123')), [], 'scanner output (which echoes a secret) is never kept');
   // REVIEW is refused: no review record, no freeze.
-  refused(fx.gate('review', passReview('rx-1', cand)), 'prove_required');
+  refused(fx.gate('review', passReview('rx-1', cand), { prove: false }), 'prove_required');
   assert.deepEqual(fx.readState().review_chain, []);
   assert.equal(fx.readState().freeze ?? null, null);
   // The builder removes the secret: prove passes on the new candidate, then REVIEW is accepted.
@@ -242,14 +242,14 @@ test('E5 a pre-review proof is reused at ship-ready only while candidate, base, 
     ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
     ok(fx.gate('prove', {}));
     fx.env.PATH = join(fx.root, 'other-bin') + (POSIX ? ':' : ';') + fx.env.PATH;
-    refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'prove_required');
+    refused(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }), 'prove_required');
   });
   await t.test('the base moved (an empty commit on config.base HEAD) -> review refuses the stale prove', async (t) => {
     const { fx } = toolFixture(t);
     ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
     ok(fx.gate('prove', {}));
     git(fx.repo, 'commit', '-q', '--allow-empty', '-m', 'base moves');
-    refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'prove_required');
+    refused(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }), 'prove_required');
   });
 });
 

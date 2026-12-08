@@ -62,14 +62,14 @@ test('G1 an engine killed while a prove re-run command runs leaves no proof or e
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   ok(fx.gate('prove', {}), 'generation 1 completes and passes');
   await interruptedProve(fx, h);
-  refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'prove_required');
+  refused(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }), 'prove_required');
   assert.deepEqual(fx.readState().review_chain, []);
   assert.equal(fx.readState().prove_generation?.state, 'running', 'the in-progress marker was persisted before the command was released and survives the crash');
   // Recovery: resume settles the dead attempt (the invalidation survives it), then only a completed new generation makes REVIEW eligible.
   rmSync(h.hold, { force: true });
   fx.cli('resume');
   assert.notEqual(fx.readState().prove_generation.state, 'completed', 'recovery never completes the interrupted generation');
-  refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'prove_required');
+  refused(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }), 'prove_required');
   ok(fx.gate('prove', {}));
   ok(fx.gate('review', passReview('rx-1', fx.candidate())));
 });
@@ -98,7 +98,7 @@ test('G2 [security policy 2] an interrupted prove generation is not eligible for
   const cand = fx.candidate();
   const review = passReview('rx-1', cand, { primary: primaryReview(cand, { rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' },
     ...ids.map(id => ({ subject_id: id, outcome: 'PASS', evidence: SPEC_FILE }))] }) });
-  refused(fx.gate('review', review), 'prove_required');
+  refused(fx.gate('review', review, { prove: false }), 'prove_required');
   assert.deepEqual(fx.readState().review_chain, []);
 });
 

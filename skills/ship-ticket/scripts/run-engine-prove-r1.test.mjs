@@ -141,7 +141,7 @@ test('S3 [security policy 2] prove and REVIEW refuse while a pair spec is skippe
     assert.ok(fx.readState().proof_failures[0].failed.some(f => f.name.startsWith('control ') && f.class === 'verification'), `${label}: the control is recorded`);
     assert.match(p.out.reasons.join(' '), /is not proven by this proof/, label);
     ok(fx.gate('reassess', {}), 'reassess');
-    refused(fx.gate('review', secReview(fx)), 'prove_required');
+    refused(fx.gate('review', secReview(fx), { prove: false }), 'prove_required');
     assert.deepEqual(fx.readState().review_chain, [], `${label}: no review accepted`);
   }
   const good = secFx(t);
@@ -228,7 +228,7 @@ test('F4 an early check whose runner FAILS (exit 1, review round 1: strict under
   assert.deepEqual(kept.filter(f => /\.out(\.tmp)?$/.test(f) && S.attempts.some(a => a.node.startsWith('early-check:') && f.includes(a.attempt_id))), [], 'no .out or .out.tmp for an early check');
   assert.deepEqual(kept.filter(f => readFileSync(f).includes('SECRET-zzz999')), [], 'the echoed secret is nowhere on disk');
   refused(fx.gate('prove', {}), 'prove_unquiet');
-  refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'prove_required');
+  refused(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }), 'prove_required');
 });
 
 // ------------------------------------------------------------------ K5 unkillable runner: bounded survivor outcome

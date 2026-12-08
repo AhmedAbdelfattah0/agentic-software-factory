@@ -1165,7 +1165,14 @@ async function checkedProve(E, input, candidate) {
   }
   if (!r.ok) return r;
   const refusal = (movedBefore ? null : identity()) ?? (owedBefore ? null : leafRedRefusal(E));
-  if (!refusal) return r;
+  if (!refusal) {
+    if (successionOn(E.S)) { // PR-4b: this proof is the generation's proof, bound to its base as ship-ready binds its own
+      E.S.local_proof = { ...E.S.local_proof, base_commit: E.S.base.merge_base };
+      recordRenewal(E.S, 'local_proof', null, E.S.seq);
+      await E.commit();
+    }
+    return r;
+  }
   E.S.local_proof = { ...E.S.local_proof, candidate_id: null, dropped: [refusal.code] };
   Object.assign(E.S.prove_generation, { state: 'failed', ok: false, code: refusal.code });
   await E.commit();
