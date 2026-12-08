@@ -5,8 +5,9 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, appendFileSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, cpSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview, primaryReview, runStateEvents, BEGIN } from './engine-test-fixture.mjs';
@@ -26,8 +27,8 @@ const specText = (ids) => `import test from 'node:test';\nimport assert from 'no
   + `for (const id of ${J(ids)}) test(id, () => { assert.ok(fs.existsSync('src/impl.txt'), 'not implemented'); });\n`;
 const digestOf = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
 
-function secFx(t, { surfacePath = OUTSIDE, config = {}, impl = {}, narrative, modelMap = {} } = {}) {
-  const sel = SP.selectControls(CATALOG, { security_policy: 2,
+function secFx(t, { surfacePath = OUTSIDE, config = {}, impl = {}, narrative, modelMap = {}, catalog = CATALOG } = {}) {
+  const sel = SP.selectControls(catalog, { security_policy: 2,
     surfaces: [{ boundary_id: 'orders-api', kind: 'server-input', path: surfacePath, principals: ['service'] }],
     facts: Object.fromEntries(BOOLS.map((k) => [k, false])), evidence: Object.fromEntries(BOOLS.map((k) => [k, 'src/orders.ts:handler'])) });
   assert.equal(sel.ok, true, J(sel));
@@ -35,9 +36,9 @@ function secFx(t, { surfacePath = OUTSIDE, config = {}, impl = {}, narrative, mo
   const ids = cov.map((c) => `${c.boundary}:${c.control}`);
   const fx = fixture(t, { commit: true, narrativeExtra: (narrative ? narrative(sel) : SP.renderSection3a(sel)) + '\n\n',
     config: { width: 1, modelMap, testCommands: { unit: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', SPEC], format: 'tap' } },
-      securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov, ...config },
+      securityPolicy: 2, catalogDigest: catalog.digest, controlCoverage: cov, ...config },
     nodes: [{ id: 'api', writes: ['spec'], redSpecs: cov.flatMap((c) => c.specs) }, { id: 'impl', deps: ['api'], writes: ['src'], ...impl }],
-    behaviour: { api: { write: { [SPEC]: specText(ids) } }, impl: { write: { 'src/impl.txt': 'done', [OUTSIDE]: 'export const orders = 1;\n' } } } });
+    behaviour: { api: { write: { [SPEC]: specText(ids) } }, impl: { write: { 'src/impl.txt': 'done', ...(surfacePath === OUTSIDE ? { [OUTSIDE]: 'export const orders = 1;\n' } : {}) } } } });
   const g = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: fx.repo, encoding: 'utf8' });
   g('add', '-A'); assert.equal(g('commit', '-q', '-m', 'base').status, 0);
   return Object.assign(fx, { ids, g });
@@ -166,5 +167,54 @@ test('ASTF-197: a refusal no correction may answer parks the ticket once, never 
 test('ASTF-197: the check-source rule init applies is refused by preflight too', { skip: SKIP }, async (t) => {
   const fx = secFx(t, { surfacePath: 'src/orders.ts', config: { securityChecks: {}, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } } });
   const engine = await fx.engine();
-  await assert.rejects(engine.preflight({ repoRoot: fx.repo, ticket: 'T-1', dagFile: fx.dagFile }), (e) => e.code === 'dag_invalid' || e.code === 'red_runner_missing');
+  await assert.rejects(engine.preflight({ repoRoot: fx.repo, ticket: 'T-1', dagFile: fx.dagFile }), (e) => e.code === 'dag_invalid');
+});
+
+// ------------------------------------------------------------------ the installed catalog changed after approval
+
+/** The approved catalog: the installed one's content in other bytes, so another digest. */
+function approved(fx0) {
+  const file = join(fx0, 'approved-controls.json');
+  writeFileSync(file, J(CATALOG.catalog) + '\n');
+  const loaded = SP.loadCatalog({ catalogPath: file });
+  assert.equal(loaded.ok, true);
+  assert.notEqual(loaded.digest, CATALOG.digest);
+  return { loaded, file };
+}
+const approvedFx = (t, over = {}) => {
+  const tmp = secFx(t); // only its temp root, for the catalog file
+  const a = approved(tmp.root);
+  return Object.assign(secFx(t, { surfacePath: 'src/orders.ts', catalog: a.loaded, ...over }), { approved: a });
+};
+
+test('ASTF-197: a catalog changed after approval runs on the approved one, found by its digest in a pinned runtime', { skip: SKIP }, async (t) => {
+  const fx = approvedFx(t);
+  const earlier = join(fx.repo, '.git', 'ai-skills', 'ship-ticket', 'runtime', 'a'.repeat(64), 'vapt');
+  mkdirSync(earlier, { recursive: true });
+  cpSync(fx.approved.file, join(earlier, 'controls.json'));
+  ok(initOf(fx), 'init');
+  const S = fx.readState();
+  assert.equal(S.config.catalogDigest, fx.approved.loaded.digest);
+  assert.deepEqual(S.deviations.map((d) => [d.id, d.authorized_by]), [['init-approved-catalog', 'factory:init']]);
+  ok(fx.cli('drive'));
+  ok(fx.gate('red', { node: 'api' }), 'RED');
+  ok(fx.cli('drive'));
+  ok(fx.gate('reassess', {}), 'later gates read the approved catalog: no REAPPROVAL');
+  assert.equal(fx.readState().security.reapproval, undefined);
+  const n = await (await fx.runModule('engine-accepted.mjs')).readRun({ repoRoot: fx.repo, ticket: 'T-1', runId: 'run-1' });
+  assert.doesNotMatch(J(n), /catalog_unavailable|catalog_digest_changed/, "the accepted-state reader reads the approved catalog too");
+  assert.equal(n.phases.find((p) => p.phase === "REASSESS").state, "accepted", J(n.phases));
+});
+
+test('ASTF-197: the approved catalog is also found in the installed library\'s git history; one that exists nowhere stays a refusal', { skip: SKIP }, (t) => {
+  const fx = approvedFx(t);
+  initFails(initOf(fx), /catalog_unavailable/);
+  const lib = join(fx.root, 'library');
+  const skills = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+  for (const s of ['ship-ticket', 'vapt']) cpSync(join(skills, s), join(lib, s), { recursive: true });
+  const g = (...a) => assert.equal(spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: lib }).status, 0, a.join(' '));
+  g('init', '-q'); cpSync(fx.approved.file, join(lib, 'vapt', 'controls.json')); g('add', '-A'); g('commit', '-q', '-m', 'approved');
+  cpSync(join(skills, 'vapt', 'controls.json'), join(lib, 'vapt', 'controls.json')); g('commit', '-q', '-am', 'updated');
+  ok(spawnSync(process.execPath, [join(lib, 'ship-ticket', 'scripts', 'run-engine.mjs'), 'init', '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1', '--dag', fx.dagFile], { env: fx.env, encoding: 'utf8' }), 'init');
+  assert.equal(fx.readState().deviations[0].id, 'init-approved-catalog');
 });

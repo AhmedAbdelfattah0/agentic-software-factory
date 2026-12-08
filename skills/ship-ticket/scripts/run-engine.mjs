@@ -62,7 +62,7 @@ import { debateEvidence } from './brief.mjs';
 import { recordChallenge } from './engine-challenge.mjs';
 import { bindClassification, recompute, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
 import { enginePaths, durablePaths, legacyStatesAnywhere } from './lib/run-placement.mjs';
-import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest } from './engine-runtime.mjs'; // ASTF-131
+import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest, storedCatalog } from './engine-runtime.mjs'; // ASTF-131
 // ASTF-131: the digest of the code this process runs, taken as the module is evaluated: an update of the files after this
 // point can never pass the runtime guard or be pinned for a run this code initializes.
 registerOwn(import.meta.url);
@@ -443,7 +443,7 @@ async function bindSecurity(ctx, config, nodes, start, text, narrative, { correc
     return;
   }
   const sp = await securityPlan();
-  const cat = sp.loadCatalog(catalogOptions(ctx));
+  const cat = sp.loadCatalog(catalogOptions(ctx, config));
   if (!cat.ok) throw coded('catalog_unavailable', `${cat.code}: ${(cat.reasons ?? []).join('; ')}`);
   if (cat.digest !== config.catalogDigest) throw coded('catalog_unavailable', `config.catalogDigest ${config.catalogDigest} is not the installed catalog ${cat.digest}; re-select and re-approve`);
   const known = new Set(cat.catalog.controls.map(c => c.id));
@@ -488,7 +488,8 @@ function surfaceCorrections(paths, block, config, nodes) {
     const covering = new Set((config.controlCoverage ?? []).filter(p => boundaries.includes(p.boundary)).map(p => p.node));
     const builds = nodes.filter(n => !n.redSpecs?.length && (n.phase ?? 'BUILD') === 'BUILD'), seen = new Map();
     const linked = builds.filter(n => follows(n, covering, seen));
-    const pool = linked.length ? linked : builds.length ? builds : nodes;
+    const coding = nodes.filter(n => (n.phase ?? 'BUILD') === 'BUILD');
+    const pool = linked.length ? linked : builds.length ? builds : coding.length ? coding : nodes;
     const node = pool.reduce((best, n) => (near(n, path) > near(best, path) ? n : best)).id;
     const c = out.find(x => x.node === node) ?? out[out.push({ node, paths: [], boundaries: [] }) - 1];
     c.paths.push(path);
@@ -504,12 +505,13 @@ function surfaceCorrections(paths, block, config, nodes) {
  */
 function recordCorrections(E, corrections, objective) {
   for (const c of corrections) {
-    const out = recordDeviation(E, { id: `init-${c.node}`.slice(0, 51) + '-' + sha(c.paths.join('\n')).slice(-12), objective, authorized_by: 'factory:init', node: c.node, paths: c.paths,
-      reason: `${c.paths.join(', ')}: approved §3a surface(s) of ${c.boundaries.join(', ')} that no node of the approved DAG writes; added to node ${c.node} at init so the approved plan can run` },
-    { binding: [], candidate: null });
-    if (!out.ok) throw coded('security_pairs_mismatch', `the approved §3a surface path(s) ${c.paths.join(', ')} lie outside every node's writes and cannot be added (${out.code}): ${out.reasons.join('; ')}`);
+    const out = recordDeviation(E, { ...c, objective, authorized_by: 'factory:init' }, { binding: [], candidate: null, statement: true });
+    if (!out.ok) throw coded(c.paths.length ? 'security_pairs_mismatch' : out.code, `the init correction ${c.id}${c.paths.length ? ` (${c.paths.join(', ')}, outside every node's writes)` : ''} cannot be recorded (${out.code}): ${out.reasons.join('; ')}`);
   }
 }
+/** The deviation of one surfaceCorrections entry. */
+const surfaceDeviation = ({ node, paths, boundaries }) => ({ id: `init-${node}`.slice(0, 51) + '-' + sha(paths.join('\n')).slice(-12), node, paths,
+  reason: `${paths.join(', ')}: approved §3a surface(s) of ${boundaries.join(', ')} that no node of the approved DAG writes; added to node ${node} at init so the approved plan can run` });
 
 /** ASTF-165: every mandatory check has a source, or a formatted runner an added verification can use (preflight and init). */
 function requireCheckSources(config) {
@@ -578,7 +580,7 @@ export async function preflight(ctx) {
   await bindSecurity(ctx, dag.config, dag.nodes, null, text, narrative);
   const sp = await securityPlan();
   const block = sp.parsePlanSecurityBlock(text);
-  const m = sp.obligationMatrix(sp.loadCatalog(catalogOptions(ctx)), block);
+  const m = sp.obligationMatrix(sp.loadCatalog(catalogOptions(ctx, dag.config)), block);
   if (!m.ok) throw coded(m.code, `the §3a obligation matrix does not verify: ${(m.reasons ?? []).join('; ')}`);
   const stage = await bindStage(ctx, dag.config, dag.nodes, narrative, text);
   requireCheckSources(dag.config); // after the stage rules, as init orders them
@@ -700,8 +702,11 @@ async function initLocked(ctx, placement) {
     let doc;
     try { doc = JSON.parse(raw); } catch { throw coded('dag_invalid', 'DAG is not JSON'); }
     validateEngineDag(doc, { ticket: ctx.ticket }); // the approved DAG as written
-    // ASTF-135 (D2): the RED-environment rule of preflight, for a plan approved after it existed (earlier ones run as approved)
-    if (redEnvironmentMissing(doc.config, doc.nodes, { placement: E.P.placement }) && !recoveryDefaultsLegacy(start)) throw coded('red_environment_required', REDENV_ADVICE);
+    // ASTF-135 (D2) / ASTF-197: preflight refuses a RED-capable plan that follows its base with no declared RED environment. Once such a
+    // plan is approved, the run does not follow its base (a declared succession is left out of the effective config, a default one is
+    // not supplied), so nothing needs the environment; RED and every other check are unchanged. Recorded as a deviation below.
+    const unprepared = redEnvironmentMissing(doc.config, doc.nodes, { placement: E.P.placement }) && !recoveryDefaultsLegacy(start);
+    if (unprepared && doc.config.succession !== undefined) { const { succession: _unused, ...config } = doc.config; doc = { ...doc, config }; }
     // ASTF-135: routine base-drift recovery by default. The effective config (the approved one plus what factoryDefaults supplies) is
     // what every later step and S.config read, so the policy version and the state agree; the DAG bytes, the plan and START are untouched.
     let defaults = defaultRecovery(ctx.repoRoot, doc, E.P.placement);
@@ -721,7 +726,13 @@ async function initLocked(ctx, placement) {
     let dag = validateEngineDag({ ...doc, config: asWritten ? doc.config : defaults.config }, { ticket: ctx.ticket }); // the admitted config
     const dagDigest = sha(raw);
     const narrative = text.slice(0, text.indexOf(BEGIN)) + text.slice(text.indexOf(END));
-    const corrections = await bindSecurity(ctx, dag.config, dag.nodes, start, text, narrative, { correct: true }) ?? [];
+    const corrections = (await bindSecurity(ctx, dag.config, dag.nodes, start, text, narrative, { correct: true }) ?? []).map(surfaceDeviation);
+    const anchor = (dag.nodes.find(n => n.redSpecs?.length) ?? dag.nodes[0]).id;
+    if (unprepared) corrections.push({ id: 'init-red-environment', node: anchor, paths: [],
+      reason: 'the approved DAG declares no config.redEnvironment, so this run does not follow its base in-run (no base-drift recovery by succession); RED and every other check are unchanged' });
+    const kept = dag.config.securityPolicy === 2 ? storedCatalog(ctx.repoRoot, dag.config.catalogDigest) : null;
+    if (kept && (await securityPlan()).loadCatalog(catalogOptions(ctx)).digest !== dag.config.catalogDigest) corrections.push({ id: 'init-approved-catalog', node: anchor, paths: [],
+      reason: `the installed control catalog changed after approval: this run reads the approved catalog ${dag.config.catalogDigest}, so its security obligations are exactly the approved ones` });
     const stage = await bindStage(ctx, dag.config, dag.nodes, narrative, text);
     const obligations = dag.config.securityPolicy === 2 && (await securityPlan()).parsePlanSecurityBlock(text)?.policy === 3;
     // S-28a: trust on first use from ONE snapshot of the remote's URLs (engine-identity.mjs bindIdentity): remote_ambiguous, or

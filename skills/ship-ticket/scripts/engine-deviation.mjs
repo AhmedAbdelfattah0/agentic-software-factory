@@ -69,7 +69,7 @@ function latchCovered(S, writes) {
 }
 
 /** Validate the input document (shape only): -> the normalized deviation, or a refusal. */
-function shape(input) {
+function shape(input, statement) {
   if (!isObj(input)) return no('deviation_invalid', ['the deviation input must be a JSON object']);
   const extra = Object.keys(input).filter(k => !FIELDS.includes(k));
   if (extra.length) return no('deviation_invalid', [`unknown field(s) ${extra.join(', ')}; fields: ${FIELDS.join(', ')}`]);
@@ -92,7 +92,7 @@ function shape(input) {
   // ASTF-134: `controls` [{ boundary, control, node, specs: [{ file, name }] }] adds control pairs (an addendum, add-only)
   if (d.controls !== undefined && !(Array.isArray(d.controls) && d.controls.length && d.controls.every(c => isObj(c) && Object.keys(c).every(k => ['boundary', 'control', 'node', 'specs'].includes(k)))))
     return no('deviation_invalid', ['controls must be a non-empty array of { boundary, control, node, specs: [{ file, name }] }']);
-  if (!d.paths.length && d.brief === undefined && d.controls === undefined) return no('deviation_invalid', ['a deviation adds paths, corrective work (brief), controls or a combination']);
+  if (!statement && !d.paths.length && d.brief === undefined && d.controls === undefined) return no('deviation_invalid', ['a deviation adds paths, corrective work (brief), controls or a combination']);
   d.paths = uniq(d.paths);
   return { ok: true, d };
 }
@@ -101,10 +101,10 @@ function shape(input) {
  * Record deviation `input` in `E.S` (the caller holds the lock and has loaded and observed the state). `binding`: the
  * verifyBinding judgments; `candidate`: the current candidate id (or null). -> a gate-shaped result.
  */
-export function recordDeviation(E, input, { binding, candidate, fingerprints = null }) {
+export function recordDeviation(E, input, { binding, candidate, fingerprints = null, statement = false }) {
   const S = E.S;
   if (!classedAuthority(S)) return no('deviation_unsupported', ['a run initialized before ASTF-133 (authority_model 1) has no recorded-deviation route: its plan and DAG stay as approved'], { judgment_point: true });
-  const v = shape(input);
+  const v = shape(input, statement); // `statement` (init only, never the CLI): a correction of how the run starts adds nothing
   if (!v.ok) return v;
   const { d } = v;
   // the binding (run, approved narrative, DAG bytes) first; a REAPPROVAL latch this deviation fully answers is not a stop

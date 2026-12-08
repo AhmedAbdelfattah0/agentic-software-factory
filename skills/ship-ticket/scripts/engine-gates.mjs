@@ -24,6 +24,7 @@ import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } f
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
 import { checkedIdentity, identityStage } from './engine-identity.mjs';
 import { repoIdentityOn } from './engine-dag.mjs';
+import { storedCatalog } from './engine-runtime.mjs';
 import { runnerDeps, unverified, awaitingRepair, truncation } from './engine-units.mjs';
 import { rcaGate, openRemedy } from './engine-rca.mjs'; // ASTF-137
 import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
@@ -796,7 +797,11 @@ let securityPlanModule = null;
 /** security-plan.mjs for the policy-2 security-gate paths (a legacy init can still load the module through test-kinds.mjs). */
 export const securityPlan = async () => (securityPlanModule ??= await import('./security-plan.mjs'));
 /** loadCatalog options: the installed catalog, or ctx.catalogFile (an in-process test seam; no CLI flag). */
-export const catalogOptions = (ctx) => (ctx.catalogFile ? { catalogPath: ctx.catalogFile } : {});
+export function catalogOptions(ctx, config) {
+  // ASTF-197: a run approved against an earlier catalog reads the retained bytes of exactly that digest
+  const file = ctx.catalogFile ?? storedCatalog(ctx.repoRoot, config?.catalogDigest);
+  return file ? { catalogPath: file } : {};
+}
 
 /**
  * Everything a policy-2 decision on `candidate` reads, re-derived per call: the installed catalog, the
@@ -805,7 +810,7 @@ export const catalogOptions = (ctx) => (ctx.catalogFile ? { catalogPath: ctx.cat
  */
 export async function securityContext(E, candidate) {
   const sp = await securityPlan();
-  const catalog = sp.loadCatalog(catalogOptions(E.ctx));
+  const catalog = sp.loadCatalog(catalogOptions(E.ctx, E.S.config));
   const events = securityEvents(E.S);
   const tuple = { candidate_id: candidate, plan_digest: E.S.plan_digest, catalog_digest: catalog.ok ? catalog.digest : null,
     addendum_set: events.addenda.map(a => a.addendum_id).sort() };

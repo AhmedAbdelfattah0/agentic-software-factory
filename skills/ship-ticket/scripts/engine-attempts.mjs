@@ -586,14 +586,14 @@ async function runAttempt(E, job) {
   if (added.length) {
     let bytes = null;
     try { bytes = readFileSync(job.promptFile); } catch { bytes = null; } // an unreadable brief is the dispatch's own refusal below
-    if (bytes) {
+    if (bytes) try {
       mkdirSync(P.attempts, { recursive: true });
       const copy = join(P.attempts, `${item.id}-${randomUUID()}.brief`);
       writeFileSync(copy, `${bytes}\n\n## Also owned: recorded technical deviations\n\nThese exact paths are now part of your ownership, in addition to the list above. Do the work the approved plan needs in them.\n\n${added.map(d => `- ${d.added.map(p => `\`${p}\``).join(', ')} (${d.id}): ${d.reason}`).join('\n')}\n`, { mode: 0o600 });
       if (briefCopy) rmSync(briefCopy, { force: true });
       briefCopy = copy;
       job = { ...job, promptFile: briefCopy };
-    }
+    } catch (e) { item.state = 'failed'; item.reason = 'dispatch refused: ' + e.message; await E.commit(); return false; }
   }
   let plan;
   const risk = job.risk ?? item.risk ?? [], severity = S.classification?.severity;

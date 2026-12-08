@@ -60,7 +60,7 @@ import { earlyChecksOn, securityOn, sha, planNarrativeDigest, proofShipBlock, re
 import { successionOn } from './engine-succession.mjs';
 import { openRemedy } from './engine-rca.mjs'; // ASTF-137
 import { unitRemedy, unitWrites, confirmationHeld } from './engine-unit-review.mjs'; // ASTF-137
-import { securityPlan } from './engine-gates.mjs';
+import { securityPlan, catalogOptions } from './engine-gates.mjs';
 import { securityEvents, classedAuthority } from './engine-authority.mjs';
 import { LIVE } from './engine-quiesce.mjs';
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
@@ -549,11 +549,11 @@ function readFreshness(repoRoot, S, planFile, dagFile) {
 }
 
 /** The current reassessment tuple parts (installed catalog digest, trusted addendum ids), read-only. */
-async function readSecurity(S) {
+async function readSecurity(repoRoot, S) {
   let addenda = [];
   try { addenda = securityEvents(S).addenda.map(a => ({ addendum_id: a.addendum_id, pairs: a.pairs.map(({ node, specs }) => ({ node, specs })) })); } catch { /* read below */ }
   try {
-    const cat = (await securityPlan()).loadCatalog({});
+    const cat = (await securityPlan()).loadCatalog(catalogOptions({ repoRoot }, S?.config));
     if (!cat.ok) return { error: `catalog ${cat.code}`, addenda };
     return { catalog_digest: cat.digest, addendum_set: addenda.map(a => a.addendum_id).sort(), addenda };
   } catch (e) { return { error: e.message, addenda }; }
@@ -599,7 +599,7 @@ export async function readRun({ repoRoot, ticket, runId, lastFile, dagFile, stat
   input.logText = existsSync(files.log) ? readFileSync(files.log, 'utf8') : '';
   input.candidate = baseCandidate(repoRoot, input.S, input.S.pinned_exclusions ?? []);
   input.freshness = readFreshness(repoRoot, input.S, resolve(repoRoot, '.specs', 'plans', `${ticket}.md`), dagFile);
-  input.sec = securityOn(input.S) ? await readSecurity(input.S) : null;
+  input.sec = securityOn(input.S) ? await readSecurity(repoRoot, input.S) : null;
   input.addendum_red = addendumFreshness(repoRoot, input.S, input.sec);
   if (lastFile !== undefined) {
     const file = resolve(lastFile);
