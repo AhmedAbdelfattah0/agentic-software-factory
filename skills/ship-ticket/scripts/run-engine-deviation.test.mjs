@@ -658,6 +658,73 @@ test('supervised end to end: a builder\'s deviation, the review with its deviati
   assert.deepEqual(Jd().blocked, {});
 });
 
+// ------------------------------------------------------------------ ASTF-126: the proof runner replaced under a supervised run
+
+/**
+ * A supervised run whose proof is a fingerprintable executable outside the repository (same candidate, base and environment
+ * when it is replaced). `swap(script)` replaces it now; `stage(script)` has the fake reviewer replace it while it reviews.
+ */
+async function runnerRig(t, behaviour) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'proof-runner-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runner = join(dir, 'runner.sh');
+  const put = (file, body) => writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  put(runner, 'exit 0');
+  const fx = fixture(t, { commit: true, config: { testCommands: { proof: { cmd: runner, args: [] } }, modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } }, behaviour });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  const next = join(fx.root, 'runner.next');
+  writeFileSync(join(fx.root, 'fake-reviewer.cjs'), `try { require('fs').renameSync(${J(next)}, ${J(runner)}); } catch { /* none staged */ }\n${FAKE_REVIEWER}`);
+  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: SUP_WAVE, endpoint: 'SHIP_READY', heavy_slots: 1,
+    review_routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }],
+    tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, deps: [], dep_mode: 'merged', resources: [] }] };
+  const D = 'sha256:' + '4'.repeat(64);
+  const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
+    admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true,
+    agentSpec: (plan) => ({ file: process.execPath, args: [join(fx.root, 'fake-reviewer.cjs'), plan.provider], shell: false }) };
+  const so = { manifestPath: join(fx.root, 'W-D.wave.json'), stateDir: join(fx.root, 'journal') };
+  const Jd = () => { try { return JSON.parse(readFileSync(join(so.stateDir, SUP_WAVE, 'journal.json'), 'utf8')); } catch { return null; } };
+  const groupGone = (g) => { try { process.kill(-g, 0); return false; } catch (e) { return e.code !== 'EPERM'; } };
+  t.after(() => { for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } });
+  const sup = await fx.runModule('supervisor.mjs');
+  const outs = [];
+  const tickUntil = async (done, max = 40) => {
+    for (let i = 0; i < max && !done(); i++) {
+      outs.push((await sup.tick(so, deps)).out);
+      for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) assert.ok(await waitUntil(() => groupGone(o.pgid), 60000), `op ${o.op_id} ended`);
+    }
+    return done();
+  };
+  const why = () => `${J(outs.slice(-2))} ${J(Jd()?.blocked)} ${J(Object.values(Jd()?.ops ?? {}).map((o) => [o.op, o.gen, o.state, o.result?.outcome, o.result?.code]))}`;
+  return { fx, Jd, tickUntil, why, swap: (body) => put(runner, body), stage: (body) => put(next, body),
+    gates: (gate) => (fx.readState().events ?? []).filter((e) => e.type === 'GATE' && e.gate === gate),
+    originals: () => fx.readState().review_chain.filter((r) => r.kind === 'original'),
+    shipped: () => runStateEvents(fx.planFile).some((e) => e.event === 'SHIP_READY') };
+}
+
+test('ASTF-126 supervised: the proof runner replaced while the review runs: the review is refused prove_required, re-proved, collected afresh, to SHIP_READY', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const r = await runnerRig(t);
+  r.stage('# replaced\nexit 0');
+  assert.ok(await r.tickUntil(r.shipped), r.why());
+  assert.deepEqual(r.gates('review').map((e) => [e.ok, e.ok ? null : e.code]), [[false, 'prove_required'], [true, null]], r.why());
+  assert.equal(r.gates('prove').filter((e) => e.ok).length, 2, 're-proved once');
+  assert.equal(r.originals().length, 1);
+  assert.deepEqual(r.Jd().blocked, {});
+});
+
+test('ASTF-126 supervised: the proof runner replaced after the review: ship-ready\'s own proof fails, a correcting deviation follows, to SHIP_READY', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  // the supervisor's correction brief names no NODE: the fake builder runs it as `unknown`
+  const r = await runnerRig(t, { a: { write: { 'src/a.txt': 'a1' } }, unknown: { write: { 'src/a.txt': 'fixed' } } });
+  assert.ok(await r.tickUntil(() => r.originals().length === 1), r.why());
+  assert.equal(r.gates('ship-ready').length, 0, 'ship-ready has not run yet');
+  r.swap('grep -q fixed src/a.txt');
+  assert.ok(await r.tickUntil(r.shipped), r.why());
+  assert.equal(r.gates('ship-ready')[0].ok, false);
+  assert.deepEqual(r.fx.readState().deviations.map((d) => [d.authorized_by, d.id.startsWith('proof-failure-')]), [['factory:supervisor', true]], r.why());
+  assert.equal(r.originals().length, 2, 'the corrected candidate is reviewed afresh');
+  assert.deepEqual(r.Jd().blocked, {});
+});
+
 
 // ------------------------------------------------------------------ review repair batch (Opus + Codex, e23ad6b)
 

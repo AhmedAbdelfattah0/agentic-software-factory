@@ -1156,7 +1156,7 @@ async function proofCorrectionStep(J, ctx, t, S, key) {
   const names = [...new Set(f.failed.filter((x) => x.class === 'verification').map((x) => x.name))].sort();
   // each node's own write set in turn, least-corrected first across every failure: a correction that changes bytes yields a NEW
   // failure, and the defect may lie in any node
-  const tried = (n) => (S.deviations ?? []).filter((d) => d.id.startsWith('proof-failure-') && d.id.endsWith(`-${n}`)).length;
+  const tried = (n) => (S.deviations ?? []).filter((d) => d.id.replace(/^proof-failure-\d+-[0-9a-f]{8}-/, '') === n).length;
   const node = Object.keys(S.nodes).filter((n) => !(S.deviations ?? []).some((d) => d.id === `${f.id}-${n}`)).sort((x, y) => tried(x) - tried(y))[0];
   if (!node) return { blocked: await J.block(t.key, 'proof_correction_no_effect', `no correction of proof failure ${f.id} (${names.join(', ')}) changed the code: diagnose it`) };
   const id = `${f.id}-${node}`;
@@ -1560,7 +1560,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
 const refusedReviews = (J, repo, t, prefix, opx) => {
   const head = opId(repo, t.key, prefix, opx);
   return opsOf(J, t.key).filter((o) => o.op_id.startsWith(head) && /^(\.b-[0-9a-f]{40}(?:[0-9a-f]{24})?)?(\.f\d+)?(\.r\d+)?$/.test(o.op_id.slice(head.length))
-    && o.state === 'recorded' && o.result?.outcome !== 'collected' && ARTIFACT_REFUSALS.has(o.result?.code));
+    && o.state === 'recorded' && o.result?.outcome !== 'collected' && (ARTIFACT_REFUSALS.has(o.result?.code) || o.result?.code === 'prove_required')); // ASTF-126: re-proved, then collected afresh
 };
 const endedAt = (o) => { try { return statSync(o.files.out).mtimeMs; } catch { return NaN; } };
 const refusalReasons = (o) => { const r = readJsonFile(o.files.out)?.reasons; return Array.isArray(r) ? r.slice(0, 10) : []; };

@@ -78,7 +78,7 @@ const BINDING = new Set(['run_mismatch', 'approval_mismatch', 'dag_mismatch', 'r
 const ACCEPT_CODES = new Set(['red_accepted', 'review_accepted', 'ship_ready', 'reassessed', 'unit_review_accepted', 'proved']); // ASTF-133 D1: a passing prove clears its window
 /** ASTF-126: the codes of a proof that failed. A ship-ready one on an earlyChecks run (its own re-proof) is, like a prove
  * refusal, scoped to the candidate it rejected. */
-export const PROOF_RED = new Set(['early_check_failed', 'proof_entry_timeout', 'proof_failed', 'control_unproven', 'proof_failure_unresolved', 'proof_remediation_required']);
+export const PROOF_RED = new Set(['early_check_failed', 'proof_entry_timeout', 'proof_failed', 'missing_local_proof', 'control_unproven', 'proof_failure_unresolved', 'proof_remediation_required']);
 /** Event types that are progress between two refusals; every other type (RESUME, LOCAL_PROOF, ok:false GATE, ...) is not. */
 const PROGRESS = new Set(['DISPATCH', 'REPAIR_RECORDED', 'RED_ACCEPTED', 'RED_RESTORED', 'UNIT_CHECKED', 'UNIT_REVIEWED',
   'UNIT_REPAIR_RECORDED', 'SECURITY_REASSESSED', 'MARK', 'REBIND', 'ADOPTED', 'SHIP_READY']);
