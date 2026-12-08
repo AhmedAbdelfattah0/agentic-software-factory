@@ -132,14 +132,16 @@ async function withProbe(E, probe, blocked, fn) {
   for (let d = dirname(probe.file); d !== '.' && !existsSync(join(root, d)); d = dirname(d)) created = d;
   E.S.adversarial_overlay = { file: probe.file, created, wrote: probe.source };
   await E.commit();
+  let ours = false;
   try {
     mkdirSync(dirname(path), { recursive: true });
     try { writeFileSync(path, probe.source, { flag: 'wx' }); } catch (e) {
       if (e.code !== 'EEXIST') rmSync(path, { force: true }); // a partial write is ours to remove, here and now
       throw e;
     }
+    ours = true;
     return await fn();
-  } finally { await restoreProbe(E, true); }
+  } finally { await restoreProbe(E, ours); }
 }
 
 /** A free name beside `file` for the recorded source: same directory (relative imports) and same suffix (the runner's rules). */
