@@ -108,7 +108,6 @@ import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
 import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
 import { readRun, nextStep, ARTIFACT_REFUSALS, PROOF_RED } from './engine-accepted.mjs';
-import { resolveExecutable } from './engine-prove.mjs';
 import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
 import { challengeOwed, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
@@ -1298,34 +1297,31 @@ async function factoryDeviation(J, ctx, t, S, id, node, text, reason) {
 }
 /**
  * ASTF-205 (BRD 14.9, 17.4, 17.10): a proof command that never started verified nothing, so it never passes. A command the repository
- * holds (a relative path) that cannot be executed is the repository's own defect: the proof correction below owns it. Anything else
- * is outside the code (startStep).
+ * holds (a relative path git does not ignore) that cannot be executed is the repository's own defect: the proof correction below owns
+ * it. Anything else (a host tool, an installed dependency) is outside the code (startStep).
  */
 const neverStarted = (x) => x.class === 'infrastructure';
 const startCode = (x) => x.spawn_error ?? /^command failed to start \((\w+)\)/.exec(x.error ?? '')?.[1] ?? null;
-const repoStart = (S, x) => {
+function repoStart(t, S, x) {
   const cmd = S.config.testCommands?.[x.name]?.cmd;
-  return neverStarted(x) && ['ENOENT', 'ENOTDIR', 'EACCES', 'ENOEXEC'].includes(startCode(x)) && typeof cmd === 'string' && cmd.includes('/') && !isAbsolute(cmd);
-};
+  if (!neverStarted(x) || !['ENOENT', 'ENOTDIR', 'EACCES', 'ENOEXEC'].includes(startCode(x)) || typeof cmd !== 'string' || !/[\\/]/.test(cmd) || isAbsolute(cmd)) return false;
+  return spawnSync('git', ['check-ignore', '-q', '--', cmd], { cwd: t.worktree }).status === 1; // 1: not ignored
+}
 /**
- * ASTF-205: a start failure no code change answers. The same gate runs again while a retry can still help (ENVIRONMENT_RETRIES
- * starts of this code, for a passing host fault), and afterwards only once the executable the command names has changed (installed or
- * replaced). Until then the ticket is parked on that external prerequisite: never a Block, never passed.
+ * ASTF-205: a start failure no code change answers, retried like any environmental failure (ENVIRONMENT_RETRIES gate runs, then held
+ * until an operator `run`), the prerequisite named meanwhile: never a Block, never passed. Counted from the engine's own refusals, so
+ * a rerun that writes no new failure record is bounded too.
  */
-async function startStep(J, ctx, t, S, key, rerun) {
-  const rows = (r) => r.candidate_id === key.candidate_id && r.failed.length && r.failed.every(neverStarted);
-  const all = (S.proof_failures ?? []).filter(rows), f = all.at(-1);
-  if (!f || f !== S.proof_failures.at(-1)) return null;
-  const names = [...new Set(f.failed.map((x) => x.name))].sort();
-  const now = JSON.stringify(names.map((n) => resolveExecutable(S.config.testCommands?.[n]?.cmd, ctx.deps.env ?? process.env, t.worktree)));
-  const seen = J.doc.unstartable?.[t.key];
-  if (seen?.failure !== f.id) {
-    (J.doc.unstartable ??= {})[t.key] = { failure: f.id, executables: now };
-    await J.commit();
-  }
-  if (all.length < ENVIRONMENT_RETRIES || (seen?.failure === f.id && seen.executables !== now)) return rerun(`gate ${key.gate}`, {});
+function startStep(ctx, S, key, rerun) {
+  const f = S?.proof_failures?.at(-1);
+  if (!PROOF_RED.has(key.code) || f?.candidate_id !== key.candidate_id || !f.failed.length || !f.failed.every(neverStarted)) return null;
+  const startOnly = (r) => r.candidate_id === key.candidate_id && r.failed.every(neverStarted);
+  const since = S.proof_failures.findLast((r) => !startOnly(r))?.seq ?? 0;
+  const first = S.proof_failures.find((r) => r.seq > since && startOnly(r));
+  const attempts = (S.events ?? []).filter((e) => e.type === 'GATE' && e.gate === key.gate && !e.ok && e.seq >= first.seq).length;
+  if (attempts < ENVIRONMENT_RETRIES || ctx.deps.newRun) return rerun(`gate ${key.gate}`, {});
   const what = f.failed.map((x) => `${x.name} ${JSON.stringify(S.config.testCommands?.[x.name]?.cmd ?? null)}: ${x.error ?? x.spawn_error ?? x.error_code}`).join('; ');
-  return { parked: 'proof_command_unavailable', reason: `a mandatory check cannot start (${what}). Make that command executable on this host; the proof then runs again by itself. Delivery stays blocked until it has run and passed.` };
+  return { parked: 'proof_command_unavailable', attempts, reason: `a mandatory check cannot start (${what}). Make that command executable on this host, then run again. Delivery stays blocked until it has run and passed.` };
 }
 /**
  * ASTF-126 (BRD 9.5, 11.1, 17.10): a pre-review proof that RAN and failed is corrected by the Factory before any reviewer is
@@ -1336,7 +1332,7 @@ async function startStep(J, ctx, t, S, key, rerun) {
 async function proofCorrectionStep(J, ctx, t, S, key) {
   const failures = S?.proof_failures ?? [];
   if (!PROOF_RED.has(key.code)) return null; // a binding or identity refusal is not a defect of the code
-  const owed = (x) => x.class === 'verification' || repoStart(S, x);
+  const owed = (x) => x.class === 'verification' || repoStart(t, S, x);
   const f = failures.findLast((r) => r.candidate_id === key.candidate_id && !r.superseded_by && !r.rerun && r.failed.some(owed));
   if (!f) return null;
   const names = [...new Set(f.failed.filter(owed).map((x) => x.name))].sort();
@@ -1367,7 +1363,7 @@ async function proofCorrectionStep(J, ctx, t, S, key) {
   const run = names.map((n) => { const c = S.config.testCommands?.[n]; return c ? `${n}: ${JSON.stringify([c.cmd, ...(c.args ?? [])])}` : n; });
   // ASTF-173 (BRD 15.2): hand edits kept at a take-over are remediated in place, never rebuilt
   const hand = J.doc.adopted?.[t.key]?.kept?.length ? `Files of this work hold edits a person made by hand and committed (HEAD and its history). Make only the targeted change the failure needs, in place: keep what their edits intend and everything the failure does not require changing (a hand-written line that is itself the defect may be corrected); never revert, regenerate or rewrite those files.\n` : '';
-  const unstarted = f.failed.filter((x) => repoStart(S, x)).map((x) => `${x.name}: ${x.error ?? x.spawn_error}`);
+  const unstarted = f.failed.filter((x) => repoStart(t, S, x)).map((x) => `${x.name}: ${x.error ?? x.spawn_error}`);
   const start = unstarted.length ? `These could not even start (${unstarted.join('; ')}): make the command itself runnable from the repository, running the real tool; never replace it with a stub or a command that checks nothing. If it needs something only the owner can provide, change nothing.\n` : '';
   return factoryDeviation(J, ctx, t, S, id, node, `${hand}${start}The repository's own checks failed on the work before review. Run them, find the cause and correct it inside the approved objective and plan (${t.plan}). Do not edit the plan, and never weaken, skip or delete a check.\nFailed:\n${run.join('\n')}\n${again >= 2 || stalled >= 2 ? `These checks have now failed ${Math.max(again, stalled) + 1} times: state the root cause first and change the approach.\n` : ''}`,
     `pre-review proof failed: ${names.join(', ')}`);
@@ -2529,9 +2525,11 @@ async function stepTicket(J, ctx, t) {
   // ---- PR-6a / PR-6b (end) ----
   // ASTF-133: deviation_outside_objective is the owner's call (BRD 7.3): the same hand-off as every owner RETRY (the Block releases the marker)
   if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'deviation_outside_objective', 'unit_review_terminal'].includes(n.code)) return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
-  if (['gate_refused', 'no_progress'].includes(n.code) && (n.facts?.key?.gate === 'prove' || (n.facts?.key?.gate === 'ship-ready' && S?.config?.earlyChecks))) { // ship-ready: its own re-proof failed
-    // ASTF-205: a command that did not start is refused again with the same code (`no_progress`) while its prerequisite is missing
-    const r = (n.code === 'gate_refused' ? await proofCorrectionStep(J, ctx, t, S, n.facts.key) : null) ?? await startStep(J, ctx, t, S, n.facts.key, engineRun);
+  // a rerun that refused the same way again is `no_progress`: what it reported is still corrected, or its prerequisite still named
+  const gate = ['gate_refused', 'no_progress'].includes(n.code) ? n.facts?.key?.gate : null;
+  if (gate === 'prove' || gate === 'ship-ready') {
+    // ship-ready is corrected only where its own re-proof is the pre-review one; a command that cannot start is named on every run
+    const r = (gate === 'prove' || S?.config?.earlyChecks ? await proofCorrectionStep(J, ctx, t, S, n.facts.key) : null) ?? await startStep(ctx, S, n.facts.key, engineRun);
     if (r) return r;
   }
   // Every other stop is the engine's own state (owner, judgment, unknown, refused, no_progress): PARKED, not journal-Blocked.

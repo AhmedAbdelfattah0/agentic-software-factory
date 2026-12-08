@@ -499,7 +499,7 @@ async function supervise(t, fx) {
     tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, deps: [], dep_mode: 'merged', resources: [] }] };
   const D = 'sha256:' + '6'.repeat(64);
   const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
-    admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, now: () => Date.now() + (fx.clockOffset ?? 0), verifySubscription: () => true,
+    admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, get newRun() { return fx.newRun === true; }, now: () => Date.now() + (fx.clockOffset ?? 0), verifySubscription: () => true,
     agentSpec: (plan) => ({ file: process.execPath, args: [join(fx.root, 'fake-reviewer.cjs'), plan.provider, fx.stateFile(), fx.root], shell: false }) };
   const so = { manifestPath: join(fx.root, `${SUP_WAVE}.wave.json`), stateDir: join(fx.root, 'journal') };
   const jfile = join(so.stateDir, SUP_WAVE, 'journal.json');
@@ -883,24 +883,51 @@ const scanned = { secrets: { command: 'scan' }, sca: { notApplicable: 'no depend
 const scanRun = (t, cmd, behaviour = {}) => secRun(t, { ...quiet, ...behaviour }, { runners: [], checks: scanned, commands: { scan: { cmd, args: [] } } });
 const proveRuns = (S) => (S.events ?? []).filter((e) => e.type === 'GATE' && e.gate === 'prove').length;
 
-test('U1 supervised: a scanner missing from the host is named as the external prerequisite after bounded starts, and the proof runs by itself once it is installed', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
-  const fx = scanRun(t, 'astf205-scanner');
+// a host tool is absent until the test installs it into the PATH directory the run already searches
+function hostTool(t, name, cmd = name) {
+  const fx = scanRun(t, cmd);
   const bin = join(fx.root, 'bin');
   mkdirSync(bin, { recursive: true });
   fx.env.PATH = `${bin}:${fx.env.PATH ?? process.env.PATH}`;
+  return Object.assign(fx, { install: (body) => writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 }) });
+}
+const parkedOnTool = (outs) => outs.includes('proof_command_unavailable');
+
+test('U1 supervised: a scanner missing from the host is named as the external prerequisite after bounded runs, and an operator run after installing it ships', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = hostTool(t, 'astf205-scanner');
   ok(fx.cli('init', { dag: fx.dagFile }));
   const { until, tick, Jd, trail } = await supervise(t, fx);
-  const parked = () => trail().includes('proof_command_unavailable');
-  assert.ok(await until(parked, 30), `the missing tool is named: ${trail()}`);
+  assert.ok(await until(() => parkedOnTool(trail()), 30), `the missing tool is named: ${trail()}`);
   assert.match(trail(), /astf205-scanner/);
   const ran = proveRuns(fx.readState());
-  assert.equal(ran, 3, 'the first run and two retries');
+  assert.equal(ran, 3, 'bounded');
   await tick(); await tick();
-  assert.equal(proveRuns(fx.readState()), ran, 'nothing changed: not run again');
+  assert.equal(proveRuns(fx.readState()), ran, 'not run again on its own');
   assert.ok(!shipped(fx));
   assert.deepEqual(Jd().blocked, {});
-  writeFileSync(join(bin, 'astf205-scanner'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fx.install('exit 0');
+  fx.newRun = true; await tick(); fx.newRun = false;
   assert.ok(await until(() => shipped(fx)), `ships once the tool is there: ${trail()}`);
+});
+
+test('U4 supervised: a scanner installed afterwards that reports a finding is corrected, never left on the repeated refusal', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = hostTool(t, 'astf205-finder');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, tick, trail } = await supervise(t, fx);
+  assert.ok(await until(() => parkedOnTool(trail()), 30), trail());
+  fx.install('echo "not ok - a finding"; exit 1');
+  fx.newRun = true; await tick(); fx.newRun = false;
+  assert.ok(await until(() => (fx.readState().deviations ?? []).some((d) => d.id.startsWith('proof-failure-')), 10), `corrected: ${trail()}`);
+  assert.ok(!shipped(fx));
+});
+
+test('U5 supervised: a missing tool at an ignored repository path is an external prerequisite, not a code correction', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = scanRun(t, './node_modules/.bin/astf205');
+  writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'node_modules/\n', { flag: 'a' });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  assert.ok(await until(() => parkedOnTool(trail()), 30), trail());
+  assert.deepEqual([fx.readState().deviations ?? [], Jd().blocked], [[], {}]);
 });
 
 test('U2 supervised: a scanner script the repository lacks is corrected by the Factory, proved, and judged by the independent reviewer before SHIP_READY', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {

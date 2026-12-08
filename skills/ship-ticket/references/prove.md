@@ -294,10 +294,10 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   `proof_correction_no_progress`; a report that first only adds to an earlier one gets one more root-cause correction before
   that. On a taken-over run that kept hand edits the correction is targeted: the brief requires keeping them. A mandatory security check left unverified is
   refused `security_check_unproven` and routed to its verification instead.
-- **A command that never started.** It verified nothing and never passes (ASTF-205). A command the repository holds (a relative path) that
-  cannot be executed is corrected the same way, running the real tool, never a stub. Any other start failure is outside the code:
-  the same gate runs again until the code has had three starts, then only once the executable it names changes; meanwhile the
-  ticket is parked `proof_command_unavailable`, naming the command and the error. Delivery stays blocked until it runs and passes.
+- **A command that never started.** It verified nothing and never passes (ASTF-205). A command the repository holds (a relative
+  path git does not ignore) that cannot be executed is corrected the same way, running the real tool, never a stub. Any other
+  start failure is outside the code: the gate is run three times in all, then the ticket is parked `proof_command_unavailable`,
+  naming the command and the error, until an operator `run` (which tries once more). Delivery stays blocked until it passes.
 - **After the commands.** A proof that itself re-points the repository identity, moves the local base or rewrites an
   accepted leaf RED spec is refused and bound to nothing. Ship-ready reuses the proof; when only its merge base or
   environment moved it proves again once and re-evaluates every ship-ready check.
