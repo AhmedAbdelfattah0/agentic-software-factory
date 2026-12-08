@@ -977,6 +977,14 @@ message look like completion.
   `run-engine.mjs runtime` again (the run's pinned version).
   `runtime_unavailable` or `runtime_mismatch` is a stop for the owner. Never
   work around it with the installed scripts.
+- An approved run that was executed WITHOUT the supervisor (initialized and driven by hand, so its plan has no `wave:` line) is
+  taken over in place, never migrated or re-approved: write a one-ticket manifest and leave the plan untouched (the shape of
+  `wave.mjs one`: the run's `run_id`, `worktree`, `branch`, `dag`, `deps: []`; `merge_strategy` absent, no `deployment`), naming
+  the host's `review_routes` (a `primary` route of a model none of the run's builders used when every DAG tier is the builder's;
+  the `second_opinion` route) and `publication: pull_request` only when the branch already has its one open PR (else `none`).
+  Re-create a removed worktree at its recorded path with `workspace.mjs`, then run `supervisor.mjs run --wave <manifest>`.
+  The wave check binds it only when its START was approved before the recovery-defaults cutoff ([execution-harness.md](references/execution-harness.md), Take-over).
+  A first-tick refusal names its action (push or remove unpushed commits, reconcile a moved remote, add a route); fix it and run again.
 - Repeated failure: when a finding or failure repeats, do not keep patching.
   Determine whether the cause is the plan, the implementation, the test or
   validation mechanism, the review finding itself, or the technical approach.

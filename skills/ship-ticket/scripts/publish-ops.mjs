@@ -327,6 +327,18 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
 }
 /** ASTF-155: the digest a PR body is verified by. Only transport differences are normalized: CRLF and terminal newlines. */
 export const bodyDigest = (text) => createHash('sha256').update(String(text ?? '').replace(/\r\n/g, '\n').replace(/\n+$/, '')).digest('hex');
+/**
+ * ASTF-173 (BRD 15.2, 15.6): the PR of a run taken over was opened by its author; the evidence body is placed BELOW this line and the
+ * author's text above it is kept. Only the part below the line is the evidence a re-run verifies (and replaces), never the author's.
+ */
+export const EVIDENCE_MARK = "<!-- ship-ticket evidence: the text above this line is the author's and is kept -->";
+const unix = (b) => String(b ?? '').replace(/\r\n/g, '\n');
+/** The evidence part of a kept-author body (below the LAST mark), or null without one. */
+export const evidenceOf = (body) => { const b = unix(body), i = b.lastIndexOf(EVIDENCE_MARK); return i < 0 ? null : b.slice(i + EVIDENCE_MARK.length).replace(/^\n+/, ''); };
+/** The author's part of a body (above the FIRST mark; the whole body without one), trailing space trimmed. */
+export const authorOf = (body) => { const b = unix(body), i = b.indexOf(EVIDENCE_MARK); return (i < 0 ? b : b.slice(0, i)).replace(/\s+$/, ''); };
+/** The kept-author body: the author's text, the mark, then the evidence. */
+export const keptBody = (current, evidence) => `${authorOf(current) ? `${authorOf(current)}\n\n` : ''}${EVIDENCE_MARK}\n${evidence}`;
 
 /** Paths of `git status --porcelain=v1 -z --untracked-files=all` output (renames give both paths). */
 export function statusPaths(stdout) {
@@ -378,17 +390,20 @@ export function bindContent(s, { oid = null } = {}) {
   if (oid !== null && h.head !== oid) return { ok: false, outcome: 'refused', code: 'publish_head_moved', reason: `HEAD is ${h.head}, not the adopted ${oid}` };
   const facts = { delta: h.delta.slice(0, 200) }; // a parked wait's wake key watches these paths
   if (!h.on_branch) return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'publish_branch_mismatch', reason: `HEAD is not refs/heads/${s.branch}`, facts };
-  if (oid === null && h.head === shipParent(s)) return { ok: false, outcome: 'parked', code: 'awaiting_commit', reason: 'the SHIP commit does not exist yet and there is nothing to commit', facts };
-  if (h.parents.length !== 1 || h.parents[0] !== shipParent(s))
+  // ASTF-173: the inherited, already published head of a run taken over IS the commit when nothing is left to commit (its content is
+  // still bound to the reviewed candidate below); it was pushed by its author, so its parents and message are theirs, not checked here
+  const asIs = typeof s.adopted_head === 'string' && h.head === s.adopted_head && !h.delta.length;
+  if (!asIs && oid === null && h.head === shipParent(s)) return { ok: false, outcome: 'parked', code: 'awaiting_commit', reason: 'the SHIP commit does not exist yet and there is nothing to commit', facts };
+  if (!asIs && (h.parents.length !== 1 || h.parents[0] !== shipParent(s)))
     return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'commit_unrecognized', reason: `HEAD ${h.head} is not ONE commit on the recorded ${s.parent ? `branch head ${s.parent} (on the merge base ${s.merge_base})` : `merge base ${s.merge_base}`}`, facts };
-  const badParent = parentRefusal(s); // ASTF-135: a merge-commit parent is accepted only with exactly the merge base's tree
+  const badParent = asIs ? null : parentRefusal(s); // ASTF-135: a merge-commit parent is accepted only with exactly the merge base's tree
   if (badParent) return { ok: false, outcome: 'refused', code: 'publish_parent_unrecognized', reason: badParent, facts };
   if (h.delta.length) return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'awaiting_commit', reason: `uncommitted candidate paths: ${h.delta.slice(0, 5).join(', ')}`, facts };
   // ASTF-155: the SHIP commit message becomes merge-commit text; a closing reference or Smart Commit command in it would close
   // or transition a ticket on push or merge (ASTF-132). Parked before the push (amend the unpushed message), refused after.
   const msg = git(s.worktree, ['log', '-1', '--format=%B', h.head], 30000);
   if (msg.status !== 0) return { ok: false, outcome: 'not_applied', code: 'head_unreadable', reason: 'git log of the SHIP commit failed' };
-  if (hasClosingReference(msg.stdout)) return { ok: false, outcome: oid ? 'refused' : 'parked', code: 'commit_message_closes',
+  if (!asIs && hasClosingReference(msg.stdout)) return { ok: false, outcome: oid ? 'refused' : 'parked', code: 'commit_message_closes',
     reason: `the SHIP commit message carries a closing reference or a Smart Commit command; reword it (the commit is not pushed yet): ${defuseClosingKeywords(msg.stdout).split('\n')[0].slice(0, 200)}`, facts };
   let c;
   try { c = baseCandidate(s.worktree, s.candidate_state, s.exclusions); } catch (e) { c = { reason: e.message }; }
@@ -401,7 +416,7 @@ export function bindContent(s, { oid = null } = {}) {
   if (ts?.candidate_id !== s.candidate) return { ok: false, outcome: 'refused', code: 'publish_candidate_mismatch', reason: `the tree of commit ${h.head} checks out to candidate ${ts?.candidate_id ?? `unreadable (${String(ts?.reason ?? '').slice(0, 200)})`}, the reviewed candidate is ${s.candidate}: a clean filter or attribute stores other bytes than were reviewed` };
   const drift = attributeDrift(s, h.tree); // an unchanged file's checkout is not in the candidate: checked for a commit made by anyone
   if (drift) return { ok: false, outcome: oid ? 'refused' : 'parked', code: 'commit_tree_mismatch', reason: drift, facts };
-  return { ok: true, facts: { commit: h.head, tree: h.tree, parent: h.parents[0], candidate: c.candidate_id } };
+  return { ok: true, facts: { commit: h.head, tree: h.tree, parent: h.parents[0], candidate: c.candidate_id, ...(asIs ? { inherited: true } : {}) } };
 }
 
 // ---------------------------------------------------------------------------------------------------- supervisor side
@@ -489,8 +504,13 @@ export async function publishStep(J, ctx, t, S, n, sup) {
   // ASTF-135: after a base move of a branch that already carried commits, the branch head is the generation's merge commit (its tree IS
   // the merge base's): the SHIP commit sits on it, so the branch stays a fast-forward of what was pushed. Every child re-checks it.
   const genHead = (S.succession?.generations ?? []).at(-1)?.git?.new_head;
+  // ASTF-173: a run taken over publishes on the branch head it inherited (already pushed, its one open PR's head): hand commits stay
+  // ancestors of what is published, and with no base move since, that head is the SHIP commit's parent (or the commit itself)
+  const taken = J.doc.adopted?.[t.key];
+  const heldHead = typeof taken?.head === 'string' && OID.test(taken.head) && taken.head !== target.merge_base ? taken.head : null;
+  const parent = typeof genHead === 'string' && OID.test(genHead) && genHead !== target.merge_base ? genHead : heldHead;
   const bind = { worktree: t.worktree, ticket: t.key, branch: target.branch, merge_base: target.merge_base, candidate: pre.candidate,
-    ...(typeof genHead === 'string' && OID.test(genHead) && genHead !== target.merge_base ? { parent: genHead } : {}),
+    ...(parent ? { parent } : {}), ...(heldHead ? { adopted_head: heldHead } : {}),
     base_ref: target.base, // ASTF-135: every child re-reads the base before each remote write (a moved base never gets published on)
     exclusions: Array.isArray(S.pinned_exclusions) ? S.pinned_exclusions : [],
     candidate_state: { config: { pinnedBase: S.config?.pinnedBase, base: S.config?.base }, base: S.base } };
@@ -531,10 +551,12 @@ export async function publishStep(J, ctx, t, S, n, sup) {
     const body = publishBody(t, pre, target, S, planText);
     // ASTF-135: the ONE PR an earlier generation of this ticket published (on this branch and base) is reused: the fast-forward push moved
     // its head to this commit, and its body is brought to this generation's evidence (never another PR's, never a second PR)
+    // ASTF-173: a run taken over reuses the one open PR recorded when it was taken over; the author's text in it is kept (keep_author)
     const reuse = Object.values(J.doc.ops).filter((o) => o.ticket === t.key && o.op === 'pr' && o.op_id !== opId(repo, t.key, 'pr', g.gen) && o.result?.outcome === 'published'
-      && Number.isSafeInteger(o.result.number)).at(-1)?.result.number;
+      && Number.isSafeInteger(o.result.number)).at(-1)?.result.number ?? (Number.isSafeInteger(taken?.pr) ? taken.pr : undefined);
     return step('pr', g, prior, { op: 'pr', worktree: t.worktree, ticket: t.key, remote: target.remote, identity: target.identity, owner: target.owner, repo: target.repo,
       branch: target.branch, base: target.base, oid: pushed, candidate: pre.candidate, title, body_sha256: bodyDigest(body), ...(reuse !== undefined ? { reuse } : {}),
+      ...(Number.isSafeInteger(taken?.pr) ? { keep_author: true } : {}),
       base_ref: target.base, merge_base: target.merge_base }, body);
   }
   if (prior.result?.outcome !== 'published') return { parked: 'pr_not_recorded', op_id: prior.op_id };
@@ -752,7 +774,9 @@ function prChild(mode, s) {
   };
   // ASTF-155: a matched PR whose body is not the recorded one is not this publication's evidence: refused (never edited or adopted)
   let listed = [];
-  const bodyOk = (m) => typeof s.body_sha256 !== 'string' || bodyDigest(listed.find((x) => isObj(x) && x.number === m.pr.number)?.body ?? '') === s.body_sha256;
+  const bodyOf = (m) => listed.find((x) => isObj(x) && x.number === m.pr.number)?.body ?? '';
+  // ASTF-173: a kept-author PR is verified by its evidence part only (below the mark); the author's text is never the evidence
+  const bodyOk = (m) => typeof s.body_sha256 !== 'string' || bodyDigest(s.keep_author ? evidenceOf(bodyOf(m)) ?? '' : bodyOf(m)) === s.body_sha256;
   const verdict = (m) => (m.kind === 'one' && !bodyOk(m) ? { outcome: 'refused', code: 'pr_body_mismatch', reason: `PR #${m.pr.number} is on the reviewed head but its body is not the recorded evidence body (sha256 ${s.body_sha256})` }
     : m.kind === 'one' ? { outcome: mode === 'probe' ? 'match' : 'adopted', facts: { number: m.pr.number, url: m.pr.url, body_sha256: s.body_sha256 ?? null } }
     : m.kind === 'many' ? { outcome: 'refused', code: 'pr_multiple_matches', reason: `several OPEN PRs match ${s.branch} -> ${s.base}: ${m.prs.join(', ')}` }
@@ -776,8 +800,11 @@ function prChild(mode, s) {
   if (v?.code === 'pr_body_mismatch' && m0.kind === 'one' && Number.isSafeInteger(s.reuse) && m0.pr.number === s.reuse) {
     const late = actProofRefusal(s) ?? baseWait(s, rc.url); // B59: re-read IMMEDIATELY before the edit; ASTF-135: and the base
     if (late) return late;
+    // ASTF-173: a kept-author PR gets the author's current text, the mark and this evidence (any earlier evidence below the mark is replaced)
+    let bodyFile = s.body_file;
+    if (s.keep_author) { bodyFile = `${s.body_file}.kept`; writeFileSync(bodyFile, keptBody(bodyOf(m0), readFileSync(s.body_file, 'utf8'))); }
     writeDurable(s.act_file, { op: 'pr', edit: s.reuse, repo: `${s.owner}/${s.repo}`, head: s.branch, base: s.base, oid: s.oid });
-    const e = gh(['pr', 'edit', String(s.reuse), '--repo', `github.com/${s.owner}/${s.repo}`, '--body-file', s.body_file], s.worktree);
+    const e = gh(['pr', 'edit', String(s.reuse), '--repo', `github.com/${s.owner}/${s.repo}`, '--body-file', bodyFile], s.worktree);
     const after = listPrs(s);
     if (after.ok) listed = after.prs;
     const m = after.ok ? matchPrs(after.prs, { ...target, number: s.reuse }) : { kind: 'none' };
@@ -785,6 +812,8 @@ function prChild(mode, s) {
     return { outcome: 'ambiguous', reason: `pr edit exit ${e.status ?? e.error}; the PR list ${after.ok ? `shows ${m.kind}` : 'was unavailable'}` };
   }
   if (v) return v;
+  // ASTF-173: a run taken over publishes only through the open PR it inherited; that PR no longer open is no evidence for a new one
+  if (s.keep_author) return { outcome: 'refused', code: 'adopt_pr_gone', reason: `PR #${s.reuse} of ${s.branch} -> ${s.base} is no longer open on the pushed head ${s.oid}: no other PR is opened for this work; reopen it (the push is recorded) or publish this work deliberately` };
   // recheck the remote head IMMEDIATELY before the create: gh creates the PR from the branch as it is NOW
   const p2 = remoteRef(s, rc.url);
   if (p2.state === 'present' && p2.oid !== s.oid) return { outcome: 'refused', code: 'publish_head_moved', reason: `refs/heads/${s.branch} moved to ${p2.oid} (not the reviewed ${s.oid}) before the PR was created` };
@@ -853,6 +882,9 @@ function parentRefusal(s) {
   if (!OID.test(s.parent ?? '')) return 'the recorded branch head is not a commit id';
   const tree = (c) => git(s.worktree, ['rev-parse', '--verify', '--quiet', `${c}^{tree}`], 30000).stdout.trim();
   if (git(s.worktree, ['merge-base', '--is-ancestor', s.merge_base, s.parent], 30000).status !== 0) return `the branch head ${s.parent} does not descend from the merge base ${s.merge_base}`;
+  // ASTF-173: the inherited, already published head of a run taken over carries its author's commits: the SHIP commit sits on it (the
+  // candidate is still measured from the merge base, so the PR's whole change is the reviewed one)
+  if (s.parent === s.adopted_head) return null;
   const a = tree(s.parent), b = tree(s.merge_base);
   return a && a === b ? null : `the branch head ${s.parent} carries content of its own (its tree is not the merge base's): never a SHIP commit parent`;
 }

@@ -1,0 +1,489 @@
+/**
+ * ASTF-173 (BRD 6.2, 7.1, 7.2, 15.6, 18.5-18.7, 23.4): an approved run that was executed WITHOUT the supervisor (initialized and driven
+ * by hand, no wave line in its plan) is taken over IN PLACE through the normal entry (`supervisor.mjs run|tick --wave <manifest>`, the
+ * REAL wave check): the same run id, state, evidence and approval, nothing migrated, no owner re-approval. Hand commits are user work:
+ * never reverted, rewritten or force-pushed; they stay ancestors of what is published, and the one open PR of the branch is reused.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { spawnSync, spawn } from 'node:child_process';
+import { join, dirname } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fixture, withOrigin, primaryReview, secondOpinion, BEGIN, END, narrativeDigest } from './engine-test-fixture.mjs';
+import { prepareWorkspace } from './workspace.mjs';
+import { resolvePinned, isSelf } from './engine-runtime.mjs';
+import { enginePaths } from './lib/run-placement.mjs';
+import { waitFor } from './test-wait.test-helper.mjs';
+import { verifyWave, adoptionProblem, checkPlanBinding } from './wave.mjs';
+import { RECOVERY_DEFAULTS_CUTOFF } from './lib/red-environment.mjs';
+import { EVIDENCE_MARK, keptBody, evidenceOf, authorOf } from './publish-ops.mjs';
+import { mutationTest, importMutant, runMutantAsync, classify } from './lib/mutation.test-helper.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const POSIX = process.platform !== 'win32';
+const SKIP = POSIX ? false : 'process groups and the durable launcher are POSIX here';
+const BRANCH = 'feature/T-1';
+const PASS_CMD = { cmd: process.execPath, args: ['-e', ''] };
+const BUILDER = 'claude-build-5';
+const PRIMARY = { role: 'primary', provider: 'claude', model: 'claude-review-7' };
+const SECOND = { role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' };
+const AUTHOR_BODY = 'Draft by the author: context the reviewers asked for.\n\n- keep this line\n';
+const leaderAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+
+/** The fake `gh` (as supervisor-base-drift.test.mjs): `pr list` reads each OPEN PR's head from the bare origin; create and edit store. */
+const FAKE_GH = (store, bare, git) => `#!${process.execPath}
+const fs = require('node:fs'), { spawnSync } = require('node:child_process');
+const a = process.argv.slice(2), flag = (k) => { const i = a.indexOf('--' + k); if (i >= 0) return a[i + 1]; const e = a.find((x) => x.startsWith('--' + k + '=')); return e ? e.slice(k.length + 3) : undefined; };
+const st = fs.existsSync(${JSON.stringify(store)}) ? JSON.parse(fs.readFileSync(${JSON.stringify(store)}, 'utf8')) : { prs: [], next: 100, calls: [] };
+st.calls.push(a.slice(0, 2).join(' '));
+const save = () => fs.writeFileSync(${JSON.stringify(store)}, JSON.stringify(st));
+const head = (b) => (spawnSync(${JSON.stringify(git)}, ['--git-dir', ${JSON.stringify(bare)}, 'rev-parse', '--verify', '--quiet', 'refs/heads/' + b], { encoding: 'utf8' }).stdout || '').trim();
+if (a[0] === 'pr' && a[1] === 'list') { for (const p of st.prs) if (p.state === 'OPEN') p.headRefOid = head(p.headRefName) || p.headRefOid; save(); process.stdout.write(JSON.stringify(st.prs)); process.exit(0); }
+if (a[0] === 'pr' && a[1] === 'create') {
+  const [owner, name] = flag('repo').split('/').slice(-2), n = st.next++;
+  st.prs.push({ number: n, state: 'OPEN', isDraft: false, headRefName: flag('head'), headRefOid: head(flag('head')), baseRefName: flag('base'), headRepository: { name }, headRepositoryOwner: { login: owner },
+    isCrossRepository: false, url: 'https://github.com/' + owner + '/' + name + '/pull/' + n, body: fs.readFileSync(flag('body-file'), 'utf8') });
+  save(); process.stdout.write('https://github.com/' + owner + '/' + name + '/pull/' + n + '\\n'); process.exit(0);
+}
+if (a[0] === 'pr' && a[1] === 'edit') { const p = st.prs.find((x) => x.number === Number(a[2])); p.body = fs.readFileSync(flag('body-file'), 'utf8'); save(); process.exit(0); }
+save(); process.stderr.write('fake gh: not served'); process.exit(1);
+`;
+
+/**
+ * THE composite shape of a run executed without the supervisor (neutral names): policy with a pinned base, succession and a RED environment;
+ * every modelMap tier one builder model; both nodes done by hand-driven `drive`, no review; the work committed by hand plus a later hand
+ * commit that changed a done node's file, pushed, with one open DRAFT PR; the base moved; optionally the branch's merge base newer than the
+ * pin (`newerBase`), the worktree removed and re-created at its recorded path (`removed`), a `launched` attempt left by an earlier boot.
+ */
+async function adoptedRun(t, { newerBase = false, removed = true, launchedAttempt = false, startAt, pr = 'draft', unpushed = false, config = {}, moved = true, handEdit = true } = {}) {
+  const nodes = [{ id: 'a', writes: ['src/a.txt'] }, { id: 'b', deps: ['a'], writes: ['src/b.txt'] }];
+  const behaviour = { a: { write: { 'src/a.txt': 'a1\n' } }, b: { write: { 'src/b.txt': 'b1\n' } } };
+  const fx = fixture(t, { commit: true, nodes, behaviour, ...(startAt ? { startAt } : {}), config: { modelMap: { strong: BUILDER, inherit: BUILDER, economy: BUILDER }, width: 1, base: 'main',
+    pinnedBase: { remote: 'origin' }, succession: { version: 1 }, redEnvironment: { setup: [] }, testCommands: { proof: PASS_CMD, unit: PASS_CMD }, ...config } });
+  const dagRel = '.specs/plans/T-1.dag.json';
+  writeFileSync(join(fx.repo, dagRel), readFileSync(fx.dagFile)); // the approved DAG bytes, committed with the base
+  const o = withOrigin(fx, { github: 'acme/widget' });
+  o.git('config', 'user.name', 't'); o.git('config', 'user.email', 't@example.com');
+  const git = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  writeFileSync(join(fx.root, 'bin', 'gh'), FAKE_GH(join(fx.root, 'gh.json'), o.origin, git), { mode: 0o755 });
+  const wt = join(fx.root, 'wt', 'T-1');
+  const made = prepareWorkspace({ repo: fx.repo, worktree: wt, branch: BRANCH, base: 'origin/main', fetch: true });
+  assert.equal(made.ok, true, JSON.stringify(made));
+  const cli = (cmd, flags = {}) => {
+    const r = spawnSync(process.execPath, [join(HERE, 'run-engine.mjs'), ...cmd.split(' '), '--repo', wt, '--ticket', 'T-1', '--run-id', 'run-1',
+      ...Object.entries(flags).flatMap(([k, v]) => [`--${k}`, v])], { encoding: 'utf8', env: fx.env, timeout: 120000 });
+    return { status: r.status, out: (() => { try { return JSON.parse(r.stdout); } catch { return null; } })(), stdout: r.stdout, stderr: r.stderr };
+  };
+  const wg = (...a) => { const r = spawnSync('git', ['-C', wt, ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, `${a.join(' ')}: ${r.stderr}`); return r.stdout.trim(); };
+  const up = join(fx.root, 'upstream');
+  const ug = (...a) => { const r = spawnSync('git', ['-c', 'user.name=u', '-c', 'user.email=u@example.com', ...a], { cwd: up, encoding: 'utf8' }); assert.equal(r.status, 0, `${a.join(' ')}: ${r.stderr}`); return r.stdout.trim(); };
+  const land = (files, msg = 'another change lands on main') => {
+    ug('pull', '-q', 'origin', 'main');
+    for (const [p, c] of Object.entries(files)) { mkdirSync(join(up, dirname(p)), { recursive: true }); writeFileSync(join(up, p), c); ug('add', p); }
+    ug('commit', '-q', '-m', msg); ug('push', '-q', 'origin', 'HEAD:refs/heads/main');
+    return ug('rev-parse', 'HEAD');
+  };
+  // ---- the unsupervised history: init and drive by hand
+  const init = cli('init', { dag: join(wt, dagRel) });
+  assert.equal(init.status, 0, init.stdout + init.stderr);
+  const pin = JSON.parse(readFileSync(stateFile(wt), 'utf8')).base.merge_base;
+  const drive = cli('drive');
+  assert.equal(drive.status, 0, drive.stdout + drive.stderr);
+  const S0 = JSON.parse(readFileSync(stateFile(wt), 'utf8'));
+  assert.deepEqual([S0.nodes.a.state, S0.nodes.b.state], ['done', 'done'], JSON.stringify(S0.judgments));
+  assert.equal((S0.review_chain ?? []).length, 0, 'no review ran');
+  if (newerBase) { land({ 'docs/early.md': 'landed before the hand commits\n' }); wg('fetch', '-q', 'origin'); wg('merge', '-q', '--ff-only', 'origin/main'); }
+  // ---- the hand commits (user work): the built files, then a later edit of a done node's file
+  wg('add', 'src/a.txt', 'src/b.txt'); wg('-c', 'user.name=h', '-c', 'user.email=h@example.com', 'commit', '-q', '-m', 'work by hand');
+  if (handEdit) {
+    writeFileSync(join(wt, 'src/a.txt'), 'a1 (edited by hand)\n');
+    wg('add', 'src/a.txt'); wg('-c', 'user.name=h', '-c', 'user.email=h@example.com', 'commit', '-q', '-m', 'hand edit of a');
+  }
+  wg('push', '-q', 'origin', `HEAD:refs/heads/${BRANCH}`);
+  const handHead = wg('rev-parse', 'HEAD');
+  if (unpushed) { writeFileSync(join(wt, 'src/b.txt'), 'b1 (not pushed)\n'); wg('add', 'src/b.txt'); wg('-c', 'user.name=h', '-c', 'user.email=h@example.com', 'commit', '-q', '-m', 'local only'); }
+  if (pr) writeFileSync(join(fx.root, 'gh.json'), JSON.stringify({ next: 100, calls: [], prs: [{ number: 41, state: 'OPEN', isDraft: pr === 'draft', headRefName: BRANCH, headRefOid: handHead, baseRefName: 'main',
+    headRepository: { name: 'widget' }, headRepositoryOwner: { login: 'acme' }, isCrossRepository: false, url: 'https://github.com/acme/widget/pull/41', body: AUTHOR_BODY }] }));
+  const tip = moved ? land({ 'docs/late.md': 'landed after the work\n' }) : null;
+  const launched = launchedAttempt ? await rebootDuringDrive(fx, wt, cli) : null;
+  if (removed) { wg('worktree', 'remove', '--force', wt); assert.equal(existsSync(wt), false); }
+  return { fx, o, wt, wg, cli, land, pin, tip, handHead, dagRel, launched };
+}
+
+/**
+ * The engine's own `launched` attempt left by an earlier boot: the owner drives the run by hand once more (its hand-edited node is stale,
+ * so its builder is launched), and the machine goes down while that builder runs: every process of it ends, the attempt record stays as
+ * the engine wrote it, and its boot is over (the recorded boot id is another than this boot's).
+ */
+async function rebootDuringDrive(fx, wt, cli) {
+  const behaviour = JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8'));
+  fx.behave({ ...behaviour, a: { hang: true } });
+  const d = spawn(process.execPath, [join(HERE, 'run-engine.mjs'), 'drive', '--repo', wt, '--ticket', 'T-1', '--run-id', 'run-1'], { env: fx.env, detached: true, stdio: 'ignore' });
+  const exited = new Promise((r) => d.once('exit', r));
+  const f = stateFile(wt), live = () => JSON.parse(readFileSync(f, 'utf8')).attempts.find((a) => a.node === 'a' && ['launched', 'running'].includes(a.status) && a.pgid);
+  await waitFor(() => Boolean(live()), 'the builder of a launched');
+  const a = live();
+  for (const g of [a.pgid, d.pid]) try { process.kill(-g, 'SIGKILL'); } catch { /* gone */ }
+  await exited;
+  await waitFor(() => !alive(a.pgid), 'the builder group is gone');
+  const S = JSON.parse(readFileSync(f, 'utf8'));
+  const rec = S.attempts.find((x) => x.attempt_id === a.attempt_id);
+  assert.ok(['launched', 'running'].includes(rec.status), rec.status);
+  rec.deadline.boot_id = '00000000-0000-4000-8000-0000000000e1'; // the boot it ran in has ended
+  writeFileSync(f, JSON.stringify(S));
+  fx.behave(behaviour);
+  void cli;
+  return a.attempt_id;
+}
+function stateFile(dir) { return enginePaths(dir, 'T-1').state; } // the run's placement as it exists (durable: shared by every worktree)
+
+/** The orchestrator's manifest for taking the run over (it writes the file; the plan is not touched). */
+function writeManifest(h, { publication = 'pull_request', routes = [PRIMARY, SECOND], extra = {}, ticket = {} } = {}) {
+  const dir = join(h.fx.root, 'waves');
+  mkdirSync(dir, { recursive: true });
+  const manifest = { schema: 'ship-ticket-wave-v2', wave_id: 'T-1-run-1', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: routes, publication, ...extra,
+    tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: h.wt, branch: BRANCH, deps: [], dep_mode: 'merged', resources: [], dag: h.dagRel, ...ticket }] };
+  const file = join(dir, 'T-1-run-1.wave.json');
+  writeFileSync(file, JSON.stringify(manifest, null, 2) + '\n');
+  return file;
+}
+
+/** The supervisor of the run's pinned copy, ticked with the REAL wave check; reviews answered by a fake agent from `arts`. */
+function supervise(t, h, manifestPath, stub = null) {
+  const arts = join(h.fx.root, 'arts');
+  mkdirSync(arts, { recursive: true });
+  const agent = join(h.fx.root, 'agent.cjs');
+  writeFileSync(agent, `const fs = require('node:fs'); let p = ''; process.stdin.on('data', (c) => { p += c; }); process.stdin.on('end', () => {
+    const leg = /leg (\\w+)/.exec(p)?.[1] || 'rca', kind = /# ship-ticket (\\w+) review/.exec(p)?.[1] || 'rca';
+    const f = ${JSON.stringify(arts)} + '/' + leg + '-' + kind + '.json';
+    const out = fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : JSON.stringify({ hypothesis: 'h', evidence: [], differs: '', path: 'blocked' });
+    process.stdout.write(process.argv[2] === 'codex' ? JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: out } }) + '\\n'
+      : JSON.stringify({ type: 'result', is_error: false, result: out })); });`);
+  const deps = { admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: h.fx.env, verifySubscription: () => true,
+    agentSpec: (plan) => ({ file: process.execPath, args: [agent, plan.provider], shell: false }), ...(stub ? stub : {}) };
+  const opts = { manifestPath, stateDir: join(h.fx.root, 'journal') };
+  const jfile = join(opts.stateDir, 'T-1-run-1', 'journal.json');
+  const J = () => JSON.parse(readFileSync(jfile, 'utf8'));
+  t.after(() => { try { for (const x of Object.values(J().ops)) if (x.pgid) try { process.kill(-x.pgid, 'SIGKILL'); } catch { /* gone */ } } catch { /* no journal */ } });
+  const S = () => JSON.parse(readFileSync(stateFile(existsSync(h.wt) ? h.wt : h.fx.repo), 'utf8'));
+  const art = (name, v) => writeFileSync(join(arts, `${name}.json`), JSON.stringify(v));
+  const mod = async () => {
+    const self = new URL('./supervisor.mjs', import.meta.url).href;
+    const found = existsSync(h.wt) ? resolvePinned(h.wt, 'T-1', self, { warn: () => {} }) : null;
+    return import(found && !isSelf(found.dir, self) ? pathToFileURL(join(found.dir, 'scripts', 'supervisor.mjs')).href : self);
+  };
+  const tick = async () => {
+    const r = await (await mod()).tick(opts, deps);
+    if (existsSync(jfile)) for (const x of Object.values(J().ops)) if (x.kind === 'launch' && x.state !== 'recorded' && x.pgid) await waitFor(() => (existsSync(x.files.envelope) && !leaderAlive(x.pid)) || !alive(x.pgid), x.op_id);
+    return r;
+  };
+  /** The real entry (`supervisor.mjs run`): its pause waits, bounded, for the launched groups to exit (never a fixed sleep). */
+  const runEntry = async () => (await mod()).run(opts, { ...deps, runPaceMs: 0, sleep: async () => {
+    if (existsSync(jfile)) for (const x of Object.values(J().ops)) if (x.kind === 'launch' && x.state !== 'recorded' && x.pgid) await waitFor(() => (existsSync(x.files.envelope) && !leaderAlive(x.pid)) || !alive(x.pgid), x.op_id);
+  } });
+  const run = async (until, max = 40) => {
+    let last = null;
+    for (let i = 0; i < max; i++) { const r = await tick(); last = r.out; if (until(r.out)) return r.out; }
+    assert.fail(`not reached (an assertion: the state the test waits for never came): ${JSON.stringify({ last, blocked: existsSync(jfile) ? J().blocked : null, ops: existsSync(jfile) ? Object.values(J().ops).map((x) => [x.op_id, x.state, x.result?.outcome ?? null, x.result?.code ?? null]) : null })}`);
+  };
+  /** The candidate the work tree WILL have (the files written as given), measured from the run's merge base. */
+  const candidateOf = (base = S().base.merge_base) => {
+    const r = spawnSync(process.execPath, [join(HERE, 'candidate-id.mjs'), '--repo', h.wt, '--base', base, '--exclude', '.specs/plans/T-1.md', '--exclude', 'session-log.md'], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout).candidate_id;
+  };
+  const passing = (kind, rx, cand) => {
+    const primary = primaryReview(cand, { outcome: 'PASS', reviewer_identity: `claude:${PRIMARY.model}` });
+    art(`primary-${kind}`, primary);
+    art(`second-${kind}`, secondOpinion(cand, { route: `codex:${SECOND.model}`, reviewer_identity: `codex:${SECOND.model}` }));
+    art(`reconcile-${kind}`, { kind, review_execution: rx, primary, second_opinion: { ...secondOpinion(cand), route: `codex:${SECOND.model}`, reviewer_identity: `codex:${SECOND.model}` }, reconciliation: { dispositions: [] } });
+  };
+  const journal = () => (existsSync(jfile) ? J() : null);
+  return { deps, opts, J, journal, S, tick, run, runEntry, art, passing, candidateOf, gh: () => JSON.parse(readFileSync(join(h.fx.root, 'gh.json'), 'utf8')) };
+}
+
+
+/** The candidate the work tree has once `files` are written (measured from the run's merge base; the base's own files are not in it). */
+function predicted(h, s, files) {
+  const saved = Object.fromEntries(Object.keys(files).map((p) => [p, existsSync(join(h.wt, p)) ? readFileSync(join(h.wt, p)) : null]));
+  for (const [p, c] of Object.entries(files)) writeFileSync(join(h.wt, p), c);
+  const cand = s.candidateOf(h.tip ?? undefined); // measured from the base the run will be on when it is reviewed
+  for (const [p, b] of Object.entries(saved)) if (b === null) rmSync(join(h.wt, p)); else writeFileSync(join(h.wt, p), b);
+  return cand;
+}
+const BUILT = { 'src/a.txt': 'a1\n', 'src/b.txt': 'b1\n' };
+const originSha = (h, ref) => spawnSync('git', ['--git-dir', h.o.origin, 'rev-parse', '--verify', '--quiet', ref], { encoding: 'utf8' }).stdout.trim();
+const ancestor = (h, a, b) => spawnSync('git', ['--git-dir', h.o.origin, 'merge-base', '--is-ancestor', a, b]).status === 0;
+const attemptsOf = (S) => Object.fromEntries(Object.entries(S.nodes).map(([k, n]) => [k, n.attempts]));
+/** A take-over ready to tick: the history, the worktree re-created at its recorded path (the existing workspace helper), the manifest. */
+async function takeOver(t, opts = {}, manifest = {}) {
+  const h = await adoptedRun(t, opts);
+  if (!existsSync(h.wt)) { const ws = prepareWorkspace({ repo: h.fx.repo, worktree: h.wt, branch: BRANCH, base: 'origin/main', fetch: true }); assert.equal(ws.ok, true, JSON.stringify(ws)); }
+  else h.wg('fetch', '-q', 'origin'); // the moved base's objects are local, as a fresh workspace's are
+  const manifestPath = writeManifest(h, manifest);
+  const s = supervise(t, h, manifestPath);
+  return { h, s, manifestPath, attempts0: attemptsOf(JSON.parse(readFileSync(stateFile(h.wt), 'utf8'))) };
+}
+
+test('ASTF-173 the composite shape: a hand-driven approved run is taken over in place through `supervisor run`; hand commits stay ancestors, the one open PR is reused with its author\'s text, nothing is forced', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const { h, s, manifestPath, attempts0 } = await takeOver(t);
+  const planBefore = readFileSync(join(h.wt, '.specs/plans/T-1.md'));
+  const v = verifyWave(manifestPath);
+  assert.equal(v.ok, true, JSON.stringify(v));
+  assert.equal(v.tickets['T-1'].adopted, true, 'bound as a take-over (no wave line in the plan)');
+  const cand = predicted(h, s, BUILT);
+  s.passing('original', 'rx-1', cand);
+  const out = (await s.runEntry()).out;
+  assert.equal(out.outcome, 'settled', JSON.stringify(out));
+  assert.equal(out.tickets['T-1'], 'owner', 'published, the merge is the owner\'s (Owner Merge)');
+  const J = s.J(), S = s.S();
+  // the same run, state and approval: nothing migrated, no re-approval
+  assert.equal(S.run_id, 'run-1');
+  assert.deepEqual(readFileSync(join(h.wt, '.specs/plans/T-1.md')).subarray(0, planBefore.indexOf('<!-- RUN-STATE:BEGIN -->')), planBefore.subarray(0, planBefore.indexOf('<!-- RUN-STATE:BEGIN -->')), 'the approved narrative is untouched (no wave line added)');
+  assert.equal(readFileSync(join(h.wt, '.specs/plans/T-1.md'), 'utf8').match(/"event":"(START|RETRY)"/g).length, 1, 'one START, no RETRY');
+  assert.deepEqual(J.binding.adopted, ['T-1']);
+  assert.deepEqual(J.blocked, {});
+  // the re-run nodes are reported, and they are exactly the ones the engine re-ran (no other done work rebuilt)
+  const rerun = J.adopted['T-1'].rerun;
+  assert.deepEqual(rerun, [{ node: 'a', why: 'its recorded files changed after it was built' }, { node: 'b', why: 'a node it depends on is re-run' }]);
+  const S1 = attemptsOf(S);
+  assert.deepEqual(Object.keys(S1).filter((k) => S1[k] > attempts0[k]).sort(), rerun.map((r) => r.node).sort());
+  // evidence renewed on the moved base: one review (no refused attempt), proof and SHIP_READY of the reviewed candidate
+  assert.deepEqual(S.review_chain.map((r) => [r.review_execution, r.outcome]), [['rx-1', 'PASS']]);
+  assert.equal(Object.values(J.ops).some((o) => /review.*\.f\d/.test(o.op_id)), false, 'no review was refused');
+  assert.equal(S.base.merge_base, h.tip);
+  assert.deepEqual([S.ship_ready.candidate_id, S.local_proof.candidate_id], [cand, cand]);
+  // publication (BRD 15.6): the branch and its one open PR reused, fast-forward only, hand commits ancestors of what is published
+  const rec = J.ship_ready['T-1'].publication;
+  assert.equal(rec.candidate, cand);
+  assert.equal(originSha(h, `refs/heads/${BRANCH}`), rec.commit, 'the published head is the SHIP commit');
+  assert.ok(ancestor(h, h.handHead, rec.commit), 'the hand commits are ancestors of what is published (fast-forward, never rewritten)');
+  assert.equal(J.adopted['T-1'].head, h.handHead);
+  const gh = s.gh();
+  assert.equal(gh.calls.includes('pr create'), false, 'no second PR');
+  assert.deepEqual(gh.prs.map((p) => [p.number, p.state, p.isDraft, p.headRefOid]), [[41, 'OPEN', true, rec.commit]]);
+  assert.equal(rec.pr.number, 41);
+  assert.ok(gh.prs[0].body.startsWith(AUTHOR_BODY.trimEnd()), 'the author\'s text is kept, first');
+  assert.ok(gh.prs[0].body.includes(`${EVIDENCE_MARK}\nTicket T-1`), 'the evidence follows the mark');
+  // what the engine's mandatory renewal did to the hand-edited file of node a: the re-run builder's bytes are published (the hand
+  // commit stays in the history). Recorded as is: whether hand edits inside approved writes are kept instead is an open owner decision
+  assert.equal(spawnSync('git', ['--git-dir', h.o.origin, 'show', `${rec.commit}:src/a.txt`], { encoding: 'utf8' }).stdout, 'a1\n');
+  assert.equal(spawnSync('git', ['--git-dir', h.o.origin, 'show', `${h.handHead}:src/a.txt`], { encoding: 'utf8' }).stdout, 'a1 (edited by hand)\n');
+});
+
+for (const [label, opts, expect] of [
+  ['the base did not move: the SHIP commit sits on the inherited head', { moved: false }, 'commit'],
+  ['the base did not move and the hand commits hold all the work: the inherited head is published as it is', { moved: false, handEdit: false }, 'as-is'],
+  ['the branch\'s merge base is newer than the pin (the hand commits sit on a later base): the move keeps the identical base change', { newerBase: true }, 'commit'],
+]) test(`ASTF-173 ${label}`, { skip: SKIP, timeout: 900000 }, async (t) => {
+  const { h, s, attempts0 } = await takeOver(t, opts);
+  const cand = predicted(h, s, BUILT);
+  s.passing('original', 'rx-1', cand);
+  await s.run(() => Boolean(s.journal()?.ship_ready?.['T-1']) || Object.keys(s.journal()?.blocked ?? {}).length > 0);
+  const J = s.J(), S = s.S(), rec = J.ship_ready['T-1']?.publication;
+  assert.deepEqual(J.blocked, {});
+  assert.equal(rec.candidate, cand);
+  assert.equal(Object.values(J.ops).some((o) => /review.*\.f\d/.test(o.op_id)), false, 'no review was refused');
+  assert.ok(ancestor(h, h.handHead, rec.commit));
+  assert.equal(originSha(h, `refs/heads/${BRANCH}`), rec.commit);
+  assert.deepEqual(s.gh().prs.map((p) => p.number), [41]);
+  if (expect === 'as-is') {
+    assert.equal(rec.commit, h.handHead, 'nothing left to commit: the inherited, reviewed head is the published commit');
+    assert.deepEqual(J.adopted['T-1'].rerun, [], 'no done work changed: nothing re-run');
+    assert.deepEqual(attemptsOf(S), attempts0, 'no builder ran again');
+  } else {
+    const parent = spawnSync('git', ['--git-dir', h.o.origin, 'rev-parse', `${rec.commit}^`], { encoding: 'utf8' }).stdout.trim();
+    if (!opts.newerBase) assert.equal(parent, h.handHead, 'the SHIP commit\'s parent is the inherited, published head');
+    else assert.equal(spawnSync('git', ['--git-dir', h.o.origin, 'rev-parse', `${parent}^1`], { encoding: 'utf8' }).stdout.trim(), h.handHead, 'the generation merge commit sits on the inherited head');
+  }
+});
+
+test('ASTF-173 an attempt an earlier boot left `launched` is settled by the engine\'s own sweep, which `run` now runs after its first tick, and the run completes', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const { h, s } = await takeOver(t, { launchedAttempt: true });
+  s.passing('original', 'rx-1', predicted(h, s, BUILT));
+  const out = (await s.runEntry()).out;
+  assert.equal(out.outcome, 'settled', JSON.stringify(out));
+  assert.equal(out.tickets['T-1'], 'owner');
+  const S = s.S(), a = S.attempts.find((x) => x.attempt_id === h.launched);
+  assert.equal(a.status, 'abandoned', 'the earlier boot\'s attempt is settled by boot identity (it wrote nothing)');
+  assert.deepEqual([S.nodes.a.state, S.nodes.b.state], ['done', 'done']);
+  assert.deepEqual(s.J().blocked, {});
+});
+
+test('ASTF-173 the take-over binding: every condition is needed, each alone refuses it; a plan approved after the cutoff, or with any wave line, never uses it', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const h = await adoptedRun(t, { removed: false, moved: false });
+  const verify = (manifest = {}) => verifyWave(writeManifest(h, manifest));
+  const base = verify();
+  assert.equal(base.ok, true, JSON.stringify(base));
+  const why = (r) => r.tickets['T-1'].not_adoptable ?? r.tickets['T-1'].reason;
+  assert.equal(why(verify({ extra: { merge_strategy: 'automatic' } })), 'adopt_merge_strategy');
+  assert.equal(why(verify({ ticket: { run_id: 'run-9' } })), 'start_check_failed:start_missing', 'a START for that run id is needed first');
+  assert.equal(why(verify({ ticket: { branch: 'feature/T-1-other' } })), 'adopt_worktree_branch');
+  // a dependency or a deployment is a new delivery decision: never part of a take-over (the manifest needs its own approval)
+  const two = verifyWave((() => { const f = writeManifest(h, { ticket: { deps: ['T-0'] } }); const m = JSON.parse(readFileSync(f, 'utf8'));
+    m.tickets.unshift({ key: 'T-0', plan: '.specs/plans/T-0.md', run_id: 'run-0', worktree: join(h.fx.root, 'gone-T-0'), branch: 'feature/T-0', deps: [], dep_mode: 'merged', resources: [] });
+    writeFileSync(f, JSON.stringify(m, null, 2) + '\n'); return f; })());
+  assert.equal(two.tickets['T-1'].not_adoptable, 'adopt_dependencies');
+  // the engine state must be this run's: another run id's state (archived and restarted) is not taken over
+  const sf = stateFile(h.wt), raw = readFileSync(sf);
+  writeFileSync(sf, JSON.stringify({ ...JSON.parse(raw), run_id: 'run-0' }));
+  assert.equal(why(verify()), 'adopt_state_run_mismatch');
+  writeFileSync(sf, raw);
+  // a present wave line is a binding of its own, and a mismatching one is never adoptable
+  const plan = join(h.wt, '.specs/plans/T-1.md'), text = readFileSync(plan, 'utf8');
+  writeFileSync(plan, text.replace('Approved narrative.', `Approved narrative.\n\nwave: T-1-run-1 sha256:${'0'.repeat(64)}`));
+  const lined = verify();
+  assert.deepEqual([lined.ok, lined.tickets['T-1'].reason, lined.tickets['T-1'].adopted], [false, 'wave_digest_mismatch', undefined]);
+  writeFileSync(plan, text);
+  assert.equal(verify().ok, true, 'the original bytes bind again');
+});
+
+/** The take-over conditions, each alone (pure; `w` is wave.mjs or a mutant of it). */
+function checkAdoptionProblem(w) {
+  const ticket = { key: 'T-1', run_id: 'run-1', branch: BRANCH, deps: [] };
+  const manifest = { tickets: [ticket] };
+  const start = { event: 'START', run_id: 'run-1', approved_at: '2026-11-05T00:00:00Z' };
+  const facts = { state_run_id: 'run-1', head_branch: BRANCH };
+  const at = (over) => w.adoptionProblem({ manifest, ticket, start, facts, ...over });
+  assert.equal(at({}), null);
+  assert.equal(at({ start: { ...start, approved_at: RECOVERY_DEFAULTS_CUTOFF } }), 'adopt_start_after_cutoff', 'not strictly before the cutoff');
+  assert.equal(at({ start: { ...start, approved_at: undefined, timestamp: undefined } }), 'adopt_start_after_cutoff', 'no approval time fails closed');
+  assert.equal(at({ facts: { ...facts, state_run_id: null } }), 'adopt_state_missing');
+  assert.equal(at({ facts: { ...facts, state_run_id: 'run-0' } }), 'adopt_state_run_mismatch');
+  assert.equal(at({ facts: { ...facts, head_branch: 'main' } }), 'adopt_worktree_branch');
+  assert.equal(at({ ticket: { ...ticket, deps: ['T-0'] } }), 'adopt_dependencies');
+  assert.equal(at({ manifest: { ...manifest, merge_strategy: 'automatic' } }), 'adopt_merge_strategy');
+  assert.equal(at({ manifest: { ...manifest, deployment: [{ environment: 'prod', workflow: 'deploy.yml' }] } }), 'adopt_deployment');
+  assert.equal(at({ manifest: { ...manifest, release_mode: 'automatic' } }), 'adopt_release_mode');
+  // a plan with no wave line binds only when the caller gives take-over facts (checkBinding does so for a LISTED ticket only, never a copy)
+  assert.deepEqual(w.checkPlanBinding('# Plan\n', { waveId: 'W', digest: 'sha256:' + '0'.repeat(64), runId: 'run-1' }), { ok: false, reason: 'wave_line_missing' });
+}
+test('ASTF-173 adoptionProblem (pure): each condition alone refuses a take-over; a START at or after the recovery-defaults cutoff never qualifies', () => checkAdoptionProblem({ adoptionProblem, checkPlanBinding }));
+
+/** The kept-author PR body (pure; `p` is publish-ops.mjs or a mutant of it): the author's text first and kept, the evidence below the mark, replaced on a re-run. */
+function checkKeptBody(p) {
+  const once = p.keptBody(AUTHOR_BODY, 'EVIDENCE 1\n');
+  assert.ok(once.startsWith(AUTHOR_BODY.trimEnd()));
+  assert.equal(p.evidenceOf(once), 'EVIDENCE 1\n');
+  const twice = p.keptBody(once, 'EVIDENCE 2\n');
+  assert.equal(p.authorOf(twice), AUTHOR_BODY.trimEnd(), 'a re-run keeps the author\'s text and only that');
+  assert.equal(p.evidenceOf(twice), 'EVIDENCE 2\n', 'the earlier evidence is replaced, never appended');
+  assert.equal(p.evidenceOf(AUTHOR_BODY), null, 'an author body carries no evidence');
+}
+test('ASTF-173 keptBody (pure): the author\'s text is kept first; the evidence below the mark is replaced on a re-run', () => checkKeptBody({ keptBody, evidenceOf, authorOf }));
+
+test('ASTF-173 what cannot be taken over as it is refuses the FIRST tick with a specific action and binds nothing; once fixed, the same journal binds', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const { h, s, manifestPath } = await takeOver(t, { unpushed: true, moved: false });
+  const refused = async (code) => {
+    const r = await s.tick();
+    assert.deepEqual([r.out.outcome, r.out.code], ['refused', code], JSON.stringify(r.out));
+    assert.ok(!s.journal()?.binding, 'nothing bound');
+    return r.out.reason;
+  };
+  assert.match(await refused('adopt_unpushed_commits'), /never publishes them silently; push them yourself/);
+  spawnSync('git', ['-C', h.wt, 'push', '-q', 'origin', `HEAD:refs/heads/${BRANCH}`]); // the owner pushes them; the PR now reads that head
+  const st = s.gh(); st.prs[0].headRefOid = originSha(h, `refs/heads/${BRANCH}`); writeFileSync(join(h.fx.root, 'gh.json'), JSON.stringify(st));
+  writeManifest(h, { routes: [SECOND] }); // every tier is the builder's model and no primary route: no independent primary
+  assert.match(await refused('adopt_review_route_missing'), /add a review_routes entry \{ role: primary/);
+  writeManifest(h, { routes: [PRIMARY] });
+  assert.match(await refused('adopt_review_route_missing'), /no second_opinion route/);
+  writeManifest(h);
+  const ok = await s.tick();
+  assert.notEqual(ok.out.outcome, 'refused', JSON.stringify(ok.out));
+  assert.deepEqual([s.J().binding.adopted, s.J().adopted['T-1'].pr], [['T-1'], 41]);
+  void manifestPath;
+});
+
+test('ASTF-173 a remote someone else moved, a branch with no open PR under publication pull_request, a builder on an unmapped tier: each refuses the first tick by name', { skip: SKIP, timeout: 900000 }, async (t) => {
+  {
+    const { h, s } = await takeOver(t, { moved: false });
+    const other = join(h.fx.root, 'other');
+    spawnSync('git', ['clone', '-q', '--branch', BRANCH, h.o.origin, other]);
+    writeFileSync(join(other, 'src/b.txt'), 'b by someone else\n');
+    for (const a of [['add', '-A'], ['-c', 'user.name=o', '-c', 'user.email=o@example.com', 'commit', '-q', '-m', 'other'], ['push', '-q', 'origin', `HEAD:refs/heads/${BRANCH}`]]) assert.equal(spawnSync('git', ['-C', other, ...a]).status, 0);
+    const r = await s.tick();
+    assert.deepEqual([r.out.outcome, r.out.code], ['refused', 'adopt_remote_diverged'], JSON.stringify(r.out));
+  }
+  {
+    const { s } = await takeOver(t, { moved: false, pr: null });
+    const r = await s.tick();
+    assert.deepEqual([r.out.outcome, r.out.code], ['refused', 'adopt_pr_missing'], JSON.stringify(r.out));
+    assert.match(r.out.reason, /set publication none/);
+  }
+  {
+    const { s } = await takeOver(t, { moved: false, config: { modelMap: { strong: BUILDER } } }); // the nodes' `inherit` tier is not mapped
+    const r = await s.tick();
+    assert.deepEqual([r.out.outcome, r.out.code], ['refused', 'adopt_routes_unmapped'], JSON.stringify(r.out));
+  }
+});
+
+test('ASTF-173 the inherited PR closed after the take-over: no second PR is opened; the ticket stops naming the action', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const { h, s } = await takeOver(t, { moved: false });
+  s.passing('original', 'rx-1', predicted(h, s, BUILT));
+  await s.run(() => Object.values(s.journal()?.ops ?? {}).some((o) => o.op === 'push')); // the PR step has not started yet
+  const st = s.gh(); st.prs[0].state = 'CLOSED'; writeFileSync(join(h.fx.root, 'gh.json'), JSON.stringify(st));
+  await s.run(() => Boolean(s.journal()?.blocked?.['T-1']));
+  assert.equal(s.J().blocked['T-1'].code, 'adopt_pr_gone', JSON.stringify(s.J().blocked));
+  assert.equal(s.gh().calls.includes('pr create'), false, 'no second PR');
+});
+
+// ---- test effectiveness: each guard of the take-over, planted as a mutant, is killed by an assertion ----
+const PURE_MUTANTS = [
+  ['wave.mjs', 'cutoff dropped', "  if (!recoveryDefaultsLegacy(start)) return 'adopt_start_after_cutoff';\n", '', checkAdoptionProblem],
+  ['wave.mjs', 'state run id not compared', "facts?.state_run_id !== ticket.run_id", 'false', checkAdoptionProblem],
+  ['wave.mjs', 'branch not compared', "facts?.head_branch !== ticket.branch", 'false', checkAdoptionProblem],
+  ['wave.mjs', 'dependencies allowed', "if (ticket.deps.length) return 'adopt_dependencies';", '', checkAdoptionProblem],
+  ['wave.mjs', 'automatic merge allowed', "if (mergeStrategyOf(manifest) !== DEFAULT_MERGE_STRATEGY) return 'adopt_merge_strategy';", '', checkAdoptionProblem],
+  ['wave.mjs', 'deployment allowed', "if ((manifest.deployment ?? []).length) return 'adopt_deployment';", '', checkAdoptionProblem],
+  ['wave.mjs', 'no facts binds', "return adopt ? adoptBinding(planText, { runId, now, repo, adopt }) : { ok: false, reason: 'wave_line_missing' };", "return adoptBinding(planText, { runId, now, repo, adopt: adopt ?? { manifest: { tickets: [] }, ticket: { run_id: runId, deps: [] }, facts: { state_run_id: runId } } });", checkAdoptionProblem],
+  ['publish-ops.mjs', 'author text dropped', "export const keptBody = (current, evidence) => `${authorOf(current) ? `${authorOf(current)}\\n\\n` : ''}${EVIDENCE_MARK}\\n${evidence}`;", "export const keptBody = (current, evidence) => `${EVIDENCE_MARK}\\n${evidence}`;", checkKeptBody],
+];
+for (const [file, name, from, to, check] of PURE_MUTANTS) {
+  mutationTest(`ASTF-173 take-over mutant ${file} ${name} is killed by an assertion`, async () => {
+    const { mod, cleanup } = await importMutant(join(HERE, file), from, to, name);
+    try { assert.throws(() => check(mod), assert.AssertionError, `mutant ${name} survived`); } finally { cleanup(); }
+  });
+}
+// the supervised guards: the mutated tree is copied whole (the run pins that copy at init), and only the killing test runs
+const SKILLS = join(HERE, '..', '..'), REL = join('ship-ticket', 'scripts', 'supervisor-adopt.test.mjs');
+const RUN_MUTANTS = [
+  ['supervisor.mjs', 'no sweep after the first tick', 'if (ticks === 1 || ticks % RUN_SWEEP_EVERY === 0)', 'if (ticks % RUN_SWEEP_EVERY === 0)', 'an attempt an earlier boot left'],
+  ['supervisor.mjs', 'unpushed commits published', "      return no('adopt_unpushed_commits',", "      if (false) return no('adopt_unpushed_commits',", 'what cannot be taken over'],
+  ['supervisor.mjs', 'no independent primary needed', "  if (!primaries.length) return { code: 'adopt_review_route_missing'", "  if (false) return { code: 'adopt_review_route_missing'", 'what cannot be taken over'],
+  ['supervisor.mjs', 'manifest primary routes ignored', "  strong = distinctRoutes([...strong, ...reviewRoutesOf(ctx.manifest, 'primary')])", "  strong = distinctRoutes([...strong])", 'the base did not move: the SHIP commit'],
+  ['publish-ops.mjs', 'a second PR opened', "  if (s.keep_author) return { outcome: 'refused', code: 'adopt_pr_gone'", "  if (false) return { outcome: 'refused', code: 'adopt_pr_gone'", 'the inherited PR closed'],
+  ['publish-ops.mjs', 'inherited head refused as a parent', '  if (s.parent === s.adopted_head) return null;\n', '', 'the base did not move: the SHIP commit'],
+  ['publish-ops.mjs', 'inherited head never published as it is', "const asIs = typeof s.adopted_head === 'string' && h.head === s.adopted_head && !h.delta.length;", 'const asIs = false;', 'hold all the work'],
+  ['base-recovery.mjs', 'identical base change protected', '    && !(entry(T, p) !== null && entry(T, p) === entry(newBase, p)));', ');', 'merge base is newer than the pin'],
+];
+for (const [file, name, from, to, pattern] of RUN_MUTANTS) {
+  mutationTest(`ASTF-173 take-over mutant ${file} ${name} is killed by an assertion`, { skip: SKIP, timeout: 900000 }, async () => {
+    const src = readFileSync(join(HERE, file), 'utf8');
+    assert.equal(src.split(from).length - 1, 1, `mutation site for ${name} must match exactly once`);
+    const { VERIFY_MUTATION: _v, NODE_TEST_CONTEXT: _c, ...env } = process.env;
+    const r = await runMutantAsync({ root: SKILLS, testRel: REL, overrides: { [join('ship-ticket', 'scripts', file)]: src.replace(from, () => to) }, env, args: ['--test-name-pattern', pattern], timeout: 600000 });
+    const v = classify(r);
+    assert.equal(v.verdict, 'killed', `mutant ${name}: ${JSON.stringify(v)}`);
+  });
+}
+
+test('ASTF-173 not recoverable as it is: a run without succession on a moved base, and a DAG whose bytes are gone, stop by name; nothing is published', { skip: SKIP, timeout: 900000 }, async (t) => {
+  {
+    // a legacy-placement run (init supplies no succession to it) whose base moved: reviewed, then never published stale
+    const { h, s } = await takeOver(t, { removed: false, config: { succession: undefined, redEnvironment: undefined, durableRun: false } });
+    s.passing('original', 'rx-1', predicted(h, s, BUILT));
+    const out = await s.run((o) => o.tickets?.['T-1']?.parked === 'base_drift_needs_succession');
+    assert.match(out.tickets['T-1'].reason, /rebase, then an owner RETRY, or a succession run/);
+    assert.equal(Object.values(s.J().ops).some((o) => ['commit', 'push', 'pr'].includes(o.op)), false, 'nothing published');
+    assert.deepEqual(s.gh().calls.filter((c) => c !== 'pr list'), []);
+  }
+  {
+    const { h, s } = await takeOver(t, { moved: false });
+    rmSync(join(h.wt, h.dagRel)); // the DAG the manifest names: its bytes are gone (never invented)
+    const out = await s.run((o) => o.tickets?.['T-1']?.parked === 'dag_mismatch');
+    assert.equal(out.tickets['T-1'].stop_class, 'owner');
+    assert.deepEqual(Object.values(s.J().ops).filter((o) => o.op === 'drive'), [], 'nothing ran without its DAG');
+  }
+});

@@ -1458,6 +1458,40 @@ the intended environment's. If none matches, start a new labelled container;
 never attach to the first ID returned. Images, volumes and networks are never removed, and there
 is no prune.
 
+## Take-over of a run executed without the supervisor (ASTF-173)
+
+An approved run that was initialized and driven by hand has no `wave:` line in its plan. It is taken over IN PLACE through the
+normal entry, `supervisor.mjs run --wave <manifest>`: the same run id, engine state, evidence and approval; nothing is migrated
+and the owner approves nothing again (BRD 6.2, 18.7, 23.4). There is no second entry point and no migration step.
+
+- **Binding** (`wave.mjs` `adoptionProblem`, checked by every verify). A listed ticket whose plan has no wave line binds only
+  when its START verifies and was approved before `RECOVERY_DEFAULTS_CUTOFF` (so a plan approved later always needs its wave
+  line), the engine state of that `run_id` exists, the worktree is on the ticket branch, and the manifest adds nothing the START
+  did not approve: no dependency, Owner Merge, no `deployment`, Manual release. A present wave line is always checked as a
+  wave line (a mismatching one is never taken over), and a plan copy is never taken over. The journal binding records
+  `adopted: [keys]`.
+- **The manifest** is the orchestrator's host configuration, written next to the plan without touching it: the shape of
+  `wave.mjs one` with the run's `run_id`, `worktree`, `branch` and `dag`. `review_routes` route the reviews: when every DAG tier
+  is the builder's model, add a `primary` route of another model (it follows the DAG's strong tier; independence from every
+  builder is still decided per route). `publication: pull_request` only when the branch already carries its one open
+  same-repository PR, else `none`.
+- **First tick** (before anything is bound): a builder on an unmapped tier (`adopt_routes_unmapped`), no independent primary or
+  second opinion (`adopt_review_route_missing`), and under `pull_request` local commits never pushed (`adopt_unpushed_commits`),
+  a remote someone else moved (`adopt_remote_diverged`) or not exactly one open PR (`adopt_pr_missing`, `adopt_pr_ambiguous`)
+  refuse the wave with the action; fix it and run again (the journal stays unbound, so nothing is stranded). Otherwise
+  `doc.adopted[key]` records the PR number, the inherited published head and `rerun`: the done nodes the engine will re-run
+  (their recorded files changed outside it) and their dependents.
+- **Renewal.** The engine's own rules apply: a done node whose files changed is stale and re-run with its dependents (the
+  re-run builder writes over the hand-edited file; the hand commit stays in the history), RED, proof and review are renewed on
+  the run's base, and unchanged done work is not rebuilt. An attempt an earlier boot left recorded is settled by the engine's
+  sweep, which `run` runs right after its first tick.
+- **Publication** (BRD 15.6). The inherited head stays an ancestor of what is published: the SHIP commit sits on it (or, after a
+  base move, on the generation merge commit above it), or the inherited head itself is published when it already is the
+  reviewed candidate. The push is a fast-forward; the inherited PR is reused and its body keeps the author's text above an
+  evidence mark (only the part below it is the evidence a re-run verifies and replaces). If that PR is no longer open, no
+  other PR is opened (`adopt_pr_gone`). A run pinned to an earlier Factory copy is verified and supervised by that copy
+  (runtime pinning), which has no take-over.
+
 ## Known limits
 
 - Nothing measures or reserves host memory or CPU (ASTF-129): a host that cannot run the agreed width shows as a failed
