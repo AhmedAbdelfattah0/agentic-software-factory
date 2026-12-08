@@ -328,7 +328,7 @@ async function reviewGate(E, input, candidate) {
   recordDisputes(S, disputes, input.review_execution); // F12a: run-wide and add-only; disputedRefusal reads it
   // ASTF-156: an unpinned run (no S.base, no identity stage) records the merge base the review saw: the merge step binds the proof's range to it
   // ASTF-156: the freeze's merge_base is the one the DISPATCHER says its reviewers were launched on, never a live read (unnamed: range_unbound)
-  if (input.kind === 'original') { const mb = !idAt && S.base == null ? input.reviewed_merge_base ?? null : null; S.freeze = { candidate, seq: S.seq ?? 0, ...(idAt ? { base: idAt.base } : {}), ...(mb ? { merge_base: mb } : {}) }; S.frozen_candidate = candidate; }
+  if (input.kind === 'original') { const mb = !idAt && S.base == null ? input.reviewed_merge_base ?? null : null; S.freeze = { candidate, seq: S.seq ?? 0, ...(mb ? { merge_base: mb } : {}), ...(idAt ? { base: idAt.base } : {}) }; S.frozen_candidate = candidate; }
   if (input.kind === 'original' && idAt) note(S, 'BASE_FROZEN', { review_execution: input.review_execution, ...idAt.base });
   if (tk) S.test_kinds.freeze_evidence = tk.evidence_id; // informational: no decision reads it (F4/S1/S2 bind through the record)
   if (v.repair) {
