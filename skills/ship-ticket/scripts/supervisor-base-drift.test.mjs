@@ -990,8 +990,14 @@ test('ASTF-135 F2: an EARLIER approval is admitted exactly as before (the DAG as
   await early.run((J) => initOp(J)?.state === 'recorded' || Boolean(J.blocked['T-1']), 4);
   assert.equal(initOp(early.J()).result.outcome, 'ran', JSON.stringify(initOp(early.J()).result));
   const S = early.S();
-  assert.deepEqual([S.config.succession, S.test_kinds, defaultsEvent(S)[0].applied], [{ version: 1 }, undefined, ['pinnedBase', 'succession']], 'admitted as before, then recovery supplied');
-  assert.equal(S.base.merge_base, early.wtSha('HEAD'), 'the pin applied after admission');
+  // admitted as before (no declaration at its base); the pin would put it under a requirement it was never admitted with: unpinned
+  assert.deepEqual([S.base, S.config.succession, S.test_kinds, defaultsEvent(S)[0].skipped?.code], [undefined, undefined, undefined, 'declaration_differs_at_pin'], 'admitted as before, the pin skipped');
+  // the declaration the same at both (absent; another change on the ticket's newer base): admitted as before, then pinned
+  const same = driftWave(t, { workspace: true, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
+  onTip(same, { 'docs/other.md': 'unrelated\n' });
+  await same.run((J) => initOp(J)?.state === 'recorded' || Boolean(J.blocked['T-1']), 4);
+  assert.equal(initOp(same.J()).result.outcome, 'ran', JSON.stringify(initOp(same.J()).result));
+  assert.deepEqual([same.S().base.merge_base, defaultsEvent(same.S())[0].applied], [same.wtSha('HEAD'), ['pinnedBase', 'succession']], 'the pin applied after admission');
   // ...and the reverse: the local main still carries a declaration the newer base removed: the refusal it always had stands
   const kept = driftWave(t, { workspace: true, base: DECL, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
   onTip(kept, { '.ship-ticket/test-triggers.json': null });

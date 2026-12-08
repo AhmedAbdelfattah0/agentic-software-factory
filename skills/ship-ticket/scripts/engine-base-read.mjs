@@ -160,6 +160,17 @@ export function defaultRecovery(root, doc, placement) {
 }
 
 /**
+ * ASTF-135: whether the file `path` is the same at commits `a` and `b` (the same blob, or absent at both). Hardened reads only.
+ * Used for the test-kinds declaration of an earlier approval: a supplied pin is applied only where it reads what admission read.
+ */
+export function sameFileAt(root, path, a, b) {
+  return underHardenedGit(() => {
+    const blob = (ref) => { const r = authGit(root, ['rev-parse', '--verify', '--quiet', `${ref}:${path}`]); return r.status === 0 ? r.stdout.trim() : null; };
+    return blob(a) === blob(b);
+  });
+}
+
+/**
  * ASTF-135 (D1): the pin of a SUPPLIED config.pinnedBase (never a declared one: its refusal stays the refusal it always was). A
  * refusal becomes a recorded skip, so an approved run is never stopped by recovery it did not ask for; except a remote that could not
  * be read, or whose base tip is not fetched yet: that is thrown (base_remote_unavailable, held and retried), never recorded as a

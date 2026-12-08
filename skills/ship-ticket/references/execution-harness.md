@@ -479,12 +479,13 @@ run), with the same `baseTip` read, so a base that advanced after the workspace 
 base fetch (that one, a base move's, a dependent's merge commit: `base-recovery.mjs fetchObjects`) fetches objects only, from the
 remote's one configured URL with an empty refmap and no FETCH_HEAD: no configured refspec ever moves a ref. A plan approved before
 `RECOVERY_DEFAULTS_CUTOFF` is ADMITTED exactly as before this change (the DAG as written, its own base: every refusal it had, none
-added), and what init supplies is applied only after admission; a later approval is admitted on the effective config and the
+added), and what init supplies is applied only after admission, and a supplied pin only where the test-kinds declaration is the
+same at the pin as at that base (the same blob, or absent at both; else `declaration_differs_at_pin`); a later approval is admitted on the effective config and the
 pinned base. A pin is never supplied where a local base branch the ticket branch was cut from carries commits the remote lacks
 (a pinned run's reassess would refuse it, `base_local_diverged`). `init` records `FACTORY_DEFAULTS` with
 what it supplied, or the reason it supplied nothing (`declared`, `legacy_placement`, `repo_identity`, `base_unnamed`,
 `base_not_a_branch`, `head_detached`, `red_environment_undeclared`, `remote_unresolved`, `base_ref_missing`, `base_unverified`,
-`base_local_diverged`).
+`base_local_diverged`, `declaration_differs_at_pin`).
 `preflight` reports the same decision as `base_drift_recovery` (a missing remote branch is found only by `init`'s pin read).
 One predicate (`lib/red-environment.mjs`) decides whether a run that follows its base, declared or supplied, owes
 `config.redEnvironment`: `preflight` and `wave.mjs one` refuse such a plan (`red_environment_required`), and `init` refuses it

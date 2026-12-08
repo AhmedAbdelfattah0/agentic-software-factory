@@ -49,8 +49,8 @@ import { archiveRoot, readArchive, windowRefusal, sourceRefusal, adoptable, appl
 import { redChanges } from './engine-attempts.mjs';
 import { repoIdentityOn, earlyChecksOn, hostClaimRequiredOn, widthAdvisory } from './engine-dag.mjs';
 import { repoIdentityVersion, earlyChecksVersion, stageVersion, hostClaimVersion, successionVersion } from './engine-policy.mjs';
-import { successionOn, isObj, REDENV_ADVICE, redEnvironmentMissing, recoveryDefaultsLegacy } from './engine-dag.mjs';
-import { defaultRecovery, suppliedPin } from './engine-base-read.mjs';
+import { successionOn, isObj, REDENV_ADVICE, redEnvironmentMissing, recoveryDefaultsLegacy, namedBase } from './engine-dag.mjs';
+import { defaultRecovery, suppliedPin, sameFileAt } from './engine-base-read.mjs';
 import { succeed as succeedGeneration, headOid, transitionPhase } from './engine-succession.mjs'; // PR-4b
 import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal, stageBindingRefusal } from './stage-obligations.mjs';
 import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2: the CLI entry check only (main), never the library
@@ -671,6 +671,14 @@ async function initLocked(ctx, placement) {
     // F2: an earlier approval, admitted as written: only now is what init supplies applied (a supplied pin read now, its skip recorded)
     if (asWritten && defaults.applied.length) {
       supplied = supply();
+      // the one base-reading admission (the test-kinds declaration) must read the same at the pin as it did at admission: else the run
+      // would go on under a requirement it was never admitted with (or without one it was refused for), so it stays unpinned
+      const { DECLARATION_PATH } = supplied ? await import('./test-kinds.mjs') : {};
+      const admittedAt = namedBase(dag.config) ?? 'HEAD'; // where bindTestKinds read it above (unpinned)
+      if (supplied && !sameFileAt(ctx.repoRoot, DECLARATION_PATH, admittedAt, supplied.base.merge_base)) {
+        defaults = { config: doc.config, applied: [], skipped: { code: 'declaration_differs_at_pin', reason: `${DECLARATION_PATH} at the pinned base ${supplied.base.merge_base} is not the one at ${admittedAt}, which admitted this approval` } };
+        supplied = null;
+      }
       if (defaults.skipped === null) { dag = validateEngineDag({ ...doc, config: defaults.config }, { ticket: ctx.ticket }); pin = supplied ?? pin; }
     }
     // ASTF-139 (BRD 5.7): the planning debate a plan owes is verified HERE, whatever the entry point: the same start-check debate verification
