@@ -536,12 +536,12 @@ for RED; `[]` when none are needed), for example:
 `preflight` and `wave.mjs one` refuse a new plan whose run follows its base (succession declared, or
 supplied) but leaves `redEnvironment` out of a RED-capable DAG (`red_environment_required`, with the field
 to add); `preflight` prints `base_drift_recovery` with the decision otherwise. `init` applies the same rule
-only to a plan approved after `RECOVERY_DEFAULTS_CUTOFF`: one approved before it is never re-approved. A run
+only to a plan approved after `RECOVERY_DEFAULTS_CUTOFF`: one approved before it is never re-approved, and
+is admitted exactly as before (its own base), recovery supplied only after. A run
 init cannot supply recovery to (no `config.base`, a base that is not a branch name or names a
 remote-tracking ref, a detached HEAD, a remote with several URLs or a push URL of another repository, a
-base branch the remote lacks, a local base with local-only commits the ticket branch was cut from, a
-plan approved before the cutoff that only the pinned base would refuse, an approved RED-bearing run
-without `redEnvironment`, `config.durableRun:
+base branch the remote lacks, a local base with local-only commits the ticket branch was cut from, an
+approved RED-bearing run without `redEnvironment`, `config.durableRun:
 false`, `config.repoIdentity`) starts as approved and keeps the older route: a moved merge base is the
 owner's (archive and start a new run, or a RETRY), and a base that moved before publication parks the
 ticket `base_drift_needs_succession`, naming the recorded reason (never published stale).

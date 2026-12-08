@@ -16,6 +16,7 @@ import { CODEX_ROUTE } from './supervisor.test-helper.mjs';
 import { exhaustiveTest } from './lib/exhaustive.test-helper.mjs';
 import { prepareWorkspace } from './workspace.mjs';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 
 const POSIX = process.platform !== 'win32';
 const SKIP = POSIX ? false : 'process groups and the durable launcher are POSIX here';
@@ -957,26 +958,45 @@ test('ASTF-135 F1: every base fetch is objects only (a configured refspec onto a
   const tip2 = w.land({ 'docs/later.md': 'a second change\n' });
   await w.run((J) => synced(J, 2) || Boolean(J.blocked['T-1']));
   assert.deepEqual([w.S().base.merge_base, w.o.sha('mirror'), w.o.sha('refs/remotes/origin/main')], [tip2, old, tracking], 'the base move fetched objects only');
-  // a DAG edited after approval (its digest no longer in the plan): nothing is fetched for it, init refuses it as unbound
+  // a DAG edited after approval, its new digest on an unrelated RUN-STATE line (not the narrative, no DAG_BOUND): init's own binding
+  // check finds it unbound, so nothing is fetched for it; the same DAG authorized by one DAG_BOUND event of the run is acted on
+  const editDag = (x, event) => {
+    const dagPath = join(x.wt, '.specs/plans/T-1.dag.json'), planPath = join(x.wt, '.specs/plans/T-1.md');
+    writeFileSync(dagPath, readFileSync(dagPath, 'utf8') + '\n');
+    const digest = `sha256:${createHash('sha256').update(readFileSync(dagPath)).digest('hex')}`, plan = readFileSync(planPath, 'utf8');
+    const line = JSON.stringify(event === 'DAG_BOUND' ? { run_id: 'run-1', event: 'DAG_BOUND', dag_digest: digest } : { run_id: 'run-1', event: 'NOTE', text: `see ${digest}` });
+    writeFileSync(planPath, plan.replace(END, `${line}\n${END}`));
+    assert.equal(x.wtGit('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-am', 'the DAG changed after approval').status, 0); // a clean work tree
+  };
   const u = driftWave(t, { workspace: true, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
-  writeFileSync(join(u.wt, '.specs/plans/T-1.dag.json'), readFileSync(join(u.wt, '.specs/plans/T-1.dag.json'), 'utf8') + '\n');
-  assert.equal(u.wtGit('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-am', 'the DAG changed after approval').status, 0); // a clean work tree
+  editDag(u, 'NOTE');
   const utip = u.land({ 'docs/x.md': 'x\n' });
   await u.run((J) => initOp(J)?.state === 'recorded', 4);
   assert.notEqual(initOp(u.J()).result.outcome, 'ran', 'never initialized');
   assert.notEqual(u.wtGit('cat-file', '-e', `${utip}^{commit}`).status, 0, 'nothing was fetched for an unbound DAG');
+  const b = driftWave(t, { workspace: true, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
+  editDag(b, 'DAG_BOUND');
+  const btip = b.land({ 'docs/x.md': 'x\n' });
+  await b.run((J) => initOp(J)?.result?.outcome === 'ran' || Boolean(J.blocked['T-1']), 4);
+  assert.deepEqual([b.S().binding, b.S().base.sha], ['dag_bound', btip], 'a DAG_BOUND DAG: its base tip fetched before init, and pinned');
 });
 
-test('ASTF-135 F2: a supplied pin never changes what an EARLIER approval admits: a declaration only the pinned base carries, or a local base with local-only commits, is a recorded skip with the original behaviour; a later approval keeps the check on the pinned base', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-135 F2: an EARLIER approval is admitted exactly as before (the DAG as written, its own base: every refusal kept, none added), the supplied pin applied only after; a later approval is admitted on the pinned base; a local base with local-only commits is never pinned', { skip: SKIP, timeout: 900000 }, async (t) => {
   const DECL = { '.ship-ticket/test-triggers.json': JSON.stringify({ version: 1, tags: { money: ['regression'] } }) + '\n' };
-  const onTip = (w) => { w.land(DECL, 'a test-triggers declaration lands on main'); assert.equal(w.wtGit('fetch', '-q', 'origin').status, 0); assert.equal(w.wtGit('merge', '-q', '--ff-only', 'origin/main').status, 0); };
-  // approved before the cutoff: the local main lags (no declaration there), the ticket branch holds the upstream commit
+  const onTip = (w, files = DECL) => { w.land(files, 'the test-triggers declaration changes on main'); assert.equal(w.wtGit('fetch', '-q', 'origin').status, 0); assert.equal(w.wtGit('merge', '-q', '--ff-only', 'origin/main').status, 0); };
+  // approved before the cutoff: the local main lags (no declaration there), the ticket branch holds the upstream commit adding one
   const early = driftWave(t, { workspace: true, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
   onTip(early);
   await early.run((J) => initOp(J)?.state === 'recorded' || Boolean(J.blocked['T-1']), 4);
   assert.equal(initOp(early.J()).result.outcome, 'ran', JSON.stringify(initOp(early.J()).result));
   const S = early.S();
-  assert.deepEqual([S.base, S.config.succession, S.test_kinds, defaultsEvent(S)[0].skipped?.code], [undefined, undefined, undefined, 'pin_changes_admission'], 'started as approved, the skip recorded');
+  assert.deepEqual([S.config.succession, S.test_kinds, defaultsEvent(S)[0].applied], [{ version: 1 }, undefined, ['pinnedBase', 'succession']], 'admitted as before, then recovery supplied');
+  assert.equal(S.base.merge_base, early.wtSha('HEAD'), 'the pin applied after admission');
+  // ...and the reverse: the local main still carries a declaration the newer base removed: the refusal it always had stands
+  const kept = driftWave(t, { workspace: true, base: DECL, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
+  onTip(kept, { '.ship-ticket/test-triggers.json': null });
+  await kept.run((J) => initOp(J)?.state === 'recorded', 4);
+  assert.equal(initOp(kept.J()).result.cause, 'test_kinds_policy_required', 'the original refusal is kept, never lifted by the pin');
   // approved after the cutoff: the mandatory check reads the pinned (effective) base and refuses
   const late = await p2Wave(t, { startAt: '2026-12-10T00:00:00Z' });
   onTip(late);
@@ -1053,6 +1073,26 @@ test('ASTF-135 F3: a base that cannot be read on the collection tick never lets 
   await w.run(() => (w.S().challenges ?? []).length === 1 || Boolean(w.J().blocked['T-1']), 20);
   assert.equal(w.S().base.merge_base, tip);
   assert.ok(!w.S().challenges[0].source.startsWith(`${old.op_id} `), w.S().challenges[0].source);
+});
+
+test('ASTF-135 F3 (run): a base unreadable at a challenge collection for longer than the stall limit is a retryable wait, never a run() stall', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const fast = { sleep: (ms) => new Promise((r) => setTimeout(r, ms)), runPaceMs: 500 };
+  const w = driftWave(t);
+  await w.run(() => w.S().nodes.a.state === 'done', 12);
+  const at = w.wtSha('HEAD').slice(0, 12);
+  const line = `risk-floor: floor=STANDARD; classes=none; claimed=STANDARD; ai=STANDARD; final=STANDARD; paths=1; matched=0; base=${at}; head=planned; declaration=none`;
+  writeFileSync(w.fx.stateFile(), JSON.stringify({ ...w.S(), classification: { complexity: 'medium', severity: 'STANDARD', base: at, line, debate_attested: false } }));
+  w.art('rca-rca', { v: 1, request_id: 'post-start-1', plan_version: 'v1', plan_digest: w.S().plan_digest, verdict: 'AGREE', findings: [] });
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'challenge'));
+  const S2 = await w.fx.runModule('supervisor.mjs'), { baseTip } = await import('./base-recovery.mjs');
+  let fails = 0;
+  // at most three base reads a tick (review, challenge recovery, collection): the outage spans more ticks than the stall limit
+  const flaky = (...a) => (fails++ < 3 * (S2.RUN_STALLED_TICKS + 3) ? { ok: false, code: 'base_tip_unreadable', reason: 'test: the remote is offline' } : baseTip(...a));
+  passingReview(w, 'original', 'rx-1', { cand: w.candidate() });
+  const r = await within(300000, S2.run(w.opts, { ...w.deps, ...fast, baseTip: flaky }), 'run() through an unreadable base at collection');
+  assert.deepEqual([r.out.outcome, r.out.tickets['T-1']], ['settled', 'ship_ready'], JSON.stringify(r.out));
+  assert.ok(fails > S2.RUN_STALLED_TICKS, `the outage outlasted the stall limit (${fails} failed reads)`);
+  assert.equal(w.S().challenges.length, 1);
 });
 
 test('ASTF-135 C3 (ship-ready path): a challenge owed after an accepted one-reviewer review, answered before the base moved, is collected only after the move: asked again, never recorded for the old candidate', { skip: SKIP, timeout: 900000 }, async (t) => {

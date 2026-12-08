@@ -107,7 +107,7 @@ import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
 import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
 import { readRun, nextStep, ARTIFACT_REFUSALS } from './engine-accepted.mjs';
-import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE } from './engine-dag.mjs';
+import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
 import { challengeOwed, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
 import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDispositions, rejectionsToRevalidate, sameContent } from './gate.mjs';
@@ -120,7 +120,7 @@ import { finalMessage } from './worker-report.mjs';
 import { groupIdentity, leaderStart, processInfo, groupCpu, descendantGroups, zombieOnly, observeProgress, STALL_QUIET_MS, LIVE } from './engine-quiesce.mjs';
 import { armRecord, observe, resolveSweepClock } from './lib/deadline.mjs';
 import { enginePaths, exists } from './lib/run-placement.mjs';
-import { AUTHORITY_EVENTS } from './run-state.mjs';
+import { AUTHORITY_EVENTS, runStateEvents } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
 import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote } from './publish-ops.mjs';
@@ -1185,7 +1185,7 @@ async function challengeStep(J, ctx, t, S, facts) {
     // unreadable base, or drift not recovered yet, waits: never an answer of the old base recorded for whatever the base is now)
     if (o && syncable(S)) {
       const tip = ctx.deps.baseTip(t.worktree, S.base.remote, S.base.ref);
-      if (!tip.ok || tip.tip !== S.base.merge_base) return { parked: 'challenge_base_unverified', reason: tip.ok ? `${S.base.remote}/${S.base.ref} moved to ${tip.tip}: followed first` : tip.reason, retry_after_ms: ROUTE_WAIT_MS };
+      if (!tip.ok || tip.tip !== S.base.merge_base) return { waiting: 'challenge_base_unverified', reason: tip.ok ? `${S.base.remote}/${S.base.ref} moved to ${tip.tip}: followed first` : tip.reason, retry_after_ms: ROUTE_WAIT_MS };
     }
   }
   if (!o) {
@@ -1743,7 +1743,7 @@ async function succeedStep(J, ctx, t, S, remedy) {
  */
 const SYNC_OP = 'basesync';
 /** The waits of a base move in flight that a later tick ends by itself (run() never counts them as a stall). */
-const SYNC_RETRY_WAITS = new Set(['base_sync_generation', 'base_conflict_deviation']);
+const SYNC_RETRY_WAITS = new Set(['base_sync_generation', 'base_conflict_deviation', 'challenge_base_unverified']); // F3: a challenge answer waiting for a verified base read
 /** The engine gates that read the pinned base (RED on the base, the reassess diff, the proof, ship-ready): drift is recovered before them. */
 const BASE_GATES = Object.freeze(['gate red', 'gate reassess', 'gate prove', 'gate ship-ready']);
 const SYNC_WAIT = new Set(['succession_busy', 'lock_held', 'lock_timeout', 'succession_timeout', 'base_remote_unavailable']); // a remote read that failed once is retried, never a Block
@@ -2129,14 +2129,14 @@ function inWorktreeFile(t, rel) {
  * drift recovery's own read, base-recovery.mjs baseTip), so a base that advanced after the workspace was made is pinned at its current
  * tip instead of holding init forever (base_remote_unavailable: "not in the local repository"). The engine's pin verification is
  * unchanged; a failed read leaves init to refuse as always. A config.repoIdentity run reads its remote by its bound snapshot: untouched.
- * Only the DAG the approved plan binds (its digest in the plan, as init's own binding reads it) is acted on, and the read fetches
+ * Only a DAG that passes init's own binding check (engine-dag.mjs dagBinding) is acted on, and the read fetches
  * objects only (baseTip: the remote's one URL, an empty refmap): no ref of the repository is ever updated by it.
  */
 function prefetchBase(deps, t) {
   let raw = null, plan = null;
   try { raw = readFileSync(resolve(t.worktree, t.dag)); plan = readFileSync(resolve(t.worktree, t.plan), 'utf8'); } catch { return; }
-  const hex = createHash('sha256').update(raw).digest('hex');
-  if (!plan.includes(`sha256:${hex}`) && !plan.includes(`sha256-${hex}`)) return; // an unbound DAG: init refuses it (dag_unbound), nothing is read for it
+  // init's own binding check (engine-dag.mjs dagBinding): an unbound DAG is refused by init (dag_unbound), nothing is read for it
+  if (!dagBinding(plan, runStateEvents(plan), t.run_id, `sha256:${createHash('sha256').update(raw).digest('hex')}`)) return;
   let c = null;
   try { c = JSON.parse(raw.toString('utf8'))?.config; } catch { return; }
   if (!isObj(c) || c.base === 'HEAD' || !pinnableBase(c.base) || c.repoIdentity !== undefined) return;

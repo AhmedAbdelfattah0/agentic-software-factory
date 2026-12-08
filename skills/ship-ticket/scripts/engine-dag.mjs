@@ -304,6 +304,17 @@ function validateSuccession(nodes, c, bad) {
     if (!(n.redSpecs ?? []).length) bad(`node ${n.id}: redBaseline belongs to a RED-bearing node (redSpecs)`);
   }
 }
+/**
+ * THE DAG binding of a run (init, and the supervisor before it reads anything the DAG names): the digest of the DAG bytes listed in
+ * the approved narrative (the plan outside its RUN-STATE block), else in exactly one DAG_BOUND event of this run.
+ * -> 'plan' | 'dag_bound' | null (unbound).
+ */
+export function dagBinding(text, events, runId, dagDigest) {
+  const narrative = text.slice(0, text.indexOf(BEGIN)) + text.slice(text.indexOf(END));
+  const listed = narrative.includes(dagDigest) || narrative.includes(dagDigest.replace(/^sha256:/, 'sha256-'));
+  const bound = events.filter(e => e.event === 'DAG_BOUND' && e.run_id === runId);
+  return listed ? 'plan' : bound.length === 1 && normDigest(bound[0].dag_digest) === dagDigest ? 'dag_bound' : null;
+}
 /** ASTF-135: THE predicate of a run that follows its base and owes a declared RED environment (lib/red-environment.mjs, pure). */
 export { REDENV_ADVICE, redEnvironmentMissing } from './lib/red-environment.mjs';
 /**
