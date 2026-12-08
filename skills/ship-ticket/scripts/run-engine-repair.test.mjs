@@ -550,7 +550,7 @@ test('R12 carrier REPAIR authorization comes from engine state whenever it exist
   ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
   const approval = { ticket: 'T-1', run_id: 'run-1' };
   const { verifyReviewExecution } = await fx.runModule('carrier.mjs'); // ASTF-131: the run's pinned copy authorizes
-  assert.equal(existsSync(fx.runLog()), false);
+  rmSync(fx.runLog(), { force: true }); // the engine's own measurement events (ASTF-170) are no authority either
   verifyReviewExecution(fx.repo, approval, 'rx-1'); // no run log: engine state authorizes
   writeFileSync(fx.runLog(), JSON.stringify({ event: 'start', kind: 'phase', name: 'REVIEW', run_id: 'run-1', metrics: { review_execution: 'rx-9' } }) + '\n');
   assert.throws(() => verifyReviewExecution(fx.repo, approval, 'rx-9'), /engine state/);

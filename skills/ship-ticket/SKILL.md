@@ -70,8 +70,11 @@ explicit owner authority.
 
 Load [references/observability.md](references/observability.md) at workflow start.
 Before the first tracker/repository read, create one run ID and start the workflow
-and UNDERSTAND timers with the bundled `scripts/run-log.mjs` helper. Time every
-phase and the named expensive activities. End a phase before starting the next.
+and UNDERSTAND timers with the bundled `scripts/run-log.mjs` helper, and time PLAN.
+From Engine init on, the Engine and the supervisor record their own metrics in the same
+log (stage and delivery durations, model calls and tokens, gate calls, review verdicts,
+repairs): never call `run-log` for work they run. Time only an expensive activity you
+run yourself. Metrics never gate, budget or admit anything.
 
 Immediately before a legitimate `WAIT_FOR_USER`, start a wait interval; end it as
 the first action after resuming. An old open phase with no open wait warrants

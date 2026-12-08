@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as ev from './events.mjs';
+import { engineEvents } from './derive.mjs';
 import { createHash } from 'node:crypto';
 import { appendLocked, quarantineLocked, sidecarPath } from '../run-log-io.mjs';
 import { buildRun } from '../run-summary.mjs';
@@ -26,7 +27,7 @@ process.on('unhandledRejection', () => { unhandled++; });
 
 // ---- the test's OWN oracle: one valid example and the field types of every kind (independent of events.mjs) ----------------
 const T0 = '2026-01-01T00:00:00.000Z', T1 = '2026-01-01T00:01:00.000Z';
-const POINT = new Set(['run_mode', 'milestone', 'finding', 'closure', 'log_loss']);
+const POINT = new Set(['run_mode', 'milestone', 'finding', 'closure', 'log_loss', 'gate_call', 'review_verdict']);
 const VALID = {
   run_mode: { metrics: { label: 'measured', mode: 'fallback', reason: 'lane_unavailable' }, eventId: 'mode-1' },
   review_lane: { metrics: { label: 'measured', review_execution: 'review-a', exec_event_id: 'ev-1', n: 1, round_kind: 'original', lane_role: 'primary', provider: 'codex',
@@ -40,8 +41,13 @@ const VALID = {
   finding: { metrics: { label: 'measured', fingerprint: 'fp-1', severity: 'Major', repeat: true, occurrence: 2 } },
   closure: { metrics: { label: 'estimated', through: T0, final: true, emitter: 'orchestrator', count_source: 'posthoc' }, detail: { counts: { review_lane: 3, usage: { codex: 1 } } } },
   log_loss: { metrics: { label: 'measured', cause: 'torn_tail', offset: 10, bytes: 5, sha256: 'd'.repeat(64) } },
+  model_call: { metrics: { label: 'measured', source: 'engine', call_id: 'att-1', provider: 'claude', role: 'node', attempt: 1, duration_known: true,
+    input_tokens: 5, output_tokens: 2, cache_read_tokens: 1, cache_write_tokens: 0, reasoning_tokens: 0 } },
+  gate_call: { metrics: { label: 'measured', n: 3, gate: 'prove', ok: true, code: 'ok' } },
+  review_verdict: { metrics: { label: 'estimated', scope: 'final', n: 1, round_kind: 'original', verdict: 'PASS', second_verdict: 'PASS' } },
+  stage: { metrics: { label: 'measured', stage: 'build' } },
 };
-const NOT_CLI = new Set(['closure', 'log_loss']); // written only by `close` and by the writer
+const NOT_CLI = new Set(['closure', 'log_loss', 'model_call', 'gate_call', 'review_verdict', 'stage']); // written only by `close`, the writer, and the engine/supervisor
 const L = 'E(measured,estimated)';
 const FIELDS = {
   run_mode: `label:${L} mode:E(engine,supervised,recovery,fallback) supersedes_run_id?:id parent?:id reason?:id`,
@@ -56,6 +62,11 @@ const FIELDS = {
   // In this base (an orchestrator posthoc closure) the cross-field rules leave exactly these values valid.
   closure: 'label:E(estimated) through:ts final:bool emitter:E(orchestrator) count_source:E(orchestrator_tally,posthoc) state_sha256?:never state_seq?:never',
   log_loss: 'label:E(measured) cause:E(torn_tail,quarantine) offset:uint bytes:posint sha256:sha256',
+  model_call: `label:${L} source:E(engine,supervisor) call_id:fp provider:id role:id attempt:posint duration_known:bool input_tokens?:uint output_tokens?:uint `
+    + 'cache_read_tokens?:uint cache_write_tokens?:uint reasoning_tokens?:uint',
+  gate_call: `label:${L} n:posint gate:id ok:bool code?:id`,
+  review_verdict: `label:${L} scope:fp n:posint round_kind:E(original,confirmation) verdict:E(PASS,FAIL) second_verdict?:E(PASS,FAIL)`,
+  stage: `label:${L} stage:E(build,review,delivery,closure)`,
 };
 // Values outside a field's enum: `result` in the base must stay `verdict` (verdict is set); other results are tested by the cross-field test.
 const ENUM_DECOYS = ['verdict', 'timeout', 'cancelled', 'infra_failed', 'no_result', 'engine', 'engine_state', 'measured', 'estimated', 'High', 'major', 'PASS ', 'pass'];
@@ -888,6 +899,7 @@ const ev2 = (name, s, e, over = {}, ticket = 'T1', runId = 'run-1') => ev.encode
 const instrumented = (logs) => ({ ...logs,
   T1: [...logs.T1, ev2('owner_decision', 150, 200), ev2('host_sleep', 120, 140), ev2('gate_run', 110, 300), ev2('repair_batch', 870, 920),
     ev2('review_lane', 700, 800, { review_execution: 'review-a' }), ev2('milestone', 900, 900), ev2('finding', 900, 900), ev2('run_mode', 0, 0),
+    ev2('model_call', 150, 400), ev2('stage', 100, 900), ev2('gate_call', 600, 600), ev2('review_verdict', 800, 800),
     ev2('run_mode', 5, 5, {}, 'T1', 'run-events-only'), ev2('closure', 1000, 1000, { through: at(1000) }), ev2('log_loss', 950, 950)],
   A: [ev2('milestone', 10, 10, {}, 'A', 'run-a'), ev2('review_lane', 10, 20, {}, 'A', 'run-a')] });
 
@@ -944,6 +956,19 @@ test('lost signal: S-04-only damage leaves eval output byte-identical, and lostS
   assert.equal(lostSignal(clean.d, 'T1').state_unreadable, true, 'a state that only parses after a lossy decode is unreadable');
   assert.deepEqual(lostSignal(clean.d, 'NONE'), { ...ZERO_LOST, state_unreadable: false });
   for (const bad of ['../x', '', 'a/b', undefined]) assert.throws(() => lostSignal(clean.d, bad), TypeError);
+});
+
+test('ASTF-170: every derived event of an engine state with repairs, unit reviews and unknown ends passes the schema; text is never taken', () => {
+  const S = { run_id: 'run-1', created_at: T0, usage: [{ source: 'engine', run_id: 'run-1', attempt_id: 'att-1', provider: 'claude' }],
+    attempts: [{ attempt_id: 'att-1', kind: 'repair', node: 'n', started_at: T0 }],
+    review_chain: [{ kind: 'original', outcome: 'FAIL', review_execution: 'secret words' }, { kind: 'repair', attempt_id: 'att-1' }, { kind: 'confirmation', outcome: 'PASS' }],
+    unit_reviews: { 'a unit': { chain: [{ kind: 'original', outcome: 'PASS', second_opinion_outcome: 'PASS' }] } } };
+  const derived = engineEvents(S, [{ run_id: 'run-1', event: 'GATE', event_id: 'gate-run-1-4', gate: 'prove', ok: false, code: 'a sentence, not a code', timestamp: T1 }], Date.parse(T1));
+  for (const e of derived) assert.doesNotThrow(() => ev.encodeEvent({ ticket: 'T1', runId: 'run-1', ...e }), e.name);
+  assert.deepEqual(derived.map((e) => e.name).sort(), ['gate_call', 'milestone', 'model_call', 'repair_batch', 'review_verdict', 'review_verdict', 'review_verdict']);
+  const call = derived.find((e) => e.name === 'model_call').metrics;
+  assert.deepEqual([call.duration_known, 'input_tokens' in call], [false, false], 'unknown is never zero');
+  assert.doesNotMatch(JSON.stringify(derived), /secret|sentence|a unit/);
 });
 
 test('zero unhandled rejections across this file', () => { assert.equal(unhandled, 0); });

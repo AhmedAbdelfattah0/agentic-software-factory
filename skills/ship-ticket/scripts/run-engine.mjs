@@ -66,7 +66,9 @@ import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerO
 // ASTF-131: the digest of the code this process runs, taken as the module is evaluated: an update of the files after this
 // point can never pass the runtime guard or be pinned for a run this code initializes.
 registerOwn(import.meta.url);
-import { samePath } from './lib/run-log-paths.mjs';
+import { commonLogDir, samePath } from './lib/run-log-paths.mjs';
+import { engineEvents } from './measure/derive.mjs';
+import { recordMetrics } from './run-log.mjs';
 import { observe, resolveSweepClock } from './lib/deadline.mjs';
 import { groupIdentity, retire } from './engine-quiesce.mjs';
 import { settle } from './engine-attempts.mjs';
@@ -298,9 +300,21 @@ async function locked(ctx, fn, { load = true, waitMs, prefer, foreign = false } 
       if (!E.foreign) E.observe();
     }
     const out = await fn(E);
-    if (E.S) { if (!E.foreign) E.observe(); await E.commit(); }
+    if (E.S) { if (!E.foreign) E.observe(); await E.commit(); await measure(E); }
     return out;
   } finally { for (const s of signals) process.off(s, onSignal); await lock.release(); }
+}
+
+/**
+ * ASTF-170 (BRD 20.5): after the command's state is committed, record the measurement events it implies in the ticket's run log.
+ * Derived from committed facts, so an interrupted command's events are recorded by the next one. It writes no engine state, and
+ * no failure of it reaches the command.
+ */
+async function measure(E) {
+  try {
+    const rows = (io.readIfExists(E.P.log) ?? '').split('\n').flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
+    await recordMetrics(commonLogDir(E.ctx.repoRoot), E.S.ticket, E.S.run_id, engineEvents(E.S, rows, Date.now()));
+  } catch { /* metrics never change execution */ }
 }
 
 /**

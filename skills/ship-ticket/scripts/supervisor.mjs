@@ -116,7 +116,10 @@ import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDisposition
 import { openRemedy, rcaRepairs } from './engine-rca.mjs';
 import { unitRemedy } from './engine-unit-review.mjs'; // ASTF-137
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider, routeCandidates, routeId, chooseRoute } from './carrier.mjs';
-import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
+import { extractUsage, reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
+import { commonLogDir } from './lib/run-log-paths.mjs';
+import { supervisorEvents } from './measure/derive.mjs';
+import { recordMetrics, recordedIds } from './run-log.mjs';
 import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './engine-io.mjs';
 import { finalMessage } from './worker-report.mjs';
 import { groupIdentity, leaderStart, processInfo, groupCpu, descendantGroups, zombieOnly, observeProgress, STALL_QUIET_MS, LIVE } from './engine-quiesce.mjs';
@@ -536,6 +539,7 @@ const defaultDeps = () => ({
   observeMerge: (input, env) => runProbe(input, { gh: ghRunner(env) }), // ASTF-157: the owner-merge observation (merge-ops' read-only probe, in process)
   prepareAgent: prepareAgentTask, // the carrier's routing of every agent task (a seam only so a test can drift it)
   now: () => Date.now(), // hold pacing only (never an op id, never a deadline)
+  metricsDir: (t) => commonLogDir(t.worktree), // ASTF-170: where the ticket's run log lives
   publishCommand, // PR-6a: the detached publication child (git/gh are light ops: not admitted)
   hooks: undefined,
   env: process.env,
@@ -756,6 +760,14 @@ function recordFacts(J, ctx, manifest) {
       const r = ((J.doc.report ??= {})[t.key] ??= { started_at: ctx.deps.now() });
       if (ended) r.ended_at ??= ctx.deps.now();
       else delete r.ended_at;
+      // ASTF-170: the instants the delivery metrics measure, each kept as first seen; the log directory outlives the work tree
+      const rec = J.doc.ship_ready[t.key];
+      if (rec) {
+        r.ready_at ??= ctx.deps.now();
+        if (rec.merge === 'merged') { r.merged_at ??= ctx.deps.now(); if (rec.observed === 'owner_merge') r.owner_merge = true; }
+        if (deliveryOf(rec).end === 'shipped') r.delivered_at ??= ctx.deps.now();
+      }
+      try { r.metrics_dir ??= ctx.deps.metricsDir(t); } catch { /* no repository to record in */ }
       const S = ctx.deps.readState(t);
       if (!S) continue;
       Object.assign(r, factsOf(S));
@@ -765,6 +777,17 @@ function recordFacts(J, ctx, manifest) {
         if (objective) r.objective = objective;
       }
     } catch { /* a report is never a reason to stop: the fact stays unknown */ }
+  }
+}
+/** ASTF-170 (BRD 20.5): record the supervisor's own measurement events from the journal. Never blocks or changes the tick. */
+async function recordSupervisorMetrics(J, manifest) {
+  for (const t of manifest.tickets) {
+    try {
+      const report = J.doc.report?.[t.key];
+      if (!report?.metrics_dir) continue;
+      const usageOf = (o, provider) => extractUsage(provider, readReply(o.files.out));
+      await recordMetrics(report.metrics_dir, t.key, t.run_id, supervisorEvents(opsOf(J, t.key), report, usageOf, recordedIds(report.metrics_dir, t.key, t.run_id)));
+    } catch { /* metrics never change execution */ }
   }
 }
 /** ASTF-169: the batch's reports from the manifest and journal as they stand (`ended`: the state `run` stopped a ticket on). */
@@ -889,7 +912,7 @@ async function act(J, ctx, o) {
   // ASTF-171: a failed journal write leaves the launcher unreleased; closing its input ends it, and the next tick starts over
   try { await J.update(o.op_id, { pid: child.pid, pgid, leader_start: leaderStart(pgid), attempt_id: attemptId,
     // no bound (a second-opinion leg, owner D10): no deadline record, so it is never killed for elapsed time
-    deadline: o.bound_ms ? armRecord(o.bound_ms, deps.armClock ?? undefined) : null, ...(o.requested ? { launched: { provider: plan.provider, model: plan.model } } : {}) }, 'after-pid'); }
+    started_at: deps.now(), deadline: o.bound_ms ? armRecord(o.bound_ms, deps.armClock ?? undefined) : null, ...(o.requested ? { launched: { provider: plan.provider, model: plan.model } } : {}) }, 'after-pid'); }
   catch (e) { child.stdin?.destroy(); child.unref(); for (const k of ['pid', 'pgid', 'leader_start', 'attempt_id', 'deadline']) delete J.op(o.op_id)[k]; try { await J.commit(); } catch { /* the first error is the one reported */ } throw e; }
   await new Promise((r) => child.stdin.end(RELEASE, r));
   await boundary(deps.hooks, 'after-release', { op_id: o.op_id });
@@ -2926,6 +2949,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       }
       reportWaits(J, ctx, w.manifest, out);
       recordFacts(J, ctx, w.manifest);
+      await recordSupervisorMetrics(J, w.manifest);
       J.doc.tick = null;
       await J.commit();
       if (J.doc.defects) out.factory_defects = Object.values(J.doc.defects);

@@ -391,10 +391,10 @@ function assertCleanLog(bytes, path) {
  * then one locked append whose WHOLE resulting file passes assertCleanLog (I1). A torn tail from an interrupted earlier write
  * is moved to a sidecar with a `log_loss` record in the same write (I2). `check(eventEndRows)` sees the committed S-04 events.
  */
-async function appendRows(directory, ticket, records, check, { guard, suffix = '.jsonl' } = {}) {
+async function appendRows(directory, ticket, records, check, { guard, suffix = '.jsonl', waitMs } = {}) {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const path = join(directory, `${ticket}${suffix}`), now = new Date().toISOString();
-  const { lost } = await appendLocked(path, encodeRecords(records), { marker: (info) => encodeRecords([encodeLoss(ticket, info, now)]),
+  const { lost } = await appendLocked(path, encodeRecords(records), { marker: (info) => encodeRecords([encodeLoss(ticket, info, now)]), waitMs,
     // The guard (stamp, window) runs first, so a stamp overtaken by a concurrent writer is re-stamped; then the whole
     // resulting file is validated.
     check: (after, before) => { if (guard) guard(before); assertCleanLog(after, path);
@@ -403,6 +403,36 @@ async function appendRows(directory, ticket, records, check, { guard, suffix = '
   if (lost) process.stderr.write(`run-log: moved ${lost.bytes} byte(s) of a torn tail to ${sidecarPath(path, lost)} and recorded log_loss\n`);
 }
 const failOnError = (promise) => promise.catch((error) => fail(error.message));
+
+/** The event ids `runId` already has in `ticket`'s log (none when it cannot be read). */
+export function recordedIds(directory, ticket, runId) {
+  try { return new Set(readEvents(readFileSync(logPath(directory, ticket))).events.filter((e) => e.end.run_id === runId).map((e) => e.end.event_id)); } catch { return new Set(); }
+}
+/**
+ * ASTF-170 (BRD 20.5): the engine's and the supervisor's own writer. `events` are derived from recorded facts (measure/derive.mjs),
+ * so a replay derives the same canonical ids: one already in the log is skipped (checked again under the lock). An event the
+ * schema refuses is dropped alone. Never throws and never waits long: a log that cannot take them (held, damaged, unwritable)
+ * is left as it is and the next call derives them again. -> the number written, or null when nothing could be.
+ */
+export async function recordMetrics(directory, ticket, runId, events, { waitMs = 500 } = {}) {
+  try {
+    if (isReservedTicket(ticket)) return null;
+    const path = logPath(directory, ticket);
+    const key = (row) => `${row.run_id}\n${row.event_id}`;
+    const have = new Set(existsSync(path) ? readEvents(readFileSync(path)).events.map((e) => key(e.end)) : []);
+    const records = [], ids = [];
+    for (const event of events) {
+      try {
+        const encoded = encodeEvent({ ticket, runId, ...event });
+        const row = JSON.parse(encoded.text.slice(0, encoded.text.indexOf('\n')));
+        if (have.has(key(row))) continue;
+        have.add(key(row)); records.push(encoded); ids.push(key(row));
+      } catch { /* refused by the schema: this one is not recorded */ }
+    }
+    if (records.length) await appendRows(directory, ticket, records, (rows) => { if (rows.some((row) => ids.includes(key(row)))) throw new Error('already recorded'); }, { waitMs });
+    return records.length;
+  } catch { return null; }
+}
 
 function intervalOptions(options) {
   const ticket = validateId('ticket', requireOption(options, 'ticket'));

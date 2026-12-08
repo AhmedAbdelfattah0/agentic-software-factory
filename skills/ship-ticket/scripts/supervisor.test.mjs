@@ -4,6 +4,8 @@
  * is the real one on lib/durable-io, and crashes are real SIGKILLs of a real tick process. No launchd, network or Docker.
  * NOT covered here (real-host work, H3/H4): launchd's own non-overlap, detached-child survival under launchd, credentials.
  */
+import { commonLogDir } from './lib/run-log-paths.mjs';
+import { readEvents } from './measure/events.mjs';
 import { prepareWorkspace } from './workspace.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -3040,4 +3042,65 @@ test('ASTF-140 e2e (real engine): a task raised AFTER its one-reviewer review wa
   assert.ok(w.S().review_chain.at(-1).second_opinion_route);
   assert.ok(!w.S().events.some((e) => e.type === 'GATE' && e.gate === 'ship-ready' && !e.ok), 'ship-ready was never refused on the way');
   await w.run(() => true, 1);
+});
+
+// ASTF-170 (BRD 20.5, 19.6): the engine and the supervisor record the metrics themselves; no run-log command is ever called here
+const measured = (dir, key) => readEvents(readFileSync(join(dir, `${key}.jsonl`))).events.map((e) => e.end);
+const seen = (rows) => [...new Set(rows.map((r) => `${r.name}:${r.metrics.stage ?? r.metrics.at ?? r.metrics.source ?? r.metrics.gate ?? r.metrics.round_kind}`))];
+
+test('ASTF-170 (real engine): a driver run records the whole metric set by itself, once, without the review text; a replay adds nothing', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = realWave(t);
+  const CANARY = 'sk-ant-canary-0123456789';
+  const agent = join(w.fx.root, 'agent.cjs');
+  writeFileSync(agent, readFileSync(agent, 'utf8').replaceAll('result: out', `result: out, usage: { input_tokens: 11, output_tokens: 7 }, note: '${CANARY}'`));
+  await w.run((J) => Object.values(J.ops).some((o) => o.op === 'drive' && o.state === 'recorded'));
+  const cand = w.fx.candidate();
+  const primary = primaryReview(cand, { evidence: `read ${CANARY}` }), second = secondOpinion(cand);
+  w.art('primary-original', primary); w.art('second-original', second);
+  w.art('reconcile-original', { kind: 'original', review_execution: 'rx-1', primary: { ...primary, reviewer_identity: 'claude:claude-strong-x' },
+    second_opinion: { ...second, route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' }, reconciliation: { dispositions: [] } });
+  await w.run((J) => Boolean(J.handed_off?.['T-1']));
+  const dir = commonLogDir(w.fx.repo), rows = measured(dir, 'T-1');
+  for (const want of ['milestone:plan_approved', 'milestone:ship_ready', 'stage:build', 'stage:review', 'model_call:engine', 'model_call:supervisor',
+    'gate_call:prove', 'gate_call:review', 'review_verdict:original']) assert.ok(seen(rows).includes(want), `${want} in ${seen(rows)}`);
+  const built = rows.find((r) => r.name === 'model_call' && r.metrics.source === 'engine');
+  assert.deepEqual([built.metrics.output_tokens, built.metrics.attempt, built.metrics.duration_known], [4, 1, true]);
+  assert.ok(rows.some((r) => r.name === 'model_call' && r.metrics.source === 'supervisor' && r.metrics.input_tokens === 11), 'reviewer tokens are recorded');
+  assert.equal(new Set(rows.map((r) => r.event_id)).size, rows.length);
+  assert.doesNotMatch(readFileSync(join(dir, 'T-1.jsonl'), 'utf8'), /canary/);
+  await (await w.fx.runModule('supervisor.mjs')).tick(w.o, w.deps);
+  const again = () => { const r = w.fx.cli('reconcile', { deadlines: 'true' }); assert.equal(r.status, 0, r.stdout + r.stderr); };
+  again();
+  assert.equal(measured(dir, 'T-1').length, rows.length, 'a replay adds nothing');
+  // a lost or interrupted write is made good by the next command, from what the engine recorded
+  rmSync(join(dir, 'T-1.jsonl'));
+  again();
+  assert.deepEqual(measured(dir, 'T-1').filter((r) => r.name === 'gate_call').map((r) => r.event_id), rows.filter((r) => r.name === 'gate_call').map((r) => r.event_id));
+});
+
+test('ASTF-170: a run log that cannot take the metrics changes nothing about the run, and stays as it was', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const w = realWave(t);
+  const dir = commonLogDir(w.fx.repo), log = join(dir, 'T-1.jsonl');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(log, 'not a log line\n');
+  const drive = w.fx.cli('drive');
+  assert.equal(drive.status, 0, drive.stdout + drive.stderr);
+  assert.equal(readFileSync(log, 'utf8'), 'not a log line\n');
+  assert.deepEqual(w.S().telemetry_degraded, []);
+});
+
+test('ASTF-170: the delivery of a merged ticket is measured from what the supervisor recorded, once', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }]);
+  const logs = join(dir, 'metrics');
+  let now = Date.parse('2026-01-01T00:00:00Z');
+  const over = { metricsDir: () => logs, now: () => (now += 1000) };
+  await settleAll(dir, over);
+  recordOwnerMerge(dir, 'T1');
+  await tick(opts(dir), worldDeps(dir, over));
+  await tick(opts(dir), worldDeps(dir, over));
+  const rows = measured(logs, 'T1');
+  assert.ok(seen(rows).includes('milestone:merged'), String(seen(rows)));
+  const delivery = rows.filter((r) => r.name === 'stage' && r.metrics.stage === 'delivery');
+  assert.equal(delivery.length, 1);
+  assert.ok(delivery[0].duration_ms > 0);
 });

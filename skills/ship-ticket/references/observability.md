@@ -3,6 +3,26 @@
 Load at workflow start. Timing is operational telemetry, not ticket evidence and
 not part of the reviewed candidate.
 
+## What is recorded automatically
+
+The Engine (after each command that commits state) and the supervisor (each tick) write
+measurement events to the ticket's log from facts they already recorded; no model call is
+needed (BRD 20.5):
+
+- `milestone` (plan_approved, ship_ready, merged) and `stage` (build, review, delivery,
+  closure) durations;
+- `model_call`: every Engine worker and every supervisor-launched reviewer or diagnosis,
+  with the tokens the provider reported (an unreported counter is absent, never zero);
+- `gate_call` (repeated checks), `review_verdict` (review rounds), `repair_batch`; a
+  `model_call` carries its `attempt` number (retries).
+
+Only ids, enums and numbers are written, never a reason, finding, command or output. Event
+ids come from recorded facts, so a replay adds nothing. A log that cannot be written changes
+nothing: the next command or tick records what is missing. `review_verdict` times are when
+it was first recorded (`estimated`), and an owner merge is timed when the supervisor saw it.
+`eval.mjs report` and `summary` figures still come from `start`/`end` intervals only; they do
+not read these events. Everything below about `start`/`end` is for intervals you time yourself.
+
 ## Storage and privacy
 
 Use `scripts/run-log.mjs` from the installed `ship-ticket` folder. It resolves the
