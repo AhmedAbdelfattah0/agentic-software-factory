@@ -274,17 +274,19 @@ export async function succeedViaEngine(t, { run = spawnSync, timeout = SUCCEED_B
  * ASTF-135: the engine side of a routine base move, through the same `run-engine succeed` (the one lifecycle owner of the transition).
  * `prepare`: record the transition and retain the current head BEFORE the work tree moves. `base`: the { kind: base } generation once
  * the branch is on the new base. `resolved`: after a base conflict's corrective work, the change since the generation is recorded by
- * succeed again (kind correction or mode, the engine's plan names it and its scope check applies). -> the engine's answer; a refusal
- * throws its engine code.
+ * succeed again (kind correction or mode, the engine's plan names it and its scope check applies). `corrected` (ASTF-203): the same
+ * re-recording for a deviation's work done after a generation that still owes its review, only while the work tree is `expect`, the
+ * candidate that work produced. -> the engine's answer (null: the tree is not `expect`); a refusal throws its engine code.
  */
-export async function syncSuccessionViaEngine(t, step, { run = spawnSync, timeout = SUCCEED_BOUND_MS } = {}) {
+export async function syncSuccessionViaEngine(t, step, { run = spawnSync, timeout = SUCCEED_BOUND_MS, expect } = {}) {
   const argv = [RUN_ENGINE, 'succeed', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id];
   const call = (extra) => engineJson(run, [...argv, ...extra], timeout, 'succession');
   if (step === 'prepare') return { transition: call(['--prepare', 'true']).transition };
   const plan = call(['--plan', 'true']).transition;
+  if (step === 'corrected' && plan.new_candidate !== expect) return null; // a change no recorded work explains is never adopted: the review gate refuses it
   if ((step === 'base') !== (plan.kind === 'base')) throw coded('succession_record_mismatch', `the work tree asks for a ${plan.kind} generation, the base move records ${step}`);
   const record = plan.kind === 'base' ? { kind: 'base', reason: 'routine base drift: the ticket branch follows its moved base (ASTF-135)' }
-    : { kind: plan.kind, reason: 'the base-drift conflict resolution, inside the approved writes (ASTF-135)', paths: plan.paths };
+    : { kind: plan.kind, reason: step === 'corrected' ? 'recorded corrective work after the generation, inside the approved writes (ASTF-203)' : 'the base-drift conflict resolution, inside the approved writes (ASTF-135)', paths: plan.paths };
   const dir = mkdtempSync(join(tmpdir(), 'ship-ticket-succeed-'));
   try {
     const file = join(dir, 'record.json');
@@ -503,7 +505,7 @@ const defaultDeps = () => ({
   deviate: (t, input, opts) => deviateViaEngine(t, input, opts), // ASTF-133
   challenge: (t, input, opts) => deviateViaEngine(t, input, { ...opts, command: 'challenge' }), // ASTF-140: the same bounded engine call
   baseTip, planSync, applySync, // ASTF-135: the Git step of a base move (seams only so a test can observe or interrupt it)
-  syncSuccession: (t, step) => syncSuccessionViaEngine(t, step),
+  syncSuccession: (t, step, opts) => syncSuccessionViaEngine(t, step, opts),
   cleanup: (input) => cleanupWorkspace(input), // ASTF-160 (BRD 15.7): a seam only so a test can observe or interrupt it
   archiveRun: (t) => archiveViaEngine(t),
   prMerged: (rec) => prMergedViaGh(rec),
@@ -2330,6 +2332,26 @@ async function baseSyncStep(J, ctx, t, S, why) {
   return { base_sync: 'synced', from: o.old_base, to: o.new_base, why: o.why };
 }
 
+/**
+ * ASTF-203 (BRD 9.9, 12.7): a generation authorizes the review of exactly the candidate it recorded. Corrective work done under a
+ * recorded deviation after it (a failed pre-review check, a planning challenge) is therefore recorded by succeed again BEFORE that
+ * candidate is proved and reviewed; the older generation's review is never run. -> null (nothing to record) or the tick's result.
+ */
+async function recordCorrection(J, ctx, t, S) {
+  const gen = S?.succession?.generations?.at(-1);
+  if (!gen?.review_required || gen.renewed?.review) return null;
+  const bound = openDeviations(S).map((d) => d.bound).filter((b) => b?.seq > gen.at_seq).sort((a, b) => a.seq - b.seq).at(-1);
+  if (!bound || bound.candidate === gen.new.candidate) return null;
+  try {
+    const v = await ctx.deps.syncSuccession(t, 'corrected', { expect: bound.candidate });
+    return v ? { generation: v.generation, recorded: 'correction' } : null;
+  } catch (e) {
+    if (e.fault) throw e;
+    if (SYNC_WAIT.has(e.code)) return { waiting: 'correction_generation', code: e.code };
+    return { blocked: await J.block(t.key, e.code ?? 'succession_failed', e.message) };
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------- one ticket
 
 async function stepTicket(J, ctx, t) {
@@ -2405,6 +2427,10 @@ async function stepTicket(J, ctx, t) {
   if (remedy && ['pending', 'running'].includes(remedy.state)) return engineRun('drive');
   // ASTF-135: so is a base conflict's corrective work (the engine's `next` may already name the generation's review)
   if (sync?.conflict_open) return sync.work_owed ? engineRun('drive') : { parked: 'base_conflict_unresolved', reason: 'the corrective work of a base conflict is not finished' };
+  if ((n.action === 'run' && n.command.cmd === 'gate prove') || (n.action === 'dispatch' && n.command.input?.generation)) {
+    const recorded = await recordCorrection(J, ctx, t, S);
+    if (recorded) return recorded;
+  }
   if (n.action === 'run') {
     // ASTF-144 (BRD 9.2, 9.8, 21.4): an approved run starts without a prompt. The manifest (owner-approved, digest-bound) names the
     // ticket's DAG; init itself refuses without a trusted START and a DAG bound by the plan, so the supervisor never approves anything.
