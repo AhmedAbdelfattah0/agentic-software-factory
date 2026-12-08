@@ -121,6 +121,9 @@ ${SAMPLER}  const envelope = (code, signal, error) => {
 });
 `;
 
+/** ASTF-126: the most stderr a sealed runner returns (its tail), when asked. */
+export const ERR_CAP = 65536;
+
 /** `text` with its ONE occurrence of `at` replaced (a moved anchor fails at import, never silently). */
 const once = (text, at, by) => { const [head, tail, ...more] = text.split(at); if (tail === undefined || more.length) throw new Error(`launcher anchor: ${at}`); return head + by + tail; };
 
@@ -188,6 +191,8 @@ export const SEALED_SCHEMA = 'ship-ticket-sealed-result-v1';
  * - `out_eof` / `report_eof` are true only when that channel reached EOF right after its latch
  *   point, i.e. no process other than the dead runner held it then. The engine refuses either
  *   being false. `testHooks` (tests only) instruments these reads; the engine never sets it.
+ * - `errTail: true`: the last ERR_CAP bytes of the runner's stderr follow the report in the frame (`err_len`), for judging whether a
+ *   failure changed. Diagnostics only: no decision about pass or fail reads them and no file holds them.
  * - `report: true`: the runner gets a pathless pipe at fd 3 (reached as /dev/fd/3), collected up to
  *   STDOUT_CAP.
  * - `.out` and the envelope are forensic copies, written after the frame and never read for a
@@ -206,7 +211,10 @@ process.stdin.once('data', (chunk) => {
   if (chunk[0] !== ${RELEASE_BYTE[0]}) process.exit(125);
   started = true;
   process.stdin.pause();
-  const out = [], rep = [];
+  const out = [], rep = [], err = [];
+  let esize = 0;
+  // ASTF-126: only the last ERR_CAP bytes of stderr, only in the frame: never written to a file
+  const takeErr = (c) => { err.push(c); esize += c.length; while (err.length > 1 && esize - err[0].length >= ${ERR_CAP}) esize -= err.shift().length; };
   let size = 0, rsize = 0, outEof = false, repEof = false, latched = false, boundary = null;
 ${SAMPLER}  const nap = new Int32Array(new SharedArrayBuffer(4));
   const writeAll = (fd, buf) => {
@@ -225,11 +233,11 @@ ${SAMPLER}  const nap = new Int32Array(new SharedArrayBuffer(4));
   const finish = (code, signal, error) => {
     if (done) return; done = true;
     stopSampler();
-    const stdout = Buffer.concat(out), report = Buffer.concat(rep);
+    const stdout = Buffer.concat(out), report = Buffer.concat(rep), tail = Buffer.concat(err).subarray(-${ERR_CAP});
     const head = { schema: '${SEALED_SCHEMA}', attempt_id: spec.attemptId, exit_code: code, signal: signal || null, spawn_error: error || null,
       boundary, out_len: stdout.length, truncated: size > ${STDOUT_CAP}, stdout_bytes: size, out_eof: outEof,
-      report: spec.report === true, report_len: report.length, report_truncated: rsize > ${STDOUT_CAP}, report_bytes: rsize, report_eof: repEof };
-    try { writeAll(1, Buffer.concat([Buffer.from(JSON.stringify(head) + '\\n'), stdout, report])); } catch {}
+      report: spec.report === true, report_len: report.length, report_truncated: rsize > ${STDOUT_CAP}, report_bytes: rsize, report_eof: repEof, ...(spec.errTail === true ? { err_len: tail.length } : {}) };
+    try { writeAll(1, Buffer.concat([Buffer.from(JSON.stringify(head) + '\\n'), stdout, report, tail])); } catch {}
     try { fs.closeSync(1); } catch {}
     if (spec.outFile) forensic(spec.outFile, stdout); // S5: null for an early check (its stdout can echo a secret): never written
     forensic(spec.envelopeFile, Buffer.from(JSON.stringify({ schema: 'ship-ticket-engine-envelope-v1', attempt_id: spec.attemptId,
@@ -239,7 +247,7 @@ ${SAMPLER}  const nap = new Int32Array(new SharedArrayBuffer(4));
     process.exit(code === 0 ? 0 : 1);
   };
   let cli;
-  try { cli = spawn(spec.file, spec.args, { shell: spec.shell, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore', ...(spec.report === true ? ['pipe'] : [])] }); }
+  try { cli = spawn(spec.file, spec.args, { shell: spec.shell, windowsHide: true, stdio: ['pipe', 'pipe', spec.errTail === true ? 'pipe' : 'ignore', ...(spec.report === true ? ['pipe'] : [])] }); }
   catch (e) { return finish(null, null, e.code || 'spawn_error'); }
   cli.on('error', (e) => finish(null, null, e.code || 'spawn_error'));
   cli.stdin.on('error', () => {});
@@ -256,6 +264,7 @@ ${SAMPLER}  const nap = new Int32Array(new SharedArrayBuffer(4));
   cli.stdout.on('data', takeOut);
   cli.stdout.on('end', () => { if (!latched) outEof = true; });
   cli.stdout.on('error', () => {});
+  if (cli.stderr) { cli.stderr.on('data', takeErr); cli.stderr.on('error', () => {}); }
   // Test instrumentation only (engine-runner-sealed.test.mjs; gateRunner never sets testHooks):
   // stopReads leaves stdout unread until the exit callback; pauseFile/resumeFile pause after the
   // first synchronous read of a channel until the test lets it continue (at most 10 s);
@@ -306,6 +315,7 @@ ${SAMPLER}  const nap = new Int32Array(new SharedArrayBuffer(4));
   const latch = () => {
     if (!outEof) outEof = drain(cli.stdout, takeOut);
     if (r && !repEof) repEof = drain(r, takeRep);
+    if (cli.stderr && !cli.stderr.readableEnded) drain(cli.stderr, takeErr); // diagnostics only: its EOF state decides nothing
     latched = true;
   };
   cli.on('exit', (code, signal) => {
@@ -333,7 +343,7 @@ export function launcherArgs(spec) {
   const sample = spec.sample === false || process.env[SAMPLER_OFF] === '1' ? { sample: false } : {};
   if (spec.sealed === true) {
     return ['-e', SEALED_LAUNCHER, JSON.stringify({ file: spec.file, args: spec.args, shell: spec.shell,
-      ...Object.fromEntries(SEALED_KEYS.map(k => [k, spec[k]])), ...(spec.report === true ? { report: true } : {}),
+      ...Object.fromEntries(SEALED_KEYS.map(k => [k, spec[k]])), ...(spec.report === true ? { report: true } : {}), ...(spec.errTail === true ? { errTail: true } : {}),
       ...(spec.testHooks ? { testHooks: spec.testHooks } : {}), ...sample })];
   }
   const durable = typeof spec.envelopeFile === 'string' ? Object.fromEntries(DURABLE_KEYS.map(k => [k, spec[k]])) : {};

@@ -26,7 +26,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { POSIX, fixture, passReview, failReview, confirmReview } from './engine-test-fixture.mjs';
+import { POSIX, fixture, passReview, failReview, confirmReview, asLegacyRun } from './engine-test-fixture.mjs';
 import { gateShipReady } from './gate.mjs';
 import { redPending } from './engine-attempts.mjs';
 import * as SP from './security-plan.mjs';
@@ -37,7 +37,9 @@ const TAP = { cmd: process.execPath, args: ['--test', '--test-reporter=tap', SPE
 const PASSING = `import test from 'node:test';\ntest('leaf', () => {});\n`;
 const FAILING_UNTIL_IMPL = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\n`
   + `test('leaf', () => { assert.ok(existsSync('src/impl.txt')); });\n`;
-const FAILING = `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('leaf', () => { assert.ok(false); });\n`;
+/** Fails until `green(fx)`: RED sees a failing spec, and the pre-review prove (ASTF-126) can pass afterwards. The marker is outside the repository. */
+const FAILING = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\ntest('leaf', () => { assert.ok(existsSync('../green')); });\n`;
+const green = (fx) => writeFileSync(join(fx.repo, '..', 'green'), '');
 
 /** Policy 2 as lifecycle C4 runs it (post-cutoff START, empty §3a assessment); policy 1 is the fixture default. */
 function policy2() {
@@ -75,13 +77,14 @@ for (const policy of [1, 2]) {
     assert.equal(fx.gate('red', { node: 'r', command: 'unit' }).out?.code, 'spec_not_failing');
     assert.deepEqual(fx.cli('status').out.red_pending, ['r']);
     reviewed(fx, policy);
+    const ran = repoRuns(fx);
     const r = fx.gate('ship-ready', {});
     assert.equal(r.status, 2);
     assert.equal(r.out?.code, 'red_missing');
     assert.equal(r.out?.ok, false);
     const S = fx.readState();
     assert.ok(r.out?.reasons?.includes('red_missing'), JSON.stringify(r.out));
-    assert.equal(repoRuns(fx), 0, 'refused before the proof or any evidence runner runs repository commands');
+    assert.equal(repoRuns(fx), ran, 'refused before the proof or any evidence runner runs repository commands');
     assert.equal(S.ship_ready ?? null, null, 'no SHIP_READY bound');
     assert.equal(S.events.filter(e => e.type === 'SHIP_READY').length, 0);
     assert.deepEqual(fx.cli('status').out.red_pending, ['r'], 'still owed');
@@ -105,21 +108,24 @@ test('R2 a leaf whose RED never ran (missing evidence) is refused red_missing', 
   const fx = run(t, { policy: 1, ...leaf(PASSING) });
   assert.deepEqual(fx.cli('status').out.red_pending, ['r']);
   reviewed(fx, 1);
+  const ran = repoRuns(fx);
   const r = fx.gate('ship-ready', {});
   assert.equal(r.out?.code, 'red_missing');
-  assert.equal(repoRuns(fx), 0);
+  assert.equal(repoRuns(fx), ran);
 });
 
 test('R4 stale evidence on a leaf: the spec rewritten to pass after its RED was accepted is refused', { skip: WIN_SKIP }, (t) => {
   const fx = run(t, { policy: 1, ...leaf(FAILING) });
   assert.equal(fx.gate('red', { node: 'r', command: 'unit' }).out?.code, 'red_accepted');
   assert.deepEqual(fx.cli('status').out.red_pending, []);
+  green(fx);
   reviewed(fx, 1);
+  const ran = proofs(fx);
   writeFileSync(join(fx.repo, SPEC), PASSING);
   const r = fx.gate('ship-ready', {});
   assert.equal(r.out?.ok, false);
   assert.equal(r.out?.code, 'post_freeze_drift');
-  assert.equal(proofs(fx), 0);
+  assert.equal(proofs(fx), ran);
 });
 
 test('R6 stale evidence on a leaf BEFORE the freeze: a spec rewritten to pass after RED was accepted is invalidated and refused red_missing', { skip: WIN_SKIP }, (t) => {
@@ -132,9 +138,10 @@ test('R6 stale evidence on a leaf BEFORE the freeze: a spec rewritten to pass af
   assert.equal(fx.cli('drive').status, 0);
   assert.deepEqual(fx.cli('status').out.red_pending, [], 'the drive never revalidates a leaf: the stale record still reads as accepted');
   reviewed(fx, 1);
+  const ran = repoRuns(fx);
   const r = fx.gate('ship-ready', {});
   assert.equal(r.out?.code, 'red_missing', JSON.stringify(r.out));
-  assert.equal(repoRuns(fx), 0);
+  assert.equal(repoRuns(fx), ran);
   const S = fx.readState();
   assert.equal(S.gates.red.r, undefined, 'the stale evidence no longer counts');
   assert.deepEqual(S.gates.red_invalid.r.evidence.spec_digests, failingDigests, 'kept, never silent');
@@ -165,17 +172,18 @@ test('R8 an invalidated leaf recovers through gate red once its spec fails again
   fx.behave({ r: { write: { [SPEC]: PASSING } } });
   writeFileSync(join(fx.repo, SPEC), PASSING);
   assert.equal(fx.cli('drive').status, 0);
-  assert.ok(fx.gate('ship-ready', {}).out?.reasons?.includes('red_missing'), 'refused with red_missing among the reasons (no review yet)');
+  const owes = () => fx.gate('ship-ready', {}).out?.reasons?.some(r => r === 'red_missing' || /without accepted RED: r/.test(r));
+  assert.ok(owes(), 'refused with the owed RED among the reasons (no prove or review yet)');
   fx.behave({ r: { write: { [SPEC]: FAILING } } });
   writeFileSync(join(fx.repo, SPEC), FAILING);
   assert.equal(fx.cli('drive').status, 0);
-  assert.ok(fx.gate('ship-ready', {}).out?.reasons?.includes('red_missing'), 'restored bytes alone restore nothing');
+  assert.ok(owes(), 'restored bytes alone restore nothing');
   assert.deepEqual(fx.cli('status').out.red_pending, ['r']);
   assert.equal(fx.gate('red', { node: 'r', command: 'unit' }).out?.code, 'red_accepted', 'the failing spec re-establishes RED');
   const S = fx.readState();
   assert.equal(S.gates.red_invalid?.r, undefined);
   assert.deepEqual(fx.cli('status').out.red_pending, []);
-  assert.ok(!fx.gate('ship-ready', {}).out?.reasons?.includes('red_missing'));
+  assert.ok(!owes());
 });
 
 test('R9 a proof command that rewrites a git-ignored leaf spec (candidate unchanged) is refused red_missing; the proof binds nothing', { skip: WIN_SKIP }, (t) => {
@@ -189,10 +197,31 @@ test('R10 a proof command that replaces a git-ignored leaf spec with a directory
   const IGN = 'spec-ignored/leaf.test.mjs';
   const tap = { cmd: process.execPath, args: ['--test', '--test-reporter=tap', IGN], format: 'tap' };
   const toDir = { cmd: process.execPath, args: ['-e', `const fs = require('fs'); fs.rmSync(${JSON.stringify(IGN)}); fs.mkdirSync(${JSON.stringify(IGN)}); fs.writeFileSync(${JSON.stringify(IGN + '/x.test.mjs')}, ${JSON.stringify(PASSING)})`] };
-  shipAfterRewrite(t, IGN, { cmd: process.execPath, args: ['--test', '--test-reporter=tap', IGN + '/x.test.mjs'], format: 'tap' }, toDir, tap);
+  const fx = rewriteRun(t, IGN, { cmd: process.execPath, args: ['--test', '--test-reporter=tap', IGN + '/x.test.mjs'], format: 'tap' }, toDir, tap);
+  // ASTF-126: the proof first runs at prove, where the RED command now names a directory
+  const p = fx.gate('prove', {});
+  assert.equal(p.out?.code, 'proof_failed', JSON.stringify(p.out));
+  assert.equal(proofs(fx), 3, 'the proof ran every command (one moved the spec)');
+  const r = fx.gate('ship-ready', {});
+  assert.ok(r.out?.reasons?.includes('red_missing'), JSON.stringify(r.out));
+  assert.equal(fx.readState().ship_ready ?? null, null);
 });
 
-function shipAfterRewrite(t, IGN, tap, rewrite, redTap = tap) {
+test('R9 legacy run: a proof command that rewrites a git-ignored leaf spec (candidate unchanged) is refused red_missing; the proof binds nothing', { skip: WIN_SKIP }, (t) => {
+  const IGN = 'spec-ignored/leaf.test.mjs';
+  const tap = { cmd: process.execPath, args: ['--test', '--test-reporter=tap', IGN], format: 'tap' };
+  const rewrite = { cmd: process.execPath, args: ['-e', `require('fs').writeFileSync(${JSON.stringify(IGN)}, ${JSON.stringify(PASSING)})`] };
+  shipAfterRewrite(t, IGN, tap, rewrite, tap, true);
+});
+
+test('R10 legacy run: a proof command that replaces a git-ignored leaf spec with a directory is refused red_missing (no throw); the proof binds nothing', { skip: WIN_SKIP }, (t) => {
+  const IGN = 'spec-ignored/leaf.test.mjs';
+  const tap = { cmd: process.execPath, args: ['--test', '--test-reporter=tap', IGN], format: 'tap' };
+  const toDir = { cmd: process.execPath, args: ['-e', `const fs = require('fs'); fs.rmSync(${JSON.stringify(IGN)}); fs.mkdirSync(${JSON.stringify(IGN)}); fs.writeFileSync(${JSON.stringify(IGN + '/x.test.mjs')}, ${JSON.stringify(PASSING)})`] };
+  shipAfterRewrite(t, IGN, { cmd: process.execPath, args: ['--test', '--test-reporter=tap', IGN + '/x.test.mjs'], format: 'tap' }, toDir, tap, true);
+});
+
+function rewriteRun(t, IGN, tap, rewrite, redTap = tap, legacy = false) {
   const fx = fixture(t, { commit: true, config: { width: 1, testCommands: { a_rewrite: rewrite, unit: tap, red: redTap } },
     nodes: [{ id: 'r', writes: ['spec-ignored'], redSpecs: [{ file: IGN, name: 'leaf' }] }, { id: 'impl', writes: ['src/impl.txt'] }],
     behaviour: { r: { write: { [IGN]: FAILING } }, impl: { write: { 'src/impl.txt': 'x' } } } });
@@ -201,9 +230,16 @@ function shipAfterRewrite(t, IGN, tap, rewrite, redTap = tap) {
   spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'fixture base'], { cwd: fx.repo });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
   assert.equal(fx.cli('drive').status, 0);
+  if (legacy) asLegacyRun(fx);
   assert.equal(fx.gate('red', { node: 'r', command: 'red' }).out?.code, 'red_accepted');
-  reviewed(fx, 1);
-  const r = fx.gate('ship-ready', {});
+  green(fx);
+  return fx;
+}
+
+function shipAfterRewrite(t, IGN, tap, rewrite, redTap = tap, legacy = false) {
+  const fx = rewriteRun(t, IGN, tap, rewrite, redTap, legacy);
+  if (legacy) reviewed(fx, 1);
+  const r = fx.gate(legacy ? 'ship-ready' : 'prove', {}); // ASTF-126: a new run meets the rewrite at the pre-review prove
   assert.equal(r.out?.code, 'red_missing', JSON.stringify(r.out));
   const S = fx.readState();
   assert.equal(proofs(fx), 3, 'the proof ran every command (one moved the spec)');

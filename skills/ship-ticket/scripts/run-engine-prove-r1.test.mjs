@@ -19,7 +19,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { POSIX, fixture, passReview, primaryReview } from './engine-test-fixture.mjs';
+import { POSIX, fixture, passReview, primaryReview, asLegacyRun } from './engine-test-fixture.mjs';
 import { gate as gateCmd } from './run-engine.mjs';
 import * as POL from './engine-policy.mjs';
 // Namespace import so this file also loads (and fails on its assertions) against the pre-repair engine (RED evidence).
@@ -65,6 +65,7 @@ test('P1 an opted-in run records an early-checks policy version; an engine witho
   refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'early_checks_state_missing');
   const legacy = fixture(t, { commit: true, config: { testCommands: { unit: { cmd: NODE, args: ['-e', ''] } } } });
   ok(legacy.cli('init', { dag: legacy.dagFile }));
+  asLegacyRun(legacy);
   const lv = legacy.readState().policy_version;
   assert.ok(lv < EARLY_CHECKS_OFFSET, 'a run without the opt-in keeps its core version');
   legacy.editState((S) => { S.config.earlyChecks = { version: 1 }; });
@@ -140,7 +141,7 @@ test('S3 [security policy 2] prove and REVIEW refuse while a pair spec is skippe
     assert.ok(fx.readState().proof_failures[0].failed.some(f => f.name.startsWith('control ') && f.class === 'verification'), `${label}: the control is recorded`);
     assert.match(p.out.reasons.join(' '), /is not proven by this proof/, label);
     ok(fx.gate('reassess', {}), 'reassess');
-    refused(fx.gate('review', secReview(fx)), 'prove_required');
+    refused(fx.gate('review', secReview(fx), { prove: false }), 'prove_required');
     assert.deepEqual(fx.readState().review_chain, [], `${label}: no review accepted`);
   }
   const good = secFx(t);
@@ -168,6 +169,7 @@ test('B59 an early check that failed is held on the unchanged candidate: the nex
 
 test('B59 [security policy 2, no earlyChecks] a control-only failure is held at ship-ready; a transient diagnosis re-runs the bound proof once', { skip: WIN_SKIP }, async (t) => {
   const fx = secFx(t, { early: false });
+  asLegacyRun(fx);
   ok(fx.gate('reassess', {}));
   ok(fx.gate('review', secReview(fx)));
   const marker = join(fx.root, 'skip-pair'); // ../skip-pair from the repository: outside the candidate
@@ -226,7 +228,7 @@ test('F4 an early check whose runner FAILS (exit 1, review round 1: strict under
   assert.deepEqual(kept.filter(f => /\.out(\.tmp)?$/.test(f) && S.attempts.some(a => a.node.startsWith('early-check:') && f.includes(a.attempt_id))), [], 'no .out or .out.tmp for an early check');
   assert.deepEqual(kept.filter(f => readFileSync(f).includes('SECRET-zzz999')), [], 'the echoed secret is nowhere on disk');
   refused(fx.gate('prove', {}), 'prove_unquiet');
-  refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'prove_required');
+  refused(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }), 'prove_required');
 });
 
 // ------------------------------------------------------------------ K5 unkillable runner: bounded survivor outcome
@@ -265,7 +267,7 @@ test('M1 a proof entry that changes the tree, or the approved plan, during prove
   ok(tree.cli('init', { dag: tree.dagFile })); ok(tree.cli('drive'));
   refused(tree.gate('prove', {}), 'candidate_mismatch');
   assert.equal(tree.readState().local_proof.candidate_id, null);
-  refused(tree.gate('review', passReview('rx-1', tree.candidate())), 'prove_required');
+  refused(tree.gate('review', passReview('rx-1', tree.candidate()), { prove: false }), 'prove_required');
   const plan = fixture(t, { commit: true, config: { ...EARLY, testCommands: { edit: { cmd: NODE, args: ['-e',
     "const fs=require('fs');const p='.specs/plans/T-1.md';fs.writeFileSync(p, fs.readFileSync(p,'utf8').replace('Approved narrative.','Forged narrative.'))"] } } } });
   ok(plan.cli('init', { dag: plan.dagFile })); ok(plan.cli('drive'));

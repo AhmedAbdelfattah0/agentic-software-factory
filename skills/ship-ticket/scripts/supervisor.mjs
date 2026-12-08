@@ -108,7 +108,7 @@ import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
 import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
-import { readRun, nextStep, ARTIFACT_REFUSALS } from './engine-accepted.mjs';
+import { readRun, nextStep, ARTIFACT_REFUSALS, PROOF_RED } from './engine-accepted.mjs';
 import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
 import { challengeOwed, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
@@ -1299,6 +1299,7 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
         + (leg === 'primary' && reval.length ? ` ASTF-140 (BRD 11.5, 12.7): these findings were REJECTED by the review the repair answers. A rejection can rest on code the repair did not write: re-assess each against the repaired candidate and add "revalidated_rejections": [{ "finding_id", "source", "holds": true (the rejection still stands) | false (the finding now stands), "evidence" }] to your artifact, and list in "failed_findings" every repaired finding whose fix did not hold (an empty array when all held): ${JSON.stringify(reval)}` : '')
         + (rcaNote ? ` This candidate is the outcome of ${Array.isArray(rcaNote) ? `${rcaNote.length} recorded root-cause remedies` : 'a recorded root-cause remedy'} (BRD 12.9-12.12). Judge, in addition to the full review, ${Array.isArray(rcaNote) ? 'EVERY remedy below (one verdict covering all: true only when each holds)' : 'the remedy below'} and record it in your artifact as rca_verdict = { remedy_carried_out: boolean (carried out as recorded, by the changed work you read), approach_changed: boolean (a MATERIALLY different approach from the failed repairs: a reworded, padded or relocated restatement is not a change), evidence: string (what in the work shows it) }. A verdict of false on either means this review FAILs, with its finding: ${JSON.stringify(rcaNote)}` : ''),
     ...(leg !== 'reconcile' && facts.refused ? [`The gate refused the previous review of this execution (${facts.refused.code}: ${JSON.stringify(facts.refused.reasons)}): return a complete, consistent artifact. What it found below is carried into this review by the supervisor: do not drop it, and make your verdict, findings and rows consistent with it (a FAIL row needs your FAIL and a finding to fix). ${JSON.stringify(facts.refused.carried)}${facts.refused.unverified_claims_to_reexamine ? ` Claims the engine did not accept, to examine again yourself: ${JSON.stringify(facts.refused.unverified_claims_to_reexamine)}` : ''}`] : []),
+    ...(leg !== 'reconcile' && facts.hand_head ? [`A person's hand edits are committed at ${facts.hand_head}. Compare the candidate with it (git diff ${facts.hand_head}): corrections must be targeted; a hand change that was dropped, reverted or rewritten without need is a FAIL finding.`] : []),
     // ASTF-133: the primary reviewer judges each recorded deviation's purpose against the approved objective (review.md "Deviation rows")
     ...(leg === 'primary' && kind === 'original' && facts.deviations?.length ? [`Recorded technical deviations (add deviation_rows [{ id, outcome: PASS | FAIL, evidence }] to your artifact, one row each): ${JSON.stringify(facts.deviations)}`] : []),
     // ASTF-134: every review (original or confirmation) judges the code of its own candidate, never only the builder's declarations
@@ -1347,6 +1348,48 @@ async function factoryDeviation(J, ctx, t, S, id, node, text, reason) {
   try { await ctx.deps.deviate(t, { id, objective: S.plan_digest, authorized_by: 'factory:supervisor', node, brief, reason }, { wave: ctx.manifest?.wave_id }); }
   catch (e) { if (e.fault) throw e; return ['lock_held', 'deviation_timeout', 'deviation_attempts_live'].includes(e.code) ? { parked: e.code, retry_after_ms: ROUTE_WAIT_MS } : { blocked: await J.block(t.key, e.code ?? 'deviation_refused', e.message) }; }
   return { deviated: id };
+}
+/**
+ * ASTF-126 (BRD 9.5, 11.1, 17.10): a pre-review proof that RAN and failed is corrected by the Factory before any reviewer is
+ * dispatched, through the same technical deviation; the changed candidate is proved again. A correction that changed nothing leaves
+ * the same failure of the same code, so the ticket Blocks with it (a transient failure takes a proof_diagnosis, never a blind re-run).
+ * Null when no verification failure of this code stands (the engine's own stop applies).
+ */
+async function proofCorrectionStep(J, ctx, t, S, key) {
+  const failures = S?.proof_failures ?? [];
+  if (!PROOF_RED.has(key.code)) return null; // a binding or identity refusal is not a defect of the code
+  const f = failures.findLast((r) => r.candidate_id === key.candidate_id && !r.superseded_by && !r.rerun && r.failed.some((x) => x.class === 'verification'));
+  if (!f) return null;
+  const names = [...new Set(f.failed.filter((x) => x.class === 'verification').map((x) => x.name))].sort();
+  // each node's own write set in turn, least-corrected first across every failure: a correction that changes bytes yields a NEW
+  // failure, and the defect may lie in any node
+  const tried = (n) => (S.deviations ?? []).filter((d) => d.id.replace(/^proof-failure-\d+-[0-9a-f]{8}-/, '') === n).length;
+  const node = Object.keys(S.nodes).filter((n) => !(S.deviations ?? []).some((d) => d.id === `${f.id}-${n}`)).sort((x, y) => tried(x) - tried(y))[0];
+  if (!node) return { blocked: await J.block(t.key, 'proof_correction_no_effect', `no correction of proof failure ${f.id} (${names.join(', ')}) changed the code: diagnose it`) };
+  const id = `${f.id}-${node}`;
+  // BRD 12.8-12.10: the third failure of the same checks asks for a root cause and a different approach
+  const again = failures.filter((r) => r !== f && r.failed.some((x) => names.includes(x.name))).length;
+  // BRD 12.8-12.12, 17.4: a failure is progress when something every earlier report of this chain (since the last ACCEPTED proof) said
+  // is gone: a repeated report, or one that only ADDS to an earlier one, is not. The rounds without progress get the root cause and a
+  // stronger model; once every node has had such a round, no safe recovery remains. No cap on rounds that make progress.
+  const said = (r) => new Set(r.failed.filter((x) => x.class === 'verification').flatMap((x) => [x.name, ...(x.output?.split(' ') ?? []).map((l) => `${x.name} ${l}`)]));
+  const passedAt = (S.events ?? []).findLast((e) => e.type === 'GATE' && e.ok && (e.gate === 'prove' || e.gate === 'ship-ready'))?.seq ?? 0;
+  const seen = [];
+  let stalled = 0, added = 0, repeat = false; // of the current streak without progress: rounds that only ADDED to a report
+  for (const r of failures.filter((x) => x.seq > passedAt && x.failed.some((y) => y.class === 'verification'))) {
+    const now = said(r);
+    const covered = seen.filter((old) => [...old].every((i) => now.has(i)));
+    repeat = covered.some((old) => old.size === now.size);
+    if (covered.length) { stalled += 1; if (!repeat) added += 1; } else { stalled = 0; added = 0; }
+    seen.push(now);
+  }
+  // a first addition is new information: it gets its own root-cause round and never alone establishes that recovery is exhausted
+  if (stalled >= 2 + Object.keys(S.nodes).length && (repeat || added >= 2)) return { blocked: await J.block(t.key, 'proof_correction_no_progress', `${names.join(', ')}: the last ${stalled} corrections, a root-cause correction of every node included, produced no failure report not already seen (proof failure ${f.id}). The checks need a diagnosis the Factory could not reach.`) };
+  const run = names.map((n) => { const c = S.config.testCommands?.[n]; return c ? `${n}: ${JSON.stringify([c.cmd, ...(c.args ?? [])])}` : n; });
+  // ASTF-173 (BRD 15.2): hand edits kept at a take-over are remediated in place, never rebuilt
+  const hand = J.doc.adopted?.[t.key]?.kept?.length ? `Files of this work hold edits a person made by hand and committed (HEAD and its history). Make only the targeted change the failure needs, in place: keep what their edits intend and everything the failure does not require changing (a hand-written line that is itself the defect may be corrected); never revert, regenerate or rewrite those files.\n` : '';
+  return factoryDeviation(J, ctx, t, S, id, node, `${hand}The repository's own checks failed on the work before review. Run them, find the cause and correct it inside the approved objective and plan (${t.plan}). Do not edit the plan, and never weaken, skip or delete a check.\nFailed:\n${run.join('\n')}\n${again >= 2 || stalled >= 2 ? `These checks have now failed ${Math.max(again, stalled) + 1} times: state the root cause first and change the approach.\n` : ''}`,
+    `pre-review proof failed: ${names.join(', ')}`);
 }
 /**
  * ASTF-140 (BRD 4.4, 12.2): a task raised AFTER a one-reviewer original review was accepted owes two reviews of it. A recorded deviation
@@ -1688,6 +1731,9 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     if (!open.length) return { blocked: await J.block(t.key, blockedBy(soRoutes), `no eligible second-opinion route: ${exhausted(soRoutes)}${mapAll}`) };
     return { blocked: await J.block(t.key, 'second_opinion_not_distinct', `no approved second-opinion route is independent of an eligible primary (${primaries.map(routeId).join(', ')} / ${open.map(routeId).join(', ')})`) };
   }
+  // ASTF-173 (BRD 15.2): a diff from the merge base cannot show a hand edit a later correction dropped, so the reviewers get the head that holds them
+  const taken0 = J.doc.adopted?.[t.key];
+  if (taken0?.kept?.length) facts = { ...facts, hand_head: taken0.head };
   const unreadable = async (R) => ({ blocked: await J.block(t.key, 'review_leg_unreadable', `no eligible route gave a readable JSON artifact in ${ENVIRONMENT_RETRIES} replies (${R.unread.length} unreadable in all)`, { op_id: R.unread.at(-1).op_id }) });
   const P = pickPrimary('primary', pool);
   if (P.unread) return unreadable(P);
@@ -1807,7 +1853,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
 const refusedReviews = (J, repo, t, prefix, opx) => {
   const head = opId(repo, t.key, prefix, opx);
   return opsOf(J, t.key).filter((o) => o.op_id.startsWith(head) && /^(\.b-[0-9a-f]{40}(?:[0-9a-f]{24})?)?(\.f\d+)?(\.r\d+)?$/.test(o.op_id.slice(head.length))
-    && o.state === 'recorded' && o.result?.outcome !== 'collected' && ARTIFACT_REFUSALS.has(o.result?.code));
+    && o.state === 'recorded' && o.result?.outcome !== 'collected' && (ARTIFACT_REFUSALS.has(o.result?.code) || o.result?.code === 'prove_required')); // ASTF-126: re-proved, then collected afresh
 };
 const endedAt = (o) => { try { return statSync(o.files.out).mtimeMs; } catch { return NaN; } };
 const refusalReasons = (o) => { const r = readJsonFile(o.files.out)?.reasons; return Array.isArray(r) ? r.slice(0, 10) : []; };
@@ -2477,6 +2523,10 @@ async function stepTicket(J, ctx, t) {
   // ---- PR-6a / PR-6b (end) ----
   // ASTF-133: deviation_outside_objective is the owner's call (BRD 7.3): the same hand-off as every owner RETRY (the Block releases the marker)
   if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'deviation_outside_objective', 'unit_review_terminal'].includes(n.code)) return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
+  if (n.code === 'gate_refused' && (n.facts?.key?.gate === 'prove' || (n.facts?.key?.gate === 'ship-ready' && S?.config?.earlyChecks))) { // ship-ready: its own re-proof failed
+    const r = await proofCorrectionStep(J, ctx, t, S, n.facts.key);
+    if (r) return r;
+  }
   // Every other stop is the engine's own state (owner, judgment, unknown, refused, no_progress): PARKED, not journal-Blocked.
   // It is recomputed from the engine every tick (nothing to unblock by hand); the ticket holds its dependents, others continue.
   return { parked: n.code ?? 'stopped', stop_class: n.stop_class ?? null };

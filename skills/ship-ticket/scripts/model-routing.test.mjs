@@ -83,33 +83,39 @@ test('a failed attempt whose OWN output mentions 429 is not an outage: it takes 
   assert.ok(!fx.readState().attempts.some((a) => a.status === 'unavailable'));
 });
 
-test('a PROVE repair whose writer was unavailable keeps the batch it opened: it resumes later and spends no second one', { skip: SKIP }, (t) => {
-  const fx = fixture(t, { commit: true, config: { modelMap: { inherit: 'm-build', strong: ['m-s1', 'm-s2'] } }, behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
+/** A pending deviation work item (the repair the Factory dispatches to correct a failed pre-review proof), with its owning record. */
+const correction = (S, id, promptFile) => {
+  (S.deviations ??= []).push({ id: `dev-${id}`, work: id });
+  S.repairs.push({ id, kind: 'deviation', deviation: `dev-${id}`, state: 'pending', writes: ['src/a.txt'], promptFile, reads: [], resources: [], risk: [] });
+};
+
+test('a correction repair whose writer was unavailable stays owed: it resumes later and spends no repair round', { skip: SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { modelMap: { inherit: ['m-build', 'm-alt'], strong: ['m-s1', 'm-s2'] } }, behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
   init(fx); ok(fx.cli('drive'));
   const promptFile = fx.prompt('fix');
-  fx.editState((S) => { S.rounds.prove_repair_batches = 1; S.repairs.push({ id: 'repair-p', kind: 'prove', state: 'pending', writes: ['src/a.txt'], promptFile, reads: [], resources: [], risk: [] }); });
-  down(fx, 'm-s1', 'm-s2', 'm-build');
+  fx.editState((S) => correction(S, 'repair-p', promptFile));
+  down(fx, 'm-s1', 'm-s2', 'm-build', 'm-alt');
   fx.cli('drive');
-  assert.equal(fx.readState().rounds.prove_repair_batches, 2);
+  assert.equal(fx.readState().repairs[0].state, 'pending');
   down(fx);
   fx.editState((S) => { for (const a of S.attempts) if (a.unavailable_at) a.unavailable_at -= 60 * 60 * 1000; });
   const r = fx.cli('drive');
   assert.ok(!r.out.judgments.some((j) => j.code === 'round_limit'), r.stdout);
-  assert.deepEqual([fx.readState().repairs[0].state, fx.readState().rounds.prove_repair_batches], ['done', 2]);
-  assert.equal(launches(fx).at(-1), 'fix m-s1', 'a second batch is routed up, and returns to its preferred route');
+  assert.deepEqual([fx.readState().repairs[0].state, fx.readState().rounds], ['done', { review_repairs: {} }]);
+  assert.equal(launches(fx).at(-1), 'fix m-build', 'it returns to its preferred route');
 });
 
-test('a sibling repair that waited out an outage resumes in the batch its sibling opened', { skip: SKIP }, (t) => {
+test('a sibling correction repair that waited out an outage resumes beside its sibling', { skip: SKIP }, (t) => {
   const fx = fixture(t, { commit: true, config: { modelMap: { inherit: 'm-build', strong: ['m-s1', 'm-s2'] } }, behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
   init(fx); ok(fx.cli('drive'));
   const promptFile = fx.prompt('fix');
-  fx.editState((S) => { for (const id of ['repair-p1', 'repair-p2']) S.repairs.push({ id, kind: 'prove', state: 'pending', writes: ['src/a.txt'], promptFile, reads: [], resources: [], risk: [] }); });
+  fx.editState((S) => { for (const id of ['repair-p1', 'repair-p2']) correction(S, id, promptFile); });
   down(fx, 'm-build', 'm-s1', 'm-s2');
   fx.cli('drive');
   down(fx);
   fx.editState((S) => { for (const a of S.attempts) if (a.unavailable_at) a.unavailable_at -= 60 * 60 * 1000; });
   fx.cli('drive'); fx.cli('drive');
-  assert.deepEqual([fx.readState().rounds.prove_repair_batches, fx.readState().repairs.map((r) => r.batch)], [1, [1, 1]]);
+  assert.deepEqual([fx.readState().rounds, fx.readState().repairs.map((r) => r.state)], [{ review_repairs: {} }, ['done', 'done']]);
 });
 
 test('a missing subscription login is reported as that, never as a wait for a route', { skip: SKIP }, (t) => {

@@ -192,24 +192,25 @@ test('P1: a narrative edit stops dispatch and gates until it is restored', { ski
   assert.equal(ok.status, 0, ok.stdout);
 });
 
-test('P5/P12: a local-proof command that moves the base commit (an empty commit, same tree) makes ship-ready refuse on the now-stale unit evidence', { skip: WIN_SKIP }, async (t) => {
+test('P5/P12: a local-proof command that moves the base commit (an empty commit, same tree) binds nothing at prove and ship-ready refuses', { skip: WIN_SKIP }, async (t) => {
   // A buggy proof command: `git commit --allow-empty` with config.base HEAD. The candidate id (tree
   // bytes) is unchanged and no node's bytes drift, but every unit's evidence binds the old base.
   const proofCommits = { cmd: 'git', args: ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'proof moved base'] };
   const d = await Driver.create(t, twoUnitWorld('pass'), { unitRecheckCeiling: 4, testCommands: { ok: PASS_CMD, zcommit: proofCommits } });
-  await steps(d, [{ kind: 'drive' }, { kind: 'upass', unit: 'uA' }, { kind: 'upass', unit: 'uB' }, { kind: 'final' }]);
+  await steps(d, [{ kind: 'drive' }, { kind: 'upass', unit: 'uA' }, { kind: 'upass', unit: 'uB' }]);
   const before = d.oracle.facts(), candidate = d.oracle.candidate();
-  const [ship] = await steps(d, [{ kind: 'ship' }]); // the oracle's P5/P12 check fails this step if ship-ready is accepted
+  const prove = d.fx.gate('prove', {}); // ASTF-126: the proof first runs at the pre-review prove
   const after = d.oracle.facts();
   assert.notEqual(after.head, before.head, 'the proof command moved HEAD (config.base)');
   assert.equal(d.oracle.candidate(), candidate, 'the candidate id is unchanged: only the base moved');
-  assert.equal(ship.status, 2, ship.stdout);
-  assert.equal(ship.out.code, 'units_unverified', ship.stdout);
-  assert.match(ship.out.reasons.join(' '), /local proof made the unit evidence stale/);
+  assert.equal(prove.status, 2, prove.stdout);
+  assert.equal(prove.out.code, 'proof_inputs_changed', prove.stdout);
   const S = d.raw();
-  assert.equal(S.ship_ready ?? null, null, 'no SHIP_READY');
   assert.equal(S.local_proof.candidate_id, null, 'the proof is recorded unbound');
-  assert.deepEqual(S.local_proof.dropped, ['units_unverified']);
+  assert.deepEqual(S.local_proof.dropped, ['proof_inputs_changed']);
+  const [ship] = await steps(d, [{ kind: 'ship' }]); // the oracle's P5/P12 check fails this step if ship-ready is accepted
+  assert.equal(ship.status, 2, ship.stdout);
+  assert.equal(d.raw().ship_ready ?? null, null, 'no SHIP_READY');
 });
 
 test('P8 (Codex trace): a cycle whose hold was released while stale, then restored, cannot confirm (cycle integrity, not a count); a fresh original review opens', { skip: WIN_SKIP }, async (t) => {
@@ -253,10 +254,12 @@ test('P12 (seeded seed 20): ship-ready is refused while a done node\'s declared 
 test('P12 (PR #38 4505924540): a proof command that changes the tree every run never proves a tree, even after an owner RETRY review of the new one', { skip: WIN_SKIP }, async (t) => {
   const gen = { cmd: process.execPath, args: ['-e', "require('fs').writeFileSync('gen.txt', String(process.hrtime.bigint()))"] };
   const d = await Driver.create(t, twoUnitWorld('pass'), { unitRecheckCeiling: 4, testCommands: { ok: PASS_CMD, zgen: gen } });
-  // The oracle's P12 check fails a ship step whose proof changed the tree yet was bound to a candidate.
-  const [, , , , ship1, , ship2] = await steps(d, [{ kind: 'drive' }, { kind: 'upass', unit: 'uA' }, { kind: 'upass', unit: 'uB' }, { kind: 'final' },
+  // ASTF-126: the proof runs at the pre-review prove; each prove changes the tree, so neither tree is proved or reviewable.
+  const [, , , review1, ship1, review2, ship2] = await steps(d, [{ kind: 'drive' }, { kind: 'upass', unit: 'uA' }, { kind: 'upass', unit: 'uB' }, { kind: 'final' },
     { kind: 'ship' }, { kind: 'final' }, { kind: 'ship' }]);
-  for (const s of [ship1, ship2]) { assert.equal(s.status, 2, s.stdout); assert.equal(s.out.code, 'candidate_mismatch'); }
+  for (const r of [review1, review2]) { assert.equal(r.status, 2, r.stdout); assert.equal(r.out.code, 'prove_required'); }
+  for (const x of [ship1, ship2]) assert.equal(x.status, 2, x.stdout);
+  assert.ok(d.raw().events.filter(e => e.type === 'GATE' && e.gate === 'prove').every(e => e.code === 'candidate_mismatch'), J(d.raw().events.filter(e => e.type === 'GATE')));
   assert.equal(d.raw().local_proof.candidate_id, null);
   assert.equal(d.raw().ship_ready ?? null, null, 'no SHIP_READY');
 });

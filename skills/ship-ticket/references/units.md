@@ -67,7 +67,9 @@ also not through unit-less nodes.
   wait behind it, and its finding-bound repair changes the bound work, which the drive re-checks
   automatically (BRD 17.10). `gate review` (PASS, confirmation, or a FAIL while a unit the drive
   can check now is stale or pending) and `gate ship-ready` refuse `units_unverified` while any
-  unit is not verified.
+  unit is not verified. On a run with early checks (every new run) that FAIL review is itself refused
+  `prove_required`, because the unit's checks fail the proof: record a technical deviation (`deviate`)
+  whose work changes the bound code instead.
 - **No clearing path (ASTF-133, BRD 7.4).** A failed unit check is never discarded and never re-run
   on unchanged bound work to obtain a pass: it recovers only when the unit's bound work changes (the
   `mark failed->pending` re-run before the freeze), and the engine then re-checks it
