@@ -51,7 +51,7 @@ import { redChanges, invalidateRed } from './engine-attempts.mjs';
 import { repoIdentityOn, earlyChecksOn, hostClaimRequiredOn, widthAdvisory } from './engine-dag.mjs';
 import { repoIdentityVersion, earlyChecksVersion, stageVersion, hostClaimVersion, successionVersion } from './engine-policy.mjs';
 import { successionOn, isObj, REDENV_ADVICE, redEnvironmentMissing, recoveryDefaultsLegacy, namedBase } from './engine-dag.mjs';
-import { defaultRecovery, suppliedPin, sameFileAt } from './engine-base-read.mjs';
+import { defaultRecovery, suppliedPin, sameFileAt, hasFileAt } from './engine-base-read.mjs';
 import { succeed as succeedGeneration, headOid, transitionPhase } from './engine-succession.mjs'; // PR-4b
 import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal, stageBindingRefusal } from './stage-obligations.mjs';
 import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2: the CLI entry check only (main), never the library
@@ -514,9 +514,9 @@ const surfaceDeviation = ({ node, paths, boundaries }) => ({ id: `init-${node}`.
   reason: `${paths.join(', ')}: approved §3a surface(s) of ${boundaries.join(', ')} that no node of the approved DAG writes; added to node ${node} at init so the approved plan can run` });
 
 const LOCKFILES = [['package-lock.json', 'npm', ['ci']], ['npm-shrinkwrap.json', 'npm', ['ci']], ['pnpm-lock.yaml', 'pnpm', ['install', '--frozen-lockfile']], ['yarn.lock', 'yarn', ['install', '--frozen-lockfile']]];
-/** ASTF-197: the setup steps of a fresh checkout, from the repository's lockfile. */
-function lockfileSetup(repoRoot) {
-  const found = LOCKFILES.find(([file]) => existsSync(join(repoRoot, file)));
+/** ASTF-197: the setup steps of a fresh checkout of the base (what RED prepares), from the lockfile committed there. */
+export function lockfileSetup(repoRoot, base) {
+  const found = LOCKFILES.find(([file]) => hasFileAt(repoRoot, file, base));
   return found ? [{ cmd: found[1], args: found[2] }] : [];
 }
 
@@ -713,7 +713,7 @@ async function initLocked(ctx, placement) {
     // plan is approved, init supplies the environment in the effective config (the lockfile's frozen install, else none), so base
     // following, RCA, RED and every other check stay. A setup that does not suffice makes RED refuse, never pass. Recorded below.
     const unprepared = redEnvironmentMissing(doc.config, doc.nodes, { placement: E.P.placement }) && !recoveryDefaultsLegacy(start)
-      ? { setup: lockfileSetup(ctx.repoRoot) } : null;
+      ? { setup: lockfileSetup(ctx.repoRoot, namedBase(doc.config) ?? 'HEAD') } : null;
     if (unprepared) doc = { ...doc, config: { ...doc.config, redEnvironment: unprepared } };
     // ASTF-135: routine base-drift recovery by default. The effective config (the approved one plus what factoryDefaults supplies) is
     // what every later step and S.config read, so the policy version and the state agree; the DAG bytes, the plan and START are untouched.

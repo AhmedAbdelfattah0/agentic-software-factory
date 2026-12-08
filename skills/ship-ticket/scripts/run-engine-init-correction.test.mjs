@@ -170,6 +170,15 @@ test('ASTF-197: the check-source rule init applies is refused by preflight too',
   await assert.rejects(engine.preflight({ repoRoot: fx.repo, ticket: 'T-1', dagFile: fx.dagFile }), (e) => e.code === 'dag_invalid');
 });
 
+test('ASTF-197: a supplied RED environment installs what the BASE locks, not what the work tree holds', { skip: SKIP }, async (t) => {
+  const fx = secFx(t);
+  const { lockfileSetup } = await fx.engine();
+  assert.deepEqual(lockfileSetup(fx.repo, 'main'), []);
+  writeFileSync(join(fx.repo, 'package-lock.json'), '{}'); fx.g('add', 'package-lock.json'); fx.g('commit', '-q', '-m', 'lock');
+  writeFileSync(join(fx.repo, 'pnpm-lock.yaml'), 'x'); // the ticket is migrating
+  assert.deepEqual(lockfileSetup(fx.repo, 'main'), [{ cmd: 'npm', args: ['ci'] }]);
+});
+
 // ------------------------------------------------------------------ the installed catalog changed after approval
 
 /** The approved catalog: the installed one's content in other bytes, so another digest. */
