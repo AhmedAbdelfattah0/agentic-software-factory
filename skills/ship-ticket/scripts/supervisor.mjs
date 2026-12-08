@@ -1403,7 +1403,7 @@ const startCode = (x) => x.spawn_error ?? /^command failed to start \((\w+)\)/.e
 function repoStart(t, S, x) {
   const cmd = S.config.testCommands?.[x.name]?.cmd;
   if (!neverStarted(x) || !['ENOENT', 'ENOTDIR', 'EACCES', 'ENOEXEC'].includes(startCode(x)) || typeof cmd !== 'string' || !/[\\/]/.test(cmd) || isAbsolute(cmd)) return false;
-  return spawnSync('git', ['check-ignore', '-q', '--', cmd], { cwd: t.worktree }).status === 1; // 1: not ignored
+  return spawnSync('git', ['check-ignore', '-q', '--', cmd], { cwd: t.worktree, env: scrubbedGitEnv() }).status === 1; // 1: not ignored
 }
 /**
  * ASTF-205: a start failure no code change answers, retried like any environmental failure, then held until an operator `run`, the
