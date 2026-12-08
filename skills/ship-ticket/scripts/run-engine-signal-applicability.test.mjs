@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { POSIX, fixture, passReview, primaryReview, runStateEvents, waitUntil } from './engine-test-fixture.mjs';
 import * as SP from './security-plan.mjs';
 import { parseWorkerReport } from './worker-report.mjs';
+import { reopenClaims } from './engine-security-decl.mjs';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment (known limit N7)';
 const J = JSON.stringify;
@@ -185,24 +186,20 @@ test('A8 [S205] a reason-only classification never inherits the evidence of a dr
   assert.deepEqual([...r.out.unclassified].sort(), SIGNALS);
 });
 
-test('A9 [S206] cited code removed under an unchanged diff (a rebase) reopens the signal; a repeated bad claim is the same request', { skip: WIN_SKIP }, (t) => {
+test('A9 cited code that goes away is a new correction request', { skip: WIN_SKIP }, (t) => {
   const fx = apiRun(t, { impl: build([...CLAIMS, depClaim]) });
   toBuilt(fx);
   ok(fx.gate('reassess', {}));
-  const rows = secRows(fx, [depClaim.signal_id, ...SIGNALS]), before = fx.candidate();
   writeFileSync(join(fx.repo, SERVER), 'export const other = 1;\n');
-  const g = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: fx.repo, encoding: 'utf8' });
-  g('add', SERVER); assert.equal(g('commit', '-q', '-m', 'upstream removes the symbol').status, 0);
-  assert.equal(fx.candidate(), before, 'the candidate diff is unchanged');
-  const r = refused(fx.gate('review', review(fx, { security_rows: rows })), 'reassess_stale');
-  assert.match(J(r.out.reasons), /no longer verifies/);
-  assert.equal(fx.readState().security.reassessed, undefined);
   refused(fx.gate('reassess', {}), 'reassess_unclassified');
   assert.equal(fx.readState().security.pending.stale.length, SIGNALS.length, 'a citation that verified before is a new request');
-  // the cited code returns: the reassessment passes and the earlier review refusal no longer holds the run
-  writeFileSync(join(fx.repo, SERVER), SERVER_CODE);
-  g('add', SERVER); assert.equal(g('commit', '-q', '-m', 'restored').status, 0);
-  ok(fx.gate('reassess', {}));
-  const next = fx.cli('next');
-  assert.doesNotMatch(next.stdout, /reassess_stale/, next.stdout);
+});
+
+test('A10 [S206] a base move reads the claims again; a reassessment without claims is kept', () => {
+  const claimed = { security: { reassessed: { declared: { claims: [CLAIMS[0]] } } } };
+  reopenClaims(claimed);
+  assert.equal(claimed.security.reassessed, undefined);
+  const plain = { security: { reassessed: { declared: { classifications: [] } } } };
+  reopenClaims(plain);
+  assert.ok(plain.security.reassessed);
 });

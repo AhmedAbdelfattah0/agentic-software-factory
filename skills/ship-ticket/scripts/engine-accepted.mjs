@@ -328,9 +328,6 @@ function refusalOf(S, gate, ix, X = null) {
     // ASTF-134: what reassess owed is answered through recorded deviations and declarations: a refusal before one is no latch
     || (gate === 'reassess' && classedAuthority(S) && securityOn(S) && ['reassess_unclassified', 'addendum_required', 'surface_inventory_incomplete', 'security_check_missing'].includes(e.code)
       && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && ['DEVIATION_RECORDED', 'SECURITY_DECLARED'].includes(x.type)))
-    // ASTF-199: a stale reassessment is answered by a later accepted one (the same candidate included: a claim's cited code went)
-    || (['review', 'ship-ready'].includes(gate) && classedAuthority(S) && securityOn(S) && e.code === 'reassess_stale'
-      && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && x.type === 'GATE' && x.gate === 'reassess' && x.ok === true))
     || (gate === 'ship-ready' && e.code === 'security_check_unproven' && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && x.type === 'DEVIATION_RECORDED'))); // ASTF-165
   // ASTF-165 (BRD 17.3, 17.4): a refusal of the reviewers' artifact on a classed run leaves the review dispatchable: the
   // supervisor collects it again, carrying what it found, paced

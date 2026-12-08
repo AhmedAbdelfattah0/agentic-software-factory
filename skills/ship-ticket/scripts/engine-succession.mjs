@@ -32,6 +32,7 @@
  * binding (base commit, fingerprints): units the generation invalidates get one generation-authorized re-check and unit
  * re-review that spend no run-wide ceiling and count no invalidation storm (engine-units.mjs, engine-unit-review.mjs).
  */
+import { reopenClaims } from './engine-security-decl.mjs'; // ASTF-199
 import { lstatSync, readFileSync, readlinkSync, mkdirSync, rmSync, writeFileSync, existsSync, realpathSync, mkdtempSync, symlinkSync, readdirSync, rmdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -757,6 +758,7 @@ export async function succeed(E, input, { mode = 'commit', beforeCommit } = {}) 
     git: { old_head: T.old_head, old_head_source: T.old_head_source, new_head, retained_ref: kept.preserved ? T.retained_ref : null, preserved: kept.preserved, ...(kept.reason ? { reason: kept.reason } : {}) } };
   N.local_proof = null;
   delete N.ship_ready;
+  if (t.kind === 'base') reopenClaims(N); // ASTF-199
   if (t.kind === 'base') N.base = { ...N.base, sha: t.pin.sha, merge_base: t.new_base, pinned_at_seq: (N.seq ?? 0) + 1 };
   if (review_required) N.freeze = null;
   if (t.kind !== 'base') for (const r of N.repairs) if (r.state === 'failed') { r.state = 'cancelled'; r.reason = `superseded by generation ${t.g}`; }

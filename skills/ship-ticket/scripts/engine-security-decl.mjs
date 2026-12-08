@@ -114,6 +114,11 @@ export function surfaceClaims(S, { read, cited }) {
   return { stale, changed: [...changed].sort() };
 }
 
+/** A base move (engine-succession.mjs) can remove cited code under an unchanged diff: a reassessment that relies on claims is read again. */
+export function reopenClaims(S) {
+  if (S.security?.reassessed?.declared?.claims) delete S.security.reassessed;
+}
+
 /** The identity of a declared item reassess could not read (S.security.dropped). */
 export const droppedKey = (type, x) => `${type}:${type === 'surface' ? x.boundary_id : x.signal_id}:${h(x)}`;
 

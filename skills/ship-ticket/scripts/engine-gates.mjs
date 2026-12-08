@@ -311,7 +311,7 @@ async function reviewGate(E, given, candidate) {
     if (input.kind === 'original') v.record.security_coverage = coverageOf(sec);
     if (input.kind === 'original') disputes = naDisputes(input, sec);
     // B3: every dropped pair's citation must exist (with its :symbol) in the candidate the review (or its confirmation) judges.
-    const cited = ['original', 'confirmation'].includes(input.kind) ? citationRefusal(sec, E.S) : null; // R2: a repair may have removed it
+    const cited = ['original', 'confirmation'].includes(input.kind) ? citationRefusal(sec) : null; // R2: a repair may have removed it
     if (cited) return cited;
   }
   // ASTF-166: the post-BUILD adversarial examination; a FAIL row's probe must fail on this candidate before it counts
@@ -432,23 +432,14 @@ function unitShipRefusal(E) {
 }
 
 /** Ship-ready's security conjuncts on one security context (checked before the proof and again after it). */
-const shipSecurityRefusal = (S, sec) => securityRefusal(sec) ?? reassessRefusal(S, sec) ?? disputedRefusal(S, sec) ?? omissionRefusal(S) ?? unjudgedRefusal(S) ?? citationRefusal(sec, S) ?? coverageRefusal(S, sec);
-
-const claimCited = (sec, c) => sec.sp.verifyCitations({ policy: 3, surfaces: [{ boundary_id: 'claim', path: c.split(':')[0], evidence: { claim: c } }] }, { root: sec.root }).ok;
+const shipSecurityRefusal = (S, sec) => securityRefusal(sec) ?? reassessRefusal(S, sec) ?? disputedRefusal(S, sec) ?? omissionRefusal(S) ?? unjudgedRefusal(S) ?? citationRefusal(sec) ?? coverageRefusal(S, sec);
 
 /**
  * B3/R2: a format-3 block's citations must exist (with their :symbol) in the candidate work tree (`sec.root`). Run at the
  * original review and again at ship-ready (before and after the proof), so a repair that deletes a cited file or symbol
  * never ships. Null for a format-2 block.
  */
-export function citationRefusal(sec, S) {
-  // ASTF-199: a claim's citation is re-read on the candidate too (a rebase can remove the cited code under an unchanged diff). The
-  // reassessment is dropped, so the next one reopens the signal and routes it to a builder
-  const gone = (S?.security?.reassessed?.declared?.claims ?? []).filter(c => !claimCited(sec, c.no_boundary));
-  if (gone.length) {
-    delete S.security.reassessed;
-    return gateNo('reassess_stale', gone.map(c => `${c.signal_id}: the claim's citation ${c.no_boundary} no longer verifies`));
-  }
+export function citationRefusal(sec) {
   if (sec.block?.policy !== 3) return null;
   const cited = sec.sp.verifyCitations(sec.block, { root: sec.root });
   return cited.ok ? null : gateNo(cited.code, cited.reasons ?? []);
@@ -1050,7 +1041,7 @@ async function reassessGate(E, input, candidate) {
   const dropped = () => new Set((S.security?.dropped ?? []).map(x => x.key));
   // ASTF-199: the claims that a signalled file is no boundary, checked against this candidate
   const claims = surfaceClaims(S, { read: (p) => { try { return readFileSync(join(E.ctx.repoRoot, p)); } catch { return null; } },
-    cited: (c) => claimCited(sec, c) });
+    cited: (c) => sec.sp.verifyCitations({ policy: 3, surfaces: [{ boundary_id: 'claim', path: c.split(':')[0], evidence: { claim: c } }] }, { root: E.ctx.repoRoot }).ok });
   const outdated = () => (claims.changed.length ? { stale: claims.changed } : {});
   let decl = declaredInputs(S, { approved, input, dropped: dropped(), stale: claims.stale });
   const run = (d) => sec.sp.reassess({ plan, catalog: sec.catalog, inventory: { candidate_id: candidate, surfaces: [...(input.surfaces ?? []), ...d.surfaces] },
