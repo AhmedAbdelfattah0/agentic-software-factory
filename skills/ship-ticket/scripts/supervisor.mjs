@@ -129,6 +129,7 @@ import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mjs'; // ASTF-171
+import { observeWait, causeOf, digest } from './wait-report.mjs'; // ASTF-198
 import { deliverReports, reportingAuthorized } from './defect-report.mjs'; // ASTF-172
 import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
 import { deviationRequest, openDeviations } from './engine-deviation.mjs'; // ASTF-133
@@ -583,6 +584,26 @@ function reviewRoutesCheck(m) {
 
 const live = (o) => o.state !== 'recorded';
 const opsOf = (J, key) => Object.values(J.doc.ops).filter((o) => o.ticket === key);
+/** ASTF-198: every ticket with work under way and no delivery record yet, observed for meaningful progress (wait-report.mjs). */
+function reportWaits(J, ctx, manifest, out) {
+  const waits = (J.doc.waits ??= {});
+  for (const t of manifest.tickets) {
+    const key = t.key, ops = opsOf(J, key);
+    if (J.doc.blocked[key] || J.doc.ship_ready[key] || J.doc.handed_off?.[key] || !ops.length || !ctx.ticket(key)) { delete waits[key]; continue; }
+    let results = null;
+    try {
+      const T = ctx.ticket(key), S = ctx.deps.readState(T), fp = stallFp(ctx, T, S);
+      if (fp != null) results = digest([fp, Object.entries(S?.nodes ?? {}).map(([k, n]) => [k, n.state]), reviewRecordsOf(S ?? {}).length, (S?.deviations ?? []).length, Boolean(S?.ship_ready),
+        J.doc.ci_recovery?.[key]?.head ?? null, J.doc.ci_recovery?.[key]?.reason ?? null, ops.filter((o) => ['publish', 'merge'].includes(o.spec_kind) && o.state === 'recorded' && o.result?.outcome === 'published').length]);
+    } catch { /* unreadable: nothing is concluded from it */ }
+    const live = ops.filter((o) => o.state === 'acted' || (o.state === 'intent' && o.pid));
+    // a CI re-read in flight is still that CI wait: its record names it (the tick result of this pass says only that it is validating)
+    const ci = J.doc.ci_recovery?.[key], reading = ci && live.length && live.every((o) => o.op === 'merge.validate');
+    const cause = causeOf(out.tickets[key]) ?? (reading ? { code: ci.code === 'ci_running' ? 'ci_running' : 'ci_pending', detail: ci.reason } : null);
+    const report = observeWait(waits, key, { results, live, cause, now: ctx.deps.now(), quietMs: ctx.deps.stallQuietMs ?? STALL_QUIET_MS });
+    if (report) (out.persistent_waits ??= {})[key] = report;
+  }
+}
 /** ASTF-142: an op of the ticket actually launched (a pid) and did not end nothing_ran; until then its stacked-base gate holds. */
 const dispatchedOf = (J, key) => dispatchedOps(opsOf(J, key));
 const seqOf = (S) => (Number.isSafeInteger(S?.seq) ? S.seq : S?.events?.at(-1)?.seq ?? 0);
@@ -2578,6 +2599,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         out.version_unknown = [...orphans].sort();
         for (const k of out.version_unknown) out.tickets[k] ??= { parked: 'version_unknown', reason: 'its worktree no longer locates its run, so this code cannot show the run to be its own version' };
       }
+      reportWaits(J, ctx, w.manifest, out);
       J.doc.tick = null;
       await J.commit();
       if (J.doc.defects) out.factory_defects = Object.values(J.doc.defects);
@@ -2695,6 +2717,12 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
       told.add(k);
       warn(JSON.stringify({ schema: SUPERVISOR_SCHEMA, notice: 'long_hold', wave_id: r.out.wave_id, ticket: k, held: v.held, attempts: v.attempts, op_id: v.op_id, ...(v.cause ? { cause: v.cause } : {}) }));
     }
+    // ASTF-198: a wait with no meaningful progress is said once, with what is being done about it; `run` goes on
+    for (const [k, v] of Object.entries(r.out.persistent_waits ?? {})) {
+      if (told.has(`${k}:${v.since}:${v.cause}`)) continue;
+      told.add(`${k}:${v.since}:${v.cause}`);
+      warn(JSON.stringify({ schema: SUPERVISOR_SCHEMA, notice: 'persistent_wait', wave_id: r.out.wave_id, ticket: k, ...v }));
+    }
     if (ticks % RUN_SWEEP_EVERY === 0) await sweep({ manifestPath, stateDir }, callDeps);
     let doc = null;
     if (typeof r.out.wave_id === 'string') { try { doc = readJournal(journalPaths(stateDir, r.out.wave_id), r.out.wave_id); } catch { doc = null; } }
@@ -2716,10 +2744,9 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     const parkedOf = (k) => r.out.tickets?.[k]?.parked;
     const selfEnding = (p) => ['provider_failed', 'route_unavailable', 'ci_pending', 'environment_fault', 'ci_correction_transient'].includes(p); // ASTF-141: a cooling writer route ends by itself too; ASTF-156: so does a corrected head's paced CI re-read; ASTF-172: and a paced environmental retry (bounded by ENVIRONMENT_RETRIES)
     // ASTF-135: a base move in flight waiting on the remote (a retried read) or on its own engine call is a self-ending wait too
-    // ASTF-156 (BRD 17.4): a correction call or a CI read that keeps failing unchanged stops being a wait after the environmental retry
-    // bound: `run` returns naming it, the state is kept and the next run reads again (a check in progress, like a workflow run in progress, is active verification and keeps waiting)
-    const unchanged = (k) => { const t = r.out.tickets?.[k]; return (t?.parked === 'ci_correction_transient' && t.attempts >= ENVIRONMENT_RETRIES) || (t?.parked === 'ci_pending' && t.cause !== 'ci_running' && t.checks >= ENVIRONMENT_RETRIES); };
-    const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || (selfEnding(parkedOf(k)) && !unchanged(k)) || SYNC_RETRY_WAITS.has(r.out.tickets?.[k]?.waiting);
+    // ASTF-198 (owner decision, replaces ASTF-156's bound): an external wait never ends `run` for being long, so no owner restart is
+    // part of recovery; unchanged results are reported as `persistent_wait` while the paced retries go on
+    const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || selfEnding(parkedOf(k)) || SYNC_RETRY_WAITS.has(r.out.tickets?.[k]?.waiting);
     const slotHold = (k) => (r.out.tickets?.[k]?.held !== undefined && r.out.tickets[k].held !== 'admission' ? r.out.tickets[k].held : r.out.held?.[k]);
     const decided = (k) => (['blocked_dep', 'waiting_owner', 'failed', 'corrupt'].includes(r.out.decisions?.[k]) ? r.out.decisions[k] : null); // not stepped: its readiness decision names why
     const per = Object.fromEntries(keys.map((k) => [k, end(k) ?? (dl(k)?.wait ? `delivering:${dl(k).wait}` : silent(k).length ? 'unsettled' : waits(k) ? 'held' : parkedOf(k) ? `parked:${parkedOf(k)}` : slotHold(k) ? `held:${slotHold(k)}` : unsure(k).length ? 'ambiguous' : decided(k) ? `waiting:${decided(k)}` : 'running')]));
@@ -2741,7 +2768,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     // ASTF-168: a process a finished operation left behind is named, so "nothing is stuck" is never reported blind (it is not signalled: D10)
     const leftovers = Object.values(doc?.ops ?? {}).filter((o) => o.result?.leftover_process && (depsIn.isAlive ?? groupAlive)(o.result.leftover_process.pgid) !== false)
       .map((o) => ({ ticket: o.ticket, op: o.op_id, pgid: o.result.leftover_process.pgid }));
-    const notes = { ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}), ...(leftovers.length ? { leftover_processes: leftovers } : {}) };
+    const notes = { ...(r.out.persistent_waits ? { persistent_waits: r.out.persistent_waits } : {}), ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}), ...(leftovers.length ? { leftover_processes: leftovers } : {}) };
     const due = keys.filter((k) => per[k] === 'tracker_due');
     if (due.length && typeof depsIn.closeTracker === 'function') { // the orchestrator's tracker integration, called in-line: closed, then acknowledged (idempotent)
       const failed = [];
@@ -2780,7 +2807,7 @@ export function operatorView(manifest, doc) {
       : mine.some((o) => o.state === 'ambiguous') ? 'ambiguous' : silent ? `unsettled:${silent.op}` : live ? `running:${live.op}` : waiting && waiting.state !== 'recorded' ? `waiting:${waiting.wait.cause}`
         : doc?.base_sync?.[t.key] ? `waiting:${doc.base_sync[t.key].code}` : unmet.length ? `waiting:dependency:${unmet.join(',')}` : 'pending';
     return [t.key, { wave: t.wave ?? null, deps: t.deps ?? [], state, pr: rec?.publication?.pr?.number ?? null, merge: rec?.merge ?? null,
-      ...(bl ? { blocked: { code: bl.code, reason: bl.reason } } : {}) }];
+      ...(bl ? { blocked: { code: bl.code, reason: bl.reason } } : {}), ...(!bl && !rec && doc?.waits?.[t.key]?.report ? { persistent_wait: doc.waits[t.key].report } : {}) }];
   }));
   return { schema: SUPERVISOR_SCHEMA, wave_id: manifest.wave_id, publication: manifest.publication ?? null, slots: manifest.heavy_slots ?? null,
     in_slots: Array.isArray(doc?.slots) ? doc.slots.length : 0, tickets: rows };

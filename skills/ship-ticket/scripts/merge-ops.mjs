@@ -301,6 +301,9 @@ export function prFailures(pr, cmp, input, S) {
   return f;
 }
 
+/** ASTF-198: the back-off steps of an unconcluded CI re-read (1, then 2 minutes). */
+const CI_RECHECK_STEPS = 2;
+
 /**
  * CI: green only for a valid snapshot of the exact head that classifies no_failure_observed, with no workflow run of the head
  * still in progress and every REQUIRED check present among its check runs (the names requiredChecks could read; none when
@@ -1293,7 +1296,10 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     // merge precondition) is the owner's hand-off at once, before EITHER CI wait (a run in progress, a corrected head's pending CI)
     if (v.state === 'recorded' && !hardRed(failures, true) && (failures ?? []).some((f) => f?.kind === 'hard' && f.code !== 'ci_failed' && !OWNER_MERGE_PRECONDITIONS.has(f.code))) return handoff();
     if (v.state === 'recorded' && failures?.some((f) => f?.code === 'ci_runs_in_progress'))
-      return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate'), waiting: 'ci_runs_in_progress' };
+      // ASTF-198: re-read with back-off (never a new validation every tick), short-capped so a green run is seen within minutes
+      return pacedRecheck(J, ctx, key, pub.head_sha, { code: v.result.ci_active === true ? 'ci_running' : 'ci_pending', parked: 'ci_pending', maxStep: CI_RECHECK_STEPS,
+        reason: `CI of ${pub.head_sha} has not concluded (runs ${failures.find((f) => f?.code === 'ci_runs_in_progress').detail})` },
+      async () => ({ validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate'), waiting: 'ci_runs_in_progress' }));
     if (v.state !== 'recorded') return { validating: v.op_id };
     // ASTF-157: the owner already merged this exact head: record the merge (and its commit), never a hand-off awaiting it
     if (v.result?.outcome === 'merged_externally') return write(mergedRecord(J.doc.ship_ready[key], v.result.merge_commit_sha, v.op_id));
@@ -1310,7 +1316,7 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     // the Factory itself just produced); an ordinary head keeps the pre-existing hand-off (ASTF-143)
     const corrected = Object.values(J.doc.ops).some((o) => o.ticket === key && o.op === CORRECT_OP && o.result?.outcome === 'recorded');
     const unsettled = (failures ?? []).filter((f) => f?.kind === 'pending' && CI_PENDING.has(f.code));
-    if (corrected && unsettled.length) return pacedRecheck(J, ctx, key, pub.head_sha, { code: v.result?.ci_active === true ? 'ci_running' : 'ci_pending', parked: 'ci_pending', reason: `CI of the corrected head ${pub.head_sha} has not concluded (${unsettled.map((f) => f.code).join(', ')}). Nothing is cancelled or re-requested: check it on the host, then run again` }, revalidate);
+    if (corrected && unsettled.length) return pacedRecheck(J, ctx, key, pub.head_sha, { code: v.result?.ci_active === true ? 'ci_running' : 'ci_pending', parked: 'ci_pending', reason: `CI of the corrected head ${pub.head_sha} has not concluded (${unsettled.map((f) => f.code).join(', ')}). Nothing is cancelled or re-requested: check it on the host; the run re-reads it by itself` }, revalidate);
     return handoff();
   }
   const cov = coverage(ctx.manifest, t, S);

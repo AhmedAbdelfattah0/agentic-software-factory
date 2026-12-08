@@ -1400,8 +1400,9 @@ async function shippedOnGreenCi(t, tick) {
   const validateRuns = (dir) => Object.values(journal(dir)?.ops ?? {}).filter((o) => o.op === 'merge.validate').length;
   const runUntil = async (dir, over, pred) => { for (let i = 0; i < 40 && !pred(); i++) { await tick(opts(dir), deps(dir, over)); } };
   const { dir } = await wave(t, [{ key: 'T1' }], { strategy: 'owner' });
-  let n = 0;
+  let n = 0, clock = 1_000_000;
   const over = fakeDeps((input) => (input.mode === 'validate' ? (++n <= 2 ? { outcome: 'validated', failures: [{ code: 'ci_runs_in_progress', kind: 'pending', detail: 'build' }] } : { outcome: 'validated', failures: [] }) : HELD));
+  over.now = () => (clock += 60_000); // ASTF-198: the re-read of an unconcluded CI is paced
   await runUntil(dir, over, () => validateRuns(dir) >= 2);
   assert.equal(journal(dir).ship_ready.T1, undefined, 'CI still running: nothing recorded, the ticket keeps its task slot');
   await runUntil(dir, over, () => journal(dir).ship_ready.T1);
@@ -1900,7 +1901,7 @@ test('ASTF-158: a verified deployment that does not cover EVERY obligation keeps
 
 // ------------------------------------------------------------------------------------------------- ASTF-158 (part 4): the normal entry follows the delivery; required environments; records over exit status; recovery
 
-const NOSLEEP = (dir) => ({ sleep: async () => quiet(dir), runPaceMs: 0 }); // the run's pacing seam: let the detached trigger child finish, no wall-clock wait
+const NOSLEEP = (dir) => { let n = 0; return { sleep: async () => { if (++n > 400) throw new Error('RUN_NEVER_ENDED'); return quiet(dir); }, runPaceMs: 0 }; }; // the run's pacing seam: let the detached trigger child finish, no wall-clock wait
 const CLI = (dir) => ['--wave', join(dir, 'manifest.json'), '--state-dir', join(dir, 'journal')];
 const DEPLOY_WORLD = { environments: ['production'], dispatch_deployment: { environment: 'production' } }; // the workflow's job uses a GitHub environment: a record is left behind
 
@@ -2396,29 +2397,31 @@ test('ASTF-156 interruption: a correction call that did not land (a held engine 
   assert.deepEqual([res.out.tickets?.T1, journal(k.dir).ship_ready.T1?.shipped], ['shipped', true], JSON.stringify(res.out));
 });
 
-test('ASTF-156 (BRD 17.4): a correction call that NEVER succeeds ends `run` after the retry bound, nothing lost; a later run with the lock free ships', { skip: SKIP, timeout: 300000 }, async (t) => {
-  // BRD 17.4: a call that NEVER succeeds ends `run` by production logic after the retry bound; once the lock is free the next run ships
+/** ASTF-198: a `sleep` that watches `run` from outside and fails the test, instead of hanging, when `run` never returns. */
+const watch = (dir, each, max = 80) => { let n = 0; return async () => { if (++n > max) throw new Error('RUN_NEVER_ENDED'); await quiet(dir); each(); }; };
+
+test('ASTF-198 (replaces ASTF-156\'s bound): a correction call that keeps failing does not end `run`: it is reported as a persistent wait with its cause, and the SAME run ships once the lock is free', { skip: SKIP, timeout: 300000 }, async (t) => {
   const s = await redWave(t);
-  let stuck = true, tries = 0, clock = 1_000_000;
+  let stuck = true, tries = 0;
   const never = (tk, input) => { if (stuck) { tries++; throw Object.assign(new Error('run-engine: lock_held'), { code: 'lock_held' }); } return s.deviate(tk, input); };
-  const held3 = await supervisorMain(['run', ...CLI(s.dir)], ciDeps(s, { deviate: never, now: () => (clock += 10_000) }));
-  assert.deepEqual([held3.code, held3.out.outcome, held3.out.tickets?.T1, tries], [2, 'stalled', 'parked:ci_correction_transient', ENVIRONMENT_RETRIES], JSON.stringify(held3.out));
-  assert.deepEqual([journal(s.dir).blocked, ciOps(s.dir, 'ci.deviate')[0].state], [{}, 'intent'], 'nothing is lost or Blocked');
-  assert.match(JSON.stringify(held3.out.reasons.T1), /lock_held.*run again/, 'the cause and the next action are named');
-  stuck = false;
-  clock += 24 * 60 * 60 * 1000;
-  const freed = await supervisorMain(['run', ...CLI(s.dir)], ciDeps(s, { deviate: never, now: () => (clock += 10_000) }));
-  assert.deepEqual([freed.out.tickets?.T1, s.calls.length, ciOps(s.dir, 'ci.deviate').length], ['shipped', 1, 1], JSON.stringify(freed.out));
+  const notices = [];
+  const sleep = watch(s.dir, () => { if (notices.some((n) => n.cause === 'ci_correction_transient') && tries > ENVIRONMENT_RETRIES) stuck = false; });
+  const res = await supervisorMain(['run', ...CLI(s.dir)], ciDeps(s, { deviate: never, sleep, now: ticking(), warn: (l) => notices.push(JSON.parse(l)) }));
+  assert.deepEqual([res.out.tickets?.T1, s.calls.length, ciOps(s.dir, 'ci.deviate').length], ['shipped', 1, 1], JSON.stringify(res.out));
+  const said = notices.find((n) => n.cause === 'ci_correction_transient');
+  assert.match(JSON.stringify(said), /lock_held/, 'the cause is named');
+  assert.ok(said.recovery && said.next_action);
 });
 
-test('ASTF-156 (BRD 17.4): a corrected head whose required check is never reported ends `run` after the retry bound', { skip: SKIP, timeout: 300000 }, async (t) => {
-  // the same bound for a corrected head whose required check is never reported
+test('ASTF-198 (replaces ASTF-156\'s bound): queued or never-reported CI of a corrected head is reported, not ended: the SAME run ships when it concludes', { skip: SKIP, timeout: 300000 }, async (t) => {
   const absent = { check_runs: [], runs: [{ id: 902, name: 'ci', run_attempt: 1, status: 'completed', head_sha: HP(2), conclusion: 'success' }], jobs: { '902-1': [] } };
   const u = await redWave(t, { world: redWorld({ post: [absent] }) });
-  let at = 1_000_000;
-  const unseen = await supervisorMain(['run', ...CLI(u.dir)], ciDeps(u, { now: () => (at += 30_000) }));
-  assert.match(JSON.stringify(unseen.out.reasons.T1), /has not concluded.*run again/, JSON.stringify(unseen.out.reasons));
-  assert.deepEqual([unseen.out.outcome, unseen.out.tickets?.T1, journal(u.dir).ci_recovery?.T1?.checks >= ENVIRONMENT_RETRIES], ['stalled', 'parked:ci_pending', true], JSON.stringify(unseen.out));
+  const notices = [];
+  let freed = false;
+  const sleep = watch(u.dir, () => { if (!freed && notices.some((n) => n.cause === 'ci_pending')) { freed = true; setWorld(u.dir, 'T1', postOf(2)); writeFileSync(u.world, readFileSync(u.world, 'utf8').replaceAll(HP(2), u.h2)); } });
+  const res = await supervisorMain(['run', ...CLI(u.dir)], ciDeps(u, { sleep, now: ticking(), warn: (l) => notices.push(JSON.parse(l)) }));
+  assert.equal(res.out.tickets?.T1, 'shipped', JSON.stringify(res.out));
+  assert.equal(notices.find((n) => n.cause === 'ci_pending')?.notice, 'persistent_wait');
 });
 
 test('ASTF-156 (BRD 17.4): a corrected head whose external check is IN PROGRESS past the retry bound keeps being waited on: ONE run ships it', { skip: SKIP, timeout: 300000 }, async (t) => {
