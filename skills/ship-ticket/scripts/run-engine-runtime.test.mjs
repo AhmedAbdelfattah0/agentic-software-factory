@@ -571,7 +571,9 @@ test('a state that may exist but cannot be examined (a directory on the way deni
     const r = engineCli(L.engine, fx, 'status', join(fx.root, 'b-ran'));
     assert.notEqual(r.status, 0, 'refused, never run as a run without a pin');
     // ASTF-190: a gate reports it as every other gate refusal, through the CLI and in process
-    const g = engineCli(L.engine, fx, 'gate prove', join(fx.root, 'b-ran'));
+    const input = join(fx.root, 'gate.json');
+    writeFileSync(input, '{}');
+    const g = engineCli(L.engine, fx, 'gate prove', join(fx.root, 'b-ran'), { input });
     assert.equal(g.status, 2, g.stderr);
     assert.deepEqual([g.out?.gate, g.out?.ok, g.out?.code, g.out?.judgment_point], ['prove', false, 'state_unreadable', true], g.stdout);
     const { gate } = await import('./run-engine.mjs');
