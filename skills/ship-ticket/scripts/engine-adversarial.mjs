@@ -16,7 +16,7 @@
  * temporary HOME; there is no filesystem or network sandbox (the same residual as every test command). A probe that changes the tree does
  * not count.
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, statSync, lstatSync, rmdirSync, chmodSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, statSync, lstatSync, rmdirSync, chmodSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { baseCandidate } from './engine-base-read.mjs';
@@ -57,11 +57,16 @@ function inRepo(root, file) {
 }
 /** Every existing component of `dir` is a directory itself, never a link. */
 const realDirs = (root, dir) => dir === '.' || dir.split('/').every((_, i, parts) => entry(join(root, ...parts.slice(0, i + 1)))?.isDirectory() !== false);
-/** Replace the file at `path` with a new one: bytes never go into an existing inode, which a hard or symbolic link may share. */
+const staged = (path) => `${path}.ship-probe-tmp`;
+/**
+ * Put a new file at `path` by rename: never a partial file or a wrong mode there, and no bytes go into an existing inode,
+ * which a hard or symbolic link may share.
+ */
 function replaceFile(path, bytes, mode) {
-  rmSync(path, { force: true });
-  writeFileSync(path, bytes, { flag: 'wx' });
-  if (mode) chmodSync(path, mode); // creation applies the umask
+  rmSync(staged(path), { force: true });
+  writeFileSync(staged(path), bytes, { flag: 'wx' });
+  if (mode) chmodSync(staged(path), mode); // creation applies the umask
+  renameSync(staged(path), path);
 }
 const entry = (p) => { try { return lstatSync(p); } catch { return null; } };
 const treeMoved = (E, candidate) => baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions).candidate_id !== candidate;
@@ -116,6 +121,7 @@ export async function restoreProbe(E) {
   const at = entry(path);
   const edited = o.wrote !== undefined && at?.isFile() && readFileSync(path, 'utf8') !== o.wrote; // someone's work since: kept
   if (realDirs(root, parent) && !at?.isDirectory() && !edited) {
+    rmSync(staged(path), { force: true });
     if (o.original === null) rmSync(path, { force: true });
     else replaceFile(path, Buffer.from(o.original, 'base64'), o.mode);
     // only the directories the overlay made, and only while empty: nothing is ever deleted recursively
