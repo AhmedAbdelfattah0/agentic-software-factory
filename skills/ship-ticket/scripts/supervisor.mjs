@@ -126,7 +126,7 @@ import { AUTHORITY_EVENTS, runStateEvents } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
 import { engineCommand, heavyCommand } from './engine-host-claim.mjs'; // ASTF-185: which launches claim the ticket's resources
-import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS, approvedPlan } from './publish-ops.mjs';
+import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS, approvedPlan, planObjective } from './publish-ops.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
@@ -759,14 +759,18 @@ function recordFacts(J, ctx, manifest) {
       const S = ctx.deps.readState(t);
       if (!S) continue;
       Object.assign(r, factsOf(S));
-      if (typeof S.plan_digest === 'string' && !r.title) { const { title } = approvedPlan(t, S); if (title !== t.key) r.title = title; }
+      if (typeof S.plan_digest === 'string' && (!r.title || !r.objective)) {
+        const { title, planText } = approvedPlan(t, S), objective = planText ? planObjective(planText) : null;
+        if (title !== t.key) r.title = title;
+        if (objective) r.objective = objective;
+      }
     } catch { /* a report is never a reason to stop: the fact stays unknown */ }
   }
 }
 /** ASTF-169: the batch's reports from the manifest and journal as they stand (`ended`: the state `run` stopped a ticket on). */
-function reportsOf(manifest, doc, now, ended = {}) {
+function reportsOf(manifest, doc, now, ended = {}, wave = undefined) {
   const deliveries = Object.fromEntries(manifest.tickets.map((t) => [t.key, deliveryOf(doc?.ship_ready?.[t.key])]));
-  const items = reportOf(manifest, doc, { now, deliveries, ended });
+  const items = reportOf(manifest, doc, { now, deliveries, ended, wave });
   return { items, status: renderStatus(manifest, operatorView(manifest, doc), items), summary: renderSummary(manifest, doc, items) };
 }
 /** ASTF-142: an op of the ticket actually launched (a pid) and did not end nothing_ran; until then its stacked-base gate holds. */
@@ -3032,6 +3036,8 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
   });
   const now = depsIn.now ?? Date.now, every = depsIn.reportIntervalMs ?? REPORT_INTERVAL_MS;
   let saidAt = now();
+  const newOutcomes = new Set(); // the outcomes first announced by THIS run (a resumed run returns older ones too)
+  let newSummary = false;
   /** Announce what is new. Recorded in the journal BEFORE it is written, so a resumed or concurrent `run` never repeats it. */
   const announce = async (waveId, ended, finalKeys, stopped) => {
     let reports = null;
@@ -3039,19 +3045,23 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
       const { manifest } = withDefaults(callDeps).readManifest(manifestPath), paths = journalPaths(stateDir, waveId);
       /** What `doc` holds that was not announced yet, marked in it as told. */
       const unsaid = (doc) => {
-        const reports = reportsOf(manifest, doc, now(), ended), told = (doc.announced ??= {}), fresh = [];
-        const once = (id, value, text) => { if (told[id] !== value) { told[id] = value; fresh.push(text); } };
+        const reports = reportsOf(manifest, doc, now(), ended), told = (doc.announced ??= {}), fresh = [], ids = [];
+        const once = (id, value, text) => { if (told[id] !== value) { told[id] = value; fresh.push(text); ids.push(id); } };
         for (const e of eventsOf(manifest, doc)) once(`event:${e.id}`, true, e.text);
         for (const x of reports.items) if (finalKeys.includes(x.key)) once(`outcome:${x.key}`, x.kind, renderOutcome(x));
         if (stopped && manifest.tickets.length > 1) once('summary', digest(reports.items.map((x) => [x.key, x.kind])), reports.summary);
-        return { fresh, reports };
+        return { fresh, ids, reports };
       };
+      const note = (ids) => { for (const id of ids) { if (id.startsWith('outcome:')) newOutcomes.add(id.slice(8)); else if (id === 'summary') newSummary = true; } };
       const write = (text) => { try { say(text); } catch { /* an unwritable stream: `status` and the result of `run` still say it */ } };
       const seen = unsaid(readJournal(paths, waveId)); // lock-free: the lock is taken only when there is something to record
       reports = seen.reports;
       if (seen.fresh.length) {
-        const fresh = await withJournal(paths, waveId, async (J) => { const u = unsaid(J.doc); if (u.fresh.length) await J.commit(); return u.fresh; }, { hooks: depsIn.hooks });
-        fresh.forEach(write);
+        let u;
+        try { u = await withJournal(paths, waveId, async (J) => { const x = unsaid(J.doc); if (x.fresh.length) await J.commit(); return x; }, { hooks: depsIn.hooks }); }
+        catch (e) { note(seen.ids); throw e; } // not recorded as told: still new to the caller
+        note(u.ids);
+        u.fresh.forEach(write);
       }
       if (!stopped && now() - saidAt >= every) { saidAt = now(); write(reports.status); }
     } catch { /* a busy journal: announced on a later tick or run */ }
@@ -3062,7 +3072,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     const reports = typeof out.wave_id === 'string' ? await announce(out.wave_id, per, finalKeys, true) : null;
     if (!reports) return { code, out };
     const { schema, outcome, ...rest } = out;
-    return { code, out: { schema, outcome, final_outcomes: Object.fromEntries(reports.items.map((x) => [x.key, renderOutcome(x)])), ...(reports.items.length > 1 ? { summary: reports.summary } : {}), ...rest } };
+    return { code, out: { schema, outcome, final_outcomes: Object.fromEntries(reports.items.map((x) => [x.key, renderOutcome(x)])), new_outcomes: Object.keys(out.tickets ?? {}).filter((k) => newOutcomes.has(k)), ...(reports.items.length > 1 ? { summary: reports.summary, summary_new: newSummary } : {}), ...rest } };
   };
   let last = null, same = 0, ticks = 0, busy = 0;
   for (;;) {
@@ -3185,7 +3195,7 @@ export function status({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn 
   if (!p.ok) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: p.problems[0]?.code ?? 'wave_manifest_unreadable', problems: p.problems } };
   let doc;
   try { doc = readJournal(journalPaths(stateDir, p.manifest.wave_id), p.manifest.wave_id); } catch (e) { return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: e.code ?? 'journal_invalid', problems: [{ detail: e.message }] } }; }
-  const reports = reportsOf(p.manifest, doc, deps.now());
+  const reports = reportsOf(p.manifest, doc, deps.now(), {}, `${manifestPath}${stateDir === DEFAULT_STATE_DIR() ? '' : ` --state-dir ${stateDir}`}`);
   const ended = reports.items.filter((x) => x.rec || x.blocked || x.handedOff).map(renderOutcome);
   return { code: 0, out: { outcome: 'status', text: [reports.status, ...ended].join('\n\n'), ...operatorView(p.manifest, doc) } };
 }

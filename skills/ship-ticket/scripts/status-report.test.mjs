@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { run, status, main } from './supervisor.mjs';
 import { reportOf, renderOutcome, factsOf, eventsOf } from './status-report.mjs';
+import { planObjective } from './publish-ops.mjs';
 import { makeWorld, worldDeps, opts, journal, journalFile } from './supervisor.test-helper.mjs';
 import { groupAlive } from './engine-io.mjs';
 
@@ -39,8 +40,10 @@ test('ASTF-169 (V-08): two tasks on a controlled clock: periodic status, each ou
   assert.match(finals[0], /Time: \d+ min \| Reported build cost \(reviews not included\): unknown/);
   assert.equal(said.filter((x) => x.startsWith('Batch W-S summary: 0 of 2 done and shipped.')).length, 1);
   assert.deepEqual(Object.keys(r.out.final_outcomes), ['T1', 'T2']);
+  assert.deepEqual([r.out.new_outcomes, r.out.summary_new], [['T1', 'T2'], true]);
   const again = [];
-  await drive(dir, again);
+  const resumed = await drive(dir, again);
+  assert.deepEqual([Object.keys(resumed.out.final_outcomes), resumed.out.new_outcomes, resumed.out.summary_new], [['T1', 'T2'], [], false], 'a resumed run returns them but marks none as new');
   assert.deepEqual(again, [], 'resume: nothing recorded changed, so nothing is announced again');
   assert.match(status(opts(dir), worldDeps(dir)).out.text, /Batch W-S status:\n- T1: owner \| merge awaiting the owner, deployment not started/);
   const text = await main(['status', '--wave', join(dir, 'manifest.json'), '--state-dir', join(dir, 'journal'), '--format', 'text'], worldDeps(dir));
@@ -90,6 +93,37 @@ test('ASTF-169: known verification, security and cost are rendered; error text a
   assert.ok(!text.includes(CANARY), text);
   assert.match(text, /Cleanup: pending \(cleanup_error\)/);
   assert.deepEqual(eventsOf(manifest, doc).map((e) => e.text), ['A: CI failed on the published head; the Factory is diagnosing it.', 'A: retried after review_leg_failed.', 'A: merged.']);
+});
+
+test('ASTF-169: an on-demand report never claims the Factory is continuing; an unread requirement, an owner merge and the result summary are worded honestly', () => {
+  const manifest = { wave_id: 'w', tickets: [{ key: 'A' }] };
+  const of = (rec, delivery, ended) => reportOf(manifest, { ship_ready: { A: rec }, report: { A: { gated: true, objective: 'Add the export button.' } } }, { now: 0, deliveries: { A: delivery }, ended: ended ? { A: ended } : {}, wave: '/w/m.json' })[0];
+  const merged = { merge: 'merged', shipped: true, deploy_obligations: ['p'] };
+  for (const [rec, delivery, action] of [
+    [merged, { wait: 'deployment' }, /run --wave \/w\/m\.json/],
+    [{ ...merged, deploy_obligations: [], tracker: 'closed' }, { wait: 'cleanup' }, /run --wave \/w\/m\.json/],
+    [{ ...merged, deploy_obligations: [], tracker: 'due' }, { end: 'tracker_due' }, /tracker-done --wave \/w\/m\.json --ticket A/],
+  ]) {
+    const x = of(rec, delivery);
+    assert.match(x.continuing, /^unknown/);
+    assert.match(x.action, action);
+  }
+  const unread = renderOutcome(of({ ...merged, deploy_obligations: 'unknown' }, { wait: 'obligations' }, 'delivering:obligations'));
+  assert.match(unread, /^NOT DONE - DEPLOYMENT REQUIREMENT UNKNOWN/);
+  assert.match(unread, /Deployment: unknown/);
+  assert.doesNotMatch(unread, /a verified deployment|DEPLOYMENT PENDING/);
+  const owner = renderOutcome(of({ ...merged, observed: 'owner_merge' }, null));
+  assert.match(owner, /if not already done, verify the deployment and close the tracker item; if you already did, nothing/);
+  assert.match(owner, /What was done \(approved objective\): Add the export button\./);
+  assert.match(renderOutcome(reportOf(manifest, {}, { now: 0 })[0]), /Intended change \(approved objective, not confirmed complete\): unknown/);
+  assert.equal(planObjective('# T\n\n## 1. What & why\n\nAdd the **export**\nbutton.\n\n## 2. Next\n'), 'Add the export button.');
+});
+
+test('ASTF-169: a failed local proof and a model escalation recorded by the engine are events', () => {
+  const facts = factsOf({ proof_failures: [{ id: 'proof-failure-1', failed: [{ name: 'test', class: 'verification' }] }],
+    attempts: [{ attempt_id: 'att-1', node: 'api', model: 'strong-x', escalated: true }, { attempt_id: 'att-2', node: 'ui', model: 'm' }] });
+  assert.deepEqual(eventsOf({ tickets: [{ key: 'A' }] }, { report: { A: facts } }).map((e) => e.text),
+    ['A: local verification failed (test).', 'A: step api was escalated to a stronger model (strong-x).']);
 });
 
 test('ASTF-169: only a Factory merge with its delivery ended is DONE; an owner merge, a pending cleanup, a red hand-off and unknown facts stay honest', () => {

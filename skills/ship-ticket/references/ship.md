@@ -421,7 +421,7 @@ the closer is the owner, after the merge and any required deployment are verifie
 | Automatic Merge | merged | required, `pending`, `failed`, `needs_owner` or `unknown` | none; a comment names the open deployment obligation | `PR merged, deployment obligation open, tracker open` |
 | either | not merged (CI red, merge prevented or parked) | any | none | the reason |
 
-The Factory's own final outcome (`final_outcomes` of `supervisor.mjs run`, SKILL.md
+The Factory's own final outcome (`final_outcomes` of `supervisor.mjs run`, those in `new_outcomes`; SKILL.md
 "Relay the Factory's own reports") is given first; the report line below never
 upgrades its headline.
 

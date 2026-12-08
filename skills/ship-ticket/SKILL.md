@@ -223,7 +223,9 @@ the turn still ends only in the states of the continuation table.
 - **Relay the Factory's own reports; never compose or re-derive them.** `run`
   writes plain-language blocks to stderr (a status about every 15 minutes,
   significant events, and each task's outcome once) and returns `final_outcomes`
-  (and `summary` for a batch) in its result. When a task ends, give its outcome
+  (and `summary` for a batch) in its result. Relay only the outcomes its
+  `new_outcomes` lists (and the summary only when `summary_new`): the others were
+  announced before. When a task ends, give its outcome
   first, before any technical detail, in the user's language, keeping the headline
   (`DONE & SHIPPED`, `READY - AWAITING OWNER ...`, `NOT DONE ...`), the facts, every
   `unknown` and the action unchanged. For "status?" run

@@ -60,6 +60,7 @@ test('a stalled builder escalates to a strong route that keeps the candidate rev
     ok(fx.cli('drive'));
     assert.deepEqual(launches(fx), [`a ${want}`]);
     assert.equal(fx.readState().events.some((e) => e.type === 'ESCALATION_UNAVAILABLE'), unavailable);
+    assert.equal(fx.readState().attempts[0].escalated === true, !unavailable, 'ASTF-169: an escalation is recorded on its attempt');
   }
 });
 

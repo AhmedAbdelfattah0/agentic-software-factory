@@ -27,6 +27,10 @@ export function factsOf(S) {
       out.security = checks.length ? checks.map((c) => `${word(c.category)} ${word(c.status)}`) : ['no separate security check is configured for this run'];
     } catch { /* unreadable: security stays unknown */ }
   }
+  const failures = (S?.proof_failures ?? []).map((f) => ({ id: word(f?.id), commands: (f?.failed ?? []).map((c) => word(c?.name)).join(', ') || 'unknown' }));
+  if (failures.length) out.proof_failures = failures;
+  const escalations = (S?.attempts ?? []).filter((a) => a?.escalated === true).map((a) => ({ id: word(a.attempt_id), node: word(a.node), model: word(a.model) }));
+  if (escalations.length) out.escalations = escalations;
   try {
     const { bases } = totalsByBasis(S?.usage ?? [], S?.run_id ?? null);
     const cost = Object.entries(bases).map(([basis, b]) => `${b.reported_cost_usd === null ? 'unknown' : `$${b.reported_cost_usd.toFixed(2)}`} (${basis} basis${b.events_without_usage ? ', partial' : ''})`);
@@ -53,6 +57,7 @@ function deployLine(rec) {
   if (rec?.merge !== 'merged') return 'not started';
   if (Array.isArray(rec.deploy_obligations) && !rec.deploy_obligations.length) return 'not applicable';
   if (rec.observed === 'owner_merge') return 'unknown (not verified by the Factory)';
+  if (!Array.isArray(rec.deploy_obligations)) return 'unknown (whether one is required could not be read)';
   const state = rec.deployment?.state;
   return state === 'verified' ? 'verified' : state === 'failed' ? 'FAILED' : state === 'needs_owner' ? 'waiting for the owner' : 'pending';
 }
@@ -61,10 +66,14 @@ const cleanupLine = (rec) => (rec?.cleanup?.outcome === 'cleaned' ? 'done' : rec
 
 /**
  * The outcome of one ticket as recorded -> { kind, headline, remaining, continuing, action }. `delivery` is the supervisor's
- * `deliveryOf(record)`; `ended` is the state a `run` stopped the ticket on. DONE & SHIPPED has ONE source: a merge the Factory made
+ * `deliveryOf(record)`; `ended` is the state a `run` stopped the ticket on, absent for an on-demand report, which cannot know
+ * whether a `run` is active. DONE & SHIPPED has ONE source: a merge the Factory made
  * whose delivery ended `shipped` (deployment verified or not applicable, tracker closed, local work cleaned).
  */
-function verdict({ rec, blocked, handedOff, delivery, ended, wait }) {
+function verdict({ key, rec, blocked, handedOff, delivery, ended, wait, wave }) {
+  const runIt = `\`supervisor.mjs run --wave ${wave}\``;
+  const unseen = 'unknown (this report cannot see whether a run is active)';
+  const resume = `unless a run is already active, start ${runIt}`;
   const v = (kind, headline, remaining, continuing, action) => ({ kind, headline, remaining, continuing, action });
   if (blocked) return v('blocked', 'NOT DONE - BLOCKED', `everything after the blocker ${word(blocked.code)}`, 'no',
     `resolve the blocker ${word(blocked.code)} (its recorded detail is in \`supervisor.mjs status\`), then run again`);
@@ -73,16 +82,25 @@ function verdict({ rec, blocked, handedOff, delivery, ended, wait }) {
     const state = rec.deployment?.state;
     if (state === 'failed') return v('deploy_failed', 'NOT DONE - DEPLOYMENT FAILED', 'a verified deployment, tracker closure and cleanup', 'no; running again re-reads the deployment', 'fix or re-run the failed deployment, then run again');
     if (state === 'needs_owner') return v('awaiting_deploy', 'READY - AWAITING OWNER DEPLOYMENT', 'the deployment, tracker closure and cleanup', 'no; a run after your deployment records it', 'deploy the merged revision, then run again');
-    if (delivery.why?.deployment === 'obligations_unknown') return v('deploy_unknown', 'NOT DONE - DEPLOYMENT REQUIREMENT UNKNOWN', 'confirming whether a deployment is required', 'no', 'confirm the deployment of the merged revision yourself');
+    if (!Array.isArray(rec.deploy_obligations)) {
+      const gaveUp = delivery.why?.deployment === 'obligations_unknown';
+      return v('deploy_unknown', 'NOT DONE - DEPLOYMENT REQUIREMENT UNKNOWN', 'confirming whether a deployment is required, tracker closure and cleanup',
+        gaveUp ? 'no' : ended ? 'no, this run stopped; running again reads it again' : unseen,
+        gaveUp ? 'confirm whether the merged revision needs a deployment, and verify it if so' : ended ? `run ${runIt} again` : resume);
+    }
     if (delivery.end === 'tracker_due' && ended === 'tracker_close_failed') return v('tracker_close_failed', 'NOT DONE - TRACKER CLOSURE FAILED', 'tracker closure and cleanup', 'no', 'close the tracker item, then record it with `supervisor.mjs tracker-done` and run again');
-    if (delivery.end === 'tracker_due') return v('tracker_due', 'NOT DONE - TRACKER CLOSURE PENDING', 'tracker closure and cleanup', 'yes, once this session closes the tracker item', 'none');
-    if (delivery.wait === 'cleanup') return v('cleanup', 'NOT DONE - DELIVERED, CLEANUP PENDING', 'local cleanup', ended ? 'no, this run stopped; running again retries it' : 'yes', ended ? 'clear the cleanup reason below, then run again' : 'none');
-    return v('deploy_pending', 'NOT DONE - DEPLOYMENT PENDING', 'a verified deployment, tracker closure and cleanup', ended ? 'no, this run stopped; running again resumes the checks' : 'yes', ended ? 'check the deployment on its host, then run again' : 'none');
+    if (delivery.end === 'tracker_due') return v('tracker_due', 'NOT DONE - TRACKER CLOSURE PENDING', 'tracker closure and cleanup',
+      ended ? 'yes, once this session closes the tracker item' : unseen,
+      ended ? 'none' : `unless a running session is closing it: close the tracker item, record it with \`supervisor.mjs tracker-done --wave ${wave} --ticket ${key}\`, then start ${runIt}`);
+    if (delivery.wait === 'cleanup') return v('cleanup', 'NOT DONE - DELIVERED, CLEANUP PENDING', 'local cleanup',
+      ended ? 'no, this run stopped; running again retries it' : unseen, ended ? 'clear the cleanup reason below, then run again' : `clear the cleanup reason below; ${resume}`);
+    return v('deploy_pending', 'NOT DONE - DEPLOYMENT PENDING', 'a verified deployment, tracker closure and cleanup',
+      ended ? 'no, this run stopped; running again resumes the checks' : unseen, ended ? 'check the deployment on its host, then run again' : `check the deployment on its host; ${resume}`);
   }
   if (rec?.merge === 'merged') {
     const deploy = deployLine(rec) === 'not applicable' ? '' : 'deployment verification and ';
     return v('owner_merged', 'NOT DONE - MERGED, CLOSURE NOT CONFIRMED', `${deploy}tracker closure${rec.cleanup?.outcome === 'cleaned' ? '' : ' and cleanup'}`, 'no',
-      `${deploy ? 'verify the deployment and ' : ''}close the tracker item`);
+      `if not already done, ${deploy ? 'verify the deployment and ' : ''}close the tracker item; if you already did, nothing (the Factory cannot confirm ${deploy ? 'either' : 'it'})`);
   }
   // a wave without publication records the Engine's SHIP_READY hand-over alone: no PR, nothing validated
   const unpublished = handedOff || (rec?.merge === 'awaiting_owner_merge' && rec.shipped !== true && !rec.publication && !rec.validation);
@@ -94,15 +112,15 @@ function verdict({ rec, blocked, handedOff, delivery, ended, wait }) {
     return v('handoff', 'NOT DONE - HANDED TO THE OWNER', `a passing delivery${why ? ` (${why})` : ''}, merge, tracker closure`, 'no', `check ${pr ?? 'the branch'} and resolve ${why || 'what stopped its validation'}`);
   }
   return v('open', 'NOT DONE', `delivery (current state: ${word(ended)}${wait ? `, waiting on ${code(wait.cause)}` : ''})`,
-    ended ? 'no, this run stopped' : 'unknown', ended ? 'fix the cause the run result names, then run again' : 'none');
+    ended ? 'no, this run stopped' : unseen, ended ? 'fix the cause the run result names, then run again' : resume);
 }
 
 /** Every ticket's recorded facts and outcome. `deliveries[key]` and `ended[key]` come from the supervisor. */
-export function reportOf(manifest, doc, { now, deliveries = {}, ended = {} }) {
+export function reportOf(manifest, doc, { now, deliveries = {}, ended = {}, wave = '<manifest>' }) {
   return (manifest.tickets ?? []).map((t) => {
     const key = t.key, rec = doc?.ship_ready?.[key] ?? null, r = doc?.report?.[key] ?? {};
     const blocked = doc?.blocked?.[key] ?? null, handedOff = Boolean(doc?.handed_off?.[key]);
-    const o = verdict({ rec, blocked, handedOff, delivery: deliveries[key], ended: ended[key], wait: doc?.waits?.[key]?.report });
+    const o = verdict({ key, rec, blocked, handedOff, delivery: deliveries[key], ended: ended[key], wait: doc?.waits?.[key]?.report, wave });
     return { key, title: typeof r.title === 'string' ? r.title : key, rec, facts: r, blocked, handedOff, elapsed: minutes(r, now), pr: prOf(rec), ...o };
   });
 }
@@ -115,6 +133,8 @@ export function renderOutcome(x) {
   const gated = x.facts.gated === true;
   return [
     `${x.headline}: ${x.title}`,
+    // the approved objective; it is the result only once the engine's gates passed
+    `${gated ? 'What was done (approved objective)' : 'Intended change (approved objective, not confirmed complete)'}: ${typeof x.facts.objective === 'string' ? x.facts.objective : 'unknown'}`,
     x.kind === 'done' ? 'The change is merged, delivered and closed. No action is required from you.' : `Remaining: ${x.remaining}.`,
     `Factory continuing automatically: ${x.continuing}. Your action: ${x.action}.`,
     `Pull request: ${x.pr ?? 'none recorded'}`,
@@ -162,7 +182,9 @@ export function eventsOf(manifest, doc) {
   const out = [];
   const add = (id, text) => out.push({ id, text });
   for (const { key } of manifest.tickets ?? []) {
-    const rec = doc?.ship_ready?.[key];
+    const rec = doc?.ship_ready?.[key], facts = doc?.report?.[key];
+    for (const f of facts?.proof_failures ?? []) add(`proof:${key}:${f.id}`, `${key}: local verification failed (${f.commands}).`);
+    for (const e of facts?.escalations ?? []) add(`escalated:${key}:${e.id}`, `${key}: step ${e.node} was escalated to a stronger model (${e.model}).`);
     for (const o of Object.values(doc?.ops ?? {})) if (o.ticket === key && o.op === 'ci.diagnose') add(`ci:${key}:${o.head}`, `${key}: CI failed on the published head; the Factory is diagnosing it.`);
     for (const u of doc?.unblocked?.[key] ?? []) add(`retried:${key}:${u.op_id}:${u.code}`, `${key}: retried after ${word(u.code)}.`);
     if (Object.values(doc?.ops ?? {}).some((o) => o.ticket === key && o.op === 'rca')) add(`rca:${key}`, `${key}: a repeated review finding escalated to root-cause analysis.`);

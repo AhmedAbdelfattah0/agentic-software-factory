@@ -252,6 +252,11 @@ const joinCapped = (items, sep) => items.map((x) => (isOverflow(x) ? overflowLin
 const OBJECTIVE = [/^(\d+\.\s*)?what\s*&\s*why\b/i, /^(\d+\.\s*)?(objective|goal|summary|problem)\b/i];
 const LIMITS = [/^(\d+\.\s*)?risks?\s*&\s*unknowns\b/i, /^(\d+\.\s*)?(known\s+)?limitations?\b/i, /^(\d+\.\s*)?residuals?\b/i];
 const firstSection = (planText, res) => { for (const re of res) { const x = planSection(planText, re); if (x) return x; } return ''; };
+/** ASTF-169: the approved plan's objective as one short line for a report; null when the plan records none. */
+export function planObjective(planText) {
+  const line = firstSection(planText, OBJECTIVE).replace(/[`*_>#]/g, '').replace(/[\u0000-\u001f\u007f\s]+/g, ' ').trim();
+  return !line ? null : line.length > 300 ? `${line.slice(0, 297)}...` : line;
+}
 /** The last line of every evidence body (publishBody); factoryEvidence requires the body to END with it. */
 const FOOTER = 'Opened by the ship-ticket Factory. It never merges, deploys or changes a tracker item; the run\'s delivery choice decides the merge.';
 /**

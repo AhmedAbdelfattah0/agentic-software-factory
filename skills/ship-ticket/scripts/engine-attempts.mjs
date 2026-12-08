@@ -624,7 +624,8 @@ async function runAttempt(E, job) {
   const a = { attempt_id: id, kind: job.kind, node: item.id, phase: job.phase, provider: route.provider, model: plan.model, role: plan.role,
     status: 'intent', resources: [...(job.resources ?? [])], pre_snapshot: pre, pre_snapshot_digest: io.sha(JSON.stringify(pre)),
     plan_before_file: planBefore === null ? null : planBeforeFile, allowed: job.allowed, excluded: [...job.othersOwned],
-    envelope_file: join(P.attempts, id + '.envelope.json'), out_file: join(P.attempts, id + '.out'), started_at: new Date().toISOString(), ...(briefCopy ? { brief_copy: briefCopy } : {}) };
+    envelope_file: join(P.attempts, id + '.envelope.json'), out_file: join(P.attempts, id + '.out'), started_at: new Date().toISOString(), ...(briefCopy ? { brief_copy: briefCopy } : {}),
+    ...(escalate && own !== 'high' && route.complexity === 'high' ? { escalated: true } : {}) }; // ASTF-169: reported as a model escalation
   for (const b of E.live.values()) { b.excluded.push(...job.writes); a.excluded.push(...b.writes); }
   E.live.set(id, Object.assign(a, { writes: job.writes }));
   S.attempts.push(a);
