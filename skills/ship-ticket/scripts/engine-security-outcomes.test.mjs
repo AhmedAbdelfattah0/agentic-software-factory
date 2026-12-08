@@ -69,11 +69,10 @@ test('a deviation row that omitted something cannot PASS', () => {
 });
 
 test('the correction is asked once per failure: the same one again is no progress; after a fully verified proof it is asked afresh', () => {
-  const S = ({ seq = 1, clean = 0, deviations = [], proof = X } = {}) => ({ local_proof: { candidate_id: proof }, authority_model: 2, config: { securityPolicy: 2, controlCoverage: [] }, nodes: { a: { writes: ['src'] } },
+  const S = ({ seq = 1, clean = 0, deviations = [] } = {}) => ({ authority_model: 2, config: { securityPolicy: 2, controlCoverage: [] }, nodes: { a: { writes: ['src'] } },
     security: { proof_clean: clean, pending: { kind: 'proof', failed: ['control api:C1'], failure: 'p1', candidate_id: X, seq } }, deviations, repairs: [] });
   const first = securityRequest(S());
   assert.match(first.id, /^sec-proof-a-/);
-  assert.equal(securityRequest(S({ proof: null })), null, 'the proof was unbound since (a base move): nothing is owed yet');
   const done = [{ id: first.id, seq: 2 }];
   assert.equal(securityRequest(S({ deviations: done })), null, 'its work is done: the next proof speaks');
   assert.ok(securityRequest(S({ seq: 3, deviations: done })).blocked, 'the same failure again, nothing verified in between');

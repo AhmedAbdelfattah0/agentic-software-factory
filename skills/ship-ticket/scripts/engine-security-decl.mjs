@@ -359,7 +359,6 @@ export function securityRequest(S) {
         `Examine each path. For a new or changed trust boundary, declare it as a surface (boundary_id, kind, path, principals). A signal that is not a boundary gets a classification with its reason and cited facts. ${claimsOn(S) ? `${NOT_A_BOUNDARY} ` : ''}Declare them in your ship-ticket-report under "security": { "surfaces": [...], "classifications": [...] }. Never declare away a real boundary: an independent reviewer judges every declaration against the code.`, ''].join('\n') });
   }
   if (p.kind === 'proof') { // one owner's failures per round; the next proof returns the rest
-    if (S.local_proof?.candidate_id !== p.candidate_id) return null; // the code or its base moved since: the next proof speaks
     const node = fixerOf(S, p.failed[0]), mine = p.failed.filter(n => fixerOf(S, n) === node);
     // no progress is the same failure with no fully verified proof since (S.security.proof_clean counts those)
     return ask(p.seq, `${mine.join(', ')} (${p.candidate_id})`, `sec-proof-${node.slice(0, 40)}-${h([node, mine, S.security.proof_clean ?? 0])}`, { node,
