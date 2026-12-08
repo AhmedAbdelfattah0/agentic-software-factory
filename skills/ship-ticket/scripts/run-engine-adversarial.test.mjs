@@ -121,10 +121,11 @@ test('A9 any command removes a probe an interrupted gate left, and keeps a file 
     fx.cli('drive');
     assert.equal(fx.readState().adversarial_overlay, undefined);
   };
-  interrupt(PROBE.source.slice(0, 20)); // a partial write is still ours
+  interrupt(PROBE.source);
   assert.ok(!existsSync(join(fx.repo, 'test/left')));
-  interrupt('edited after the interruption');
-  assert.equal(readFileSync(left, 'utf8'), 'edited after the interruption');
+  const edited = PROBE.source.slice(0, 20);
+  interrupt(edited);
+  assert.equal(readFileSync(left, 'utf8'), edited);
 });
 
 test('A10 a probed defect stays owed across a later original until it is withdrawn with evidence', () => {

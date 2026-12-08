@@ -108,7 +108,7 @@ export async function restoreProbe(E) {
   const o = E.S?.adversarial_overlay;
   if (!o) return;
   const root = E.ctx.repoRoot, path = join(root, o.file), parent = dirname(o.file), at = entry(path);
-  const kept = at?.isDirectory() || (at?.isFile() && o.wrote !== undefined && !o.wrote.startsWith(readFileSync(path, 'utf8'))); // not ours: someone's work
+  const kept = at?.isDirectory() || (at?.isFile() && o.wrote !== undefined && readFileSync(path, 'utf8') !== o.wrote); // anything but our exact bytes is kept
   if (realDirs(root, parent) && !kept) {
     rmSync(path, { force: true }); // a link put there since is removed itself
     // only the directories the probe made, and only while empty: nothing is ever deleted recursively
