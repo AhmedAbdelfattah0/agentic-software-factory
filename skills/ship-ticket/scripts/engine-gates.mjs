@@ -28,7 +28,7 @@ import { storedCatalog } from './engine-runtime.mjs';
 import { runnerDeps, unverified, awaitingRepair, truncation } from './engine-units.mjs';
 import { rcaGate, openRemedy } from './engine-rca.mjs'; // ASTF-137
 import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
-import { shipStage, retainedStagePolicy, requiredArtifacts } from './stage-obligations.mjs';
+import { shipStage, retainedStagePolicy, requiredArtifacts, availabilityRefusal } from './stage-obligations.mjs';
 import { earlyChecksOn } from './engine-dag.mjs';
 import { mergeBase, proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proveMoved, proofInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure, recordResult, consumeRerun } from './engine-prove.mjs'; // S5, B02, B59
 import { successionOn, parserOf, prepareRedTree, removeRedTree, forgetRedTree, redRunEnv, generationReview, successionShipRefusal, recordReviewed, recordRenewal } from './engine-succession.mjs'; // PR-4b
@@ -657,6 +657,9 @@ async function shipReadyGate(E, input, candidate) {
   S = E.S;
   const checks = v.ok ? checkResults(S, S.local_proof) : [];
   const exam = v.ok ? examSummary(S) : [];
+  // ASTF-151: a deferred stage the project runs now (the change or a moved base added it) is never signed off as future work
+  const available = v.ok && S.stage ? availabilityRefusal(retainedStagePolicy(S), E.ctx.repoRoot, idShip?.base?.merge_base ?? S.base?.merge_base ?? 'HEAD') : null;
+  if (available) return gateNo(available.code, [available.message], { judgment_point: true });
   // PR-3: a config.stagePolicy run binds (or re-binds, keyed by row) its open stage obligations to this candidate; SHIP_READY covers the merge stage only.
   const stage = v.ok && S.stage ? shipStage(S, candidate, idShip?.base?.merge_base ?? S.base?.merge_base ?? null) : null;
   // ASTF-126: a proof this gate ran can rewrite a node's declared (even ignored) input or output without moving the candidate

@@ -239,17 +239,66 @@ test('[P6-N0] a row whose stage does not exist must be declared deferred; the st
   }
 });
 
-test('[P6-W8b] residual, disclosed: a plan that omits a stage that exists can defer its row; only owner approval of the visible line controls it, and preflight echoes the stages and deferrals', { skip: WIN_SKIP }, async (t) => {
-  // the run has a local stage, but the plan lists only `merge`: the engine cannot know which named stages exist
-  const omit = { merge_stage: 'merge', stages: ['merge'], rows: [{ id: 'R1', check: 'manual local smoke', stage: 'local' }],
-    deferred: [{ row: 'R1', stage: 'local', environment: 'dev', subject: 's', required_evidence: 'e', tracker_ref: 'TRK-8' }] };
-  const r = await pf(secRun(t, { policy: omit }));
-  assert.equal(r.code, 'preflight_ok', 'W8b: accepted (plan-asserted stage availability)');
-  assert.deepEqual(r.stage.stages, ['merge']);
-  assert.deepEqual(r.stage.deferrals, [{ row: 'R1', deferred_stage: 'local', trigger: null, tracker_ref: 'TRK-8' }]);
-  // W8a stays closed: a check this run itself executes is never deferred, whatever stages the plan lists
-  const own = { ...omit, rows: [{ id: 'R1', check: 'unit', stage: 'local' }] };
-  await rejects(pf(secRun(t, { policy: own })), 'stage_deferral_invalid');
+// =============================================================================================== ASTF-151: stage availability
+
+const PR_STAGING = 'name: ci\non:\n  pull_request:\njobs:\n  e2e:\n    runs-on: ubuntu-latest\n    environment: staging\n    steps:\n      - run: npm run e2e\n';
+const STAGED = () => ({ merge_stage: 'merge', stages: ['local', 'merge'], rows: [{ id: 'R1', check: 'staging smoke', stage: 'staging' }],
+  deferred: [{ row: 'R1', stage: 'staging', environment: 'staging', subject: 's', required_evidence: 'e', tracker_ref: 'TRK-8' }] });
+const workflow = (fx, text, name = 'ci.yml') => { mkdirSync(join(fx.repo, '.github', 'workflows'), { recursive: true }); writeFileSync(join(fx.repo, '.github', 'workflows', name), text); return fx; };
+const planned = (t, policy, files = {}) => { const fx = secRun(t, { policy }); for (const [n, x] of Object.entries(files)) workflow(fx, x, n); return fx; };
+
+test('[ASTF-151] the same plan: refused where the project runs the stage on a pull request, an open obligation where it does not', { skip: WIN_SKIP }, async (t) => {
+  const has = planned(t, STAGED(), { 'ci.yml': PR_STAGING });
+  await rejects(pf(has), 'stage_deferral_invalid');
+  assert.equal(initCode(has.cli('init', { dag: has.dagFile })), 'stage_deferral_invalid');
+  const without = planned(t, STAGED());
+  assert.equal((await pf(without)).code, 'preflight_ok');
+  okc(without.cli('init', { dag: without.dagFile }), 'init');
+  assert.deepEqual(without.readState().stage.obligations.map((o) => [o.row, o.status, o.tracker_ref]), [['R1', 'open', 'TRK-8']]);
+});
+
+test('[ASTF-151] a check the pull-request CI runs, directly or through a local reusable workflow, and the local stage are never deferred', { skip: WIN_SKIP }, async (t) => {
+  const job = { ...STAGED(), rows: [{ id: 'R1', check: 'e2e', stage: 'later' }] };
+  job.deferred[0] = { ...job.deferred[0], stage: 'later', environment: 'later' };
+  await rejects(pf(planned(t, job, { 'ci.yml': 'on: [push, pull_request]\njobs:\n  e2e:\n    runs-on: x\n' })), 'stage_deferral_invalid');
+  await rejects(pf(planned(t, job, { 'ci.yml': 'on: pull_request\njobs:\n  call:\n    uses: ./.github/workflows/r.yml\n', 'r.yml': 'on: workflow_call\njobs:\n  e2e:\n    runs-on: x\n' })), 'stage_deferral_invalid');
+  const local = { ...STAGED(), stages: ['merge'], rows: [{ id: 'R1', check: 'manual local smoke', stage: 'local' }] };
+  local.deferred[0] = { ...local.deferred[0], stage: 'local' };
+  await rejects(pf(planned(t, local)), 'stage_deferral_invalid');
+});
+
+test('[ASTF-151] a genuine later stage stays deferrable: a push-only deployment, and a push-guarded job of a pull-request workflow', { skip: WIN_SKIP }, async (t) => {
+  const deploy = 'on:\n  push:\n    branches: [main]\njobs:\n  deploy:\n    environment: staging\n    runs-on: x\n';
+  assert.equal((await pf(planned(t, STAGED(), { 'deploy.yml': deploy }))).code, 'preflight_ok');
+  const guarded = "on: [push, pull_request]\njobs:\n  test:\n    runs-on: x\n  deploy:\n    if: github.ref == 'refs/heads/main'\n    environment: staging\n    runs-on: x\n";
+  assert.equal((await pf(planned(t, STAGED(), { 'ci.yml': guarded }))).code, 'preflight_ok');
+});
+
+test('[ASTF-151] availability the repository does not show is refused, never read as absent; a plan with no deferral is unaffected', { skip: WIN_SKIP }, async (t) => {
+  for (const text of ['on: pull_request\njobs:\n  x:\n    uses: org/repo/.github/workflows/y.yml@v1\n', 'on: pull_request\njobs:\n  x:\n    environment: ${{ vars.TARGET }}\n'])
+    await rejects(pf(planned(t, STAGED(), { 'ci.yml': text })), 'stage_availability_unknown');
+  assert.equal((await pf(planned(t, LOCAL_ONLY(), { 'ci.yml': 'on: pull_request\njobs:\n  x:\n    uses: org/repo/.github/workflows/y.yml@v1\n' }))).code, 'preflight_ok');
+});
+
+test('[ASTF-151] sign-off re-reads the project: a stage added after init, or removed by the change, still blocks SHIP_READY', { skip: WIN_SKIP }, async (t) => {
+  for (const when of ['added', 'removed']) {
+    const fx = stageRun(t, { policy: STAGED() });
+    if (when === 'removed') {
+      workflow(fx, PR_STAGING);
+      const g = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: fx.repo, encoding: 'utf8' });
+      g('add', '-A'); assert.equal(g('commit', '-q', '-m', 'ci').status, 0);
+      rmSync(join(fx.repo, '.github'), { recursive: true });
+    }
+    if (when === 'added') okc(fx.cli('init', { dag: fx.dagFile }), 'init');
+    else assert.equal(initCode(fx.cli('init', { dag: fx.dagFile })), 'stage_deferral_invalid', 'the base still runs the stage');
+    if (when !== 'added') continue;
+    okc(fx.cli('drive'), 'drive');
+    workflow(fx, PR_STAGING);
+    okc(fx.gate('review', passReview('review-1', fx.candidate())), 'review');
+    const sr = fx.gate('ship-ready', {});
+    assert.equal(sr.out?.code, 'stage_deferral_invalid', sr.stdout);
+    assert.equal(fx.readState().ship_ready ?? null, null);
+  }
 });
 
 // =============================================================================================== preflight
