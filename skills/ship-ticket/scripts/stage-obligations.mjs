@@ -141,16 +141,70 @@ const executable = (cmd, root, env = process.env, platform = process.platform) =
 
 const WORKFLOWS = '.github/workflows';
 const BEFORE_MERGE = /\b(pull_request|pull_request_target|merge_group)\b/;
-// one `&&` term of a job `if:` that no open pull request satisfies: by its event, or (not under pull_request_target, whose
-// ref is the target branch) by its ref
-const EVENT_TERM = /^\(?\s*(github\.event_name\s*==\s*'(push|release|schedule|workflow_dispatch)'|github\.event_name\s*!=\s*'pull_request(_target)?'|github\.event\.pull_request\.merged(\s*==\s*true)?)\s*\)?$/;
-const REF_TERM = /^\(?\s*(github\.ref\s*==\s*'refs\/(heads|tags)\/[^']*'|github\.ref_name\s*==\s*'[^']*'|startsWith\(\s*github\.ref\s*,\s*'refs\/(heads|tags)\/[^']*'\s*\))\s*\)?$/;
-// only a plain conjunction with such a term is a later stage: an `||`, any negation or anything unrecognised stays available
-const laterOnly = (condition, targetRef) => {
-  const c = condition.replace(/^\$\{\{|\}\}$/g, '').trim();
-  if (c.includes('||') || /!(?!=)/.test(c) || (targetRef && /!=\s*'pull_request'/.test(c))) return false;
-  return c.split('&&').map(t => t.trim()).some(t => EVENT_TERM.test(t) || (!targetRef && REF_TERM.test(t)));
-};
+// What an open change's event fixes about `github.ref`: only its prefix (unknown under pull_request_target: the target branch).
+const REF_PREFIX = { pull_request: 'refs/pull/', merge_group: 'refs/heads/gh-readonly-queue/' };
+const REF_NAME_PREFIX = { pull_request: '', merge_group: 'gh-readonly-queue/' };
+
+/**
+ * A job `if:` under one pre-merge `event`: false when no open change satisfies it, true or undefined (unknown) otherwise.
+ * Three-valued over `! && || == != ()`, string literals, the event, the ref and the merged flag; every other value is
+ * unknown, and text it cannot parse is unknown.
+ */
+function conditionUnder(condition, event) {
+  const tokens = condition.replace(/^\$\{\{|\}\}$/g, '').match(/'(?:[^']|'')*'|&&|\|\||==|!=|[!(),]|[A-Za-z0-9_.\-*[\]]+|\S/g) ?? [];
+  let i = 0;
+  const peek = () => tokens[i], take = () => tokens[i++];
+  const bad = () => { throw new Error('unparsed'); };
+  const truth = (v) => (v === undefined ? undefined : typeof v === 'object' ? true : Boolean(v));
+  const equal = (a, b) => {
+    for (const [x, y] of [[a, b], [b, a]]) if (x !== null && typeof x === 'object') return typeof y === 'string' && !y.startsWith(x.prefix) ? false : undefined;
+    return a === undefined || b === undefined ? undefined : String(a).toLowerCase() === String(b).toLowerCase();
+  };
+  const value = () => {
+    const t = take();
+    if (t === '(') { const v = or(); if (take() !== ')') bad(); return v; }
+    if (t?.startsWith("'")) return t.slice(1, -1);
+    if (!/^[A-Za-z]/.test(t ?? '')) bad();
+    if (peek() === '(') {
+      take();
+      const args = [];
+      while (peek() !== ')') { args.push(or()); if (peek() === ',') take(); else if (peek() !== ')') bad(); }
+      take();
+      const [x, p] = args;
+      if (t !== 'startsWith' || typeof p !== 'string' || x === undefined) return undefined;
+      if (typeof x === 'string') return x.startsWith(p);
+      return x.prefix && x.prefix.startsWith(p) ? true : p.startsWith(x.prefix) ? undefined : false;
+    }
+    if (t === 'true' || t === 'false') return t === 'true';
+    if (t === 'github.event_name') return event;
+    if (t === 'github.ref') return REF_PREFIX[event] === undefined ? undefined : { prefix: REF_PREFIX[event] };
+    if (t === 'github.ref_name') return REF_NAME_PREFIX[event] ? { prefix: REF_NAME_PREFIX[event] } : undefined;
+    if (t === 'github.event.pull_request.merged') return false;
+    return undefined;
+  };
+  const not = () => { if (peek() !== '!') return value(); take(); const v = truth(not()); return v === undefined ? v : !v; };
+  const compare = () => {
+    const a = not();
+    if (peek() !== '==' && peek() !== '!=') return a;
+    const op = take(), r = equal(a, not());
+    return r === undefined || op === '==' ? r : !r;
+  };
+  const chain = (next, op, decides) => () => {
+    let v = next();
+    while (peek() === op) {
+      take();
+      const a = truth(v), b = truth(next());
+      v = a === decides || b === decides ? decides : a === undefined || b === undefined ? undefined : !decides;
+    }
+    return v;
+  };
+  const and = chain(compare, '&&', false);
+  const or = chain(and, '||', true);
+  try { const v = truth(or()); return i === tokens.length ? v : undefined; } catch { return undefined; }
+}
+// a later stage only when the condition is false for EVERY pre-merge event that starts its workflow
+const laterOnly = (condition, events) => events.every(e => conditionUnder(condition, e) === false);
+
 const HIDES_STAGE = /^(environment_unresolved|environment_not_line_start|remote_reusable_workflow)/;
 const uncomment = (l) => l.replace(/(^|\s)#.*$/, '');
 const scalar = (v) => v.trim().replace(/^(["'])(.*)\1$/, '$2');
@@ -192,14 +246,19 @@ function jobsOf(lines) {
 
 /** Adds to `out` the check names and environments one tree of workflow files runs before a merge, and what it cannot show. */
 function readStages(files, out) {
-  const todo = Object.keys(files).filter(f => { const on = topBlock(files[f].split(/\r?\n/).map(uncomment), 'on'); return on && BEFORE_MERGE.test(on.join('\n')); });
-  const targetRef = todo.some(f => /\bpull_request_target\b/.test(topBlock(files[f].split(/\r?\n/).map(uncomment), 'on').join('\n')));
+  const events = new Map(); // file -> the pre-merge events that start it
+  for (const [f, text] of Object.entries(files)) {
+    const on = topBlock(text.split(/\r?\n/).map(uncomment), 'on')?.join('\n') ?? '';
+    const found = ['pull_request', 'pull_request_target', 'merge_group'].filter(e => new RegExp(`\\b${e}\\b`).test(on));
+    if (found.length) events.set(f, found);
+  }
+  const todo = [...events.keys()];
   for (const file of todo) { // grows while iterating: local reusable workflows join
     const jobs = jobsOf(files[file].split(/\r?\n/).map(uncomment));
     if (!jobs) { out.unknown.push(`${file}: jobs unreadable`); continue; }
     for (const j of jobs) {
       if (j.inline) { out.unknown.push(`${file}: job ${j.names[0]} unreadable`); continue; }
-      if (j.condition && laterOnly(j.condition, targetRef)) continue;
+      if (j.condition && laterOnly(j.condition, events.get(file))) continue;
       if (/^\s*environment\s*:\s*[&*]|^\s*name\s*:\s*\*/m.test(j.text)) out.unknown.push(`${file}: job ${j.names[0]} names an aliased value`);
       for (const n of j.names) {
         out.checks.add(n.toLowerCase());
@@ -211,7 +270,11 @@ function readStages(files, out) {
       out.unknown.push(...c.unknown.filter(u => HIDES_STAGE.test(u)).map(u => `${file}: job ${j.names[0]} ${u.replace(/@\d+$/, '')}`));
       const local = j.uses?.startsWith('./') ? j.uses.slice(2) : null;
       if (local && files[local] === undefined) out.unknown.push(`${file}: ${local} is missing`);
-      else if (local && !todo.includes(local)) todo.push(local);
+      else if (local) {
+        const merged = [...new Set([...(events.get(local) ?? []), ...events.get(file)])];
+        if (!todo.includes(local) || merged.length !== events.get(local).length) todo.push(local); // read again under its added events
+        events.set(local, merged);
+      }
     }
   }
 }

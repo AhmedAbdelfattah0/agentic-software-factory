@@ -292,6 +292,13 @@ test('[ASTF-151] only a condition that surely keeps a job off pull requests make
   assert.equal(availabilityRefusal(policy, fx.repo)?.code, 'stage_deferral_invalid', 'the ref of pull_request_target is the target branch');
   for (const text of ['on: pull_request\njobs:\n  t:\n    name: ${{ matrix.check }}\n', 'on: pull_request\njobs:\n  t:\n    environment: *e\n'])
     { workflow(fx, text); assert.equal(availabilityRefusal(policy, fx.repo)?.code, 'stage_availability_unknown', text); }
+  // judged under the events of its OWN workflow
+  assert.equal(run("${{ !cancelled() && github.event_name == 'push' }}"), null);
+  workflow(fx, 'on: pull_request_target\njobs:\n  label:\n    runs-on: x\n', 'label.yml');
+  assert.equal(run("github.ref == 'refs/heads/main'"), null, 'another workflow\'s pull_request_target says nothing about this one');
+  rmSync(join(fx.repo, '.github', 'workflows', 'label.yml'));
+  workflow(fx, "on: [pull_request, merge_group]\njobs:\n  e2e:\n    if: github.event_name != 'pull_request'\n    environment: staging\n");
+  assert.equal(availabilityRefusal(policy, fx.repo)?.code, 'stage_deferral_invalid', 'it runs in the merge queue');
   workflow(fx, 'on: pull_request\njobs:\n  Browser:\n    runs-on: x\n');
   assert.equal(availabilityRefusal({ ...policy, rows: [{ id: 'R1', check: 'Browser (chromium)' }] }, fx.repo), null, 'only a matrix job has legs');
   // the target tip of a run's base record ({ merge_base, sha }) is read too
