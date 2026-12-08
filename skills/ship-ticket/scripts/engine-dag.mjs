@@ -108,12 +108,8 @@ export function legacyApproval(start) {
   const t = typeof at === 'string' ? Date.parse(at) : NaN;
   return Number.isFinite(t) && t < Date.parse(SECURITY_POLICY_CUTOFF);
 }
-/** ASTF-135: the same reading for RECOVERY_DEFAULTS_CUTOFF (approved strictly before it; missing or unparseable fails closed). */
-export function recoveryDefaultsLegacy(start) {
-  const at = start?.approved_at ?? start?.timestamp;
-  const t = typeof at === 'string' ? Date.parse(at) : NaN;
-  return Number.isFinite(t) && t < Date.parse(RECOVERY_DEFAULTS_CUTOFF);
-}
+/** ASTF-135: the same reading for RECOVERY_DEFAULTS_CUTOFF (lib/red-environment.mjs, pure: wave.mjs reads it too, ASTF-173). */
+export { recoveryDefaultsLegacy, RECOVERY_DEFAULTS_CUTOFF } from './lib/red-environment.mjs';
 /** Every new branch, event, state key and view field of Wave B is gated on this. */
 export const securityOn = (S) => S?.config?.securityPolicy === 2;
 /** Every refusal code the engine half of Wave B introduced (security-plan.mjs keeps its own SECURITY_CODES). */
@@ -321,14 +317,6 @@ export function dagBinding(text, events, runId, dagDigest) {
 }
 /** ASTF-135: THE predicate of a run that follows its base and owes a declared RED environment (lib/red-environment.mjs, pure). */
 export { REDENV_ADVICE, redEnvironmentMissing } from './lib/red-environment.mjs';
-/**
- * ASTF-135: runs whose trusted START was approved before this instant were approved before recovery became the default. init keeps
- * them as approved, never asking for a re-approval: a RED-capable run without a RED environment runs as before (a declared succession
- * as written; a defaulted one is a recorded skip), and a supplied pin that would change what init admits (a check that reads the base)
- * is a recorded skip. Later ones are refused at init like at preflight (red_environment_required) and keep every check on the pinned
- * base. Finalized by the owner at merge, as SECURITY_POLICY_CUTOFF.
- */
-export const RECOVERY_DEFAULTS_CUTOFF = '2026-12-09T00:00:00.000Z';
 /** The remote a defaulted pin names when the DAG names none (the remote the Factory's workspaces fetch their base from). */
 export const DEFAULT_PIN_REMOTE = 'origin';
 /** The config.base a pinned run may name (validateEngineDag): a branch name; factoryDefaults supplies a pin only to such a base. */

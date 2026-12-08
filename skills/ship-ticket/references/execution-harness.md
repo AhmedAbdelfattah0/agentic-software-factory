@@ -301,7 +301,7 @@ node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs drive  --repo <R> --ticket <T> -
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs resume --repo <R> --ticket <T> --run-id <ID>
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs mark   --repo <R> --ticket <T> --run-id <ID> --node <id> --transition 'failed->pending' --reason <text>
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs mark   --repo <R> --ticket <T> --run-id <ID> --node <id> --transition 'pending->cancelled' --reason <text>
-node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs rebind --repo <R> --ticket <T> --run-id <ID> --reason <text>   # accept hand edits to done nodes, only when the tree is the frozen candidate
+node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs rebind --repo <R> --ticket <T> --run-id <ID> --reason <text> [--head <oid>]   # accept hand edits to done nodes, only when the tree is the frozen candidate (--head: a taken-over run before review, committed bytes only; the supervisor's)
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs deviate --repo <R> --ticket <T> --run-id <ID> --input <deviation.json>   # ASTF-133: a technical deviation inside the approved objective (below)
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs archive --repo <R> --ticket <T> --run-id <ID>   # copy state, engine log, usage and a sha256 manifest to the git common dir; run BEFORE `git worktree remove`
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs reconcile --deadlines true --repo <R> --ticket <T> --run-id <ID>   # durable run only: the recovery sweep (boot-identity settlement; duration telemetry, never a kill)
@@ -1457,6 +1457,58 @@ confirm with `docker inspect` that its published ports, datastore and image are
 the intended environment's. If none matches, start a new labelled container;
 never attach to the first ID returned. Images, volumes and networks are never removed, and there
 is no prune.
+
+## Take-over of a run executed without the supervisor (ASTF-173)
+
+An approved run that was initialized and driven by hand has no `wave:` line in its plan. It is taken over IN PLACE through the
+normal entry, `supervisor.mjs run --wave <manifest>`: the same run id, engine state, evidence and approval; nothing is migrated
+and the owner approves nothing again (BRD 6.2, 18.7, 23.4). There is no second entry point and no migration step.
+
+- **Binding** (`wave.mjs` `adoptionProblem`, checked by every verify). A listed ticket whose plan has no wave line binds only
+  when its START verifies and was approved before `RECOVERY_DEFAULTS_CUTOFF` (so a plan approved later always needs its wave
+  line), the engine state of that `run_id` exists, the worktree is on the ticket branch, and the manifest adds nothing the START
+  did not approve: no dependency, Owner Merge, no `deployment`, Manual release. A present wave line is always checked as a
+  wave line (a mismatching one is never taken over), and a plan copy is never taken over. The journal binding records
+  `adopted: [keys]`.
+- **The manifest** is the orchestrator's host configuration, written next to the plan without touching it: the shape of
+  `wave.mjs one` with the run's `run_id`, `worktree`, `branch` and `dag`. `review_routes` route the reviews: when every DAG tier
+  is the builder's model, add a `primary` route of another model (it follows the DAG's strong tier; independence from every
+  builder is still decided per route). `publication: pull_request` only when the branch already carries its one open
+  same-repository PR, else `none`.
+- **First tick** (before anything is bound): a builder on an unmapped tier (`adopt_routes_unmapped`), no independent primary or
+  second opinion (`adopt_review_route_missing`), and under `pull_request` local commits never pushed (`adopt_unpushed_commits`),
+  a remote someone else moved (`adopt_remote_diverged`) or not exactly one open PR (`adopt_pr_missing`, `adopt_pr_ambiguous`)
+  refuse the wave with the action; fix it and run again (the journal stays unbound, so nothing is stranded). Otherwise
+  `doc.adopted[key]` records the PR number, the head the run was taken over at, and what the engine's take-over rebind
+  answered: `kept`, `restored` and `rerun` (nodes still to be built). The `gh` reads name `--repo github.com/<owner>/<repo>`.
+- **The branch after the take-over** may carry only that head and the commits the Factory recorded (a base-move merge commit,
+  the SHIP commit). A commit made by hand afterwards parks the ticket (`adopt_branch_moved`) before any base move or
+  publication: remove it, or push it to its PR yourself and take the run over again in a new wave.
+- **User work is kept** (BRD 15.2). Before anything runs, a done node whose files differ from what its builder recorded only by
+  hand edits COMMITTED at the inherited head keeps those bytes as its output: the engine's `rebind --head <oid>` (take-over mode,
+  before any review) re-binds its fingerprints, records a REBIND event with the head, and restores to done a node a hand drive had
+  made stale or whose re-run an earlier boot abandoned. No builder runs over them. Uncommitted or unexplained bytes are never
+  accepted (`rebind_takeover_uncommitted`: commit and push them, or remove them), and a node no rule restores whose files hold
+  other bytes stops the take-over (`rebind_takeover_unrestorable`). `--head` is refused on a reviewed run
+  (`rebind_takeover_reviewed`), a run approved after the cutoff (`rebind_takeover_ineligible`) and another head
+  (`rebind_takeover_head`). Kept bytes have no recorded builder, so they raise the classification (raise-only, recorded
+  `CLASSIFICATION_RAISED`) to two independent reviews on different models. RED whose spec or RED inputs changed is
+  invalidated, whatever its dependents, and re-proven on the ordinary owed path. Every verification still runs on those bytes:
+  the one independent review of the whole candidate, the proof (a failing check stops the ticket, the bytes kept), RED where a
+  spec changed (`gate red`), and the post-BUILD adversarial examination a run initialised since ASTF-166 owes. An attempt an
+  earlier boot left recorded is settled first, on the first tick, by the engine's sweep (`reconcile --deadlines`).
+  `doc.adopted[key]` records `kept` (nodes whose hand bytes are their output) and `rerun` (what the engine still re-runs).
+- **Publication** (BRD 15.6). The inherited head stays an ancestor of what is published: the SHIP commit sits on it (or, after a
+  base move, on the generation merge commit above it), or the inherited head itself is published when it already is the
+  reviewed candidate. The push is a fast-forward; the inherited PR is reused and its body keeps the author's text above an
+  evidence mark (only the part below it is the evidence a re-run verifies and replaces). It is published through ASTF-156's
+  follow-up PR step (the recorded PR is THE PR, `keep_author`): never `gh pr create`, so a PR that is no longer open stops the
+  ticket (`pr_prior_not_open`), and a CI correction of a taken-over run keeps the inherited head below it (fast-forward) and
+  the same PR. The author's body is read again right before each edit; an interrupted edit whose PR still shows the earlier
+  evidence (or none yet) is proven not applied by its probe and made once more, never a permanent `pr_body_mismatch`.
+- **A run pinned to another Factory version** is executed only by that version (INV-26), which may have no take-over: such a
+  ticket is refused by name before any hand-over (`adopt_runtime_pinned`). Finish it with its own version, or archive it and
+  start a new run of the approved plan.
 
 ## Known limits
 

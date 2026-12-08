@@ -205,7 +205,11 @@ export function planSync(worktree, { branch, oldBase, newBase, writes, head: mak
   if (!incoming || !mine) return no('base_sync_failed', 'the base or task delta could not be listed');
   const inc = incoming.map((e) => e.path);
   // the task's changes (committed or not) outside the approved writes are someone else's work: never merged over
-  const protectedHit = mine.map((e) => e.path).filter((p) => !covered(p, writes) && inc.some((q) => q === p || q.startsWith(p + '/') || p.startsWith(q + '/')));
+  // ASTF-173: a path the task's tree already holds exactly as the new base does (an earlier base change a branch was brought onto, say)
+  // is nobody's work to protect: the move leaves it as it is
+  const entry = (tree, p) => { const r = g(['ls-tree', '-z', tree, '--', p]); return r.status === 0 ? r.stdout : null; };
+  const protectedHit = mine.map((e) => e.path).filter((p) => !covered(p, writes) && inc.some((q) => q === p || q.startsWith(p + '/') || p.startsWith(q + '/'))
+    && !(entry(T, p) !== null && entry(T, p) === entry(newBase, p)));
   if (protectedHit.length) return no('base_drift_protected_change', `uncommitted change(s) outside the approved writes that the incoming base change also touches: ${protectedHit.join(', ')}: nothing was moved; the owner decides`, { paths: protectedHit });
   const m = mergeTrees(g, oldBase, newBase, T);
   if (!m) return mergeTreeFailed(g);

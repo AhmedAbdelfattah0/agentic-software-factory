@@ -106,7 +106,7 @@ import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
-import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
+import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
 import { readRun, nextStep, ARTIFACT_REFUSALS, PROOF_RED } from './engine-accepted.mjs';
 import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
@@ -124,7 +124,7 @@ import { enginePaths, exists } from './lib/run-placement.mjs';
 import { AUTHORITY_EVENTS, runStateEvents } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
-import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote } from './publish-ops.mjs';
+import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS } from './publish-ops.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
@@ -507,6 +507,8 @@ const defaultDeps = () => ({
   archiveRun: (t) => archiveViaEngine(t),
   prMerged: (rec) => prMergedViaGh(rec),
   publishIdentity, // ASTF-152: the work tree's remote names one github.com repository (a seam only: a test world has no real remote)
+  adoptDelivery: (t, S, env) => adoptDelivery(t, S, { gh: ghRunner(env) }), // ASTF-173 (a seam only, as above)
+  rebindTakeover: (t, head) => rebindTakeover(t, head), // ASTF-173
   verifyRemoteBase, // the recorded merge base is in the remote base branch (a seam only, as above)
   gh: (env) => ghRunner(env), // ASTF-158: the deployment reads (deploy-ops observeDeployment); a seam only so a test can serve a fake GitHub per ticket
   observeMerge: (input, env) => runProbe(input, { gh: ghRunner(env) }), // ASTF-157: the owner-merge observation (merge-ops' read-only probe, in process)
@@ -562,8 +564,122 @@ function loadWave(manifestPath, deps, { routes: checkRoutes = true } = {}) {
   // ever merge: a configuration error refused up front (the sweep skips it, like the route check), never a wait
   if (checkRoutes && mergeStrategyOf(p.manifest) === 'automatic' && publicationOf(p.manifest) !== 'pull_request')
     return { ok: false, code: 'wave_automatic_merge_needs_publication', problems: [{ code: 'wave_automatic_merge_needs_publication', detail: 'merge_strategy automatic needs publication: pull_request (the merge acts only on the PR the supervisor published)' }] };
-  return { ok: true, partial, unbound, manifest: p.manifest, digest: p.digest, merge_strategy: mergeStrategyOf(p.manifest), review_routes: routes.all, second_routes: routes.second,
+  // ASTF-173: the tickets bound as approved runs taken over without a wave line (wave.mjs adoptBinding, re-checked by every verify)
+  const adopted = Object.entries(isObj(v.tickets) ? v.tickets : {}).filter(([, x]) => x?.ok && x.adopted === true).map(([k]) => k);
+  return { ok: true, partial, unbound, adopted, manifest: p.manifest, digest: p.digest, merge_strategy: mergeStrategyOf(p.manifest), review_routes: routes.all, second_routes: routes.second,
     publication: publicationOf(p.manifest) };
+}
+
+// ---------------------------------------------------------------------------------------------------- ASTF-173 take-over
+
+/**
+ * ASTF-173: the review routes of a run taken over (its builders already ran) checked BEFORE the first tick binds the journal, so a
+ * route problem is a refusal the owner fixes in the manifest, never a permanent Block of a journal already bound: every builder ran on
+ * a mapped model, an eligible primary exists (the DAG's strong tier, or the manifest's `primary` routes: host routing, never approval),
+ * and a task owing two reviews has an approved second-opinion route independent of one. -> null | { code, reason }.
+ */
+export function adoptRouteProblem(manifest, t, S) {
+  const builders = [...new Set((S?.builders ?? []).map((b) => b?.identity).filter((x) => typeof x === 'string'))];
+  const unmapped = builders.filter((b) => /:provider-default$/.test(b));
+  if (unmapped.length) return { code: 'adopt_routes_unmapped', reason: `${t.key}: a builder ran on ${unmapped.join(', ')}: the model it used is not recorded, so no reviewer can be shown independent of it; this run cannot be taken over (archive it and start a new run of the approved plan)` };
+  const primaries = [...strongOf(S), ...reviewRoutesOf(manifest, 'primary')].filter((c) => !builtBy(builders, routeId(c)));
+  if (!primaries.length) return { code: 'adopt_review_route_missing', reason: `${t.key}: every primary reviewer route built this run (builders: ${builders.join(', ') || 'none recorded'}): add a review_routes entry { role: primary, provider, model } of another model to the manifest` };
+  let light = false;
+  try { light = obligations(recompute({ S, ctx: { repoRoot: t.worktree } }).cls, S).reviewers === 1; } catch { light = false; }
+  const seconds = reviewRoutesOf(manifest, 'second_opinion').filter((c) => !builtBy(builders, routeId(c)) && primaries.some((p) => reviewPair(routeId(p), routeId(c))));
+  if (!light && !seconds.length) return { code: 'adopt_review_route_missing', reason: `${t.key}: the task owes two reviews and no second_opinion route of the manifest is independent of its builders and of an eligible primary: add one` };
+  return null;
+}
+
+/**
+ * ASTF-173 (BRD 15.6, 18.5, 18.6): the delivery state a run taken over inherits, reconciled on the FIRST tick, before the journal is
+ * bound (a problem is a refusal the owner fixes, in the branch or in the manifest, never a park of a journal already bound to it).
+ * Under `publication: pull_request` the branch must already carry exactly one OPEN same-repository PR (the evidence that delivery to a
+ * PR was part of this work) and the local branch must equal the published remote head: unpushed local commits are never published
+ * silently, and a remote that moved on is never overwritten. The record (`doc.adopted[key]`, written with the binding) also names
+ * what the engine's take-over rebind kept and restored and the nodes it still builds. -> { rec } | { code, reason }.
+ */
+export function adoptRecord(ctx, t, S, publication) {
+  if (S?.run_id !== t.run_id) return { code: 'adopt_state_unreadable', reason: `the engine state of ${t.key} is not run ${t.run_id}: nothing of it is acted on` };
+  const rec = {};
+  if (publication === 'pull_request') {
+    const d = ctx.deps.adoptDelivery(t, S, ctx.deps.env);
+    if (!d.ok) return { code: d.code, reason: `${t.key}: ${d.reason}` };
+    rec.pr = d.pr; rec.head = d.head;
+  }
+  // BRD 15.2: hand edits the author COMMITTED to done nodes' files are kept as those nodes' output: the engine's rebind, take-over mode
+  // (only bytes equal to the inherited head; nothing uncommitted), whose answer is the one record of what is kept and what still runs
+  if ((S.attempts ?? []).some((a) => LIVE.includes(a.status))) ctx.deps.reconcile(t); // an earlier boot's attempt: the engine's own sweep
+  const head = rec.head ?? gitIn(t.worktree, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']).stdout.trim();
+  rec.head = head; // the branch head this run was taken over at: only it and the Factory's own recorded commits may follow (adoptedBranchMoved)
+  const r = ctx.deps.rebindTakeover(t, head);
+  if (!r.ok) return { code: r.code, reason: `${t.key}: ${r.reason}` };
+  if (r.kept.length) rec.kept = r.kept;
+  if (r.restored.length) rec.restored = r.restored;
+  rec.rerun = r.rerun; // nodes not done after it (never built): the engine builds them
+  return { rec };
+}
+
+/**
+ * ASTF-173 (BRD 15.2, 15.6): a taken-over branch may carry only the head it was taken over at and the commits the Factory recorded
+ * since (a base-move merge commit, the SHIP commit). Anything else is a commit made by hand afterwards: never moved onto a new base or
+ * published silently. -> null | { parked, reason }.
+ */
+export function adoptedBranchMoved(J, t, S) {
+  const rec = J.doc.adopted?.[t.key];
+  // a base move or a commit in flight is settled by its own path first (its result names the commit it made)
+  if (!rec?.head || syncOpen(J, t.key) || Object.values(J.doc.ops).some((o) => o.ticket === t.key && o.op === 'commit' && o.state !== 'recorded')) return null;
+  const ok = new Set([rec.head, ...(S?.succession?.generations ?? []).map((g) => g?.git?.new_head),
+    ...Object.values(J.doc.ops).filter((o) => o.ticket === t.key).flatMap((o) => [o.result?.commit, o.result?.head])].filter((x) => typeof x === 'string'));
+  const now = gitIn(t.worktree, ['rev-parse', '--verify', '--quiet', `refs/heads/${t.branch}^{commit}`]).stdout.trim();
+  if (!now || ok.has(now)) return null;
+  return { parked: 'adopt_branch_moved', reason: `${t.branch} is at ${now}: neither the head it was taken over at (${rec.head}) nor a commit the Factory recorded; a commit made after the take-over is never moved or published silently: remove it, or push it to its PR yourself and take the run over again in a new wave` };
+}
+
+/** ASTF-173: the engine's `rebind --head` (take-over mode), one bounded call -> { ok } | { ok: false, code, reason }. */
+export function rebindTakeover(t, head, { run = spawnSync, timeout = SUCCEED_BOUND_MS } = {}) {
+  const r = run(process.execPath, [RUN_ENGINE, 'rebind', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id, '--head', head,
+    '--reason', 'take-over: the hand edits committed to the inherited head are kept as the nodes\' output (BRD 15.2); reviewed and proved as the candidate'],
+  { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
+  let out = null;
+  try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
+  if (r.status === 0 && out?.takeover) return { ok: true, kept: out.takeover.kept, restored: out.takeover.restored,
+    rerun: Object.entries(out.nodes ?? {}).filter(([, n]) => n?.state !== 'done').map(([id]) => id) };
+  let code = null;
+  try { code = JSON.parse(r.stdout)?.code ?? null; } catch { /* not JSON */ }
+  return { ok: false, code: code ?? 'adopt_rebind_failed', reason: String(r.stderr ?? '').trim().split('\n').at(-1) || `run-engine rebind exited ${r.status}` };
+}
+
+
+/** The default `adoptDelivery`: the inherited branch and PR, read once (bounded remote reads, gh read-only). */
+export function adoptDelivery(t, S, { gh = ghRunner(process.env) } = {}) {
+  const no = (code, reason) => ({ ok: false, code, reason });
+  const remote = S?.base?.remote ?? S?.config?.pinnedBase?.remote ?? 'origin', base = S?.base?.ref ?? S?.config?.base;
+  if (!REMOTE_RE.test(String(remote)) || !BRANCH_RE.test(String(base ?? '')) || base === 'HEAD') return no('adopt_target_unknown', `the run names no remote and base branch to publish against (${remote}/${base}): set publication none`);
+  const idr = publishIdentity(t.worktree, remote);
+  if (!idr.ok) return no('adopt_target_unknown', idr.reason);
+  if (typeof S?.base?.identity === 'string' && S.base.identity.toLowerCase() !== idr.identity.toLowerCase()) return no('publish_identity_mismatch', `remote ${remote} names ${idr.identity}, the run is bound to ${S.base.identity}`);
+  const ls = gitIn(t.worktree, ['ls-remote', '--', remote, `refs/heads/${t.branch}`]);
+  const rp = ls.status === 0 ? parseLsRemote(ls.stdout, `refs/heads/${t.branch}`) : { state: 'unavailable' };
+  if (rp.state === 'unavailable' || rp.state === 'invalid') return no('adopt_remote_unreadable', `${remote} refs/heads/${t.branch} could not be read: checked again next tick`);
+  if (rp.state === 'absent') return no('adopt_pr_missing', `${t.branch} was never pushed, so no PR carries this work: publication pull_request is not part of it; set publication none (or push the branch and open its PR yourself)`);
+  const local = gitIn(t.worktree, ['rev-parse', '--verify', '--quiet', `refs/heads/${t.branch}^{commit}`]).stdout.trim();
+  if (local !== rp.oid) {
+    if (gitIn(t.worktree, ['cat-file', '-e', `${rp.oid}^{commit}`]).status === 0 && gitIn(t.worktree, ['merge-base', '--is-ancestor', rp.oid, local]).status === 0)
+      return no('adopt_unpushed_commits', `${t.branch} carries local commits ${rp.oid}..${local} that were never pushed: the Factory never publishes them silently; push them yourself (a fast-forward) or remove them, then run again`);
+    return no('adopt_remote_diverged', `${remote}/${t.branch} is at ${rp.oid}, which the local ${t.branch} (${local || 'unreadable'}) does not contain: someone pushed other work; reconcile the branch yourself (never forced), then run again`);
+  }
+  const g = strictGithub(`https://${idr.identity}`);
+  const r = gh(['pr', 'list', '--repo', `github.com/${g.owner}/${g.repo}`, '--head', t.branch, '--state', 'open', '--limit', '100', '--json', PR_FIELDS]);
+  let prs = null;
+  try { prs = r.status === 0 ? JSON.parse(r.stdout) : null; } catch { prs = null; }
+  if (!Array.isArray(prs)) return no('adopt_pr_unreadable', 'gh pr list failed: checked again next tick');
+  const mine = prs.filter((p) => isObj(p) && p.state === 'OPEN' && p.headRefName === t.branch && p.baseRefName === base && p.isCrossRepository === false
+    && String(p.headRepositoryOwner?.login).toLowerCase() === g.owner && String(p.headRepository?.name).toLowerCase() === g.repo && Number.isSafeInteger(p.number));
+  if (mine.length !== 1) return no(mine.length ? 'adopt_pr_ambiguous' : 'adopt_pr_missing', mine.length ? `${t.branch} has ${mine.length} open PRs into ${base} (${mine.map((p) => `#${p.number}`).join(', ')}): close all but the one this work belongs to`
+    : `${t.branch} has no open same-repository PR into ${base}: publication pull_request is not part of this work; set publication none, or open its PR yourself`);
+  if (mine[0].headRefOid !== rp.oid) return no('adopt_remote_unreadable', `PR #${mine[0].number} reads head ${mine[0].headRefOid}, the branch is at ${rp.oid}: checked again next tick`);
+  return { ok: true, pr: mine[0].number, head: rp.oid };
 }
 
 /**
@@ -1431,6 +1547,9 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const pairs = (p, s) => reviewPair(routeId(p), routeId(s), Boolean(unit) && facts.risky === true);
   let strong;
   try { strong = routeCandidates('strong', S?.config ?? {}); } catch (e) { return { blocked: await J.block(t.key, 'review_route_refused', `primary: ${e.message}`) }; }
+  // ASTF-173: the manifest's `primary` routes (host routing, like the second-opinion routes) follow the DAG's strong tier, so a run whose
+  // every tier is its one builder model still has an independent primary; independence is decided per route below as for every route
+  strong = distinctRoutes([...strong, ...reviewRoutesOf(ctx.manifest, 'primary')]).map((r) => ({ ...r, tier: 'strong' }));
   if (!strong.length) return { blocked: await J.block(t.key, 'review_route_refused', 'primary: strong tier requires modelMap.strong on a verified adapter; refusing an unresolved model') };
   // every leg's route is resolved (the carrier's own refusals, second-opinion provenance) before any leg is launched
   for (const [name, c] of [...strong.map((r) => ['primary', r]), ...soRoutes.map((r, i) => [soName(i), r])]) {
@@ -2333,7 +2452,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   mkdirSync(paths.dir, { recursive: true });
   const byKey = new Map(w.manifest.tickets.map((t) => [t.key, t]));
   const repos = new Map();
-  const ctx = { deps, strategy: w.merge_strategy, secondRoutes: w.second_routes, publication: w.publication, ticket: (k) => byKey.get(k) ?? null,
+  const ctx = { deps, strategy: w.merge_strategy, secondRoutes: w.second_routes, publication: w.publication, ticket: (k) => byKey.get(k) ?? null, adopted: new Set(w.adopted),
     manifest: w.manifest, launch, act, // manifest/launch/act: PR-6b merge-ops
     agentJson, agentFailed, providerWait, strongRoute, agentBound: AGENT_BOUND_MS, // ASTF-156: CI recovery's diagnosis reuses the RCA's agent op and the provider pacing
     repo: (t) => { if (!repos.has(t.key)) repos.set(t.key, deps.repoOf(t)); return repos.get(t.key); } };
@@ -2350,9 +2469,22 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         J.doc.tick = null; await J.commit();
         return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_unapproved', unbound: w.unbound, reason: 'no ticket of the wave is bound to this manifest' } };
       }
+      // ASTF-173: a run taken over without a wave line already built and may already be published: its routes and the delivery state it
+      // inherits are checked BEFORE the journal is bound, so every problem is a refusal the owner fixes, never a journal bound to it
+      const adoptedRecs = {};
+      if (!J.doc.binding) for (const k of w.adopted) {
+        const t = byKey.get(k);
+        const a = adoptRecord(ctx, t, deps.readState(t), w.publication);
+        const r = a.rec ? adoptRouteProblem(w.manifest, t, deps.readState(t)) ?? a : a; // routes after the rebind: kept bytes may owe two reviews
+        if (!r.rec) { J.doc.tick = null; await J.commit(); return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: r.code, reason: r.reason } }; }
+        adoptedRecs[k] = r.rec;
+      }
       // PR-6a: `publication` joins the binding only when authorized, so a manifest without the key binds exactly as PR-5b
-      if (!J.doc.binding) J.doc.binding = { manifest_digest: w.digest, merge_strategy: w.merge_strategy, review_routes: w.review_routes, ...(w.publication !== 'none' ? { publication: w.publication } : {}) };
-      else if (J.doc.binding.manifest_digest !== w.digest || J.doc.binding.merge_strategy !== w.merge_strategy
+      if (!J.doc.binding) {
+        J.doc.binding = { manifest_digest: w.digest, merge_strategy: w.merge_strategy, review_routes: w.review_routes, ...(w.publication !== 'none' ? { publication: w.publication } : {}),
+          ...(w.adopted.length ? { adopted: w.adopted } : {}) };
+        if (w.adopted.length) J.doc.adopted = adoptedRecs; // ASTF-173: in the same commit as the binding
+      } else if (J.doc.binding.manifest_digest !== w.digest || J.doc.binding.merge_strategy !== w.merge_strategy
         || JSON.stringify(J.doc.binding.review_routes ?? null) !== JSON.stringify(w.review_routes) || (J.doc.binding.publication ?? 'none') !== w.publication) {
         J.doc.tick = null; await J.commit();
         return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_plan_changed', reason: 'the manifest (its merge strategy, review routes or publication) changed since this wave started: a plan change is the owner\'s' } };
@@ -2537,6 +2669,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
           out.tickets[key] = { released: released.length === 1 ? released[0] : released };
           return;
         }
+        // ASTF-173: a run taken over is acted on only with the record its first tick made (one bound later never was reconciled)
+        if (ctx.adopted.has(key) && !J.doc.adopted?.[key]) { out.tickets[key] = { parked: 'adopt_not_reconciled', reason: `${key} was bound without a wave line after this wave started, so the delivery state it inherits was never reconciled: take it over in a wave of its own` }; release(key); return; }
+        if (J.doc.adopted?.[key] && !J.doc.ship_ready[key]) { const m = adoptedBranchMoved(J, byKey.get(key), deps.readState(byKey.get(key))); if (m) { out.tickets[key] = m; release(key); return; } }
         // ASTF-171: a crash an engine command of this ticket recorded is counted before anything is launched for it again
         for (const o of opsOf(J, key).filter((x) => x.result?.fault)) {
           const hit = await factoryFault(J, key, o.result.fault, o.op, o.op_id);
@@ -2917,6 +3052,8 @@ export function installPlan({ manifestPath, stateDir, home = homedir(), remove =
  */
 function waveRuntime(cmd, manifestPath, stateDir, deps = {}) {
   const refused = (code, reason) => ({ code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, reason } });
+  const older = takeoverRuntimeProblem(manifestPath, import.meta.url); // ASTF-173: never handed to a version that cannot take it over
+  if (older) return refused(older.code, older.problems[0].detail);
   let found;
   try { found = waveRuntimeChoice(manifestPath, import.meta.url); } catch (e) { return refused(e.code ?? 'runtime_unavailable', e.message); }
   if (!found) return null;
