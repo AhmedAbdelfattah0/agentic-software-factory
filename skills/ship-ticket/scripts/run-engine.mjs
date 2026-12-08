@@ -736,8 +736,6 @@ async function initLocked(ctx, placement) {
     const narrative = text.slice(0, text.indexOf(BEGIN)) + text.slice(text.indexOf(END));
     const corrections = (await bindSecurity(ctx, dag.config, dag.nodes, start, text, narrative, { correct: true }) ?? []).map(surfaceDeviation);
     const anchor = (dag.nodes.find(n => n.redSpecs?.length) ?? dag.nodes[0]).id;
-    if (unprepared) corrections.push({ id: 'init-red-environment', node: anchor, paths: [],
-      reason: `the approved DAG declares no config.redEnvironment: init prepares RED's base checkout with ${unprepared.setup.length ? unprepared.setup.map(s => [s.cmd, ...s.args].join(' ')).join('; ') : 'no setup step (no lockfile)'}` });
     const kept = dag.config.securityPolicy === 2 ? storedCatalog(ctx.repoRoot, ctx.ticket, dag.config.catalogDigest) : null;
     if (kept && (await securityPlan()).loadCatalog(catalogOptions(ctx)).digest !== dag.config.catalogDigest) corrections.push({ id: 'init-approved-catalog', node: anchor, paths: [],
       reason: `the installed control catalog changed after approval: this run reads the approved catalog ${dag.config.catalogDigest}, so its security obligations are exactly the approved ones` });
@@ -765,6 +763,8 @@ async function initLocked(ctx, placement) {
     if (unprepared) { // the commit RED prepares: the pinned merge base, else the named base when the pin was skipped
       unprepared = { setup: lockfileSetup(ctx.repoRoot, pin?.base.merge_base ?? namedBase(dag.config) ?? 'HEAD') };
       dag = { ...dag, config: { ...dag.config, redEnvironment: unprepared } };
+      corrections.push({ id: 'init-red-environment', node: anchor, paths: [],
+        reason: `the approved DAG declares no config.redEnvironment: init prepares RED's base checkout with ${unprepared.setup.length ? unprepared.setup.map(s => [s.cmd, ...s.args].join(' ')).join('; ') : 'no setup step (no lockfile)'}` });
     }
     // ASTF-139 (BRD 5.7): the planning debate a plan owes is verified HERE, whatever the entry point: the same start-check debate verification
     const debate = debateEvidence(text, start, { repo: ctx.repoRoot });
