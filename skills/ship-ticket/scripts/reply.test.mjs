@@ -45,7 +45,8 @@ test('ASTF-200: a claude child loads no auto memory and keeps only the connectio
   assert.deepEqual([api.ANTHROPIC_BASE_URL, api.AWS_PROFILE, api.ANTHROPIC_MODEL, api.CLAUDE_CODE_DISABLE_CLAUDE_MDS, api.VAULT_ADDR], ['http://api', 'p', undefined, undefined, 'v']);
   assert.equal(childEnv('claude', 'subscription', { HOME: home, HTTPS_PROXY: 'http://mine' }).HTTPS_PROXY, 'http://mine', 'the process environment wins');
   const guarded = childEnv('claude', 'api', { HOME: home, PATH: '/bin', AI_SKILLS_SUPERVISOR: 'W-1' });
-  assert.deepEqual([guarded.AI_SKILLS_SUPERVISOR, guarded.Path, guarded.PATH], [undefined, undefined, '/bin']);
+  assert.deepEqual([guarded.AI_SKILLS_SUPERVISOR, guarded.PATH], [undefined, '/bin']);
+  assert.equal(guarded.Path, process.platform === 'win32' ? undefined : 'mine');
   const settings = (billing) => JSON.parse(claudeSettingsArgs(billing, { HOME: home }, 'linux')[1]);
   const own = home.replaceAll('\\', '/');
   const excluded = [`${own}/.claude/CLAUDE.md`, `${own}/.claude/rules/**`, `${own}/CLAUDE.md`, `${own}/CLAUDE.local.md`];
