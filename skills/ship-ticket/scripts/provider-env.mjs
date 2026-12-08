@@ -80,7 +80,8 @@ export function childEnv(provider, billing, base = process.env) {
     env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
     const own = userSettings(base).env ?? {};
     const wanted = (k) => NETWORK_ENV.includes(k.toUpperCase()) || (billing === 'api' && !NOT_AUTH_ENV.test(k));
-    for (const [k, v] of Object.entries(own)) if (wanted(k) && typeof v === 'string' && env[k] === undefined) env[k] = v;
+    const taken = new Set([...Object.keys(env), SUPERVISOR_ENV].map((k) => k.toUpperCase())); // never over the process's own (any case), never the supervisor's authority
+    for (const [k, v] of Object.entries(own)) if (wanted(k) && typeof v === 'string' && !taken.has(k.toUpperCase())) env[k] = v;
   }
   if (billing !== 'subscription') return env;
   const deny = new Set(BILLING_ENV[provider].map(k => k.toUpperCase()));

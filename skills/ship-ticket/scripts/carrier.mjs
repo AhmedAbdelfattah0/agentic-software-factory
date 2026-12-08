@@ -278,7 +278,7 @@ function adapterArgs(config, model, billing, { permissionMode, sandbox, readOnly
     args = ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', mode,
       // ASTF-200: a routed agent takes nothing of the person's own configuration (user and local settings carry advisorModel, hooks,
       // plugins, permissions and CLAUDE.md; MCP servers are configured outside them). Verified on Claude Code 2.1.339.
-      '--setting-sources', 'project', '--strict-mcp-config', ...claudeSettingsArgs(billing, env, process.platform, typeof config.workdir === 'string' && existsSync(config.workdir) ? realpathSync(config.workdir) : null), // the folders Claude walks up from
+      '--setting-sources', 'project', '--strict-mcp-config', ...claudeSettingsArgs(billing, env, process.platform, typeof config.workdir === 'string' && existsSync(config.workdir) ? realpathSync(resolve(config.workdir)) : null), // the folders Claude walks up from
       // PR-5 read-only agent tasks: only the built-in read tools and no MCP server (verified on Claude Code 2.1.331 --help:
       // `--tools <tools...>` "Built-in tools to make available", `--strict-mcp-config` with no --mcp-config: none)
       ...(readOnlyTools ? ['--tools', 'Read,Grep,Glob'] : []),

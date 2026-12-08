@@ -29,8 +29,9 @@ test('ASTF-200: an earlier message of a cut-off transcript is never the verdict'
   const op = { route: { provider: 'codex' }, files: { out, envelope }, result: { outcome: 'ran' } };
   writeFileSync(envelope, '{}');
   assert.deepEqual(agentJson(op), { outcome: 'PASS' });
+  assert.equal(agentJson({ ...op, result: { outcome: 'ran', truncated: true } }), null, 'recorded');
   writeFileSync(envelope, JSON.stringify({ truncated: true }));
-  assert.equal(agentJson(op), null);
+  assert.equal(agentJson(op), null, 'envelope');
 });
 
 test('ASTF-200: a claude child loads no auto memory and keeps only the connection and authentication settings of the person', (t) => {
@@ -38,11 +39,13 @@ test('ASTF-200: a claude child loads no auto memory and keeps only the connectio
   t.after(() => rmSync(home, { recursive: true, force: true }));
   mkdirSync(join(home, '.claude'));
   writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({ advisorModel: 'x', apiKeyHelper: '/bin/key', awsAuthRefresh: 'aws sso login',
-    env: { CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', VAULT_ADDR: 'v', HTTPS_PROXY: 'http://proxy', ANTHROPIC_BASE_URL: 'http://api', AWS_PROFILE: 'p', ANTHROPIC_MODEL: 'other' } }));
+    env: { CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', VAULT_ADDR: 'v', AI_SKILLS_SUPERVISOR: 'W-1', Path: 'mine', HTTPS_PROXY: 'http://proxy', ANTHROPIC_BASE_URL: 'http://api', AWS_PROFILE: 'p', ANTHROPIC_MODEL: 'other' } }));
   assert.deepEqual(childEnv('claude', 'subscription', { HOME: home }), { HOME: home, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', HTTPS_PROXY: 'http://proxy' });
   const api = childEnv('claude', 'api', { HOME: home });
   assert.deepEqual([api.ANTHROPIC_BASE_URL, api.AWS_PROFILE, api.ANTHROPIC_MODEL, api.CLAUDE_CODE_DISABLE_CLAUDE_MDS, api.VAULT_ADDR], ['http://api', 'p', undefined, undefined, 'v']);
   assert.equal(childEnv('claude', 'subscription', { HOME: home, HTTPS_PROXY: 'http://mine' }).HTTPS_PROXY, 'http://mine', 'the process environment wins');
+  const guarded = childEnv('claude', 'api', { HOME: home, PATH: '/bin', AI_SKILLS_SUPERVISOR: 'W-1' });
+  assert.deepEqual([guarded.AI_SKILLS_SUPERVISOR, guarded.Path, guarded.PATH], [undefined, undefined, '/bin']);
   const settings = (billing) => JSON.parse(claudeSettingsArgs(billing, { HOME: home }, 'linux')[1]);
   const own = home.replaceAll('\\', '/');
   const excluded = [`${own}/.claude/CLAUDE.md`, `${own}/.claude/rules/**`, `${own}/CLAUDE.md`, `${own}/CLAUDE.local.md`];
