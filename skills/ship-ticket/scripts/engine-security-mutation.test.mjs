@@ -57,7 +57,7 @@ export const SECURITY_MUTANTS = [
   { tag: 'S12', name: 'C3: every run is treated as policy 2', file: 'engine-dag.mjs',
     from: 'export const securityOn = (S) => S?.config?.securityPolicy === 2;', to: 'export const securityOn = (S) => true;' },
   { tag: 'S13', name: 'C9: init never binds the narrative to the DAG pairs', file: 'run-engine.mjs',
-    from: '    await bindSecurity(ctx, dag.config, dag.nodes, start, text, narrative);\n', to: '' },
+    from: '    const corrections = (await bindSecurity(ctx, dag.config, dag.nodes, start, text, narrative, { correct: true }) ?? []).map(surfaceDeviation);\n', to: '    const corrections = [];\n' },
   { tag: 'S14', name: 'review: pair rows, NOT_APPLICABLE and NOT_TRIGGERED are not checked', file: 'engine-gates.mjs',
     from: "?? (input.kind === 'original' ? securityRowsRefusal(input.primary, sec) : null)", to: '' },
   { tag: 'S15', name: 'freshness: a stale reassessment is accepted', file: 'engine-gates.mjs',
