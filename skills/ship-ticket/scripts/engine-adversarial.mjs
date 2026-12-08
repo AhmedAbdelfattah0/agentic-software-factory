@@ -95,7 +95,7 @@ export function examRefusal(S, root, input, rows) {
   if (failed.length && !(input.primary?.outcome === 'FAIL' && fixes.length))
     return { ...no('adversarial_rows_unbacked', [`adversarial row(s) ${failed.map((r) => r.subject).join(', ')} FAIL: the primary must FAIL with a finding to fix`]), subjects: failed.map((r) => r.subject) };
   // ASTF-164 (BRD 14.8, 19.7): a defect no probe shows names the finding whose confirmed fix verifies it
-  const unlinked = failed.filter((r) => (r.probe === undefined && (r.subject === EFFECTIVENESS || !probeRunner(S.config))) && !fixes.some((d) => d.finding_id === r.finding // the disposition of that source's own finding, as the review gate reads it
+  const unlinked = failed.filter((r) => (!probeRunner(S.config) || (r.probe === undefined && r.subject === EFFECTIVENESS)) && !fixes.some((d) => d.finding_id === r.finding // the disposition of that source's own finding, as the review gate reads it
       && ((d.source === 'primary' ? input.primary : input.second_opinion)?.findings ?? []).some((x) => x?.id === r.finding)));
   if (unlinked.length) return { ...no('adversarial_rows_unbacked', [`adversarial row(s) ${unlinked.map((r) => r.subject).join(', ')} FAIL without a probe: name the finding to fix in "finding"`]), subjects: unlinked.map((r) => r.subject) };
   if (!probeRunner(S.config)) return null;
@@ -103,6 +103,8 @@ export function examRefusal(S, root, input, rows) {
   const withdrawn = new Set(rows.flatMap((r) => r.withdraws ?? []));
   const replaced = failed.filter((r) => owedProbes(S).some((o) => o.probe.file === r.probe?.file && !withdrawn.has(r.probe.file)
     && (o.probe.name !== r.probe.name || o.probe.source !== r.probe.source)));
+  const paths = failed.map((r) => r.probe?.file).filter(Boolean);
+  replaced.push(...failed.filter((r) => paths.indexOf(r.probe?.file) !== paths.lastIndexOf(r.probe?.file))); // two probes of one review are never one file
   if (replaced.length) return { ...no('adversarial_rows_unbacked', [`adversarial row(s) ${replaced.map((r) => r.subject).join(', ')} reuse the path of a probe still owed: use another file, or withdraw it with evidence`]), subjects: replaced.map((r) => r.subject) };
   for (const r of failed) {
     if (r.probe === undefined && r.subject === EFFECTIVENESS) continue; // a weak test is shown by reading it

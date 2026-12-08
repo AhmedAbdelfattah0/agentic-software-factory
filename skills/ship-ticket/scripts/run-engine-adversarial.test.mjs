@@ -288,3 +288,16 @@ test('A13 a probe directory replaced by a link after the review is not followed 
   assert.deepEqual(readdirSync(outside), []);
   assert.notEqual(fx.gate('ship-ready', {}).status, 0);
 });
+
+test('A9 a probe path holds one probe: two in one review are refused, and a FAIL with no runner names its finding whatever its probe field says', async () => {
+  const { examRefusal } = await import('./engine-adversarial.mjs');
+  const S = (testCommands) => ({ adversarial: 1, review_chain: [], config: { testCommands }, nodes: {} });
+  const input = { kind: 'original', primary: { outcome: 'FAIL', findings: [{ id: 'F1' }] }, reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix' }] } };
+  const rows = (over) => examRows().map((r) => ({ ...r, ...(over[r.subject] ?? {}) }));
+  const fail = (extra) => ({ outcome: 'FAIL', evidence: 'e', ...extra });
+  const probe = (name) => ({ file: 'src/p.test.mjs', name, source: name });
+  const two = examRefusal(S({ unit: { format: 'tap' } }), process.cwd(), input, rows({ 'repeat-concurrency': fail({ probe: probe('a') }), 'partial-failure': fail({ probe: probe('b') }) }));
+  assert.equal(two?.code, 'adversarial_rows_unbacked', JSON.stringify(two));
+  assert.equal(examRefusal(S({}), process.cwd(), input, rows({ 'test-effectiveness': fail({ probe: null }) }))?.code, 'adversarial_rows_unbacked');
+  assert.equal(examRefusal(S({}), process.cwd(), input, rows({ 'test-effectiveness': fail({ finding: 'F1' }) })), null);
+});

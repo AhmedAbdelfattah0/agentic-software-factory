@@ -332,6 +332,8 @@ function refusalOf(S, gate, ix, X = null) {
     || (gate === 'ship-ready' && e.code === 'security_check_unproven' && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && x.type === 'DEVIATION_RECORDED')) // ASTF-165
     // ASTF-164: a proof refusal answered by the corrective work of a security verification that did not pass (securityRequest) is no latch
     || ((gate === 'ship-ready' || gate === 'prove') && PROOF_REFUSALS.has(e.code) && (S.deviations ?? []).some(d => d.id.startsWith('sec-proof-') && d.seq > (e.seq ?? 0)))
+    // ...and a proof refusal of an earlier base or candidate generation says nothing about this one, which runs its own proof
+    || ((gate === 'ship-ready' || gate === 'prove') && PROOF_REFUSALS.has(e.code) && (S.succession?.generations?.at(-1)?.at_seq ?? 0) > (e.seq ?? 0))
     // ...and a disputed dropped pair by the deviation that adds its control (add-only), judged by a fresh original
     || (gate === 'review' && e.code === 'security_na_disputed' && (S.deviations ?? []).some(d => d.controls?.length && d.seq > (e.seq ?? 0)))
     || (gate === 'ship-ready' && e.code === 'security_na_disputed' && (S.deviations ?? []).some(d => d.controls?.length && d.seq > (e.seq ?? 0))));
