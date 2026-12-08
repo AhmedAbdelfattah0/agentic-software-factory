@@ -19,7 +19,7 @@ import { withJournal, journalPaths, opId, assertNoAuthority, readJournal, MAX_PR
 import { AUTHORITY_EVENTS, HONOURED_AUTHORITY_EVENTS, RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 /** A retired waiver (ASTF-133): honoured by nothing, still refused everywhere the supervisor could write it. */
 const WAIVER = RETIRED_AUTHORITY_EVENTS[1];
-import { makeWorld, worldDeps, opts, effects, journal, journalFile, readState, writeState, setClock, recordOwnerMerge, WAVE_ID, CODEX_ROUTE, FABLE_ROUTE } from './supervisor.test-helper.mjs';
+import { makeWorld, worldDeps, opts, effects, journal, journalFile, readState, writeState, setClock, recordOwnerMerge, WAVE_ID, CODEX_ROUTE, FABLE_ROUTE, unswept } from './supervisor.test-helper.mjs';
 import * as SUP from './supervisor.mjs';
 import * as SUP_ATT from './engine-attempts.mjs';
 import { prepareAgentTask } from './carrier.mjs';
@@ -1618,7 +1618,7 @@ test('ASTF-145: a first tick with no ticket bound (a changed manifest binds none
   assert.equal(Object.keys(journal(dir).ops).length, 0);
 });
 
-test('D10: a finished launch with a valid result whose group still has a live member is recorded with a leftover_process note, never Blocked', { skip: SKIP }, async (t) => {
+test('ASTF-198: a process a finished operation left in its own group is ended by that operation\'s launcher, which owns it; the result stands', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger' } }, { key: 'T2' }]);
   const J = await settleAll(dir);
   const d = J.ops['rtest:T1:drive:s1'];
@@ -1626,7 +1626,9 @@ test('D10: a finished launch with a valid result whose group still has a live me
   assert.ok(existsSync(d.files.envelope));
   assert.equal(d.state, 'recorded');
   assert.equal(d.result.outcome, 'ran');
-  assert.deepEqual(d.result.leftover_process, { pgid: d.pgid }, 'a telemetry note, not a judgment');
+  assert.equal(d.result.swept_processes, 1);
+  assert.equal(d.result.leftover_process, undefined);
+  assert.throws(() => process.kill(-d.pgid, 0), { code: 'ESRCH' }, 'nothing of the group is left');
   assert.equal(J.blocked.T1, undefined, 'never Blocked for cleanup');
   assert.ok(J.ship_ready.T2);
 });
@@ -1681,7 +1683,7 @@ test('D10 R3: a review leg whose launcher is alive is never recorded from a plan
 
 test('an envelope WITHOUT a valid result is not terminal while its group has a live member: unsettled, re-probed and counted past MAX_PROBES, never Blocked or replayed (D11)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger_lock' } }, { key: 'T2' }]);
-  const { J } = await tickN(dir, 10);
+  const { J } = await tickN(dir, 10, { startLauncher: unswept });
   const d = J.ops['rtest:T1:drive:s1'];
   t.after(() => { try { process.kill(-d.pgid, 'SIGKILL'); } catch { /* gone */ } });
   assert.ok(existsSync(d.files.envelope));

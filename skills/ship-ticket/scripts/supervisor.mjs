@@ -674,7 +674,7 @@ async function act(J, ctx, o) {
   writeFileSync(f.receipt, String(o.attempt), { flag: 'wx', mode: 0o600 });
   await boundary(deps.hooks, 'after-receipt', { op_id: o.op_id });
   const attemptId = `${o.op_id.replace(/[^A-Za-z0-9._-]/g, '_')}.a${o.attempt}`.slice(0, 120);
-  const child = deps.startLauncher({ spec, cwd: o.cwd, env, platform: process.platform,
+  const child = deps.startLauncher({ spec: { ...spec, sweep: true }, cwd: o.cwd, env, platform: process.platform,
     files: { promptFile: f.prompt, outFile: f.out, envelopeFile: f.envelope, attemptId } });
   child.on('error', () => {});
   child.stdin?.on('error', () => {});
@@ -750,7 +750,7 @@ function classify(ctx, o, env) {
   // ASTF-171: an engine command that crashed in the Factory's own code names it on stdout (run-engine cli)
   const out = o.spec_kind === 'engine' && o.files ? readJsonFile(o.files.out) : null;
   const fault = out?.code === 'factory_fault' ? diagnostic(out.fault) : null;
-  return fault ? { ...result, fault } : result;
+  return { ...result, ...(fault ? { fault } : {}), ...(env.swept_processes ? { swept_processes: env.swept_processes } : {}) };
 }
 /** ASTF-172: ticks a dead end must be observed on the same op before it is recorded (a state write still landing is not one). */
 export const DEAD_END_TICKS = 3;

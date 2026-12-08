@@ -75,15 +75,38 @@ process.stdin.once('data', (chunk) => {
   process.stdin.pause();
   const out = [];
   let size = 0;
-${SAMPLER}  const envelope = (code, signal, error) => {
+${SAMPLER}  // ASTF-198: the command has ended, and this launcher is the LEADER of its own group, so every other member is a process that
+  // command left behind (an orphaned waiter): ownership holds by construction, at the one moment it can be proven. Only for a
+  // caller that asks (spec.sweep). A process in a group of its own (a daemon, an engine worker) is never touched.
+  const sweep = () => {
+    if (!spec.sweep || process.platform === 'win32') return 0;
+    const members = () => {
+      try {
+        const r = require('node:child_process').spawnSync('ps', ['-A', '-o', 'pid=,pgid=,stat='], { encoding: 'utf8', timeout: 5000, maxBuffer: 67108864 });
+        if (r.status !== 0) return [];
+        const rows = r.stdout.split('\\n').map((l) => l.trim().split(/\\s+/));
+        if (!rows.some((c) => Number(c[0]) === process.pid && Number(c[1]) === process.pid)) return []; // not the leader: nothing is provably ours
+        return rows.filter((c) => Number(c[1]) === process.pid && Number(c[0]) !== process.pid && Number(c[0]) !== r.pid && !/^Z/.test(c[2])).map((c) => Number(c[0]));
+      } catch { return []; }
+    };
+    const seen = new Set();
+    for (let k = 0; k < 3; k++) {
+      const left = members();
+      if (!left.length) break;
+      for (const p of left) { seen.add(p); try { process.kill(p, 'SIGKILL'); } catch {} }
+    }
+    return seen.size;
+  };
+  const envelope = (code, signal, error) => {
     stopSampler();
+    const swept = sweep();
     fs.writeFileSync(spec.outFile, Buffer.concat(out), { mode: 0o600 });
     const tmp = spec.envelopeFile + '.tmp';
     const fd = fs.openSync(tmp, 'w', 0o600);
     fs.writeSync(fd, JSON.stringify({ schema: 'ship-ticket-engine-envelope-v1', attempt_id: spec.attemptId,
       exit_code: code, signal: signal || null, spawn_error: error || null, stdout_file: spec.outFile, ended_at: new Date().toISOString(),
       peak_rss_mb: sm.n ? Math.round(sm.rss / 1024 * 10) / 10 : 'unknown', peak_cpu_pct: sm.n ? Math.round(sm.cpu * 10) / 10 : 'unknown', resource_samples: sm.n,
-      ...(size > ${STDOUT_CAP} ? { truncated: true, stdout_bytes: size } : {}) }));
+      ...(swept ? { swept_processes: swept } : {}), ...(size > ${STDOUT_CAP} ? { truncated: true, stdout_bytes: size } : {}) }));
     fs.fsyncSync(fd); fs.closeSync(fd);
     fs.renameSync(tmp, spec.envelopeFile);
     process.exit(code === 0 ? 0 : 1);
@@ -302,6 +325,7 @@ export function launcherArgs(spec) {
       ...(spec.testHooks ? { testHooks: spec.testHooks } : {}), ...sample })];
   }
   const durable = typeof spec.envelopeFile === 'string' ? Object.fromEntries(DURABLE_KEYS.map(k => [k, spec[k]])) : {};
+  if (spec.sweep === true) durable.sweep = true; // ASTF-198: only a caller that asks (the supervisor's own operations)
   return ['-e', LAUNCHER, JSON.stringify({ file: spec.file, args: spec.args, shell: spec.shell, ...durable, ...sample })];
 }
 
