@@ -301,7 +301,7 @@ node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs drive  --repo <R> --ticket <T> -
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs resume --repo <R> --ticket <T> --run-id <ID>
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs mark   --repo <R> --ticket <T> --run-id <ID> --node <id> --transition 'failed->pending' --reason <text>
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs mark   --repo <R> --ticket <T> --run-id <ID> --node <id> --transition 'pending->cancelled' --reason <text>
-node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs rebind --repo <R> --ticket <T> --run-id <ID> --reason <text>   # accept hand edits to done nodes, only when the tree is the frozen candidate
+node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs rebind --repo <R> --ticket <T> --run-id <ID> --reason <text> [--head <oid>]   # accept hand edits to done nodes, only when the tree is the frozen candidate (--head: a taken-over run before review, committed bytes only; the supervisor's)
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs deviate --repo <R> --ticket <T> --run-id <ID> --input <deviation.json>   # ASTF-133: a technical deviation inside the approved objective (below)
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs archive --repo <R> --ticket <T> --run-id <ID>   # copy state, engine log, usage and a sha256 manifest to the git common dir; run BEFORE `git worktree remove`
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs reconcile --deadlines true --repo <R> --ticket <T> --run-id <ID>   # durable run only: the recovery sweep (boot-identity settlement; duration telemetry, never a kill)
@@ -1481,10 +1481,15 @@ and the owner approves nothing again (BRD 6.2, 18.7, 23.4). There is no second e
   refuse the wave with the action; fix it and run again (the journal stays unbound, so nothing is stranded). Otherwise
   `doc.adopted[key]` records the PR number, the inherited published head and `rerun`: the done nodes the engine will re-run
   (their recorded files changed outside it) and their dependents.
-- **Renewal.** The engine's own rules apply: a done node whose files changed is stale and re-run with its dependents (the
-  re-run builder writes over the hand-edited file; the hand commit stays in the history), RED, proof and review are renewed on
-  the run's base, and unchanged done work is not rebuilt. An attempt an earlier boot left recorded is settled by the engine's
-  sweep, which `run` runs right after its first tick.
+- **User work is kept** (BRD 15.2). Before anything runs, a done node whose files differ from what its builder recorded only by
+  hand edits COMMITTED at the inherited head keeps those bytes as its output: the engine's `rebind --head <oid>` (take-over mode,
+  before any review) re-binds its fingerprints, records a REBIND event with the head, and restores to done a node a hand drive had
+  made stale or whose re-run an earlier boot abandoned. No builder runs over them. Uncommitted or unexplained bytes are never
+  accepted (`rebind_takeover_uncommitted`: commit and push them, or remove them). Every verification still runs on those bytes:
+  the one independent review of the whole candidate, the proof (a failing check stops the ticket, the bytes kept), RED where a
+  spec changed (`gate red`), and the post-BUILD adversarial examination a run initialised since ASTF-166 owes. An attempt an
+  earlier boot left recorded is settled first, on the first tick, by the engine's sweep (`reconcile --deadlines`).
+  `doc.adopted[key]` records `kept` (nodes whose hand bytes are their output) and `rerun` (what the engine still re-runs).
 - **Publication** (BRD 15.6). The inherited head stays an ancestor of what is published: the SHIP commit sits on it (or, after a
   base move, on the generation merge commit above it), or the inherited head itself is published when it already is the
   reviewed candidate. The push is a fast-forward; the inherited PR is reused and its body keeps the author's text above an

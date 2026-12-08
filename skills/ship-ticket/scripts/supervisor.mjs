@@ -507,6 +507,7 @@ const defaultDeps = () => ({
   prMerged: (rec) => prMergedViaGh(rec),
   publishIdentity, // ASTF-152: the work tree's remote names one github.com repository (a seam only: a test world has no real remote)
   adoptDelivery: (t, S, env) => adoptDelivery(t, S, { gh: ghRunner(env) }), // ASTF-173 (a seam only, as above)
+  rebindTakeover: (t, head) => rebindTakeover(t, head), // ASTF-173
   verifyRemoteBase, // the recorded merge base is in the remote base branch (a seam only, as above)
   gh: (env) => ghRunner(env), // ASTF-158: the deployment reads (deploy-ops observeDeployment); a seam only so a test can serve a fake GitHub per ticket
   observeMerge: (input, env) => runProbe(input, { gh: ghRunner(env) }), // ASTF-157: the owner-merge observation (merge-ops' read-only probe, in process)
@@ -597,25 +598,51 @@ export function adoptRouteProblem(manifest, t, S) {
  * silently, and a remote that moved on is never overwritten. The record (`doc.adopted[key]`, written with the binding) also names
  * the done nodes the engine will re-run, so nothing is renewed silently. -> { rec } | { code, reason }.
  */
-export function adoptRecord(ctx, t, S, publication) {
+export function adoptRecord(ctx, t, S0, publication) {
+  let S = S0;
   if (S?.run_id !== t.run_id) return { code: 'adopt_state_unreadable', reason: `the engine state of ${t.key} is not run ${t.run_id}: nothing of it is acted on` };
-  const rec = { rerun: rerunOf(S, t) };
+  const rec = {};
   if (publication === 'pull_request') {
     const d = ctx.deps.adoptDelivery(t, S, ctx.deps.env);
     if (!d.ok) return { code: d.code, reason: `${t.key}: ${d.reason}` };
     rec.pr = d.pr; rec.head = d.head;
   }
+  // BRD 15.2: hand edits the author COMMITTED to done nodes' files are kept as those nodes' output (the engine's own rebind, take-over
+  // mode: only bytes equal to the inherited head; nothing uncommitted); the review, proof and RED then run on them. Never a builder over them.
+  // an attempt an earlier boot left recorded is settled first by the engine's own sweep (`reconcile --deadlines`: by boot identity)
+  if ((S.attempts ?? []).some((a) => LIVE.includes(a.status))) { ctx.deps.reconcile(t); S = ctx.deps.readState(t) ?? S; }
+  const drifted = rerunOf(S, t);
+  if (drifted === null) return { code: 'adopt_state_unreadable', reason: `${t.key}: its done nodes' files could not be read` };
+  if (drifted.length) {
+    const head = rec.head ?? gitIn(t.worktree, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']).stdout.trim();
+    const r = ctx.deps.rebindTakeover(t, head);
+    if (!r.ok) return { code: r.code, reason: `${t.key}: ${r.reason}` };
+    rec.kept = drifted.filter((x) => x.why === CHANGED).map((x) => x.node); // their committed bytes are now their output
+  }
+  rec.rerun = rerunOf(ctx.deps.readState(t) ?? S, t) ?? []; // what the engine still re-runs (nothing, once every hand edit is kept)
   return { rec };
+}
+
+/** ASTF-173: the engine's `rebind --head` (take-over mode), one bounded call -> { ok } | { ok: false, code, reason }. */
+export function rebindTakeover(t, head, { run = spawnSync, timeout = SUCCEED_BOUND_MS } = {}) {
+  const r = run(process.execPath, [RUN_ENGINE, 'rebind', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id, '--head', head,
+    '--reason', 'take-over: the hand edits committed to the inherited head are kept as the nodes\' output (BRD 15.2); reviewed and proved as the candidate'],
+  { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
+  if (r.status === 0) return { ok: true };
+  let code = null;
+  try { code = JSON.parse(r.stdout)?.code ?? null; } catch { /* not JSON */ }
+  return { ok: false, code: code ?? 'adopt_rebind_failed', reason: String(r.stderr ?? '').trim().split('\n').at(-1) || `run-engine rebind exited ${r.status}` };
 }
 
 /** The done nodes whose recorded files changed outside the engine (re-run: their bytes changed) and their dependents (re-run: an input changed). */
 function rerunOf(S, t) {
   let changed = [];
-  try { changed = Object.entries(S.nodes ?? {}).filter(([, n]) => n?.state === 'done' && isObj(n.fps) && Object.entries(fingerprints(t.worktree, Object.keys(n.fps))).some(([p, f]) => n.fps[p] !== f)).map(([id]) => id); } catch { return null; }
+  try { changed = Object.entries(S.nodes ?? {}).filter(([, n]) => ['done', 'stale', 'pending'].includes(n?.state) && isObj(n.fps) && Object.entries(fingerprints(t.worktree, Object.keys(n.fps))).some(([p, f]) => n.fps[p] !== f)).map(([id]) => id); } catch { return null; }
   let all = changed;
   try { all = [...closure(S, changed)]; } catch { /* the changed nodes alone */ }
-  return all.filter((id) => S.nodes[id]?.state === 'done').map((id) => ({ node: id, why: changed.includes(id) ? 'its recorded files changed after it was built' : 'a node it depends on is re-run' }));
+  return all.filter((id) => ['done', 'stale', 'pending'].includes(S.nodes[id]?.state) && S.nodes[id]?.fps).map((id) => ({ node: id, why: changed.includes(id) ? CHANGED : 'a node it depends on is re-run' }));
 }
+const CHANGED = 'its recorded files changed after it was built';
 
 /** The default `adoptDelivery`: the inherited branch and PR, read once (bounded remote reads, gh read-only). */
 export function adoptDelivery(t, S, { gh = ghRunner(process.env) } = {}) {
@@ -2714,9 +2741,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
       continue;
     }
     busy = 0;
-    // ASTF-173 (BRD 18.4, 18.5): a reopened run reconciles once right after its first tick (an attempt an earlier boot left recorded
-    // is settled by the engine's own sweep, by boot identity), not only after RUN_SWEEP_EVERY ticks: the stall rule would end it first
-    if (ticks === 1 || ticks % RUN_SWEEP_EVERY === 0) await sweep({ manifestPath, stateDir }, callDeps);
+    if (ticks % RUN_SWEEP_EVERY === 0) await sweep({ manifestPath, stateDir }, callDeps);
     let doc = null;
     if (typeof r.out.wave_id === 'string') { try { doc = readJournal(journalPaths(stateDir, r.out.wave_id), r.out.wave_id); } catch { doc = null; } }
     const keys = Object.keys(r.out.decisions ?? {});

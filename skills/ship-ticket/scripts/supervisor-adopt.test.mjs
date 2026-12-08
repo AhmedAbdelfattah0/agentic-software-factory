@@ -57,7 +57,7 @@ save(); process.stderr.write('fake gh: not served'); process.exit(1);
  * commit that changed a done node's file, pushed, with one open DRAFT PR; the base moved; optionally the branch's merge base newer than the
  * pin (`newerBase`), the worktree removed and re-created at its recorded path (`removed`), a `launched` attempt left by an earlier boot.
  */
-async function adoptedRun(t, { newerBase = false, removed = true, launchedAttempt = false, startAt, pr = 'draft', unpushed = false, config = {}, moved = true, handEdit = true } = {}) {
+async function adoptedRun(t, { newerBase = false, removed = true, launchedAttempt = false, startAt, pr = 'draft', unpushed = false, config = {}, moved = true, handEdit = true, partial = false } = {}) {
   const nodes = [{ id: 'a', writes: ['src/a.txt'] }, { id: 'b', deps: ['a'], writes: ['src/b.txt'] }];
   const behaviour = { a: { write: { 'src/a.txt': 'a1\n' } }, b: { write: { 'src/b.txt': 'b1\n' } } };
   const fx = fixture(t, { commit: true, nodes, behaviour, ...(startAt ? { startAt } : {}), config: { modelMap: { strong: BUILDER, inherit: BUILDER, economy: BUILDER }, width: 1, base: 'main',
@@ -96,7 +96,7 @@ async function adoptedRun(t, { newerBase = false, removed = true, launchedAttemp
   assert.equal((S0.review_chain ?? []).length, 0, 'no review ran');
   if (newerBase) { land({ 'docs/early.md': 'landed before the hand commits\n' }); wg('fetch', '-q', 'origin'); wg('merge', '-q', '--ff-only', 'origin/main'); }
   // ---- the hand commits (user work): the built files, then a later edit of a done node's file
-  wg('add', 'src/a.txt', 'src/b.txt'); wg('-c', 'user.name=h', '-c', 'user.email=h@example.com', 'commit', '-q', '-m', 'work by hand');
+  wg('add', 'src/a.txt', ...(partial ? [] : ['src/b.txt'])); wg('-c', 'user.name=h', '-c', 'user.email=h@example.com', 'commit', '-q', '-m', 'work by hand'); // partial: b's output stays uncommitted
   if (handEdit) {
     writeFileSync(join(wt, 'src/a.txt'), 'a1 (edited by hand)\n');
     wg('add', 'src/a.txt'); wg('-c', 'user.name=h', '-c', 'user.email=h@example.com', 'commit', '-q', '-m', 'hand edit of a');
@@ -213,7 +213,6 @@ function predicted(h, s, files) {
   for (const [p, b] of Object.entries(saved)) if (b === null) rmSync(join(h.wt, p)); else writeFileSync(join(h.wt, p), b);
   return cand;
 }
-const BUILT = { 'src/a.txt': 'a1\n', 'src/b.txt': 'b1\n' };
 const originSha = (h, ref) => spawnSync('git', ['--git-dir', h.o.origin, 'rev-parse', '--verify', '--quiet', ref], { encoding: 'utf8' }).stdout.trim();
 const ancestor = (h, a, b) => spawnSync('git', ['--git-dir', h.o.origin, 'merge-base', '--is-ancestor', a, b]).status === 0;
 const attemptsOf = (S) => Object.fromEntries(Object.entries(S.nodes).map(([k, n]) => [k, n.attempts]));
@@ -233,7 +232,7 @@ test('ASTF-173 the composite shape: a hand-driven approved run is taken over in 
   const v = verifyWave(manifestPath);
   assert.equal(v.ok, true, JSON.stringify(v));
   assert.equal(v.tickets['T-1'].adopted, true, 'bound as a take-over (no wave line in the plan)');
-  const cand = predicted(h, s, BUILT);
+  const cand = predicted(h, s, {});
   s.passing('original', 'rx-1', cand);
   const out = (await s.runEntry()).out;
   assert.equal(out.outcome, 'settled', JSON.stringify(out));
@@ -245,11 +244,12 @@ test('ASTF-173 the composite shape: a hand-driven approved run is taken over in 
   assert.equal(readFileSync(join(h.wt, '.specs/plans/T-1.md'), 'utf8').match(/"event":"(START|RETRY)"/g).length, 1, 'one START, no RETRY');
   assert.deepEqual(J.binding.adopted, ['T-1']);
   assert.deepEqual(J.blocked, {});
-  // the re-run nodes are reported, and they are exactly the ones the engine re-ran (no other done work rebuilt)
-  const rerun = J.adopted['T-1'].rerun;
-  assert.deepEqual(rerun, [{ node: 'a', why: 'its recorded files changed after it was built' }, { node: 'b', why: 'a node it depends on is re-run' }]);
-  const S1 = attemptsOf(S);
-  assert.deepEqual(Object.keys(S1).filter((k) => S1[k] > attempts0[k]).sort(), rerun.map((r) => r.node).sort());
+  // BRD 15.2: the committed hand edit of a done node is kept as its output (the engine's rebind, take-over mode, recorded), so no
+  // builder ran again and nothing is re-run; the review, the proof and SHIP_READY below are all of the hand-edited bytes
+  assert.deepEqual([J.adopted['T-1'].kept, J.adopted['T-1'].rerun], [['a'], []]);
+  assert.deepEqual(attemptsOf(S), attempts0, 'no builder ran again');
+  const rebound = readFileSync(join(h.wt, '.specs/plans/T-1.md'), 'utf8').split('\n').filter((l) => l.includes('"event":"REBIND"')).map((l) => JSON.parse(l));
+  assert.deepEqual(rebound.map((e) => [e.takeover_head, e.nodes.map((n) => n.node)]), [[h.handHead, ['a']]], 'one recorded REBIND of the inherited head');
   // evidence renewed on the moved base: one review (no refused attempt), proof and SHIP_READY of the reviewed candidate
   assert.deepEqual(S.review_chain.map((r) => [r.review_execution, r.outcome]), [['rx-1', 'PASS']]);
   assert.equal(Object.values(J.ops).some((o) => /review.*\.f\d/.test(o.op_id)), false, 'no review was refused');
@@ -273,19 +273,18 @@ test('ASTF-173 the composite shape: a hand-driven approved run is taken over in 
   assert.equal(rec.pr.number, 41);
   assert.ok(gh.prs[0].body.startsWith(AUTHOR_BODY.trimEnd()), 'the author\'s text is kept, first');
   assert.ok(gh.prs[0].body.includes(`${EVIDENCE_MARK}\nTicket T-1`), 'the evidence follows the mark');
-  // what the engine's mandatory renewal did to the hand-edited file of node a: the re-run builder's bytes are published (the hand
-  // commit stays in the history). Recorded as is: whether hand edits inside approved writes are kept instead is an open owner decision
-  assert.equal(spawnSync('git', ['--git-dir', h.o.origin, 'show', `${rec.commit}:src/a.txt`], { encoding: 'utf8' }).stdout, 'a1\n');
-  assert.equal(spawnSync('git', ['--git-dir', h.o.origin, 'show', `${h.handHead}:src/a.txt`], { encoding: 'utf8' }).stdout, 'a1 (edited by hand)\n');
+  // the hand-edited bytes are what is published (no builder rewrote them)
+  assert.equal(spawnSync('git', ['--git-dir', h.o.origin, 'show', `${rec.commit}:src/a.txt`], { encoding: 'utf8' }).stdout, 'a1 (edited by hand)\n');
 });
 
 for (const [label, opts, expect] of [
-  ['the base did not move: the SHIP commit sits on the inherited head', { moved: false }, 'commit'],
+  ['the base did not move and part of the work is still uncommitted: the SHIP commit sits on the inherited head', { moved: false, removed: false, partial: true }, 'commit'],
+  ['the base did not move and the hand commits hold all the work, a hand edit included: the inherited head is published as it is', { moved: false }, 'as-is'],
   ['the base did not move and the hand commits hold all the work: the inherited head is published as it is', { moved: false, handEdit: false }, 'as-is'],
   ['the branch\'s merge base is newer than the pin (the hand commits sit on a later base): the move keeps the identical base change', { newerBase: true }, 'commit'],
 ]) test(`ASTF-173 ${label}`, { skip: SKIP, timeout: 900000 }, async (t) => {
   const { h, s, attempts0 } = await takeOver(t, opts);
-  const cand = predicted(h, s, BUILT);
+  const cand = predicted(h, s, {});
   s.passing('original', 'rx-1', cand);
   await s.run(() => Boolean(s.journal()?.ship_ready?.['T-1']) || Object.keys(s.journal()?.blocked ?? {}).length > 0);
   const J = s.J(), S = s.S(), rec = J.ship_ready['T-1']?.publication;
@@ -295,10 +294,12 @@ for (const [label, opts, expect] of [
   assert.ok(ancestor(h, h.handHead, rec.commit));
   assert.equal(originSha(h, `refs/heads/${BRANCH}`), rec.commit);
   assert.deepEqual(s.gh().prs.map((p) => p.number), [41]);
+  assert.deepEqual(J.adopted['T-1'].rerun, [], 'nothing re-run');
+  assert.deepEqual(attemptsOf(S), attempts0, 'no builder ran again');
+  assert.equal(spawnSync('git', ['--git-dir', h.o.origin, 'show', `${rec.commit}:src/a.txt`], { encoding: 'utf8' }).stdout, opts.handEdit === false ? 'a1\n' : 'a1 (edited by hand)\n');
   if (expect === 'as-is') {
     assert.equal(rec.commit, h.handHead, 'nothing left to commit: the inherited, reviewed head is the published commit');
-    assert.deepEqual(J.adopted['T-1'].rerun, [], 'no done work changed: nothing re-run');
-    assert.deepEqual(attemptsOf(S), attempts0, 'no builder ran again');
+    assert.deepEqual(J.adopted['T-1'].kept, opts.handEdit === false ? undefined : ['a']);
   } else {
     const parent = spawnSync('git', ['--git-dir', h.o.origin, 'rev-parse', `${rec.commit}^`], { encoding: 'utf8' }).stdout.trim();
     if (!opts.newerBase) assert.equal(parent, h.handHead, 'the SHIP commit\'s parent is the inherited, published head');
@@ -306,15 +307,18 @@ for (const [label, opts, expect] of [
   }
 });
 
-test('ASTF-173 an attempt an earlier boot left `launched` is settled by the engine\'s own sweep, which `run` now runs after its first tick, and the run completes', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-173 an attempt an earlier boot left `launched` is settled by the engine\'s own sweep before the take-over, the hand edit is kept, and the run completes', { skip: SKIP, timeout: 900000 }, async (t) => {
   const { h, s } = await takeOver(t, { launchedAttempt: true });
-  s.passing('original', 'rx-1', predicted(h, s, BUILT));
+  s.passing('original', 'rx-1', predicted(h, s, {}));
   const out = (await s.runEntry()).out;
   assert.equal(out.outcome, 'settled', JSON.stringify(out));
   assert.equal(out.tickets['T-1'], 'owner');
   const S = s.S(), a = S.attempts.find((x) => x.attempt_id === h.launched);
   assert.equal(a.status, 'abandoned', 'the earlier boot\'s attempt is settled by boot identity (it wrote nothing)');
   assert.deepEqual([S.nodes.a.state, S.nodes.b.state], ['done', 'done']);
+  assert.equal(S.attempts.filter((x) => x.node === 'a').length, 2, 'the abandoned re-run is not launched again: the committed hand bytes are a\'s output');
+  assert.deepEqual(s.J().adopted['T-1'].kept, ['a']);
+  assert.equal(readFileSync(join(h.wt, 'src/a.txt'), 'utf8'), 'a1 (edited by hand)\n');
   assert.deepEqual(s.J().blocked, {});
 });
 
@@ -413,6 +417,16 @@ test('ASTF-173 a remote someone else moved, a branch with no open PR under publi
     assert.deepEqual([r.out.outcome, r.out.code], ['refused', 'adopt_remote_diverged'], JSON.stringify(r.out));
   }
   {
+    // an UNCOMMITTED edit of a done node's file is never accepted as its output (nor rebuilt over): the first tick refuses, nothing bound
+    const { h, s } = await takeOver(t, { moved: false, removed: false });
+    writeFileSync(join(h.wt, 'src/b.txt'), 'b1 (not committed)\n');
+    const r = await s.tick();
+    assert.deepEqual([r.out.outcome, r.out.code], ['refused', 'rebind_takeover_uncommitted'], JSON.stringify(r.out));
+    assert.match(r.out.reason, /commit and push them, or remove them/);
+    assert.equal(readFileSync(join(h.wt, 'src/b.txt'), 'utf8'), 'b1 (not committed)\n');
+    assert.ok(!s.journal()?.binding);
+  }
+  {
     const { s } = await takeOver(t, { moved: false, pr: null });
     const r = await s.tick();
     assert.deepEqual([r.out.outcome, r.out.code], ['refused', 'adopt_pr_missing'], JSON.stringify(r.out));
@@ -427,12 +441,26 @@ test('ASTF-173 a remote someone else moved, a branch with no open PR under publi
 
 test('ASTF-173 the inherited PR closed after the take-over: no second PR is opened; the ticket stops naming the action', { skip: SKIP, timeout: 900000 }, async (t) => {
   const { h, s } = await takeOver(t, { moved: false });
-  s.passing('original', 'rx-1', predicted(h, s, BUILT));
+  s.passing('original', 'rx-1', predicted(h, s, {}));
   await s.run(() => Object.values(s.journal()?.ops ?? {}).some((o) => o.op === 'push')); // the PR step has not started yet
   const st = s.gh(); st.prs[0].state = 'CLOSED'; writeFileSync(join(h.fx.root, 'gh.json'), JSON.stringify(st));
   await s.run(() => Boolean(s.journal()?.blocked?.['T-1']));
   assert.equal(s.J().blocked['T-1'].code, 'adopt_pr_gone', JSON.stringify(s.J().blocked));
   assert.equal(s.gh().calls.includes('pr create'), false, 'no second PR');
+});
+
+test('ASTF-173 a check that fails on the kept hand bytes stops the ticket by name; the hand bytes are never discarded or rebuilt', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const failsOnHand = { cmd: process.execPath, args: ['-e', "process.exit(require('fs').readFileSync('src/a.txt', 'utf8').includes('edited by hand') ? 1 : 0)"] };
+  const { h, s, attempts0 } = await takeOver(t, { moved: false, config: { testCommands: { proof: failsOnHand, unit: PASS_CMD } } });
+  s.passing('original', 'rx-1', predicted(h, s, {}));
+  const out = await s.run((o) => o.tickets?.['T-1']?.parked === 'gate_refused');
+  assert.equal(out.tickets['T-1'].stop_class, 'refused');
+  const S = s.S();
+  assert.equal(S.ship_ready, undefined, 'never SHIP_READY on a failing check');
+  assert.deepEqual(S.proof_failures.at(-1).failed.map((f) => f.name), ['proof'], 'the engine records which check failed, on the kept bytes');
+  assert.equal(Object.values(s.J().ops).some((o) => ['commit', 'push', 'pr'].includes(o.op)), false, 'nothing published');
+  assert.equal(readFileSync(join(h.wt, 'src/a.txt'), 'utf8'), 'a1 (edited by hand)\n', 'the hand bytes stay');
+  assert.deepEqual(attemptsOf(s.S()).a, attempts0.a);
 });
 
 // ---- test effectiveness: each guard of the take-over, planted as a mutant, is killed by an assertion ----
@@ -455,12 +483,15 @@ for (const [file, name, from, to, check] of PURE_MUTANTS) {
 // the supervised guards: the mutated tree is copied whole (the run pins that copy at init), and only the killing test runs
 const SKILLS = join(HERE, '..', '..'), REL = join('ship-ticket', 'scripts', 'supervisor-adopt.test.mjs');
 const RUN_MUTANTS = [
-  ['supervisor.mjs', 'no sweep after the first tick', 'if (ticks === 1 || ticks % RUN_SWEEP_EVERY === 0)', 'if (ticks % RUN_SWEEP_EVERY === 0)', 'an attempt an earlier boot left'],
+  ['supervisor.mjs', 'committed hand edits not kept', '  if (drifted.length) {\n', '  if (false) {\n', 'the composite shape'],
+  ['run-engine.mjs', 'uncommitted bytes accepted', "      if (st.status !== 0 || st.stdout.trim()) throw coded('rebind_takeover_uncommitted'", "      if (false) throw coded('rebind_takeover_uncommitted'", 'a remote someone else moved'],
+  ['run-engine.mjs', 'a stale built node not restored', "    const builtBefore = (id, n) => n.state === 'stale' || (n.state === 'pending' && lastOf(id)?.status === 'abandoned');", '    const builtBefore = () => false;', 'an attempt an earlier boot left'],
+  ['supervisor.mjs', 'an earlier boot\'s attempt not settled first', '  if ((S.attempts ?? []).some((a) => LIVE.includes(a.status))) { ctx.deps.reconcile(t); S = ctx.deps.readState(t) ?? S; }\n', '', 'an attempt an earlier boot left'],
   ['supervisor.mjs', 'unpushed commits published', "      return no('adopt_unpushed_commits',", "      if (false) return no('adopt_unpushed_commits',", 'what cannot be taken over'],
   ['supervisor.mjs', 'no independent primary needed', "  if (!primaries.length) return { code: 'adopt_review_route_missing'", "  if (false) return { code: 'adopt_review_route_missing'", 'what cannot be taken over'],
-  ['supervisor.mjs', 'manifest primary routes ignored', "  strong = distinctRoutes([...strong, ...reviewRoutesOf(ctx.manifest, 'primary')])", "  strong = distinctRoutes([...strong])", 'the base did not move: the SHIP commit'],
+  ['supervisor.mjs', 'manifest primary routes ignored', "  strong = distinctRoutes([...strong, ...reviewRoutesOf(ctx.manifest, 'primary')])", "  strong = distinctRoutes([...strong])", 'part of the work is still uncommitted'],
   ['publish-ops.mjs', 'a second PR opened', "  if (s.keep_author) return { outcome: 'refused', code: 'adopt_pr_gone'", "  if (false) return { outcome: 'refused', code: 'adopt_pr_gone'", 'the inherited PR closed'],
-  ['publish-ops.mjs', 'inherited head refused as a parent', '  if (s.parent === s.adopted_head) return null;\n', '', 'the base did not move: the SHIP commit'],
+  ['publish-ops.mjs', 'inherited head refused as a parent', '  if (s.parent === s.adopted_head) return null;\n', '', 'part of the work is still uncommitted'],
   ['publish-ops.mjs', 'inherited head never published as it is', "const asIs = typeof s.adopted_head === 'string' && h.head === s.adopted_head && !h.delta.length;", 'const asIs = false;', 'hold all the work'],
   ['base-recovery.mjs', 'identical base change protected', '    && !(entry(T, p) !== null && entry(T, p) === entry(newBase, p)));', ');', 'merge base is newer than the pin'],
 ];
@@ -479,7 +510,7 @@ test('ASTF-173 not recoverable as it is: a run without succession on a moved bas
   {
     // a legacy-placement run (init supplies no succession to it) whose base moved: reviewed, then never published stale
     const { h, s } = await takeOver(t, { removed: false, config: { succession: undefined, redEnvironment: undefined, durableRun: false } });
-    s.passing('original', 'rx-1', predicted(h, s, BUILT));
+    s.passing('original', 'rx-1', predicted(h, s, {}));
     const out = await s.run((o) => o.tickets?.['T-1']?.parked === 'base_drift_needs_succession');
     assert.match(out.tickets['T-1'].reason, /rebase, then an owner RETRY, or a succession run/);
     assert.equal(Object.values(s.J().ops).some((o) => ['commit', 'push', 'pr'].includes(o.op)), false, 'nothing published');
@@ -488,8 +519,9 @@ test('ASTF-173 not recoverable as it is: a run without succession on a moved bas
   {
     const { h, s } = await takeOver(t, { moved: false });
     rmSync(join(h.wt, h.dagRel)); // the DAG the manifest names: its bytes are gone (never invented)
-    const out = await s.run((o) => o.tickets?.['T-1']?.parked === 'dag_mismatch');
-    assert.equal(out.tickets['T-1'].stop_class, 'owner');
-    assert.deepEqual(Object.values(s.J().ops).filter((o) => o.op === 'drive'), [], 'nothing ran without its DAG');
+    const r = await s.tick(); // keeping the hand edit is an engine command, which verifies the binding first: refused before anything is bound
+    assert.deepEqual([r.out.outcome, r.out.code], ['refused', 'dag_mismatch'], JSON.stringify(r.out));
+    assert.match(r.out.reason, /pass a file with the bound digest/);
+    assert.ok(!s.journal()?.binding, 'nothing bound, nothing ran without its DAG');
   }
 });

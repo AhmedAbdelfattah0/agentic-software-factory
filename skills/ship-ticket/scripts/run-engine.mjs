@@ -874,36 +874,57 @@ export async function mark(ctx) {
  * ship-ready conjunction are untouched. The reason is the recorded authorization (like `mark`);
  * the REBIND event carries each node's path deltas. Not offered with units (their evidence bindings
  * are not re-bound). A changed RED spec still needs `gate red`. Refusals throw (CLI exit 1).
+ *
+ * ASTF-173 (BRD 15.2, 18.6, 23.4) `head`: a run TAKEN OVER by the supervisor before its review keeps the hand edits its author COMMITTED
+ * to done nodes' files: when every drifted path is exactly its committed bytes at `head` (HEAD, the inherited published head; nothing
+ * uncommitted, nothing unexplained), those bytes are the nodes' current output: fingerprints re-bound, a REBIND event with the head,
+ * no builder re-run over them. No verification is spent: the review (none ran yet), the proof and RED (a changed spec still needs
+ * `gate red`) all run on the candidate that holds them. Anything else is refused, changing nothing.
  */
 export async function rebind(ctx) {
-  const extra = Object.keys(ctx ?? {}).filter(k => !CTX_KEYS.has(k) && k !== 'reason');
+  const extra = Object.keys(ctx ?? {}).filter(k => !CTX_KEYS.has(k) && k !== 'reason' && k !== 'head');
   if (extra.length || typeof ctx.reason !== 'string' || !ctx.reason.trim())
     throw coded('rebind_refused', `rebind takes --reason (non-empty) and no other fields${extra.length ? ` (got ${extra})` : ''}`);
   return locked(ctx, async (E) => {
     const S = E.S;
     const unbound = verifyBinding(E);
     if (unbound.length) throw coded(unbound[0].code, unbound.map(j => j.reason).join('; '));
-    if (!S.freeze) throw coded('rebind_no_freeze', 'no review freeze: before it a drifted node is re-run (stale), not rebound');
+    const takeover = ctx.head !== undefined;
+    if (takeover && (S.freeze || S.review_chain.length)) throw coded('rebind_takeover_reviewed', 'a taken-over run keeps committed hand edits only before its first review');
+    if (!takeover && !S.freeze) throw coded('rebind_no_freeze', 'no review freeze: before it a drifted node is re-run (stale), not rebound');
     if (hasUnits(S)) throw coded('rebind_units', 'rebind does not cover runs with units (their evidence bindings are not re-bound)');
     const live = S.attempts.filter(a => LIVE.includes(a.status)).map(a => a.attempt_id);
     if (live.length) throw coded('rebind_attempts_live', `attempts still live: ${live.join(', ')}`);
     const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
-    if (!c.candidate_id || c.candidate_id !== S.freeze.candidate)
+    if (!takeover && (!c.candidate_id || c.candidate_id !== S.freeze.candidate))
       throw coded('rebind_not_frozen_tree', `work tree is ${c.candidate_id ?? c.reason}, frozen is ${S.freeze.candidate}: revert the edit or record an owner RETRY for a new review`);
     const nodes = [];
+    // take-over: a built node a hand drive already made stale (or whose re-run an earlier boot abandoned, writing nothing) is the same
+    // built node; it is restored to done once its files are the committed bytes. Nothing else (a failed or never-built node) is.
+    const lastOf = (id) => S.attempts.filter(a => a.node === id && a.kind === 'node').at(-1);
+    const builtBefore = (id, n) => n.state === 'stale' || (n.state === 'pending' && lastOf(id)?.status === 'abandoned');
     for (const [id, n] of Object.entries(S.nodes)) {
-      if (n.state !== 'done' || !n.fps) continue;
+      if (!n.fps || !(n.state === 'done' || (takeover && builtBefore(id, n)))) continue;
       const now = io.fingerprints(ctx.repoRoot, Object.keys(n.fps));
       const paths = Object.keys(n.fps).filter(q => n.fps[q] !== now[q]).map(q => ({ path: q, from: n.fps[q] ?? null, to: now[q] ?? null }));
-      if (paths.length) nodes.push({ node: id, paths, fps: now });
+      if (paths.length || n.state !== 'done') nodes.push({ node: id, paths, fps: now });
     }
     if (!nodes.length) throw coded('rebind_nothing_drifted', 'no done node has drifted input or output');
+    if (takeover) {
+      const git = (args) => spawnSync('git', ['-C', ctx.repoRoot, ...args], { encoding: 'utf8', timeout: 60000, env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))) });
+      const head = git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']).stdout.trim();
+      if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(String(ctx.head)) || head !== ctx.head) throw coded('rebind_takeover_head', `HEAD is ${head || 'unreadable'}, not the inherited head ${ctx.head}`);
+      const drifted = [...new Set(nodes.flatMap(n => n.paths.map(p => p.path)))];
+      const st = git(['status', '--porcelain', '--untracked-files=all', '--', ...drifted]);
+      if (st.status !== 0 || st.stdout.trim()) throw coded('rebind_takeover_uncommitted', `drifted done-node paths differ from the inherited head ${ctx.head} (uncommitted or unexplained bytes are never accepted): ${st.stdout.trim().split('\n').slice(0, 5).join('; ') || 'git status failed'}; commit and push them, or remove them`);
+    }
     // The frozen candidate vouches only for the bytes it covers: a drifted path outside it (excluded, e.g. session-log.md) was never reviewed.
     const covered = new Set(c.paths ?? []);
-    const outside = [...new Set(nodes.flatMap(n => n.paths.map(p => p.path)))].filter(p => !covered.has(p));
+    const outside = takeover ? [] : [...new Set(nodes.flatMap(n => n.paths.map(p => p.path)))].filter(p => !covered.has(p));
     if (outside.length) throw coded('rebind_uncovered', `drifted paths the frozen candidate does not cover (excluded or unchanged from the base) are never rebound: ${outside.join(', ')}; revert them`);
-    for (const n of nodes) S.nodes[n.node].fps = n.fps;
-    const ev = { run_id: S.run_id, event: 'REBIND', event_id: 'rebind-' + randomUUID(), candidate_id: c.candidate_id, reason: ctx.reason,
+    const restored = nodes.filter(n => S.nodes[n.node].state !== 'done').map(n => n.node);
+    for (const n of nodes) { S.nodes[n.node].fps = n.fps; if (takeover) S.nodes[n.node].state = 'done'; }
+    const ev = { run_id: S.run_id, event: 'REBIND', event_id: 'rebind-' + randomUUID(), candidate_id: c.candidate_id ?? null, reason: ctx.reason, ...(takeover ? { takeover_head: ctx.head, ...(restored.length ? { restored } : {}) } : {}),
       nodes: nodes.map(({ node, paths }) => ({ node, paths })), timestamp: new Date().toISOString() };
     note(S, 'REBIND', { event_id: ev.event_id, nodes: nodes.map(n => n.node) });
     S.outbox.push(ev);
@@ -1260,7 +1281,7 @@ export async function main(argv) {
     if (extra.length || !flags.repo || !flags.ticket || !flags.dag) throw new Error('Usage: run-engine.mjs preflight --repo <dir> --ticket <key> --dag <file> [--plan <file>]');
     return preflight({ repoRoot: resolve(flags.repo), ticket: flags.ticket, dagFile: resolve(flags.dag), ...(flags.plan ? { planFile: resolve(flags.plan) } : {}) });
   }
-  const allowed = ['repo', 'ticket', 'run-id', 'dag', 'until', 'node', 'transition', 'reason', 'input', 'unit', 'retire', 'from', 'deadlines', 'after-stall', 'review-routes'];
+  const allowed = ['repo', 'ticket', 'run-id', 'dag', 'until', 'node', 'transition', 'reason', 'input', 'unit', 'retire', 'from', 'deadlines', 'after-stall', 'review-routes', 'head'];
   const unknown = Object.keys(flags).filter(k => !allowed.includes(k));
   if (unknown.length || !flags.repo || !flags.ticket || !flags['run-id'] || (cmd === 'gate') !== Boolean(flags.input)) throw new Error('Usage: run-engine.mjs init|status|drive|resume|mark|rebind|archive|adopt --repo <dir> --ticket <key> --run-id <id> [--dag <file>] [--until <node>] [--node <id> --transition <t> --reason <text>]\n       run-engine.mjs rebind --repo <dir> --ticket <key> --run-id <id> --reason <text>\n       run-engine.mjs archive ... [--retire true] | adopt ... --from <archive dir>\n       run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]');
   const ctx = { repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'],
@@ -1279,7 +1300,7 @@ export async function main(argv) {
     reconcile: () => { if (flags.deadlines !== 'true') throw new Error('Usage: run-engine.mjs reconcile --deadlines true --repo <dir> --ticket <key> --run-id <id>');
       return reconcileDeadlines(ctx); },
     mark: () => mark({ ...ctx, node: flags.node, transition: flags.transition, reason: flags.reason }),
-    rebind: () => rebind({ ...ctx, reason: flags.reason }),
+    rebind: () => rebind({ ...ctx, reason: flags.reason, ...(flags.head !== undefined ? { head: flags.head } : {}) }),
     archive: () => archive({ ...ctx, ...(flags.retire !== undefined ? { retire: flags.retire === 'true' ? true : flags.retire } : {}),
       ...(Object.keys(flags).some(k => !['repo', 'ticket', 'run-id', 'retire'].includes(k)) ? { extra: 1 } : {}) }),
     adopt: () => adopt({ ...ctx, from: flags.from, ...(Object.keys(flags).some(k => !['repo', 'ticket', 'run-id', 'from'].includes(k)) ? { extra: 1 } : {}) }),
