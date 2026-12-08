@@ -972,6 +972,8 @@ test('ASTF-170: every derived event of an engine state with repairs, unit review
   const call = derived.find((e) => e.name === 'model_call').metrics;
   assert.deepEqual([call.duration_known, 'input_tokens' in call], [false, false], 'unknown is never zero');
   assert.doesNotMatch(JSON.stringify(derived), /secret|sentence|a unit/);
+  S.attempts[0].envelope = { spawn_error: 'ENOENT' };
+  assert.ok(!engineEvents(S, [], Date.parse(T1)).some((e) => e.name === 'model_call'), 'a provider that never started is no invocation');
 });
 
 test('ASTF-170: an interrupted event append (end row torn, or never written) is made good by the next write: moved aside, written once', async (t) => {

@@ -31,7 +31,7 @@ export function engineEvents(S, rows, now) {
   for (const u of S?.usage ?? []) {
     if (u?.source !== 'engine' || u.run_id !== S.run_id) continue;
     const a = attempts.find((x) => x.attempt_id === u.attempt_id);
-    if (!a) continue;
+    if (!a || a.envelope?.spawn_error) continue; // a provider that never started is not a model invocation
     const same = attempts.filter((x) => x.kind === a.kind && x.node === a.node);
     out.push(modelCall({ source: 'engine', id: a.attempt_id, provider: u.provider, role: a.kind, attempt: same.indexOf(a) + 1,
       from: iso(a.started_at), to: iso(a.envelope?.ended_at), usage: u }));
