@@ -87,9 +87,10 @@ The CLI can itself select API-key billing, so launching `claude` alone does not
 prove that it uses the user's subscription.
 
 For the subscription route, check authentication in the **same child environment
-and permission context** used for dispatch and resume. Omit `ANTHROPIC_API_KEY`
-and `ANTHROPIC_AUTH_TOKEN` from that child environment only; preserve the user's
-OAuth login, HOME and runtime paths. Never print credential values or edit global
+and permission context** used for dispatch and resume: `counterpart.mjs` (ASTF-204,
+[codex-cli.md](codex-cli.md)) removes `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`
+and the other API routing variables from that child environment only and preserves
+the user's OAuth login, HOME and runtime paths. Never print credential values or edit global
 shell profiles, credential files or account settings. If a custom endpoint,
 third-party provider or `apiKeyHelper` still selects another authentication route,
 report that conflict instead of sending a paid request through it.
@@ -97,9 +98,9 @@ report that conflict instead of sending a paid request through it.
 For POSIX shells, the explicit preflight/dispatch shape is:
 
 ```bash
-env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN claude auth status
-env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
-  node "<installed-claude-delegate>/scripts/relay.mjs" \
+I="<SHIP_TICKET_SKILL>/scripts/counterpart.mjs"   # removes the API variables, no advisor (ASTF-204)
+node "$I" claude -- claude auth status
+node "$I" claude -- node "<installed-claude-delegate>/scripts/relay.mjs" \
   --cd "<target-repo>" --read-only --effort high
 ```
 
@@ -109,9 +110,7 @@ A relay that cannot run without a timeout is not used for planning or review wor
 timeout may only bound infrastructure (a handshake or connection). A relay result with `status: timeout` is a carrier
 failure (one `--session` resume, as below), never a stop of the debate or the review.
 For a reply, add `--session <sessionId>` with the same environment and flags.
-On Windows, construct a copied child environment in Node, delete those two keys,
-and spawn the same installed relay with argument arrays; do not mutate persistent
-environment settings. Keep only safe authentication metadata in reports:
+The same command works on Windows; never mutate persistent environment settings. Keep only safe authentication metadata in reports:
 `loggedIn`, `authMethod`, `apiProvider`, `subscriptionType` (when supplied).
 Require successful subscription authentication (`authMethod: claude.ai` on the
 verified CLI), not merely `loggedIn: true` with `authMethod: api_key`.
@@ -128,7 +127,7 @@ from the word “credits” alone. This auth behavior follows the
 Both relays accept this shape, using the discovered absolute skill path:
 
 ```text
-node <delegate-skill>/scripts/relay.mjs --cd <repo> --read-only --effort high
+node <SHIP_TICKET_SKILL>/scripts/counterpart.mjs <codex|claude> -- node <delegate-skill>/scripts/relay.mjs --cd <repo> --read-only --effort high
 ```
 
 Send the self-contained brief on stdin; keep relay outputs in their default

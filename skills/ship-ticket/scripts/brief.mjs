@@ -29,6 +29,7 @@
  * RUN-STATE block, unreadable file, invalid JSON, a refused --out), 2 a usage error or a DAG or recon
  * field that contains a newline, control character or backtick.
  */
+import { counterpartEnv } from './counterpart.mjs';
 import { NOT_A_BOUNDARY } from './engine-security-decl.mjs'; // ASTF-199
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
@@ -1259,22 +1260,25 @@ const durationMs = (v, fallback) => { const m = DURATION.exec(String(v)); return
  */
 export async function runProbe({ relay, repo, outDir, carrier = 'codex', cli = null, model = null, busyTimeout = '30s', probeTimeout = '20m' }) {
   const claude = carrier === 'claude';
-  const env = { ...process.env };
-  if (claude) { delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; }
   // One executable, pinned: an absolute --cli, else the first match on PATH, resolved once. Its directory is put first
   // on the relay's PATH so the relay (which resolves the CLI through PATH) runs this same file; the version it reports
   // is compared with this one.
   const name = claude ? 'claude' : 'codex';
-  const cliPath = cli ?? onPath(name, env.PATH);
-  if (cliPath) env.PATH = `${dirname(cliPath)}${delimiter}${env.PATH ?? ''}`;
+  const cliPath = cli ?? onPath(name, process.env.PATH);
+  // ASTF-204: the probe dispatches as the debate does, with a read-only counterpart's limits (counterpart.mjs)
+  const base = { ...process.env };
+  if (cliPath) base.PATH = `${dirname(cliPath)}${delimiter}${base.PATH ?? ''}`;
+  const { env, dispose } = counterpartEnv(carrier, base, { cli: claude ? null : cliPath });
   const bin = cliPath ?? name;
   const nonce = createHash('sha256').update(`${process.pid}:${Date.now()}:${Math.random()}`).digest('hex').slice(0, 12);
   const obs = { carrier, nonce };
   let outerFired = false;
-  const onSignal = (sig) => { stopActiveRelays(); process.exit(sig === 'SIGINT' ? 130 : 143); };
+  const onSignal = (sig) => { stopActiveRelays(); process.exit(sig === 'SIGINT' ? 130 : sig === 'SIGHUP' ? 129 : 143); };
   process.on('SIGINT', onSignal);
   process.on('SIGTERM', onSignal);
+  process.on('SIGHUP', onSignal);
   process.on('exit', stopActiveRelays);
+  process.on('exit', dispose);
   const outer = setTimeout(() => { outerFired = true; stopActiveRelays(); }, durationMs(probeTimeout, 20 * 60_000));
   try {
     try { obs.relay_present = statSync(relay).isFile(); } catch { obs.relay_present = false; }
@@ -1311,7 +1315,10 @@ export async function runProbe({ relay, repo, outDir, carrier = 'codex', cli = n
     clearTimeout(outer);
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
+    process.off('SIGHUP', onSignal);
     process.off('exit', stopActiveRelays);
+    process.off('exit', dispose);
+    dispose();
   }
 }
 
@@ -1335,8 +1342,9 @@ export async function planRoute({ routes, role, host, repo, outDir, relays, excl
       : role === 'plan_challenger' && sameReviewer(id, host) ? 'the host\'s own model: not an independent challenger'
         : !relays[r.provider] ? `no relay for provider ${r.provider}` : null;
     if (why) { tried.push({ route: id, outcome: 'ineligible', why }); continue; }
-    const res = await probe({ relay: relays[r.provider], repo, outDir: join(outDir, `${role}-${i + 1}-${randomUUID().slice(0, 8)}`), carrier: r.provider, model: r.model, cli: clis[r.provider] ?? null,
-      ...(busyTimeout ? { busyTimeout } : {}), ...(probeTimeout ? { probeTimeout } : {}) });
+    let res; // a route whose setup fails (no launcher) is unavailable, like one that does not answer
+    try { res = await probe({ relay: relays[r.provider], repo, outDir: join(outDir, `${role}-${i + 1}-${randomUUID().slice(0, 8)}`), carrier: r.provider, model: r.model, cli: clis[r.provider] ?? null,
+      ...(busyTimeout ? { busyTimeout } : {}), ...(probeTimeout ? { probeTimeout } : {}) }); } catch (err) { tried.push({ route: id, outcome: 'unavailable', why: `setup: ${err.message}` }); continue; }
     const d = ['dispatch', 'fresh_result'].map((k) => res.codex_route[k]).find((c) => c.result !== 'pass'); // a dispatch alone is no answer
     if (d) { tried.push({ route: id, outcome: 'unavailable', why: `${d.class ?? d.result}: ${d.detail ?? ''}`.trim() }); continue; }
     return { ok: true, role, route: { provider: r.provider, model: r.model }, kind: `${r.provider}_relay`,

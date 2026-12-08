@@ -525,6 +525,7 @@ const ENTRY_POINTS = Object.freeze({
   'eval.mjs': 'no run: read-only measurement report across runs of any version',
   'fast-checks.mjs': 'run: flags when given, entry rule; verify: a worker report, no engine state',
   'base-drift.mjs': 'no run: compares the repository with a DAG, no engine state',
+  'counterpart.mjs': 'no run: launches a host counterpart with a reviewer\'s limits, no engine state',
   'host-admit.mjs': 'host-wide claim store; a wrapped command after -- is its own entry; claims of a pinned run are judged by its copy only',
   'harness.mjs': 'host-wide scheduling library entry, no run',
   'docker-lifecycle.mjs': 'host-wide container labels, no run',

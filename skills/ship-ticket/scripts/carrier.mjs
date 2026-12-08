@@ -6,8 +6,8 @@
  *
  * Provider adapters use only flags verified against the installed CLIs
  * (Claude Code 2.1.339, Codex CLI 0.173.0):
- *   claude -p --output-format json --no-session-persistence --permission-mode <m> --setting-sources project --strict-mcp-config --settings <exclusions> [--model <id>]
- *   codex exec --json --ephemeral -s <sandbox> --disable apps --disable plugins [-m <id>] -        (prompt on stdin)
+ *   claude -p --output-format json --no-session-persistence --permission-mode <m> <role permissions> [--model <id>]
+ *   codex exec --json --ephemeral -s <sandbox> <role permissions> -c model_reasoning_effort=<e> [-m <id>] -        (prompt on stdin)
  * Gemini and Antigravity were not installed to verify; they run only from an
  * explicit trusted executable + argument template, with no model injection and
  * no usage parsing.
@@ -36,7 +36,7 @@ import { routeModel, isEntrypoint } from './harness.mjs';
 import { extractUsage, COUNTERS } from './usage.mjs';
 import { RELEASE_BYTE, launcherArgs } from './launcher.mjs';
 import { parseRunState, malformedReason, workerRunStateAppend } from './run-state.mjs';
-import { BILLING_ENV, childEnv, claudeSettingsArgs, verifySubscription, resolveWindowsCommand, spawnSpec } from './provider-env.mjs';
+import { BILLING_ENV, childEnv, claudeRoleArgs, codexRoleArgs, verifySubscription, resolveWindowsCommand, spawnSpec } from './provider-env.mjs';
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 import { runPolicy, skillCommit } from './engine-policy.mjs';
 import { commitOf, checkRuntime, readRunState } from './engine-runtime.mjs';
@@ -269,7 +269,7 @@ function resolveRoute(phase, config) {
 }
 
 /** The verified adapters' exact argument lists (or an unverified provider's trusted template), extracted unchanged from prepareDispatch. */
-function adapterArgs(config, model, billing, { permissionMode, sandbox, readOnlyTools = false, env = process.env }) {
+function adapterArgs(config, model, billing, { permissionMode, sandbox, tier, readOnlyTools = false, env = process.env }) {
   let executable, args;
   if (config.provider === 'claude') {
     if (config.args !== undefined || config.executable !== undefined) fail('claude adapter builds its own verified arguments');
@@ -277,19 +277,15 @@ function adapterArgs(config, model, billing, { permissionMode, sandbox, readOnly
     if (!CLAUDE_MODES.has(mode)) fail('unsupported claude permissionMode');
     executable = 'claude';
     args = ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', mode,
-      // ASTF-200: a routed agent takes nothing of the person's own configuration (user and local settings carry advisorModel, hooks,
-      // plugins, permissions and CLAUDE.md; MCP servers are configured outside them). Verified on Claude Code 2.1.339.
-      '--setting-sources', 'project', '--strict-mcp-config', ...claudeSettingsArgs(billing, env, process.platform, typeof config.workdir === 'string' && existsSync(config.workdir) ? realpathSync(resolve(config.workdir)) : null), // the folders Claude walks up from
-      // PR-5 read-only agent tasks: only the built-in read tools and no MCP server (verified on Claude Code 2.1.331 --help:
-      // `--tools <tools...>` "Built-in tools to make available", `--strict-mcp-config` with no --mcp-config: none)
-      ...(readOnlyTools ? ['--tools', 'Read,Grep,Glob'] : []),
+      // ASTF-204: the person's environment, with the role's own permissions (provider-env.mjs)
+      ...claudeRoleArgs(readOnlyTools, billing, env),
       ...(model ? ['--model', model] : [])];
   } else if (config.provider === 'codex') {
     if (config.args !== undefined || config.executable !== undefined) fail('codex adapter builds its own verified arguments');
     if (!CODEX_SANDBOXES.has(sandbox)) fail('unsupported codex sandbox');
     executable = 'codex';
-    // ASTF-202: with the isolated CODEX_HOME of childEnv; the account's connectors and remote plugins are personal MCP servers too
-    args = ['exec', '--json', '--ephemeral', '-s', sandbox, '--disable', 'apps', '--disable', 'plugins', ...(model ? ['-m', model] : []), '-'];
+    args = ['exec', '--json', '--ephemeral', '-s', sandbox, ...codexRoleArgs(readOnlyTools || sandbox === 'read-only', billing, env),
+      '-c', `model_reasoning_effort=${readOnlyTools || tier === 'strong' ? 'high' : 'medium'}`, ...(model ? ['-m', model] : []), '-'];
   } else {
     // Unverified providers: trusted template only, never model injection.
     if (typeof config.executable !== 'string' || !/^[A-Za-z0-9_.\/:\\ -]{1,512}$/.test(config.executable))
@@ -381,7 +377,7 @@ export function prepareDispatch(config) {
 
   const { tier, model, modelResolution, verified } = resolveRoute(config.phase, config);
   const { executable, args } = adapterArgs(config, model, billing, {
-    permissionMode: config.permissionMode ?? 'auto', sandbox: config.sandbox ?? 'workspace-write' });
+    permissionMode: config.permissionMode ?? 'auto', sandbox: config.sandbox ?? 'workspace-write', tier });
   return {
     provider: config.provider, phase: config.phase, node_id: config.nodeId, executable, args, workdir, repoRoot,
     attempt_id: config.attemptId ?? 'att-' + randomUUID(), role: config.role ?? DEFAULT_ROLE[config.phase],
