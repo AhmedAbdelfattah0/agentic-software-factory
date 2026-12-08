@@ -3,7 +3,7 @@
 // the cause, and ship-ready runs it again.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync, symlinkSync, rmSync, mkdirSync, renameSync } from 'node:fs';
 import { owedProbes } from './engine-adversarial.mjs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -238,3 +238,17 @@ for (const unsupported of [false, true]) {
     assert.ok(!existsSync(join(fx.repo, 'test/invented.test.mjs')));
   });
 }
+
+test('A11 a directory replaced by a link after the review is never written through', { skip: SKIP }, (t) => {
+  const fx = built(t);
+  ok(fx.gate('review', examine(fx, [row(PROBE)])));
+  ok(fx.cli('drive'));
+  const outside = join(fx.root, 'outside');
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'duplicate.test.mjs'), 'untouched');
+  renameSync(join(fx.repo, 'test'), join(fx.root, 'moved'));
+  symlinkSync(outside, join(fx.repo, 'test'));
+  fx.gate('review', confirmReview('rx-1', fx.candidate()));
+  assert.equal(readFileSync(join(outside, 'duplicate.test.mjs'), 'utf8'), 'untouched');
+  assert.notEqual(fx.gate('ship-ready', {}).status, 0);
+});

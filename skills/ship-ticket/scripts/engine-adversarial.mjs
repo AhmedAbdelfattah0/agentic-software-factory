@@ -199,7 +199,8 @@ async function openProbes(E, candidate) {
   for (const r of owedProbes(E.S)) {
     const spec = { file: r.probe.file, name: r.probe.name };
     const [committed, recorded] = await sealed(E, async (env) => {
-      const c = regular(join(E.ctx.repoRoot, spec.file)) ? await runSpec(E, runner, spec, env) : 'missing';
+      const c = inRepo(E.ctx.repoRoot, spec.file) && regular(join(E.ctx.repoRoot, spec.file)) ? // a directory replaced by a link since is never followed
+        await runSpec(E, runner, spec, env) : 'missing';
       return [c, c === 'pass' ? await withProbe(E, r.probe, () => runSpec(E, runner, spec, env)) : 'unrun'];
     });
     if (committed !== 'pass' || recorded !== 'pass') open.push(`${r.subject}: ${spec.file} "${spec.name}" is ${committed !== 'pass' ? `${committed} as committed` : `${recorded} as first recorded`}`);
