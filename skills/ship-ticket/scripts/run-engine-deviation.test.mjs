@@ -1425,19 +1425,26 @@ test('ASTF-126: a report that only gains lines, none of them failure-looking, is
 test('ASTF-126: a failure count beside the failures is not identity; alone it is; short hex results differ, millisecond stamps do not', async () => {
   const { failureSignature } = await import('./engine-prove.mjs');
   const sig = (s) => failureSignature(s, '/repo').split(' ');
-  for (const [one, two] of [['not ok 1 - a\n# fail 1', 'not ok 1 - a\nnot ok 2 - b\n# fail 2'], ['x a failed\nTests: 1 failed, 3 passed, 4 total', 'x a failed\nx b failed\nTests: 2 failed, 2 passed, 4 total'], ['Error: a\n1 failing', 'Error: a\nError: b\n2 failing']]) {
+  for (const [one, two] of [['not ok 1 - a\n# fail 1', 'not ok 1 - a\nnot ok 2 - b\n# fail 2'], ['x a failed\nTests: 1 failed, 3 passed, 4 total', 'x a failed\nx b failed\nTests: 2 failed, 2 passed, 4 total'], ['Error: a\n1 failing', 'Error: a\nError: b\n2 failing'], ['✖ a failed\nℹ fail 1', '✖ a failed\n✖ b failed\nℹ fail 2'], ['FAILED t.py::a\n===== 1 failed in 0.12s =====', 'FAILED t.py::a\nFAILED t.py::b\n===== 2 failed in 0.20s =====']]) {
     assert.ok(sig(one).every((l) => sig(two).includes(l)), `${one}: A is contained in A+B`);
   }
   assert.notDeepEqual(sig('4 tests failed'), sig('3 tests failed'));
   assert.notDeepEqual(sig('FAIL expected 0x12, received 0x13'), sig('FAIL expected 0x12, received 0x14'));
+  assert.notDeepEqual(sig('FAIL CRC32 received 0xcafebabe'), sig('FAIL CRC32 received 0xfeedface'));
   assert.deepEqual(sig('ERROR 00:00:00,101 refused'), sig('ERROR 00:00:00,102 refused'));
 });
 
-test('ASTF-126 supervised: alternating failures get a root-cause correction before the Block', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
-  const reports = ['A', 'B', 'A', 'B', 'A', 'B'];
-  const r = await corrections(t, 'console.log("error " + s.split("#")[0]); process.exit(1)', (n) => `${reports[n] ?? 'A'}#${n}`);
-  assert.equal(r.code, 'proof_correction_no_progress');
-  assert.match(readFileSync(r.S.deviations.at(-1).brief, 'utf8'), /state the root cause first/);
+test('ASTF-126 supervised: two different checks failing in turn get a root-cause correction before the Block', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const check = (mark) => ({ cmd: process.execPath, args: ['-e', `process.exit(require("node:fs").readFileSync("src/a.txt", "utf8").startsWith("${mark}") ? 1 : 0)`] });
+  const built = { a: { write: { 'src/a.txt': 'X0' } } };
+  const w = await defaultRun(t, built, { testCommands: { proof: check('X'), lint: check('Y') } });
+  await w.drive((journal) => {
+    const n = w.fx.readState().deviations?.length ?? 0;
+    w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': `${n % 2 ? 'X' : 'Y'}${n + 1}` } } });
+    return w.fx.readState().review_chain?.length || journal?.blocked?.['T-1'];
+  });
+  assert.equal(w.Jd().blocked['T-1']?.code, 'proof_correction_no_progress', J(w.Jd().blocked));
+  assert.match(readFileSync(w.fx.readState().deviations.at(-1).brief, 'utf8'), /state the root cause first/);
 });
 
 test('ASTF-126: a proof that fails in ship-ready\'s own re-proof is corrected by a technical deviation, not parked', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
