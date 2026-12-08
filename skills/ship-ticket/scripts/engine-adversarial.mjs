@@ -21,7 +21,7 @@ import { randomUUID } from 'node:crypto';
 import { join, dirname, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { baseCandidate } from './engine-base-read.mjs';
-import { gateRed, specResults } from './gate.mjs';
+import { gateRed, specResults, omits } from './gate.mjs';
 import { note, estimateMs } from './engine-dag.mjs';
 import { retireRunner, leaderStart } from './engine-quiesce.mjs';
 import { runnerDeps } from './engine-units.mjs';
@@ -88,11 +88,24 @@ export function examRefusal(S, root, input, rows) {
   const scenarios = rows.filter((r) => r.subject !== EFFECTIVENESS && want.includes(r.subject)); // an extra row never stands in for an owed one
   if (rows.some((r) => r.subject === EFFECTIVENESS && r.outcome === 'NOT_APPLICABLE') || scenarios.every((r) => r.outcome === 'NOT_APPLICABLE'))
     return missing('test-effectiveness is always applicable, and at least one scenario was examined');
+  const partial = rows.filter((r) => r.outcome === 'PASS' && omits(r)); // ASTF-164
+  if (partial.length) return { ...no('adversarial_rows_unbacked', [`adversarial row(s) ${partial.map((r) => r.subject).join(', ')} PASS with a non-empty omitted[]: what was left out is not verified`]), subjects: partial.map((r) => r.subject) };
   const failed = rows.filter((r) => r.outcome === 'FAIL');
   const fixes = (input.reconciliation?.dispositions ?? []).filter((d) => d?.disposition === 'fix');
   if (failed.length && !(input.primary?.outcome === 'FAIL' && fixes.length))
     return { ...no('adversarial_rows_unbacked', [`adversarial row(s) ${failed.map((r) => r.subject).join(', ')} FAIL: the primary must FAIL with a finding to fix`]), subjects: failed.map((r) => r.subject) };
+  // ASTF-164 (BRD 14.8, 19.7): a defect no probe shows names the finding whose confirmed fix verifies it
+  const unlinked = failed.filter((r) => (!probeRunner(S.config) || (r.probe === undefined && r.subject === EFFECTIVENESS)) && !fixes.some((d) => d.finding_id === r.finding // the disposition of that source's own finding, as the review gate reads it
+      && ((d.source === 'primary' ? input.primary : input.second_opinion)?.findings ?? []).some((x) => x?.id === r.finding)));
+  if (unlinked.length) return { ...no('adversarial_rows_unbacked', [`adversarial row(s) ${unlinked.map((r) => r.subject).join(', ')} FAIL without a probe: name the finding to fix in "finding"`]), subjects: unlinked.map((r) => r.subject) };
   if (!probeRunner(S.config)) return null;
+  // ASTF-164: a still-owed probe is never replaced at its path (the owed check would be lost): withdraw it, or keep it as recorded
+  const withdrawn = new Set(rows.flatMap((r) => r.withdraws ?? []));
+  const replaced = failed.filter((r) => owedProbes(S).some((o) => o.probe.file === r.probe?.file && !withdrawn.has(r.probe.file)
+    && (o.probe.name !== r.probe.name || o.probe.source !== r.probe.source)));
+  const paths = failed.map((r) => r.probe?.file).filter(Boolean);
+  replaced.push(...failed.filter((r) => paths.indexOf(r.probe?.file) !== paths.lastIndexOf(r.probe?.file))); // two probes of one review are never one file
+  if (replaced.length) return { ...no('adversarial_rows_unbacked', [`adversarial row(s) ${replaced.map((r) => r.subject).join(', ')} reuse the path of a probe still owed: use another file, or withdraw it with evidence`]), subjects: replaced.map((r) => r.subject) };
   for (const r of failed) {
     if (r.probe === undefined && r.subject === EFFECTIVENESS) continue; // a weak test is shown by reading it
     const p = r.probe;
