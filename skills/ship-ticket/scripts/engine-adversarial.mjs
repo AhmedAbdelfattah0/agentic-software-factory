@@ -16,8 +16,9 @@
  * temporary HOME; there is no filesystem or network sandbox (the same residual as every test command). A probe that changes the tree does
  * not count.
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, statSync, lstatSync, rmdirSync, chmodSync, renameSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, statSync, lstatSync, rmdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { join, dirname, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { baseCandidate } from './engine-base-read.mjs';
 import { gateRed, specResults } from './gate.mjs';
@@ -57,17 +58,6 @@ function inRepo(root, file) {
 }
 /** Every existing component of `dir` is a directory itself, never a link. */
 const realDirs = (root, dir) => dir === '.' || dir.split('/').every((_, i, parts) => entry(join(root, ...parts.slice(0, i + 1)))?.isDirectory() !== false);
-const staged = (path) => `${path}.ship-probe-tmp`;
-/**
- * Put a new file at `path` by rename: never a partial file or a wrong mode there, and no bytes go into an existing inode,
- * which a hard or symbolic link may share.
- */
-function replaceFile(path, bytes, mode) {
-  rmSync(staged(path), { force: true });
-  writeFileSync(staged(path), bytes, { flag: 'wx' });
-  if (mode) chmodSync(staged(path), mode); // creation applies the umask
-  renameSync(staged(path), path);
-}
 const entry = (p) => { try { return lstatSync(p); } catch { return null; } };
 const treeMoved = (E, candidate) => baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions).candidate_id !== candidate;
 
@@ -113,38 +103,41 @@ export function examRefusal(S, root, input, rows) {
   return null;
 }
 
-/** Remove or restore a probe file an interrupted gate left (recorded before it is written). */
+/** Remove the probe file an interrupted gate left (recorded before it is written). */
 export async function restoreProbe(E) {
   const o = E.S?.adversarial_overlay;
   if (!o) return;
-  const root = E.ctx.repoRoot, path = join(root, o.file), parent = dirname(o.file);
-  const at = entry(path);
-  const edited = o.wrote !== undefined && at?.isFile() && readFileSync(path, 'utf8') !== o.wrote; // someone's work since: kept
-  if (realDirs(root, parent) && !at?.isDirectory() && !edited) {
-    rmSync(staged(path), { force: true });
-    if (o.original === null) rmSync(path, { force: true });
-    else replaceFile(path, Buffer.from(o.original, 'base64'), o.mode);
-    // only the directories the overlay made, and only while empty: nothing is ever deleted recursively
+  const root = E.ctx.repoRoot, path = join(root, o.file), parent = dirname(o.file), at = entry(path);
+  const kept = at?.isDirectory() || (at?.isFile() && o.wrote !== undefined && !o.wrote.startsWith(readFileSync(path, 'utf8'))); // not ours: someone's work
+  if (realDirs(root, parent) && !kept) {
+    rmSync(path, { force: true }); // a link put there since is removed itself
+    // only the directories the probe made, and only while empty: nothing is ever deleted recursively
     for (let d = parent; o.created && d.startsWith(o.created); d = dirname(d)) try { rmdirSync(join(root, d)); } catch { break; }
-  } else note(E.S, 'ADVERSARIAL_RESTORE_SKIPPED', { file: o.file }); // the path was changed since: the changed tree is left to be seen
+  } else note(E.S, 'ADVERSARIAL_RESTORE_SKIPPED', { file: o.file }); // the changed tree is left to be seen
   delete E.S.adversarial_overlay;
   await E.commit();
 }
 
-/** Run `fn` with the probe source at its path; what was there is put back. A path that is no longer safe gives `blocked`. */
+/**
+ * Run `fn` with the probe source in a NEW file, removed afterwards: an existing file is never written or restored. A path that
+ * is not safe or not free gives `blocked`.
+ */
 async function withProbe(E, probe, blocked, fn) {
   const root = E.ctx.repoRoot, path = join(root, probe.file);
-  if (!inRepo(root, probe.file)) return blocked;
+  if (!inRepo(root, probe.file) || entry(path)) return blocked;
   let created = null;
   for (let d = dirname(probe.file); d !== '.' && !existsSync(join(root, d)); d = dirname(d)) created = d;
-  E.S.adversarial_overlay = { file: probe.file, original: existsSync(path) ? readFileSync(path).toString('base64') : null, mode: entry(path)?.mode & 0o777, created, wrote: probe.source };
+  E.S.adversarial_overlay = { file: probe.file, created, wrote: probe.source };
   await E.commit();
   try {
     mkdirSync(dirname(path), { recursive: true });
-    replaceFile(path, probe.source);
+    writeFileSync(path, probe.source, { flag: 'wx' });
     return await fn();
   } finally { await restoreProbe(E); }
 }
+
+/** A free name beside `file` for the recorded source: same directory (relative imports) and same suffix (the runner's rules). */
+const beside = (file) => `${dirname(file) === '.' ? '' : `${dirname(file)}/`}ship-probe-${randomUUID().slice(0, 8)}-${basename(file)}`;
 
 /** The runner restricted to one file: its other file arguments are dropped, so a pass is that file's (gate.mjs soleFile). */
 function commandFor(E, runner, file) {
@@ -221,7 +214,8 @@ async function openProbes(E, candidate) {
     const [committed, recorded] = await sealed(E, async (env) => {
       const c = inRepo(E.ctx.repoRoot, spec.file) && entry(join(E.ctx.repoRoot, spec.file)) ? // a directory replaced by a link since is never followed
         await runSpec(E, runner, spec, env) : 'missing';
-      return [c, c === 'pass' ? await withProbe(E, r.probe, 'unrun', () => runSpec(E, runner, spec, env)) : 'unrun'];
+      const again = { ...r.probe, file: beside(spec.file) };
+      return [c, c === 'pass' ? await withProbe(E, again, 'unrun', () => runSpec(E, runner, { file: again.file, name: spec.name }, env)) : 'unrun'];
     });
     if (committed !== 'pass' || recorded !== 'pass') open.push(`${r.subject}: ${spec.file} "${spec.name}" is ${committed !== 'pass' ? `${committed} as committed` : `${recorded} as first recorded`}`);
   }

@@ -3,7 +3,7 @@
 // the cause, and ship-ready runs it again.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, writeFileSync, symlinkSync, rmSync, lstatSync, linkSync, mkdirSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync, symlinkSync, rmSync, lstatSync, mkdirSync } from 'node:fs';
 import { owedProbes } from './engine-adversarial.mjs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -111,13 +111,20 @@ test('A8 a probe cannot leave the repository, keep a changed tree, or see a cred
   assert.deepEqual(fx.readState().review_chain, []);
 });
 
-test('A9 any command removes a probe an interrupted gate left, and restores a file it had replaced', { skip: SKIP }, (t) => {
+test('A9 any command removes a probe an interrupted gate left, and keeps a file someone edited since', { skip: SKIP }, (t) => {
   const fx = built(t);
-  writeFileSync(join(fx.repo, 'test/ledger.test.mjs'), 'overwritten by a probe');
-  fx.editState((S) => { S.adversarial_overlay = { file: 'test/ledger.test.mjs', original: Buffer.from(ORDINARY).toString('base64'), created: null }; });
-  ok(fx.cli('drive'));
-  assert.equal(readFileSync(join(fx.repo, 'test/ledger.test.mjs'), 'utf8'), ORDINARY);
-  assert.equal(fx.readState().adversarial_overlay, undefined);
+  const left = join(fx.repo, 'test/left/p.test.mjs');
+  const interrupt = (content) => {
+    mkdirSync(join(fx.repo, 'test/left'), { recursive: true });
+    writeFileSync(left, content);
+    fx.editState((S) => { S.adversarial_overlay = { file: 'test/left/p.test.mjs', created: 'test/left', wrote: PROBE.source }; });
+    fx.cli('drive');
+    assert.equal(fx.readState().adversarial_overlay, undefined);
+  };
+  interrupt(PROBE.source.slice(0, 20)); // a partial write is still ours
+  assert.ok(!existsSync(join(fx.repo, 'test/left')));
+  interrupt('edited after the interruption');
+  assert.equal(readFileSync(left, 'utf8'), 'edited after the interruption');
 });
 
 test('A10 a probed defect stays owed across a later original until it is withdrawn with evidence', () => {
@@ -243,14 +250,14 @@ for (const unsupported of [false, true]) {
   });
 }
 
-// The test code itself swaps its path for a link while the engine runs it, after the engine's first look at the path.
+// The test code itself swaps the probed path for a link while the engine runs it, after the engine's first look at the path.
 const SWAP = "rmSync('test/duplicate.test.mjs'); symlinkSync('../../outside.mjs', 'test/duplicate.test.mjs');";
 const swapping = "import { rmSync, symlinkSync } from 'node:fs';\n" + PROBE.source;
-for (const [label, committed, recorded, restored] of [
-  ['the committed test, before the recorded source is written', swapping + `test.after(() => { ${SWAP} });\n`, PROBE.source, false],
-  ['the recorded source, before the committed bytes are restored', PROBE.source, swapping.replace('assert.equal(l.total, 5);', `assert.equal(l.total, 5); ${SWAP}`), true],
+for (const [label, committed, recorded] of [
+  ['the committed test', swapping + `test.after(() => { ${SWAP} });\n`, PROBE.source],
+  ['the recorded source', PROBE.source, swapping.replace('assert.equal(l.total, 5);', `assert.equal(l.total, 5); ${SWAP}`)],
 ]) {
-  test(`A11 a probe path replaced by a link by ${label} is never written through`, { skip: SKIP }, (t) => {
+  test(`A11 a probe path replaced by a link by ${label} is never written through and does not ship`, { skip: SKIP }, (t) => {
     const fx = built(t, { 'src/ledger.mjs': FIXED, [PROBE.file]: committed });
     const outside = join(fx.repo, '..', 'outside.mjs');
     t.after(() => rmSync(outside, { force: true }));
@@ -259,34 +266,6 @@ for (const [label, committed, recorded, restored] of [
     fx.gate('review', confirmReview('rx-1', fx.candidate()));
     assert.ok(!existsSync(outside), 'nothing is created through the link');
     assert.equal(fx.readState().adversarial_overlay, undefined);
-    const ship = fx.gate('ship-ready', {});
-    assert.equal(ship.status === 0, restored, ship.stdout); // a restored file ships; a swapped committed file never does
-    if (restored) assert.equal(readFileSync(join(fx.repo, PROBE.file), 'utf8'), committed);
+    assert.notEqual(fx.gate('ship-ready', {}).status, 0);
   });
 }
-
-test('A12 restore never writes into a shared inode, never deletes a directory, and is not misled by a sibling', { skip: SKIP }, (t) => {
-  const fx = built(t);
-  const left = (original) => fx.editState((S) => { S.adversarial_overlay = { file: 'test/ledger.test.mjs', original: original && Buffer.from(original).toString('base64'), created: null }; });
-  const file = join(fx.repo, 'test/ledger.test.mjs'), outside = join(fx.repo, '..', 'shared.txt');
-  t.after(() => rmSync(outside, { force: true }));
-  writeFileSync(outside, 'untouched');
-  rmSync(file);
-  linkSync(outside, file);
-  mkdirSync(join(fx.repo, 'test/_'));
-  left(ORDINARY);
-  ok(fx.cli('drive'));
-  assert.equal(readFileSync(outside, 'utf8'), 'untouched');
-  assert.equal(readFileSync(file, 'utf8'), ORDINARY, 'a sibling named _ does not stop the restore');
-  rmSync(file);
-  mkdirSync(file);
-  writeFileSync(join(file, 'sentinel'), 'keep');
-  left(null);
-  fx.cli('drive');
-  assert.equal(readFileSync(join(file, 'sentinel'), 'utf8'), 'keep');
-  rmSync(file, { recursive: true });
-  writeFileSync(file, 'edited after the interruption');
-  fx.editState((S) => { S.adversarial_overlay = { file: 'test/ledger.test.mjs', original: null, created: null, wrote: PROBE.source }; });
-  fx.cli('drive');
-  assert.equal(readFileSync(file, 'utf8'), 'edited after the interruption');
-});
