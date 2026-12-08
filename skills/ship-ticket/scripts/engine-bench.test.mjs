@@ -161,12 +161,14 @@ test('S8 baseline: what the review gate records and refuses for evidence-integri
   assert.equal(s.primary_pass_with_second_opinion_fix.refusal.code, 'outcome_inconsistent');
   assert.deepEqual(s.primary_pass_with_second_opinion_fix.refusal.reasons, ['PASS with findings to fix']);
   assert.deepEqual(s.primary_pass_with_second_opinion_fix.chain_after, []);
-  // (2) a second-opinion FAIL with every finding `not applicable` is accepted as PASS; the record keeps the route and the findings, not the verdict.
+  // (2) a second-opinion FAIL with every finding `not applicable` is accepted as PASS; the record keeps the route, the findings and
+  // (ASTF-156: every original, so the merge step can refuse an unproven second opinion) the verdict.
   const so = s.primary_pass_with_second_opinion_fail_not_applicable;
   assert.equal(so.result.code, 'review_accepted');
   assert.equal(so.recorded_outcome, 'PASS');
   assert.equal(so.recorded_second_opinion_route, 'codex');
-  assert.equal(so.recorded_has_second_opinion_outcome, false, 'the second-opinion verdict is not in the original record');
+  assert.equal(so.recorded_has_second_opinion_outcome, true, 'the second-opinion verdict is in the original record');
+  assert.equal(so.chain_after[0].second_opinion_outcome, 'FAIL');
   assert.deepEqual(so.chain_after[0].findings, [{ id: 'S1', source: 'codex', severity: 'major', disposition: 'not applicable' }]);
   // (3) a second original review needs an owner RETRY; behind one, the same finding id is recorded again and nothing links the two.
   const ids = s.finding_ids_reused_across_executions;

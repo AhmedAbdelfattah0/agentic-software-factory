@@ -161,7 +161,7 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
   const repo = join(root, 'repo');
   for (const d of ['src', 'docs', join('.specs', 'plans')]) mkdirSync(join(repo, d), { recursive: true });
   writeFileSync(join(repo, 'docs', 'in.txt'), 'input v1');
-  spawnSync('git', ['init', '-q'], { cwd: repo });
+  spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: repo }); // the same branch on every host, whatever init.defaultBranch says
 
   const bin = join(root, 'bin');
   mkdirSync(bin);

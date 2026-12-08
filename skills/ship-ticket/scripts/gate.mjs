@@ -666,8 +666,9 @@ const builderOf = (state, identity) => (state.builders ?? []).find((b) => sameId
  * `policy` is set by the engine, never by an input: `secondOpinion` 'required' (default) or 'optional'
  * (validated when present: a unit review of a unit that is not risky), and `confirmationSecondOpinion`
  * 'none' (default: not read), 'optional' or 'required' (a risky unit's targeted confirmation).
- * `recordVerdicts` (engine-set from config.auditRecord, W3-record) only adds keys to an accepted
- * record, after the existing ones: an original gets primary_outcome, second_opinion_outcome,
+ * Every accepted original records `second_opinion_outcome` (null without a second opinion; ASTF-156: the merge
+ * step reads it), last. `recordVerdicts` (engine-set from config.auditRecord, W3-record) only adds keys to an
+ * accepted record, after the existing ones: an original gets primary_outcome, second_opinion_outcome,
  * second_opinion_identity and reconciliation (reconciliation.summary normalized by boundedSummary,
  * never refused); a confirmation gets primary_outcome. It never changes a decision.
  */
@@ -778,7 +779,9 @@ export function gateReview(input, policy = {}) {
     ...(rcaFirst.length ? { rca_required: rcaFirst.map((k) => k.key) } : {}),
     ...(policy.rcaVerdict === true ? { rca_verdict: { remedy_carried_out: verdict.remedy_carried_out, approach_changed: verdict.approach_changed, evidence: String(verdict.evidence).slice(0, SUMMARY_MAX) } } : {}),
     ...(policy.recordVerdicts === true ? { primary_outcome: p.outcome, second_opinion_outcome: hasSo ? so.outcome : null,
-      second_opinion_identity: hasSo ? so.reviewer_identity : null, reconciliation: boundedSummary(input.reconciliation.summary) } : {}) };
+      second_opinion_identity: hasSo ? so.reviewer_identity : null, reconciliation: boundedSummary(input.reconciliation.summary) }
+      // ASTF-156: the second opinion's verdict is part of every original record (the merge reads it: merge-ops engineFailures); it decides nothing here
+      : { second_opinion_outcome: hasSo ? so.outcome : null }) };
   if (overflow) {
     return { ok: true, code: 'review_terminal', judgment_point: true, terminal: true, record,
       reasons: ['overflow FAIL is terminal: no repair opens; continuing needs an explicitly authorized retry (RUN-STATE RETRY linked to this execution)'] };

@@ -17,7 +17,7 @@ import * as io from './engine-io.mjs';
 import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { retryEvent, securityEvents, classedAuthority, actorClass } from './engine-authority.mjs';
-import { deviationReview, applyDeviationRows, standingObjectiveFail } from './engine-deviation.mjs'; // ASTF-133
+import { deviationReview, applyDeviationRows, standingObjectiveFail, openDeviations } from './engine-deviation.mjs'; // ASTF-133
 import { declaredInputs, droppedKey, recordPending, securityRowsRefusal as declRowsRefusal, applySecurityRows, omissionRefusal, unjudgedRefusal, checkMissingRefusal, checkUnprovenRefusal, checkSpecs, checkResults, unverifiedChecks } from './engine-security-decl.mjs'; // ASTF-134
 import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
@@ -29,7 +29,7 @@ import { rcaGate, openRemedy } from './engine-rca.mjs'; // ASTF-137
 import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
 import { shipStage, retainedStagePolicy, requiredArtifacts } from './stage-obligations.mjs';
 import { earlyChecksOn } from './engine-dag.mjs';
-import { proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proveMoved, proofInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure, recordResult, consumeRerun } from './engine-prove.mjs'; // S5, B02, B59
+import { mergeBase, proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proveMoved, proofInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure, recordResult, consumeRerun } from './engine-prove.mjs'; // S5, B02, B59
 import { successionOn, parserOf, prepareRedTree, removeRedTree, forgetRedTree, redRunEnv, generationReview, successionShipRefusal, recordReviewed, recordRenewal } from './engine-succession.mjs'; // PR-4b
 import { spawnSpec } from './carrier.mjs';
 import { reclassify, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
@@ -74,7 +74,9 @@ function finalReviewRefusal(S, input) {
 }
 
 /** ASTF-137: the latest RCA generation has not had its review accepted yet (a base or correction generation recorded in between does not close it). */
-const rcaReviewOwed = (S) => { const gens = S.succession?.generations ?? [], g = gens.filter(x => x.rca).at(-1); return Boolean(g) && !gens.some(x => x.g >= g.g && x.renewed?.review)
+// ASTF-156: and a deviation carrying an RCA (a CI correction of a recurring failure) owes it too, until an accepted original covers it
+const rcaReviewOwed = (S) => openDeviations(S).some(d => d.rca) || rcaGenOwed(S);
+const rcaGenOwed = (S) => { const gens = S.succession?.generations ?? [], g = gens.filter(x => x.rca).at(-1); return Boolean(g) && !gens.some(x => x.g >= g.g && x.renewed?.review)
   // (a RETRY or another route may have run that first review: an accepted original that recorded the verdict closes it too)
   && !(S.review_chain ?? []).some(r => r.kind === 'original' && r.rca_verdict && (r.generation ?? 0) >= g.g); };
 
@@ -342,7 +344,9 @@ async function reviewGate(E, given, candidate) {
   if (securityOn(S)) applySecurityRows(S, input, E.securityRows, v.record); // ASTF-134 (add-only: rejections and omissions)
   S.review_chain.push(v.record);
   recordDisputes(S, disputes, input.review_execution); // F12a: run-wide and add-only; disputedRefusal reads it
-  if (input.kind === 'original') { S.freeze = { candidate, seq: S.seq ?? 0, ...(idAt ? { base: idAt.base } : {}) }; S.frozen_candidate = candidate; }
+  // ASTF-156: an unpinned run (no S.base, no identity stage) records the merge base the review saw: the merge step binds the proof's range to it
+  // ASTF-156: the freeze's merge_base is the one the DISPATCHER says its reviewers were launched on, never a live read (unnamed: range_unbound)
+  if (input.kind === 'original') { const mb = !idAt && S.base == null ? input.reviewed_merge_base ?? null : null; S.freeze = { candidate, seq: S.seq ?? 0, ...(mb ? { merge_base: mb } : {}), ...(idAt ? { base: idAt.base } : {}) }; S.frozen_candidate = candidate; }
   if (input.kind === 'original' && idAt) note(S, 'BASE_FROZEN', { review_execution: input.review_execution, ...idAt.base });
   if (tk) S.test_kinds.freeze_evidence = tk.evidence_id; // informational: no decision reads it (F4/S1/S2 bind through the record)
   if (v.repair) {
@@ -479,8 +483,12 @@ export function citationRefusal(sec) {
 function leafRedRefusal(E) {
   const S = E.S, readers = new Map();
   const consumed = new Set(Object.values(S.nodes).filter(n => n.state === 'done').flatMap(n => n.deps));
+  // ASTF-156: a deviation's corrective work (a CI correction after SHIP_READY) is no reviewer-requested strengthening: a RED spec it
+  // wrote is re-judged here on every run, a node with a done dependent too, so a test-defect correction never ships weakened RED evidence
+  // the paths the work ACTUALLY changed (recorded at completion); a record from before that has only its allowed writes
+  const deviated = (n) => (S.repairs ?? []).some(r => r.kind === 'deviation' && r.state === 'done' && (n.redSpecs ?? []).some(sp => (Array.isArray(r.changed) ? r.changed : r.writes ?? []).some(p => overlap(sp.file, p))));
   for (const [d, n] of Object.entries(S.nodes)) {
-    if (n.state !== 'done' || consumed.has(d) || !(n.redSpecs ?? []).length) continue;
+    if (n.state !== 'done' || (consumed.has(d) && !deviated(n)) || !(n.redSpecs ?? []).length) continue;
     const ev = S.gates?.red?.[d];
     if (!ev || typeof ev !== 'object' || !Object.hasOwn(S.gates.red, d)) continue;
     let what;

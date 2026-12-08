@@ -131,12 +131,13 @@ import { opResult } from './engine-attempts.mjs';
 import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mjs'; // ASTF-171
 import { deliverReports, reportingAuthorized } from './defect-report.mjs'; // ASTF-172
 import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
-import { deviationRequest } from './engine-deviation.mjs'; // ASTF-133
+import { deviationRequest, openDeviations } from './engine-deviation.mjs'; // ASTF-133
 import { securityRequest, securitySubjects, checkResults, exactRel } from './engine-security-decl.mjs'; // ASTF-134
 // ---- PR-6b merge (begin) ----
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
 import { cleanupWorkspace } from './workspace-cleanup.mjs'; // ASTF-160
+import { CORRECT_OP, settleCorrection } from './ci-recovery.mjs'; // ASTF-156
 import { baseTip, fetchObjects, planSync, applySync, syncRefs, pin, unpin, advanceLocalBase, localBaseDiverged, blobAt, fileBlob, markerLines, blobContent, isAncestor } from './base-recovery.mjs'; // ASTF-135
 // ---- PR-6b merge (end) ----
 
@@ -996,6 +997,7 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
   if (isDeployOp(o)) return settleDeploy(J, ctx, o); // ASTF-158: a deployment trigger (never replayed; see deploy-ops.mjs)
   if (isMergeOp(o)) return settleMerge(J, ctx, o); // PR-6b: merge, probe and validate ops (never replayed; see merge-ops.mjs)
   if (o.kind === 'call' && o.op === 'deviate') return o; // ASTF-133: idempotent by id: its own step makes the call again
+  if (o.kind === 'call' && o.op === CORRECT_OP) { const t = ctx.ticket(o.ticket); return settleCorrection(J, t ? deps.readState(t) : null, o); } // ASTF-156: the same, read from the engine state
   if (o.kind === 'call' && o.op === SYNC_OP) return o; // ASTF-135: a base move resumes from its recorded phase and the actual Git and engine state (its own step)
   if (o.kind === 'call') { // an interrupted succession call: it may have taken effect, so it is never repeated
     // ASTF-137: a `gate rca` or `succeed` call the engine DID commit is read from the engine's own state (the repair carrying this call's `ref`; the
@@ -1094,7 +1096,7 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
         + `\nEach reviewer's coverage of the disputed places (outcome, reviewed_paths, reasoned_exclusions): ${JSON.stringify(Object.fromEntries(Object.entries(artifacts ?? {}).map(([k, a]) => [k, { reviewer: a.reviewer_identity, outcome: a.outcome, reviewed_paths: a.reviewed_paths ?? null, reasoned_exclusions: a.reasoned_exclusions ?? null }])))}`
       : `Review per references/review.md. Reply with ONLY the JSON ${leg === 'primary' ? 'primary' : 'second_opinion'} artifact of gate review for candidate ${facts.candidate_id}.${leg === 'primary' ? ' When parity is triggered add "graded_artifacts": { "parity": "<digest of the graded parity artifact>" } to it (and "repair_ownership" when the run has a repair ownership); the engine reads them from your artifact.' : ''}`
         + (leg === 'primary' && reval.length ? ` ASTF-140 (BRD 11.5, 12.7): these findings were REJECTED by the review the repair answers. A rejection can rest on code the repair did not write: re-assess each against the repaired candidate and add "revalidated_rejections": [{ "finding_id", "source", "holds": true (the rejection still stands) | false (the finding now stands), "evidence" }] to your artifact, and list in "failed_findings" every repaired finding whose fix did not hold (an empty array when all held): ${JSON.stringify(reval)}` : '')
-        + (rcaNote ? ` This candidate is the outcome of a recorded root-cause remedy (BRD 12.9-12.12). Judge, in addition to the full review, the remedy below and record it in your artifact as rca_verdict = { remedy_carried_out: boolean (carried out as recorded, by the changed work you read), approach_changed: boolean (a MATERIALLY different approach from the failed repairs: a reworded, padded or relocated restatement is not a change), evidence: string (what in the work shows it) }. A verdict of false on either means this review FAILs, with its finding: ${JSON.stringify(rcaNote)}` : ''),
+        + (rcaNote ? ` This candidate is the outcome of ${Array.isArray(rcaNote) ? `${rcaNote.length} recorded root-cause remedies` : 'a recorded root-cause remedy'} (BRD 12.9-12.12). Judge, in addition to the full review, ${Array.isArray(rcaNote) ? 'EVERY remedy below (one verdict covering all: true only when each holds)' : 'the remedy below'} and record it in your artifact as rca_verdict = { remedy_carried_out: boolean (carried out as recorded, by the changed work you read), approach_changed: boolean (a MATERIALLY different approach from the failed repairs: a reworded, padded or relocated restatement is not a change), evidence: string (what in the work shows it) }. A verdict of false on either means this review FAILs, with its finding: ${JSON.stringify(rcaNote)}` : ''),
     ...(leg !== 'reconcile' && facts.refused ? [`The gate refused the previous review of this execution (${facts.refused.code}: ${JSON.stringify(facts.refused.reasons)}): return a complete, consistent artifact. What it found below is carried into this review by the supervisor: do not drop it, and make your verdict, findings and rows consistent with it (a FAIL row needs your FAIL and a finding to fix). ${JSON.stringify(facts.refused.carried)}${facts.refused.unverified_claims_to_reexamine ? ` Claims the engine did not accept, to examine again yourself: ${JSON.stringify(facts.refused.unverified_claims_to_reexamine)}` : ''}`] : []),
     // ASTF-133: the primary reviewer judges each recorded deviation's purpose against the approved objective (review.md "Deviation rows")
     ...(leg === 'primary' && kind === 'original' && facts.deviations?.length ? [`Recorded technical deviations (add deviation_rows [{ id, outcome: PASS | FAIL, evidence }] to your artifact, one row each): ${JSON.stringify(facts.deviations)}`] : []),
@@ -1259,6 +1261,36 @@ const failuresOf = (ops) => (id) => {
   const mine = ops.filter((o) => `${o.route?.provider}:${o.route?.modelMap?.strong}` === id);
   return { n: mine.length, at: mine.at(-1)?.result?.at };
 };
+/** ASTF-141/156: the strong-tier route of a read-only diagnosis, as the RCA picks it: the configured candidates, a failed one cooling. */
+function strongRoute(S, failed, now) {
+  let strong;
+  try { strong = routeCandidates('strong', S?.config ?? {}); } catch (e) { return { refused: e.message }; }
+  if (!strong.length) return { route: { provider: S?.config?.provider, modelMap: {}, billing: S?.config?.billing } };
+  const pick = chooseRoute(strong, failuresOf(failed), now, ROUTE_PACING);
+  return pick.route ? { route: routeOf(S, pick.route), requested: { provider: pick.route.provider, model: pick.route.model } } : { retry_after_ms: pick.retry_after_ms };
+}
+/**
+ * ASTF-156: whether a recorded agent op's PROVIDER failed: its process failed or never ran, or it printed an error envelope (or none)
+ * with exit 0. Distinct from a reply that is readable but does not answer the contract (agentJson null on a good envelope).
+ */
+function agentFailed(o) {
+  if (o?.result?.outcome !== 'ran') return true;
+  const text = readText(o.files.out);
+  if (text === null) return true;
+  const msg = finalMessage(o.route.provider, text);
+  return msg.is_error === true || typeof msg.text !== 'string';
+}
+/**
+ * The root-cause remedies a review must judge (rca_verdict): `rca` (a generation's or a released unit's) and, on an original final
+ * review, the RCA an open deviation carries (ASTF-156: a CI correction of a recurring failure), a successor generation's review
+ * included: the gate owes the verdict for either (engine-gates rcaReviewOwed). -> null | one remedy | [every remedy].
+ */
+export function owedRemedies(S, { unit = null, kind, rca = null }) {
+  const devRca = !unit && kind === 'original' ? openDeviations(S ?? {}).filter((d) => d.rca).at(-1)?.rca ?? null : null;
+  const note = (r) => ({ cause: r.cause, remedy: r.remedy, verification: r.verification, finding_keys: r.finding_keys });
+  const remedies = [rca, devRca].filter(Boolean).map(note);
+  return remedies.length > 1 ? remedies : remedies[0] ?? null;
+}
 /** The final message of a finished agent op as JSON, or null. */
 function agentJson(o) {
   const text = readText(o.files.out);
@@ -1318,6 +1350,13 @@ function secondVerdict(o) {
  * Review dispatch and collection for one review execution: legs in order, then ONE collect op (gate review once). The second
  * opinion takes the approved manifest routes in order, one attempt each (PR-5b, S7 Option A; see the header).
  */
+/** merge-base(HEAD, base) of the worktree (engine-prove mergeBase of an unpinned run): null with no base or no git work tree, undefined when git failed in one. */
+const reviewMergeBase = (cwd, base) => {
+  if (!base || !existsSync(join(cwd, '.git'))) return null;
+  const r = spawnSync('git', ['merge-base', 'HEAD', base], { cwd, encoding: 'utf8', timeout: 60000 });
+  return r.status === 0 ? r.stdout.trim() : undefined;
+};
+
 async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // ASTF-137: a UNIT review is this same dispatch over the unit's verified evidence (gate unit-review); only its names, its chain and its risk differ
   const repo = ctx.repo(t), prefix = (unit ? `u${kind === 'original' ? 'review' : 'confirmation'}.${unit}` : kind === 'original' ? 'review' : 'confirmation');
@@ -1333,7 +1372,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const released = unit && kind === 'original' ? unitRemedy(S, unit, (S?.unit_reviews?.[unit]?.chain ?? []).findLast((r) => ['original', 'confirmation'].includes(r.kind))?.review_execution) : null; // the remedy this unit review releases
   const rcaSrc = genRca ?? released?.rca ?? null;
   if (!unit) { const c = await challengeStep(J, ctx, t, S, facts); if (c) return c; } // before any review leg of this execution
-  const rcaNote = rcaSrc ? { cause: rcaSrc.cause, remedy: rcaSrc.remedy, verification: rcaSrc.verification, finding_keys: rcaSrc.finding_keys } : null;
+  const rcaNote = owedRemedies(S, { unit, kind, rca: rcaSrc });
   const soName = (i) => (i === 0 ? 'second' : `second-${i + 1}`);
   const soRoute = (r) => routeOf(S, r);
   const requestedOf = (r) => ({ provider: r.provider, model: r.model });
@@ -1341,6 +1380,11 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // (hashed: a long unit name must stay within the journal's id bound)
   const bound_to = unit || facts.units_consumed ? [facts.candidate_id, facts.units_consumed ?? null] : null;
   const opx0 = bound_to ? `${rx}.e-${createHash('sha256').update(JSON.stringify(bound_to)).digest('hex').slice(0, 10)}` : rx;
+  // ASTF-156 (BRD 11.7): on an unpinned run the legs are keyed by the merge base their reviewers are launched on, and the collection names
+  // that one to the gate (which records no other): a base that moved before collection gets fresh legs; an unreadable base waits
+  const mb = !unit && kind === 'original' && S?.base == null ? reviewMergeBase(t.worktree, S?.config?.base) : null;
+  if (mb === undefined) return { waiting: 'review merge base unreadable' };
+  const keyed = mb ? `${opx0}.b-${mb}` : opx0;
   // ASTF-165 (BRD 12.5, 17.3, 17.4): a gate refusal of the reviewers' artifact is recovered by fresh legs, told why. What the
   // refused review found is carried into the fresh submission by the supervisor (preserve), so a later reviewer only ADDS to it:
   // nothing is lost or reviewed away, and the gate still judges the whole. Repeats are paced like a provider hold, never counted
@@ -1348,7 +1392,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const refused = refusedReviews(J, repo, t, prefix, opx0);
   const earlier = refused.map(refusedInput);
   if (earlier.some((x) => x === null)) return { blocked: await J.block(t.key, 'review_refused', `a refused review of ${rx} found problems in a form that cannot be carried over: its input is kept on the op`, { op_id: refused.at(-1).op_id, gate_code: refused.at(-1).result.code }) };
-  const opx = refused.length ? `${opx0}.f${refused.length}` : opx0;
+  const opx = refused.length ? `${keyed}.f${refused.length}` : keyed;
   if (refused.length) {
     const wait = refused.length > 1 && !J.op(opId(repo, t.key, `${prefix}.primary`, opx)) ? providerWait(ctx, refused.length - 1, endedAt(refused.at(-1)), 'review_refused') : null;
     if (wait) return wait;
@@ -1483,7 +1527,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // reconcile a clean review. A single reviewer's findings keep the existing disposition leg (nothing to debate between reviewers).
   const asm = assembleDispositions(artifacts.primary, light ? null : artifacts.second_opinion, earlierFixFindings(reviewRecordsOf(S)));
   // the gate-level fields only the primary reviewer can know ride on its own artifact; the reconciler can no longer supply (or invent) them
-  const gen = { ...lift, ...ub, ...uc, ...(generation ? { generation } : {}) }; // the unit binding and consumed evidence are the engine's, over anything lifted
+  const gen = { ...lift, ...ub, ...uc, ...(generation ? { generation } : {}), ...(mb ? { reviewed_merge_base: mb } : {}) }; // the unit binding and consumed evidence are the engine's, over anything lifted
   if (!asm.disputed.length) {
     const summary = asm.dispositions.length ? `deterministic: ${asm.dispositions.length} finding(s) agreed by both reviewers` : 'deterministic: no findings';
     return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts, reconciliation: { dispositions: asm.dispositions, summary }, ...gen, ...rows }, provenance, unit, opx }); // ASTF-133: the primary's deviation rows, as on the exchange path
@@ -1515,7 +1559,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
 
 const refusedReviews = (J, repo, t, prefix, opx) => {
   const head = opId(repo, t.key, prefix, opx);
-  return opsOf(J, t.key).filter((o) => o.op_id.startsWith(head) && /^(\.f\d+)?(\.r\d+)?$/.test(o.op_id.slice(head.length))
+  return opsOf(J, t.key).filter((o) => o.op_id.startsWith(head) && /^(\.b-[0-9a-f]{40}(?:[0-9a-f]{24})?)?(\.f\d+)?(\.r\d+)?$/.test(o.op_id.slice(head.length))
     && o.state === 'recorded' && o.result?.outcome !== 'collected' && ARTIFACT_REFUSALS.has(o.result?.code));
 };
 const endedAt = (o) => { try { return statSync(o.files.out).mtimeMs; } catch { return NaN; } };
@@ -2051,7 +2095,7 @@ async function stepTicket(J, ctx, t) {
   const { deps } = ctx;
   const ops = opsOf(J, t.key);
   // PR-6a: a publication op that is WAITING (re-armed at intent, no pid) is not live work: its decision is publishStep's
-  const busy = (o) => live(o) && !(o.kind === 'call' && (o.op === 'deviate' || o.op === SYNC_OP)) && !(sameOpRetry(o) && o.state === 'intent' && !o.pid && (o.wait || o.failures)); // PR-6b: a waiting merge op too; ASTF-135: a base move is continued by its own step
+  const busy = (o) => live(o) && !(o.kind === 'call' && [CORRECT_OP, 'deviate', SYNC_OP].includes(o.op)) && !(sameOpRetry(o) && o.state === 'intent' && !o.pid && (o.wait || o.failures)); // PR-6b: a waiting merge op too; ASTF-135: a base move is continued by its own step
   if (ops.some(busy)) return { skipped: 'op_live', ops: ops.filter(busy).map((o) => o.op_id) };
   const S = deps.readState(t);
   // ASTF-131: a ticket pinned to a Factory version is supervised only by that version's copy (main hands a wave's tick to it);
@@ -2278,6 +2322,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   const repos = new Map();
   const ctx = { deps, strategy: w.merge_strategy, secondRoutes: w.second_routes, publication: w.publication, ticket: (k) => byKey.get(k) ?? null,
     manifest: w.manifest, launch, act, // manifest/launch/act: PR-6b merge-ops
+    agentJson, agentFailed, providerWait, strongRoute, agentBound: AGENT_BOUND_MS, // ASTF-156: CI recovery's diagnosis reuses the RCA's agent op and the provider pacing
     repo: (t) => { if (!repos.has(t.key)) repos.set(t.key, deps.repoOf(t)); return repos.get(t.key); } };
   const priorSupervisor = process.env[SUPERVISOR_ENV];
   process.env[SUPERVISOR_ENV] = w.manifest.wave_id; // the synchronous engine children of this tick (succeed, archive, reconcile) inherit it
@@ -2697,9 +2742,12 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     // with that ticket, or moves with it (its running ops keep `liveOps` true)
     // ASTF-147: a failed provider paced by the same back-off (`parked: provider_failed`, with its retry_after_ms) is the other self-ending wait
     const parkedOf = (k) => r.out.tickets?.[k]?.parked;
-    const selfEnding = (p) => p === 'provider_failed' || p === 'route_unavailable' || p === 'environment_fault'; // ASTF-141: a cooling writer route ends by itself too; ASTF-172: so does a paced environmental retry (bounded by ENVIRONMENT_RETRIES)
+    const selfEnding = (p) => ['provider_failed', 'route_unavailable', 'ci_pending', 'environment_fault', 'ci_correction_transient'].includes(p); // ASTF-141: a cooling writer route ends by itself too; ASTF-156: so does a corrected head's paced CI re-read; ASTF-172: and a paced environmental retry (bounded by ENVIRONMENT_RETRIES)
     // ASTF-135: a base move in flight waiting on the remote (a retried read) or on its own engine call is a self-ending wait too
-    const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || selfEnding(parkedOf(k)) || SYNC_RETRY_WAITS.has(r.out.tickets?.[k]?.waiting);
+    // ASTF-156 (BRD 17.4): a correction call or a CI read that keeps failing unchanged stops being a wait after the environmental retry
+    // bound: `run` returns naming it, the state is kept and the next run reads again (a check in progress, like a workflow run in progress, is active verification and keeps waiting)
+    const unchanged = (k) => { const t = r.out.tickets?.[k]; return (t?.parked === 'ci_correction_transient' && t.attempts >= ENVIRONMENT_RETRIES) || (t?.parked === 'ci_pending' && t.cause !== 'ci_running' && t.checks >= ENVIRONMENT_RETRIES); };
+    const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || (selfEnding(parkedOf(k)) && !unchanged(k)) || SYNC_RETRY_WAITS.has(r.out.tickets?.[k]?.waiting);
     const slotHold = (k) => (r.out.tickets?.[k]?.held !== undefined && r.out.tickets[k].held !== 'admission' ? r.out.tickets[k].held : r.out.held?.[k]);
     const decided = (k) => (['blocked_dep', 'waiting_owner', 'failed', 'corrupt'].includes(r.out.decisions?.[k]) ? r.out.decisions[k] : null); // not stepped: its readiness decision names why
     const per = Object.fromEntries(keys.map((k) => [k, end(k) ?? (dl(k)?.wait ? `delivering:${dl(k).wait}` : silent(k).length ? 'unsettled' : waits(k) ? 'held' : parkedOf(k) ? `parked:${parkedOf(k)}` : slotHold(k) ? `held:${slotHold(k)}` : unsure(k).length ? 'ambiguous' : decided(k) ? `waiting:${decided(k)}` : 'running')]));
@@ -2707,10 +2755,10 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
       : dl(k) ? dl(k).why ?? null
       : silent(k).length ? { unsettled: silent(k).map((o) => ({ op: o.op_id, pgid: o.pgid, note: o.last_probe })) }
       : rec(k) && rec(k).shipped !== true ? { merge: rec(k).merge ?? null, validation: rec(k).validation ?? null, reasons: rec(k).reasons ?? null, failures: rec(k).failures ?? null }
-        : waits(k) ? { held: parkedOf(k) === 'environment_fault' ? 'environment' : selfEnding(parkedOf(k)) ? 'provider' : 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
+        : waits(k) ? { held: parkedOf(k) === 'ci_pending' ? 'ci_pending' : parkedOf(k) === 'environment_fault' ? 'environment' : parkedOf(k) === 'ci_correction_transient' ? 'ci_correction' : selfEnding(parkedOf(k)) ? 'provider' : 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
         : decided(k) && !parkedOf(k) && !slotHold(k) ? { decision: decided(k) }
         : slotHold(k) && !parkedOf(k) ? { held: slotHold(k) }
-        : parkedOf(k) ? { parked: r.out.tickets[k].parked, reason: r.out.tickets[k].reason ?? null, cause: r.out.tickets[k].cause ?? null,
+        : parkedOf(k) ? { parked: r.out.tickets[k].parked, reason: r.out.tickets[k].reason ?? null, cause: r.out.tickets[k].cause ?? null, ...(r.out.tickets[k].retry_after_ms ? { retry_after_ms: r.out.tickets[k].retry_after_ms } : {}),
           waiting: Object.values(doc?.ops ?? {}).filter((o) => o.ticket === k && o.wait?.cause).map((o) => ({ op: o.op, cause: o.wait.cause })) }
           : unsure(k).length ? { ambiguous: unsure(k).map((o) => ({ op: o.op_id, probes: o.probes ?? 0 })) } : null]).filter(([, v]) => v));
     // running = a launched process of work that is moving: not an op waiting at intent, not an ambiguous op or the read-only probes of one

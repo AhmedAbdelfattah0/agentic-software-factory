@@ -326,7 +326,7 @@ function rerunSet(S, inputs, prior) {
 }
 
 /** The merge base of HEAD and the run's base (the base the candidate is measured from), or null. */
-function mergeBase(E) {
+export function mergeBase(E) {
   const b = baseOf(E);
   if (!b) return null;
   const r = onBase(E.S, () => spawnSync('git', ['merge-base', 'HEAD', b], { cwd: E.ctx.repoRoot, encoding: 'utf8', timeout: 60000 }));

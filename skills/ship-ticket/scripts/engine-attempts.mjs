@@ -21,7 +21,7 @@ import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair, unitReviewOn, riskOf } from './engine-unit-review.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
 import { recordRepaired, candidateReader, canonPath } from './engine-succession.mjs';
-import { neededPaths, openDeviations, exactPaths } from './engine-deviation.mjs'; // ASTF-133
+import { neededPaths, openDeviations, owns } from './engine-deviation.mjs'; // ASTF-133
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 import { recordDeclaration } from './engine-security-decl.mjs'; // ASTF-134
 
@@ -179,11 +179,6 @@ const planBefore = (a) => (a.plan_before_file ? io.readIfExists(a.plan_before_fi
  * Record a retired (quiescent) attempt from its envelope: done, an automatic retry, a violation or a failure. Settle an attempt's outcome. A failed `rca` remedy is superseded by a new RCA
  * (`gate rca`), also when it CHANGED the work (`edited`, with the paths in `changed`): the partial edits stay in the work tree and the new RCA builds on what is valid.
  */
-/** Whether `p` lies in write set `allowed`: under an entry, except that a deviation-added path is owned exactly, never as a subtree (Codex-5). */
-function owns(S, p, allowed) {
-  const exact = exactPaths(S);
-  return allowed.some(w => (exact.has(w) ? p === w : under(p, [w])));
-}
 function record(E, a, item, env) {
   recordOutcome(E, a, item, env);
   if (item?.kind === 'rca' && item.state === 'failed') { const c = baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions); item.edited = !c.candidate_id || c.candidate_id !== item.start_candidate; if (item.edited) { item.changed = changes(E, a) ?? item.changed ?? null; if (item.changed && item.changed.every(p => under(p, a.allowed))) rebindFps(E, item.changed); } } // (a candidate that cannot be read is no proof the work is untouched; the remedy's own authorized edits are no drift, finished or not: the next RCA builds on them)
@@ -208,7 +203,7 @@ function recordOutcome(E, a, item, env) {
     return;
   }
   if (env.exit_code === 0 && !env.spawn_error && providerOk(a.provider, out)) {
-    const outside = changed.filter(p => !owns(S, p, a.allowed));
+    const outside = changed.filter(p => !owns(S, p, a.allowed, a.kind === 'repair' ? a.node : null)); // ASTF-156: a deviation's work owns its named paths exactly
     if (outside.length) {
       item.state = 'failed'; item.reason = 'wrote outside its write set: ' + outside.join(', ');
       pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason); // a write outside its authority is the owner's, for a remedy too: never recovered or rebound
@@ -231,7 +226,10 @@ function recordOutcome(E, a, item, env) {
     item.state = 'done'; item.reason = null;
     recordDeclaration(S, a, item, out); // ASTF-134: a done builder's security declaration (add-only; nothing without one)
     if (a.kind === 'node') item.fps = io.fingerprints(E.ctx.repoRoot, [...item.reads, ...item.writes]);
-    else completeRepair(E, item, a, changed.length ? changed : item.writes);
+    else {
+      if (item.kind === 'deviation') item.changed = [...changed]; // ASTF-156: what the corrective work ACTUALLY changed (ship-ready re-judges the RED specs among them)
+      completeRepair(E, item, a, changed.length ? changed : item.writes);
+    }
     return;
   }
   // ASTF-141 (BRD 17.5, 17.7): a provider that says "not now" is no failed attempt of the work: the route cools and the node goes to an eligible one. Writes
@@ -353,7 +351,7 @@ function completeRepair(E, repair, a, paths) {
   S.review_chain.push({ review_execution: repair.review_execution, kind: 'repair', old_candidate: repair.old_candidate ?? null,
     new_candidate: c.candidate_id, write_set: [...repair.writes], attempt_id: a.attempt_id });
   note(S, 'REPAIR_RECORDED', { review_execution: repair.review_execution, new_candidate: c.candidate_id });
-  S.freeze = { candidate: c.candidate_id, seq: S.seq, ...(S.freeze?.base ? { base: S.freeze.base } : {}) }; // S-28a: the base of record is kept
+  S.freeze = { candidate: c.candidate_id, seq: S.seq, ...(S.freeze?.merge_base ? { merge_base: S.freeze.merge_base } : {}), ...(S.freeze?.base ? { base: S.freeze.base } : {}) }; // S-28a: the base of record is kept (ASTF-156: and the reviewed merge base; a confirmation reviews no base move)
   S.frozen_candidate = c.candidate_id;
   recordRepaired(E, c.candidate_id, c.paths ?? []); // PR-4b: a succession run records the repaired candidate's manifest (no-op otherwise)
 }
@@ -426,7 +424,7 @@ export function completedValid(E, a, env) {
   const now = io.snapshot(E.ctx.repoRoot);
   if (!now || !a.pre_snapshot) return false;
   const changed = io.diffSnapshots(a.pre_snapshot, now).filter(p => !under(p, a.excluded));
-  return changed.every(p => owns(E.S, p, a.allowed) || (p === E.P.planRel && workerRunStateAppend(planBefore(a), io.readIfExists(E.P.plan))));
+  return changed.every(p => owns(E.S, p, a.allowed, a.kind === 'repair' ? a.node : null) || (p === E.P.planRel && workerRunStateAppend(planBefore(a), io.readIfExists(E.P.plan))));
 }
 
 /**

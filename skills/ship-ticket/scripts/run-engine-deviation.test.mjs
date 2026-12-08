@@ -31,7 +31,7 @@ import { writeFileSync, readFileSync, mkdirSync, existsSync, readdirSync } from 
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { POSIX, fixture, passReview, failReview, primaryReview, runStateEvents, waitUntil, delay, narrativeDigest, BEGIN, END } from './engine-test-fixture.mjs';
+import { POSIX, fixture, passReview, failReview, confirmReview, primaryReview, runStateEvents, waitUntil, delay, narrativeDigest, BEGIN, END } from './engine-test-fixture.mjs';
 import { examRows } from './engine-test-fixture.mjs';
 import { contractFor, checkScope } from './check-pr-scope.mjs';
 import { publishBody } from './publish-ops.mjs';
@@ -1402,4 +1402,227 @@ test('delta 4 (declined boundary pinned): a refused review records nothing; the 
   const rule = [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }, ...fx.ids.map(id => ({ subject_id: id, outcome: 'PASS', evidence: SEC_SPEC }))];
   refused(fx.gate('review', { ...cached, primary: primaryReview(cand, { rule_rows: rule }) }), 'deviation_outside_objective');
   assert.deepEqual(chainOriginal(fx).deviation_failed, ['dev-x']);
+});
+
+// ------------------------------------------------------------------ ASTF-156: a CI correction after SHIP_READY (the supervisor's recovery route)
+
+/** One node a, reviewed and SHIP_READY; `fix` is the corrective work's behaviour. */
+function shippedRun(t, fix) {
+  const fx = fixture(t, { commit: true, config: { testCommands: PROOF }, nodes: [{ id: 'a', writes: ['src/a.txt'] }], behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: fix } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', review(fx, 'rx-1')));
+  ok(fx.gate('ship-ready', {}));
+  return fx;
+}
+const ciDeviation = (fx, id = 'ci-0123456789ab') => deviate(fx, { id, authorized_by: 'factory:supervisor', node: 'a', brief: prompt(fx, 'fix'), reason: 'CI correction of the published head: implementation defect' });
+
+test('ASTF-156: a factory CI correction recorded after SHIP_READY (brief-only, id keyed by the head) is driven, owes the deviation\'s fresh original (no RETRY) and reaches SHIP_READY on a NEW candidate that publication accepts; the same id again changes nothing', { skip: WIN_SKIP }, async (t) => {
+  const fx = shippedRun(t, { 'src/a.txt': 'a2 corrected' });
+  const { publishPreconditions } = await import('./publish-ops.mjs');
+  const X1 = fx.readState().ship_ready.candidate_id;
+  const r = ciDeviation(fx);
+  ok(r);
+  assert.equal(r.out.code, 'deviation_recorded');
+  assert.equal(ciDeviation(fx).out.code, 'deviation_exists', 'idempotent across interruption: the same id and content');
+  assert.equal(publishPreconditions(fx.readState(), { code: 'owner_publish' }).ok, false, 'delivery stops until the correction is reviewed');
+  assert.equal(driveNext(fx).next.command?.cmd, 'gate prove', 'ASTF-126: the corrected candidate is proved before its review');
+  ok(fx.gate('prove', {}));
+  const { next } = driveNext(fx);
+  assert.deepEqual([next.action, next.command?.input], ['dispatch', { kind: 'original', review_execution: 'rx-dev-ci-0123456789ab' }], J(next));
+  assert.equal(readFileSync(join(fx.repo, 'src', 'a.txt'), 'utf8'), 'a2 corrected', 'the corrective work ran');
+  ok(fx.gate('review', review(fx, 'rx-dev-ci-0123456789ab', ['ci-0123456789ab'])));
+  const sr = fx.gate('ship-ready', {});
+  ok(sr);
+  const S = fx.readState();
+  assert.notEqual(S.ship_ready.candidate_id, X1);
+  assert.deepEqual(publishPreconditions(S, { code: 'owner_publish' }), { ok: true, candidate: S.ship_ready.candidate_id, ship_ready_seq: S.ship_ready.seq });
+  assert.equal(runStateEvents(fx.planFile).filter((e) => e.event === 'SHIP_READY').length, 2, 'the historical SHIP_READY line stays; the new one is appended');
+  assert.ok(!runStateEvents(fx.planFile).some((e) => e.event === 'RETRY'));
+});
+
+test('ASTF-156: a CI correction worker that writes a CI definition outside its write set is refused by the engine (repair_outside_findings), never reviewed or shipped', { skip: WIN_SKIP }, (t) => {
+  const fx = shippedRun(t, { 'src/a.txt': 'a2', '.github/workflows/ci.yml': 'on: push\n' });
+  ok(ciDeviation(fx));
+  fx.cli('drive');
+  const S = fx.readState();
+  assert.equal(S.repairs.find((r) => r.id === 'deviation-ci-0123456789ab')?.state, 'failed');
+  assert.ok(S.judgments.some((j) => j.code === 'repair_outside_findings'), J(S.judgments));
+  const sr = fx.gate('ship-ready', {});
+  assert.equal(sr.out?.ok, false, 'never ship-ready'); // the stray write is also drift of the frozen candidate (post_freeze_drift)
+  assert.notEqual(fx.readState().ship_ready.candidate_id, fx.candidate());
+});
+
+const LEAF_SPEC = 'src/leaf.test.mjs';
+const UNTIL_IMPL = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\ntest('leaf', () => { assert.ok(existsSync('src/impl.txt')); });\n`;
+const WEAKENED = `import test from 'node:test';\ntest('leaf', () => {});\n`;
+
+test('ASTF-156: RED stays honest on a default run: a CI correction that rewrites the RED spec of a node with a done dependent is re-judged at ship-ready (RED invalidated, red_missing), never shipped on the old evidence', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { width: 1, testCommands: { unit: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', LEAF_SPEC], format: 'tap' } } },
+    nodes: [{ id: 'api', writes: [LEAF_SPEC], redSpecs: [{ file: LEAF_SPEC, name: 'leaf' }] }, { id: 'impl', deps: ['api'], writes: ['src/impl.txt'] }],
+    behaviour: { api: { write: { [LEAF_SPEC]: UNTIL_IMPL } }, impl: { write: { 'src/impl.txt': 'done' } }, weak: { write: { [LEAF_SPEC]: WEAKENED } } } });
+  const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: fx.repo, encoding: 'utf8' });
+  git('add', '-A'); git('commit', '-qm', 'fixture base');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  assert.equal(fx.gate('red', { node: 'api', command: 'unit' }).out?.code, 'red_accepted');
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', review(fx, 'rx-1')));
+  ok(fx.gate('ship-ready', {}));
+  ok(deviate(fx, { id: 'ci-weak', authorized_by: 'factory:supervisor', node: 'api', brief: prompt(fx, 'weak') }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', review(fx, 'rx-dev-ci-weak', ['ci-weak'])));
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.ok, false, J(r.out));
+  assert.ok(r.out.reasons.includes('red_missing'), J(r.out));
+  const S = fx.readState();
+  assert.deepEqual([S.gates.red.api, S.gates.red_invalid?.api?.changed], [undefined, [LEAF_SPEC]], 'the old evidence no longer counts (kept in red_invalid)');
+  assert.equal(S.ship_ready.candidate_id !== fx.candidate(), true, 'no SHIP_READY of the weakened candidate');
+});
+
+test('ASTF-156 supervised (real engine): after SHIP_READY of a publishing wave, the CI correction the supervisor records is carried by its own ticks: drive, the deviation\'s fresh original (no RETRY line) and a second SHIP_READY of the corrected candidate', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: PROOF, modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } }, nodes: [{ id: 'a', writes: ['src/a.txt'] }],
+    behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'a2 corrected' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', review(fx, 'rx-1')));
+  ok(fx.gate('ship-ready', {}));
+  const X1 = fx.readState().ship_ready.candidate_id;
+  writeFileSync(join(fx.root, 'fake-reviewer.cjs'), FAKE_REVIEWER);
+  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: SUP_WAVE, endpoint: 'SHIP_READY', heavy_slots: 1, publication: 'pull_request',
+    review_routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }],
+    tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch: 'feat/T-1', deps: [], dep_mode: 'merged', resources: [] }] };
+  const D = 'sha256:' + '5'.repeat(64);
+  const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
+    admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true,
+    agentSpec: (plan) => ({ file: process.execPath, args: [join(fx.root, 'fake-reviewer.cjs'), plan.provider], shell: false }) };
+  const so = { manifestPath: join(fx.root, 'W-D.wave.json'), stateDir: join(fx.root, 'journal') };
+  const jfile = join(so.stateDir, SUP_WAVE, 'journal.json');
+  const Jd = () => { try { return JSON.parse(readFileSync(jfile, 'utf8')); } catch { return null; } };
+  const groupGone = (g) => { try { process.kill(-g, 0); return false; } catch (e) { return e.code !== 'EPERM'; } };
+  t.after(() => { for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } });
+  const sup = await fx.runModule('supervisor.mjs');
+  // the correction the supervisor records for a red head (ci-recovery.mjs: its wave in the environment, a brief, keyed by the head)
+  const { deviateViaEngine } = await import(fx.moduleUrl('supervisor.mjs'));
+  deviateViaEngine({ worktree: fx.repo, key: 'T-1', run_id: 'run-1' }, { id: 'ci-0123456789ab', objective: fx.readState().plan_digest, authorized_by: 'factory:supervisor', node: 'a',
+    brief: fx.prompt('fix'), reason: 'CI correction of the published head: implementation defect' }, { wave: SUP_WAVE });
+  const settle = async () => { for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) assert.ok(await waitUntil(() => groupGone(o.pgid), 60000), `op ${o.op_id} ended`); };
+  const twice = () => runStateEvents(fx.planFile).filter((e) => e.event === 'SHIP_READY').length === 2;
+  const outs = [];
+  for (let i = 0; i < 40 && !twice(); i++) { outs.push((await sup.tick(so, deps)).out); await settle(); }
+  assert.ok(twice(), `the ticks carry the correction to a second SHIP_READY: ${J(outs.slice(-3))} ${J(Jd()?.blocked)} ${J(Object.values(Jd()?.ops ?? {}).map((o) => [o.op, o.state, o.result?.outcome]))}`);
+  const S = fx.readState();
+  assert.notEqual(S.ship_ready.candidate_id, X1);
+  assert.deepEqual(S.review_chain.filter((r) => r.kind === 'original').map((r) => r.review_execution), ['rx-1', 'rx-dev-ci-0123456789ab']);
+  assert.ok(!runStateEvents(fx.planFile).some((e) => e.event === 'RETRY'));
+  assert.deepEqual(Jd().blocked, {});
+});
+
+test('ASTF-156: a CI correction names exact paths: its work may write only them (another file of the same node is refused), and a later correction may name a file an earlier one already named', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: PROOF }, nodes: [{ id: 'a', writes: ['src/a.txt', 'src/b.txt'] }],
+    behaviour: { a: { write: { 'src/a.txt': 'a1', 'src/b.txt': 'b1' } }, fix: { write: { 'src/a.txt': 'a2' } }, fix2: { write: { 'src/a.txt': 'a3' } }, wide: { write: { 'src/a.txt': 'a4', 'src/b.txt': 'b4' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', review(fx, 'rx-1')));
+  ok(fx.gate('ship-ready', {}));
+  ok(deviate(fx, { id: 'ci-111111111111', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/a.txt'], brief: prompt(fx, 'fix') }));
+  assert.deepEqual(fx.readState().repairs.find((r) => r.id === 'deviation-ci-111111111111').writes, ['src/a.txt'], 'the work is scoped to the exact paths');
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', review(fx, 'rx-dev-ci-111111111111', ['ci-111111111111'])));
+  ok(fx.gate('ship-ready', {}));
+  // the next correction of the same failure names the same file: no claim over another deviation (the node already writes it)
+  const again = deviate(fx, { id: 'ci-222222222222', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/a.txt'], brief: prompt(fx, 'fix2') });
+  ok(again, 'a second correction of the same file is recorded');
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', review(fx, 'rx-dev-ci-222222222222', ['ci-111111111111', 'ci-222222222222'])));
+  ok(fx.gate('ship-ready', {}));
+  // a correction whose work writes a file of its node it did not name is refused (never the node's whole set)
+  ok(deviate(fx, { id: 'ci-333333333333', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/a.txt'], brief: prompt(fx, 'wide') }));
+  fx.cli('drive');
+  const S = fx.readState();
+  assert.equal(S.repairs.find((r) => r.id === 'deviation-ci-333333333333').state, 'failed');
+  assert.ok(S.judgments.some((j) => j.code === 'repair_outside_findings' && /src\/b\.txt/.test(j.reason)), J(S.judgments));
+});
+
+test('ASTF-156: ship-ready re-judges only the RED specs a correction ACTUALLY changed: a correction that may write the spec but changes only the implementation never re-opens a spec a reviewed repair strengthened earlier', { skip: WIN_SKIP }, (t) => {
+  const F2 = UNTIL_IMPL + `test('leaf2', () => { assert.ok(existsSync('src/impl.txt')); });\n`;
+  const fx = fixture(t, { commit: true, config: { width: 1, testCommands: { unit: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', LEAF_SPEC], format: 'tap' } } },
+    nodes: [{ id: 'api', writes: [LEAF_SPEC, 'src/api.txt'], redSpecs: [{ file: LEAF_SPEC, name: 'leaf' }] }, { id: 'impl', deps: ['api'], writes: ['src/impl.txt'] }],
+    behaviour: { api: { write: { [LEAF_SPEC]: UNTIL_IMPL } }, impl: { write: { 'src/impl.txt': 'done' } }, strengthen: { write: { [LEAF_SPEC]: F2 } }, tweak: { write: { 'src/api.txt': 'tweaked' } } } });
+  const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: fx.repo, encoding: 'utf8' });
+  git('add', '-A'); git('commit', '-qm', 'fixture base');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  assert.equal(fx.gate('red', { node: 'api', command: 'unit' }).out?.code, 'red_accepted');
+  ok(fx.cli('drive'));
+  assert.equal(fx.gate('review', failReview('rx-1', fx.candidate(), LEAF_SPEC, fx.prompt('strengthen'))).out?.ok, true, 'a reviewed repair strengthens the spec');
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', confirmReview('rx-1', fx.candidate())));
+  ok(fx.gate('ship-ready', {}));
+  ok(deviate(fx, { id: 'ci-tweak', authorized_by: 'factory:supervisor', node: 'api', brief: prompt(fx, 'tweak') })); // may write the spec, changes src/api.txt only
+  ok(fx.cli('drive'));
+  assert.deepEqual(fx.readState().repairs.find((r) => r.id === 'deviation-ci-tweak').changed, ['src/api.txt'], 'what the work actually changed is recorded');
+  ok(fx.gate('review', review(fx, 'rx-dev-ci-tweak', ['ci-tweak'])));
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'ship_ready', J(r.out));
+});
+
+test('ASTF-156: a correction that carries an RCA owes the EXISTING rca_verdict on its fresh original (carried out, approach changed; false is never a PASS); an RCA needs corrective work', { skip: WIN_SKIP }, (t) => {
+  const fx = shippedRun(t, { 'src/a.txt': 'a2 corrected' });
+  const rca = { cause: 'two corrections patched the symptom', remedy: 'compute the value from the input', verification: 'the test check passes' };
+  refused(deviate(fx, { id: 'ci-rca-paths', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/new.txt'], rca }), 'deviation_invalid');
+  ok(deviate(fx, { id: 'ci-rca', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/a.txt'], brief: prompt(fx, 'fix'), rca }));
+  assert.deepEqual(fx.readState().deviations.at(-1).rca, rca);
+  ok(fx.cli('drive'));
+  const cand = fx.candidate();
+  const withVerdict = (v) => ({ ...passReview('rx-dev-ci-rca', cand, { primary: primaryReview(cand, v ? { rca_verdict: v } : {}) }), deviation_rows: rows('ci-rca') });
+  refused(fx.gate('review', withVerdict(null)), 'rca_verdict_missing');
+  refused(fx.gate('review', withVerdict({ remedy_carried_out: true, approach_changed: false, evidence: 'the same constant again' })), 'rca_verdict_negative');
+  ok(fx.gate('review', withVerdict({ remedy_carried_out: true, approach_changed: true, evidence: 'computed from the input now' })));
+  ok(fx.gate('ship-ready', {}));
+});
+
+test('ASTF-156: corrective work naming only paths its node already writes adds nothing, so a failed node is NOT reset and its judgments stay', { skip: WIN_SKIP }, (t) => {
+  const fx = extraFile(t); // node a fails for writing src/extra.txt outside its write set
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  fx.cli('drive');
+  const before = fx.readState();
+  assert.equal(before.nodes.a.state, 'failed');
+  const judgments = J(before.judgments);
+  ok(deviate(fx, { id: 'ci-owned', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/a.txt'], brief: prompt(fx, 'a') }));
+  const S = fx.readState();
+  assert.deepEqual([S.nodes.a.state, J(S.judgments)], ['failed', judgments], 'no reset, no judgment cleared');
+  assert.deepEqual(S.deviations.at(-1).added, []);
+});
+
+test('ASTF-156: whether a deviation widens a failed node is the engine\'s OWNERSHIP rule, not literal membership: a file under a directory the node writes adds nothing (no reset); a path outside the node\'s ownership is new scope (reset)', { skip: WIN_SKIP }, (t) => {
+  // node a writes the directory src/lib and fails for writing src/extra.txt outside it
+  const fx = fixture(t, { commit: true, config: { testCommands: PROOF }, nodes: [{ id: 'a', writes: ['src/lib'] }],
+    behaviour: { a: { write: { 'src/lib/a.txt': 'a1', 'src/extra.txt': 'needed helper' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  fx.cli('drive');
+  assert.equal(fx.readState().nodes.a.state, 'failed');
+  const judgments = J(fx.readState().judgments);
+  ok(deviate(fx, { id: 'ci-covered', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/lib/b.txt'], brief: prompt(fx, 'a') }));
+  let S = fx.readState();
+  assert.deepEqual([S.nodes.a.state, J(S.judgments), S.deviations.at(-1).added, S.nodes.a.writes], ['failed', judgments, [], ['src/lib']], 'a file the node\'s directory already owns: no reset, no write-set growth');
+  // a path the node does not own widens the scope
+  ok(deviate(fx, { id: 'gen-exact', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/gen'] }));
+  S = fx.readState();
+  assert.deepEqual([S.nodes.a.state, S.deviations.at(-1).added], ['pending', ['src/gen']], 'new scope: the failed node is reset');
+});
+
+test('ASTF-156: a correction\'s named paths are EXACT for its corrective work even when the node\'s directory already covers them: replacing the named file with a directory and writing under it is refused', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: PROOF }, nodes: [{ id: 'a', writes: ['src/lib'] }],
+    behaviour: { a: { write: { 'src/lib/a.txt': 'a1' } }, swap: { remove: ['src/lib/a.txt'], write: { 'src/lib/a.txt/x.txt': 'under the named file' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', review(fx, 'rx-1')));
+  ok(fx.gate('ship-ready', {}));
+  ok(deviate(fx, { id: 'ci-dirswap', authorized_by: 'factory:supervisor', node: 'a', paths: ['src/lib/a.txt'], brief: prompt(fx, 'swap') }));
+  assert.deepEqual(fx.readState().deviations.at(-1).added, [], 'covered by the node\'s directory: it widens nothing');
+  fx.cli('drive');
+  const S = fx.readState();
+  assert.equal(S.repairs.find((r) => r.id === 'deviation-ci-dirswap')?.state, 'failed', J(S.repairs));
+  assert.ok(S.judgments.some((j) => j.code === 'repair_outside_findings' && /src\/lib\/a\.txt\/x\.txt/.test(j.reason)), J(S.judgments));
 });

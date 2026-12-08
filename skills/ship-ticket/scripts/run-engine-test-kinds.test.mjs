@@ -369,6 +369,11 @@ test('[AC6] inactive differential: a run that declares nothing gives the same st
       assert.ok([0, 2].includes(r.status), r.stdout + r.stderr); outs.push(JSON.parse(r.stdout));
     }
     let st = fx.readState(); if (cli !== mainCli || st.local_proof?.inputs) { assert.match(st.local_proof?.inputs?.merge_base ?? '', /^[0-9a-f]{40}$/, 'this engine records the proof inputs'); delete st.local_proof.inputs; } if (cli !== mainCli || st.authority_model !== undefined) { assert.equal(st.authority_model, 2, 'this engine records the authority model'); delete st.authority_model; } // ASTF-133: the base engine may predate authority_model // ASTF-125: the base engine may predate local_proof.inputs
+    // ASTF-156 adds two keys (every original's second_opinion_outcome, an unpinned freeze's merge_base); the base engine may predate them,
+    // so this engine must record them and both sides drop them
+    const originals = [...(st.review_chain ?? []), ...outs.map((o) => o?.record).filter(Boolean)].filter((r) => r.kind === 'original');
+    for (const r of originals) { if (cli !== mainCli) assert.ok(Object.hasOwn(r, 'second_opinion_outcome'), 'the original records the verdict'); delete r.second_opinion_outcome; }
+    if (st.freeze && Object.hasOwn(st.freeze, 'merge_base')) { assert.equal(st.base, undefined, 'only an unpinned run'); assert.match(st.freeze.merge_base, /^[0-9a-f]{40}$/); delete st.freeze.merge_base; }
     // ASTF-126 removed the PROVE repair-batch counter; the base engine may still record it
     const dropped = (v) => JSON.parse(J(v), (k, x) => (k === 'prove_repair_batches' ? undefined : x));
     if (cli === mainCli) { st = dropped(st); outs.splice(0, outs.length, ...dropped(outs)); }
