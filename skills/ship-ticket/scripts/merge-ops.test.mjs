@@ -2541,3 +2541,46 @@ test('ASTF-156 (Manual): a terminal refusal decides before a workflow run still 
   assert.deepEqual([J.ship_ready.T1?.merge, J.ship_ready.T1?.shipped, Object.values(J.ops).filter((o) => o.op === 'merge.validate').length], ['awaiting_owner_merge', false, 1], JSON.stringify(J.ship_ready));
   assert.ok(J.ship_ready.T1.validation.failures.some((f) => f.code === 'pr_not_open'));
 });
+
+// ------------------------------------------------------------------------------------------------- ASTF-169 final outcomes
+
+const reporting = (dir, said, over = {}) => run({ manifestPath: join(dir, 'manifest.json'), stateDir: join(dir, 'journal') }, deployTick(dir, { ...NOSLEEP(dir), report: (x) => said.push(x), ...over }));
+const headlines = (said, word) => said.filter((x) => x.startsWith(word));
+
+test('ASTF-169 (end to end): an automatic delivery says DONE & SHIPPED once, only after the tracker is closed and cleanup done, across a resume; no later run repeats it', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'T1' }], { deployment: WF, world: DEPLOY_WORLD, linked: true });
+  const said = [];
+  const first = await reporting(dir, said);
+  assert.equal(first.out.outcome, 'tracker_due');
+  assert.equal(headlines(said, 'DONE').length + headlines(said, 'NOT DONE').length, 0, `a closure about to be made is not the end of the task: ${said.join('\n')}`);
+  assert.match(first.out.final_outcomes.T1, /^NOT DONE - TRACKER CLOSURE PENDING/);
+  assert.equal((await supervisorMain(['tracker-done', ...CLI(dir), '--ticket', 'T1'], deployTick(dir))).code, 0);
+  const done = await reporting(dir, said);
+  assert.equal(done.code, 0);
+  assert.equal(headlines(said, 'DONE & SHIPPED').length, 1, said.join('\n'));
+  const message = headlines(said, 'DONE & SHIPPED')[0];
+  assert.match(message, /No action is required from you\./);
+  assert.match(message, /Pull request: https:\/\/github\.com\//);
+  assert.match(message, /Merge: merged \| Deployment: verified \| Tracker: closed \| Cleanup: done/);
+  assert.match(message, /Review: original PASS/, 'the review was snapshotted before cleanup archived the run');
+  assert.equal(done.out.final_outcomes.T1, message);
+  await reporting(dir, said);
+  assert.equal(headlines(said, 'DONE & SHIPPED').length, 1, 'a resumed run never announces completion again');
+});
+
+test('ASTF-169 (end to end): a green PR awaiting the owner, a failed deployment and a pending deployment each end with their own message, never DONE & SHIPPED', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const cases = [
+    [{ strategy: 'owner' }, /^READY - AWAITING OWNER MERGE[\s\S]*Your action: merge https:\/\/github\.com\//],
+    [{ deployment: WF, world: { ...DEPLOY_WORLD, dispatch_deployment: { environment: 'production', state: 'failure' } } }, /^NOT DONE - DEPLOYMENT FAILED[\s\S]*Deployment: FAILED/],
+    [{ world: { environments: ['production'], deployments: [{ id: 1, sha: OLD, environment: 'production', ref: 'main' }], deployment_statuses: { 1: [{ state: 'inactive' }] } } }, /^NOT DONE - DEPLOYMENT PENDING[\s\S]*Factory continuing automatically: no, this run stopped/],
+  ];
+  for (const [setup, expected] of cases) {
+    const { dir } = await wave(t, [{ key: 'T1' }], setup);
+    const said = [];
+    await reporting(dir, said);
+    await reporting(dir, said);
+    const finals = said.filter((x) => /^(DONE|NOT DONE|READY)/.test(x));
+    assert.equal(finals.length, 1, `announced once over two runs: ${said.join('\n---\n')}`);
+    assert.match(finals[0], expected);
+  }
+});
