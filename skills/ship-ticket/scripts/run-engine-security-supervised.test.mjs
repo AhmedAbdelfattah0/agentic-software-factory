@@ -31,7 +31,7 @@ import * as SP from './security-plan.mjs';
 import { parseWorkerReport } from './worker-report.mjs';
 import { securityEvents } from './engine-authority.mjs';
 import { validateEngineDag } from './engine-dag.mjs';
-import { preserve, refusedInput } from './supervisor.mjs';
+import { preserve, refusedInput, startStep } from './supervisor.mjs';
 import { tmpdir } from 'node:os';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment (known limit N7)';
@@ -956,4 +956,19 @@ test('U3 supervised: a repository scanner nothing makes runnable never ships; th
   assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 40), `blocked: ${trail()}`);
   assert.match(Jd().blocked['T-1'].code, /^proof_correction_no_/, trail());
   assert.ok(!shipped(fx));
+});
+
+test('U6 the start attempts are the gate refusals of the current streak of start failures, on this run\'s events only', () => {
+  const key = { gate: 'prove', code: 'proof_failed', candidate_id: 'c1' };
+  const broke = { name: 'scan', class: 'infrastructure', error: 'command failed to start (ENOENT)' };
+  const failed = (cls) => ({ type: 'PROOF_FAILED', candidate_id: 'c1', rows: [`scan:${cls}`] });
+  const refusal = { type: 'GATE', gate: 'prove', ok: false };
+  const run = (events, newRun = false) => startStep({ deps: { newRun } }, { config: {}, events,
+    proof_failures: [{ candidate_id: 'c1', seq: 99999, failed: [broke] }, { candidate_id: 'c1', seq: 1, failed: [broke] }] }, key, () => 'rerun');
+  const start = [failed('infrastructure'), refusal];
+  assert.equal(run(start), 'rerun');
+  assert.equal(run([failed('verification'), refusal, refusal, ...start]), 'rerun', 'earlier real failures and their holds are not starts');
+  assert.equal(run([...start, ...start, ...start]).parked, 'proof_command_unavailable');
+  assert.equal(run([...start, refusal, refusal]).parked, 'proof_command_unavailable', 'a rerun that records no new failure counts');
+  assert.equal(run([...start, ...start, ...start], true), 'rerun', 'an operator run tries once more');
 });

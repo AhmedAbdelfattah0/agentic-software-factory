@@ -1312,12 +1312,14 @@ function repoStart(t, S, x) {
  * until an operator `run`), the prerequisite named meanwhile: never a Block, never passed. Counted from the engine's own refusals, so
  * a rerun that writes no new failure record is bounded too.
  */
-function startStep(ctx, S, key, rerun) {
+export function startStep(ctx, S, key, rerun) {
   const f = S?.proof_failures?.at(-1);
   if (!PROOF_RED.has(key.code) || f?.candidate_id !== key.candidate_id || !f.failed.length || !f.failed.every(neverStarted)) return null;
   // counted on this run's events alone, by position: proof records carried over from an adopted run keep that run's sequence numbers
   const events = S.events ?? [];
-  const from = Math.max(events.findIndex((e) => e.type === 'PROOF_FAILED' && e.candidate_id === key.candidate_id), 0);
+  const failed = (e) => e.type === 'PROOF_FAILED' && e.candidate_id === key.candidate_id;
+  const after = events.findLastIndex((e) => failed(e) && !e.rows.every((r) => r.endsWith(':infrastructure'))) + 1; // an earlier verification failure's refusals are not starts
+  const from = Math.max(events.findIndex((e, i) => i >= after && failed(e)), after);
   const attempts = events.slice(from).filter((e) => e.type === 'GATE' && e.gate === key.gate && !e.ok).length;
   if (attempts < ENVIRONMENT_RETRIES || ctx.deps.newRun) return rerun(`gate ${key.gate}`, {});
   const what = f.failed.map((x) => `${x.name} ${JSON.stringify(S.config.testCommands?.[x.name]?.cmd ?? null)}: ${x.error ?? x.spawn_error ?? x.error_code}`).join('; ');
