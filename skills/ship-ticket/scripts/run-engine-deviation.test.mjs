@@ -32,6 +32,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview, failReview, primaryReview, runStateEvents, waitUntil, delay, narrativeDigest, BEGIN, END } from './engine-test-fixture.mjs';
+import { examRows } from './engine-test-fixture.mjs';
 import { contractFor, checkScope } from './check-pr-scope.mjs';
 import { publishBody } from './publish-ops.mjs';
 import * as SP from './security-plan.mjs';
@@ -604,7 +605,7 @@ process.stdin.on('end', () => {
   const flag = (f) => require('fs').existsSync(require('path').join(__dirname, f));
   if (leg === 'primary') out = { reviewer_identity: 'x', candidate_id: cand, reviewed_paths: ['src/a.txt'], reasoned_exclusions: [],
     coverage_partitions: [{ identity: 'x', owned: ['src/'], outcome: 'PASS' }], acceptance_criteria: [{ criterion: 'AC1', outcome: 'PASS', evidence: 'test' }],
-    rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }], parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED',
+    rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }], adversarial_rows: ${JSON.stringify(examRows())}, parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED',
     security_outcome: 'PASS', findings: flag('fail-primary') ? [{ id: 'F1', severity: 'major', path: 'src/a.txt' }] : [], overflow: false, outcome: flag('fail-primary') ? 'FAIL' : 'PASS',
     ...(devs.length ? { deviation_rows: flag('object-rows') ? { bad: true } : devs.map((id) => ({ id, outcome: flag('fail-rows') ? 'FAIL' : 'PASS', evidence: 'the purpose judged against the approved objective' })) } : {}) };
   else if (leg === 'second') out = { route: provider, reviewer_identity: 'y', candidate_id: cand, findings: [], overflow: false, outcome: 'PASS' };

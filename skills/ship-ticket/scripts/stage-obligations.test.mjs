@@ -363,6 +363,7 @@ test('[P6-OFF] without config.stagePolicy every frozen semantics holds: prefligh
   assert.equal('stage' in r, false);
   const lg = stageRun(t, { flag: false, line: true });
   okc(lg.cli('init', { dag: lg.dagFile }), 'init');
+  lg.editState((s) => { delete s.adversarial; }); // frozen semantics predate the examination (ASTF-166)
   const st = lg.readState();
   assert.equal('stage' in st, false, 'an approved line without the flag binds nothing');
   assert.ok(st.policy_version >= 1 && st.policy_version <= 24, `non-stage run keeps its core version (${st.policy_version})`);
