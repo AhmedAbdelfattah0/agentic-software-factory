@@ -723,10 +723,9 @@ tracker outcomes are external facts and never cause a second repository write.
 **The ticket pair (`generate-ticket` → tracker → `ship-ticket`):** `generate-ticket`
 writes ticket **content only** (per-ticket `.md` + a bulk-import CSV + `INDEX.md`)
 and never calls a tracker API; creating the items is a separate explicit step;
-`ship-ticket` then implements one, reading it **from the tracker**. That middle hop
-is the load-bearing detail — `ship-ticket` never sees `tickets/*.md`, so whatever
-the creation step puts in the tracker description is all the implementer gets (MCP
-creation carries the full body, CSV import carries only the condensed row).
+`ship-ticket` then implements one, from the tracker or from the `.md` file itself. Through
+the tracker, whatever the creation step puts in the description is all the implementer
+gets (MCP creation carries the full body, CSV import carries only the condensed row).
 `generate-ticket` also names two ship-ticket concepts on the ticket it writes —
 **the design pin** (read + SHA-pin the design source of truth) and **the parity
 check** (diff against that pinned SHA). Both carry a one-sentence fallback gloss in

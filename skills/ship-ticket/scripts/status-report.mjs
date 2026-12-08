@@ -100,9 +100,12 @@ function verdict({ key, rec, blocked, handedOff, delivery, ended, wait, wave, no
       ended ? 'no, this run stopped; running again resumes the checks' : unseen, ended ? 'check the deployment on its host, then run again' : `check the deployment on its host; ${resume}`);
   }
   if (rec?.merge === 'merged' && noItem) {
-    const owed = deployLine(rec) !== 'not applicable';
-    return v('owner_merged', 'NOT DONE - MERGED, DELIVERY NOT CONFIRMED', `${owed ? 'deployment verification' : 'nothing the Factory can confirm'}${rec.cleanup?.outcome === 'cleaned' ? '' : ' and cleanup'}`, 'no',
-      owed ? 'if not already done, verify the deployment' : 'none');
+    const owed = deployLine(rec) !== 'not applicable', cleaned = rec.cleanup?.outcome === 'cleaned';
+    // the owner merged, no deployment is owed and there is no item: only local cleanup can remain
+    if (!owed && cleaned) return v('owner_delivered', 'MERGED BY OWNER - NOTHING LEFT', 'nothing', 'not needed', 'none');
+    return v('owner_merged', owed ? 'NOT DONE - MERGED, DEPLOYMENT NOT CONFIRMED' : 'NOT DONE - MERGED, CLEANUP PENDING',
+      [owed ? 'deployment verification' : null, cleaned ? null : 'local cleanup'].filter(Boolean).join(' and '), 'no',
+      owed ? 'if not already done, verify the deployment' : `none now; a later ${runIt} retries the cleanup`);
   }
   if (rec?.merge === 'merged') {
     const deploy = deployLine(rec) === 'not applicable' ? '' : 'deployment verification and ';
@@ -178,7 +181,7 @@ export function renderSummary(manifest, doc, items) {
     `Tracker closed: ${list((x) => x.rec?.tracker === 'closed')}`,
     `Awaiting your delivery: ${list((x) => ['awaiting_merge', 'awaiting_deploy', 'unpublished', 'handoff', 'owner_merged'].includes(x.kind))}`,
     `Blocked: ${list((x) => x.kind === 'blocked')}`,
-    `Unresolved: ${list((x) => x.kind !== 'done')}`,
+    `Unresolved: ${list((x) => x.kind !== 'done' && x.kind !== 'owner_delivered')}`,
     `Factory bugs: ${Object.values(doc?.defects ?? {}).map((d) => `${word(d.code)}${d.issue_url ? ` ${word(d.issue_url)}` : ''}`).join(', ') || 'none recorded'}`,
     `Metrics: ${ops.length} operations, ${ops.filter((o) => o.op?.startsWith('review.')).length} review operations, ${recoveries} recorded retries.`,
   ].join('\n');

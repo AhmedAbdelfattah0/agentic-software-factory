@@ -8,13 +8,14 @@ description: |
   review, then create one commit and PR, and close the ticket only after its PR
   is merged and any required deployment is verified, never on green CI alone.
 
-  Takes one ticket key, work item ID, or URL. Trigger for /ship-ticket,
+  Takes one ticket key, work item ID, issue number or URL, a Markdown task
+  document, or a direct request. Trigger for /ship-ticket,
   /ship.ticket, "ship ticket", "implement ticket", "build ticket", "ship work
-  item", or an implementation request containing a Jira key or Azure DevOps work
-  item identifier.
+  item", or an implementation request containing a Jira key, an Azure DevOps work
+  item or GitHub issue identifier.
 ---
 
-# /ship-ticket — implement one tracker ticket end-to-end
+# /ship-ticket — implement one ticket end-to-end
 
 The argument is a ticket key, work item ID, issue number or URL, a Markdown
 document, or a direct request ([references/understand.md](references/understand.md)
