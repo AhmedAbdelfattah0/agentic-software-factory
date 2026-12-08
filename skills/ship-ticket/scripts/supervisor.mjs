@@ -3058,8 +3058,14 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
       reports = seen.reports;
       if (seen.fresh.length) {
         let u;
-        try { u = await withJournal(paths, waveId, async (J) => { const x = unsaid(J.doc); if (x.fresh.length) await J.commit(); return x; }, { hooks: depsIn.hooks }); }
-        catch (e) { note(seen.ids); throw e; } // not recorded as told: still new to the caller
+        // a concurrent tick holds the journal only briefly: wait it out, bounded, so what is said is also recorded as told
+        for (let left = stopped ? 25 : 0; ; left -= 1) {
+          try { u = await withJournal(paths, waveId, async (J) => { const x = unsaid(J.doc); if (x.fresh.length) await J.commit(); return x; }, { hooks: depsIn.hooks }); break; }
+          catch (e) {
+            if (left > 0 && e?.code === 'journal_busy') { await delay(200); continue; }
+            note(seen.ids); throw e; // not recorded as told: still new to the caller (said twice is better than never)
+          }
+        }
         note(u.ids);
         u.fresh.forEach(write);
       }
