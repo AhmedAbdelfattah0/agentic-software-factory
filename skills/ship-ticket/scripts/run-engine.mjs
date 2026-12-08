@@ -45,7 +45,7 @@ import { hasUnits, unitDrift, unitWork, runUnitChecks, bindingHeld, unitStates, 
 import { unitReviewOn, unitReviewJudgments, withReviews, pendingReviews, reconcileReviews } from './engine-unit-review.mjs';
 import { ENGINE_POLICY_VERSION, POLICY_SEMANTICS, TEST_KINDS_POLICY_VERSION, recordedVersion, runPolicy, skillCommit, pinnedVersion, durableVersion } from './engine-policy.mjs';
 import { pinBaseRecord, baseStatus, baseCandidate, onBase, wellFormedBase } from './engine-base-read.mjs';
-import { archiveRoot, readArchive, windowRefusal, sourceRefusal, adoptable, applyAdoption, retireRefusal, retireLive, retireObserve as observeForRetire, archiveFinality, sourceState, legacyQuiescence } from './engine-adopt.mjs';
+import { archiveRoot, readArchive, windowRefusal, sourceRefusal, adoptable, applyAdoption, retireRefusal, retireLive, retireObserve as observeForRetire, archiveFinality, sourceState, legacyQuiescence, groupGoneProbe } from './engine-adopt.mjs';
 import { redChanges } from './engine-attempts.mjs';
 import { repoIdentityOn, earlyChecksOn, hostClaimRequiredOn, widthAdvisory } from './engine-dag.mjs';
 import { repoIdentityVersion, earlyChecksVersion, stageVersion, hostClaimVersion, successionVersion } from './engine-policy.mjs';
@@ -976,46 +976,54 @@ export async function archive(ctx) {
     if (foreign && ctx.retire && existsSync(raw.durable.worktree))
       throw coded('worktree_mismatch', `engine state of ${ctx.ticket} belongs to the worktree ${raw.durable.worktree}, not ${ctx.repoRoot}; retire it from there`);
     // ASTF-173: an attempt an engine before quiescence tracking left (legacy_state) is retired once its process group is proven gone
-    const legacy = ctx.retire ? legacyQuiescence(raw, E.alive) : null;
+    // ASTF-173: a legacy proof is made by the strict probe (only a definite ESRCH is gone; a test injects ctx.groupAlive)
+    const legacy = ctx.retire ? legacyQuiescence(raw, ctx.groupAlive ?? groupGoneProbe) : null;
     const busy = ctx.retire ? retireRefusal(raw, legacy) : null;
     if (busy) throw coded('retire_live_attempts', busy);
+    const base = join(io.commonGitDir(ctx.repoRoot), 'ai-skills', 'ship-ticket', 'archive', ctx.ticket);
+    /** One archive of the live files as they are now: staged, then published (a failed copy never leaves a numbered directory). */
+    const copyOut = () => {
+      mkdirSync(base, { recursive: true });
+      let n = readdirSync(base).filter(d => d.startsWith(ctx.runId + '-') && /^\d+$/.test(d.slice(ctx.runId.length + 1))).length + 1, dir;
+      while (existsSync(dir = join(base, `${ctx.runId}-${n}`))) n++;
+      // the ticket lock excludes a concurrent archive
+      const stage = join(base, `.staging-${ctx.runId}-${n}-${randomUUID()}`);
+      mkdirSync(stage);
+      const files = {};
+      try {
+        for (const [name, src] of [['state.json', E.P.state], ['engine.jsonl', E.P.log], ['usage.jsonl', E.P.usage]]) {
+          if (!existsSync(src)) continue;
+          copyFileSync(src, join(stage, name));
+          files[name] = sha(readFileSync(join(stage, name)));
+        }
+        writeFileSync(join(stage, 'manifest.json'), JSON.stringify({ ticket: ctx.ticket, run_id: ctx.runId, archived_at: new Date().toISOString(), files }, null, 2) + '\n');
+        // S1: a durable run also preserves the outputs its records reference (attempts/: worker .out, envelopes, plan
+        // snapshots), with their own sha256 list (outputs.json); manifest.json and its file set are unchanged.
+        if (E.P.placement === 'durable' && existsSync(E.P.attempts)) {
+          cpSync(E.P.attempts, join(stage, 'outputs', 'attempts'), { recursive: true, verbatimSymlinks: true });
+          const listed = Object.fromEntries(readdirSync(join(stage, 'outputs', 'attempts')).sort()
+            .map(f => [f, sha(readFileSync(join(stage, 'outputs', 'attempts', f)))]));
+          writeFileSync(join(stage, 'outputs.json'), JSON.stringify({ ticket: ctx.ticket, run_id: ctx.runId, attempts: listed }, null, 2) + '\n');
+        }
+        renameSync(stage, dir);
+      } catch (e) { rmSync(stage, { recursive: true, force: true }); throw e; }
+      return { dir, files };
+    };
+    // ASTF-173 (C5): retire first copies the files out UNTOUCHED (a plain archive of the original bytes, kept whatever happens next)
+    const original = ctx.retire ? copyOut().dir : null;
     // retire finishes the RUN-STATE observation first and persists it, so the archived (final) state has classified every line
     // from another worktree (its own gone) nothing is observed: the caller's plan is not the run's
     const retireObserve = foreign ? (S) => S.authority !== undefined && S.authority !== null : observeForRetire;
-    const authorityPresent = ctx.retire ? retireObserve(raw, io.readIfExists(E.P.plan), E.alive) : null;
+    const authorityPresent = ctx.retire ? retireObserve(raw, io.readIfExists(E.P.plan), E.alive, legacy.proven) : null;
     if (ctx.retire) await io.writeStateAtomic(E.P.state, raw, { hooks: ctx.hooks, fs: ctx.fs, platform: ctx.platform });
-    const base = join(io.commonGitDir(ctx.repoRoot), 'ai-skills', 'ship-ticket', 'archive', ctx.ticket);
-    mkdirSync(base, { recursive: true });
-    let n = readdirSync(base).filter(d => d.startsWith(ctx.runId + '-') && /^\d+$/.test(d.slice(ctx.runId.length + 1))).length + 1, dir;
-    while (existsSync(dir = join(base, `${ctx.runId}-${n}`))) n++;
-    // Stage, then publish: a failed copy never leaves a numbered directory (the ticket lock excludes a concurrent archive).
-    const stage = join(base, `.staging-${ctx.runId}-${n}-${randomUUID()}`);
-    mkdirSync(stage);
-    const files = {};
-    try {
-      for (const [name, src] of [['state.json', E.P.state], ['engine.jsonl', E.P.log], ['usage.jsonl', E.P.usage]]) {
-        if (!existsSync(src)) continue;
-        copyFileSync(src, join(stage, name));
-        files[name] = sha(readFileSync(join(stage, name)));
-      }
-      writeFileSync(join(stage, 'manifest.json'), JSON.stringify({ ticket: ctx.ticket, run_id: ctx.runId, archived_at: new Date().toISOString(), files }, null, 2) + '\n');
-      // S1: a durable run also preserves the outputs its records reference (attempts/: worker .out, envelopes, plan
-      // snapshots), with their own sha256 list (outputs.json); manifest.json and its file set are unchanged.
-      if (E.P.placement === 'durable' && existsSync(E.P.attempts)) {
-        cpSync(E.P.attempts, join(stage, 'outputs', 'attempts'), { recursive: true, verbatimSymlinks: true });
-        const listed = Object.fromEntries(readdirSync(join(stage, 'outputs', 'attempts')).sort()
-          .map(f => [f, sha(readFileSync(join(stage, 'outputs', 'attempts', f)))]));
-        writeFileSync(join(stage, 'outputs.json'), JSON.stringify({ ticket: ctx.ticket, run_id: ctx.runId, attempts: listed }, null, 2) + '\n');
-      }
-      renameSync(stage, dir);
-    } catch (e) { rmSync(stage, { recursive: true, force: true }); throw e; }
+    const { dir, files } = copyOut();
     if (!ctx.retire) return { archive: dir, files };
     // S1: the run directory's attempts/ is renamed (never deleted) into the archive BEFORE the engine files (m8), so a new
     // run starts clean and a crash never strands a retired run's outputs beside a new run.
     const retired = await retireLive({ dir, files, sources: { 'state.json': E.P.state, 'engine.jsonl': E.P.log, 'usage.jsonl': E.P.usage }, hooks: ctx.hooks,
       record: { run_id: runId, final_seq: raw.seq, authority_present: authorityPresent, ...(legacy.proven.length ? { legacy_quiesced: legacy.proven } : {}) },
       moveFirst: E.P.placement === 'durable' && existsSync(E.P.attempts) ? [[E.P.attempts, 'attempts']] : [] });
-    return { archive: dir, files, retired };
+    return { archive: dir, files, retired, original };
   }, { load: false });
 }
 
@@ -1083,7 +1091,7 @@ export async function adopt(ctx) {
     const closed = windowRefusal(E.S);
     if (closed) throw coded('adoption_window_closed', `${closed}: adoption happens once, right after init`);
     const src = readArchive(ctx.from, { root: archiveRoot(ctx.repoRoot, ctx.ticket), ticket: ctx.ticket, runId: ctx.runId });
-    const ss = sourceState(src, { planText: io.readIfExists(E.P.plan), isAlive: E.alive, final: archiveFinality(src) });
+    const ss = sourceState(src, { planText: io.readIfExists(E.P.plan), isAlive: E.alive, final: archiveFinality(src), probe: ctx.groupAlive ?? groupGoneProbe }); // ASTF-173: a legacy proof is probed again
     const no = sourceRefusal(ss, E.S, ctx.policy);
     if (no) throw coded(no.code, no.reason);
     const v = adoptable({ newS: E.S, oldS: ss.state, fingerprints: (paths) => io.fingerprints(ctx.repoRoot, paths), redChanges: (ev) => redChanges(E, ev) });

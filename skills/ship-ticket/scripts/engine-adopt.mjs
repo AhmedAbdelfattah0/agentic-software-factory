@@ -52,7 +52,21 @@ const OWN_FLAGS = ['pinnedBase', 'repoIdentity', 'durableRun'];
 const semanticsKey = (sem) => canon(Object.fromEntries(Object.entries(sem).filter(([k]) => !OWN_FLAGS.includes(k))));
 const withUnits = (S) => S.unit_checks !== undefined || Object.values(S.nodes ?? {}).some(n => n?.unit !== undefined);
 /** `proven`: ids of unretired (legacy) attempts whose process group `archive --retire` proved gone (its retire record, legacyQuiescence). */
-const liveAttempts = (S, proven = []) => [...new Set([...(S.attempts ?? []).filter(a => LIVE.includes(a?.status)), ...unretired(S).filter(a => !proven.includes(a?.attempt_id))])].map(a => a?.attempt_id);
+const liveAttempts = (S, proven = []) => [...new Set([...(S.attempts ?? []).filter(a => LIVE.includes(a?.status)), ...unretired(S)])].map(a => a?.attempt_id).filter(id => !proven.includes(id));
+/** ASTF-173: the attempts of a state `load` refuses (`legacy_state`) that no command can settle: its unretired ones and, beside them, its LIVE ones. */
+const legacyAttempts = (S) => (unretired(S).length ? [...new Set([...unretired(S), ...(S.attempts ?? []).filter(a => LIVE.includes(a?.status))])] : []);
+/** A pgid a definite answer can be about: a positive pid_t other than init's. */
+const PGID_MAX = 2147483647;
+const probeable = (pgid) => Number.isSafeInteger(pgid) && pgid > 1 && pgid <= PGID_MAX;
+
+/**
+ * ASTF-173 (C1): the strict group probe of a legacy proof: false ONLY on a definite "no such process group" (ESRCH); true when a member
+ * answers (EPERM included); null for any other error and on Windows. (engine-io groupAlive reads every non-EPERM error as gone.)
+ */
+export function groupGoneProbe(pgid, platform = process.platform) {
+  if (platform === 'win32' || !probeable(pgid)) return null;
+  try { process.kill(-pgid, 0); return true; } catch (e) { return e.code === 'ESRCH' ? false : e.code === 'EPERM' ? true : null; }
+}
 
 /** The archive root of a ticket: <git common dir>/ai-skills/ship-ticket/archive/<ticket>/. */
 export const archiveRoot = (repoRoot, ticket) => join(io.commonGitDir(repoRoot), 'ai-skills', 'ship-ticket', 'archive', ticket);
@@ -123,14 +137,18 @@ export function archiveFinality(src) {
     const m = regularJson(join(src.root, d, 'manifest.json')), st = m?.run_id === src.state.run_id ? regularJson(join(src.root, d, 'state.json')) : null;
     if (isObj(st) && st.run_id === src.state.run_id && Number(st.seq ?? 0) > Number(src.state.seq ?? 0)) return no(`is superseded: archive ${d} holds a later state of ${src.state.run_id}`);
   }
-  const legacy = provenIds(rec.legacy_quiesced, src.state);
+  const legacy = Array.isArray(rec.legacy_quiesced) ? rec.legacy_quiesced.filter(isObj) : [];
   return { ok: true, authority_present: rec.authority_present === true, ...(legacy.length ? { legacy_quiesced: legacy } : {}) };
 }
 
-/** ASTF-173: the ids of a retire record's legacy proofs that name an unretired attempt of `S` (anything else proves nothing). */
-function provenIds(list, S) {
-  const legacy = new Set(unretired(S).map(a => a?.attempt_id));
-  return (Array.isArray(list) ? list : []).filter(p => isObj(p) && p.proof === 'group_gone' && legacy.has(p.attempt_id)).map(p => p.attempt_id);
+/**
+ * ASTF-173 (C2): the ids of a retire record's legacy proofs that still hold: each names a legacy attempt of `S` with the SAME recorded
+ * pgid, and that group probes gone again now (`probe`, groupGoneProbe in production). Anything else proves nothing.
+ */
+function provenIds(list, S, probe) {
+  const legacy = new Map(legacyAttempts(S).map(a => [a?.attempt_id, a]));
+  return (Array.isArray(list) ? list : []).filter(p => isObj(p) && p.proof === 'group_gone' && legacy.has(p.attempt_id)
+    && probeable(p.pgid) && legacy.get(p.attempt_id).pgid === p.pgid && probe(p.pgid) === false).map(p => p.attempt_id);
 }
 
 /** Every judgment a `status` of `S` would show from its own records (not binding drift): stored, failed nodes and repairs, invalid RED, security. */
@@ -147,11 +165,12 @@ export function computedJudgments(S) {
  * left that run's own observation unfinished. `final` is archiveFinality(src) (the caller's fs read). Returns
  * { state, final, observed, judgments, untrusted, latch, roster, live }.
  */
-export function sourceState(src, { planText, isAlive, final }) {
+export function sourceState(src, { planText, isAlive, final, probe = isAlive }) {
   const S = structuredClone(src.state);
   const recorded = isObj(S.authority);
-  observeAuthority(S, planText, isAlive);
-  const live = liveAttempts(S, final?.legacy_quiesced ?? []);
+  const proven = provenIds(final?.legacy_quiesced, src.state, probe);
+  observeProven(S, planText, isAlive, (final?.legacy_quiesced ?? []).filter(p => proven.includes(p.attempt_id)));
+  const live = liveAttempts(S, proven);
   return { state: S, final, live, observed: recorded && final?.authority_present === true && !live.length && S.authority.through === S.attempts.length,
     judgments: computedJudgments(S), untrusted: new Set((S.authority.untrusted ?? []).map(u => u?.line)), latch: Boolean(S.security?.reapproval),
     roster: structuredClone(S.builders ?? []) };
@@ -285,10 +304,23 @@ export function applyAdoption(S, src, v, roster = src.state.builders ?? []) {
  * after a quiescent commit and before the final observe() of a command leaves lines unclassified. Returns whether `S` had an
  * authority record before (a state without one cannot have classified anything and is never an adoptable source).
  */
-export function retireObserve(S, planText, isAlive) {
+export function retireObserve(S, planText, isAlive, proven = []) {
   const recorded = isObj(S.authority);
-  observeAuthority(S, planText, isAlive);
+  observeProven(S, planText, isAlive, proven);
   return recorded;
+}
+
+/**
+ * ASTF-173 (F1): observeAuthority over `S` where each attempt of `proven` ({ attempt_id, pgid }: a legacy proof) counts as what it is, a
+ * group proven gone, whatever status a legacy engine left on it. Lines still new are classified under the usual taint (attempts beyond
+ * `through`), so a line that appeared while such an attempt could run is never trusted; only `through` may then advance. In place on S.authority.
+ */
+function observeProven(S, planText, isAlive, proven) {
+  const gone = new Map(proven.map(p => [p.attempt_id, p.pgid]));
+  if (!gone.size) return observeAuthority(S, planText, isAlive);
+  S.authority ??= { through: 0, trusted: [], untrusted: [] }; // the view below shares this object with S
+  const view = { ...S, attempts: (S.attempts ?? []).map(a => (gone.get(a?.attempt_id) === a?.pgid ? { ...a, status: 'unknown' } : a)) };
+  observeAuthority(view, planText, (g) => ([...gone.values()].includes(g) ? false : isAlive(g)));
 }
 
 /**
@@ -297,13 +329,15 @@ export function retireObserve(S, planText, isAlive) {
  * gone NOW: a recorded integer pgid whose group probe answers false, the standard retire() accepts as gone. Nothing else proves it:
  * pid null is "never released" only under the release-byte protocol, which came with the `quiesced` field (6137c9a), so an engine that
  * wrote no `quiesced` may have run it without recording one; a missing pgid, a live group and an unknowable probe prove nothing.
+ * F1: in such a state its LIVE attempts cannot be settled either (resume refuses the state), so they take the same proof. The pgid must
+ * be a positive pid_t other than 1 and the probe answer definite (groupGoneProbe in production).
  * Read-only (no signal is sent). -> { proven: [{ attempt_id, pgid, proof: 'group_gone' }], unproven: [{ attempt_id, why }] }.
  */
 export function legacyQuiescence(S, isAlive) {
   const proven = [], unproven = [];
-  for (const a of unretired(S)) {
+  for (const a of legacyAttempts(S)) {
     const pgid = a?.pgid;
-    if (!Number.isInteger(pgid) || pgid <= 0) { unproven.push({ attempt_id: a?.attempt_id, why: 'it records no process group (an engine of its age may have run it without recording one)' }); continue; }
+    if (!probeable(pgid)) { unproven.push({ attempt_id: a?.attempt_id, why: 'it records no process group (an engine of its age may have run it without recording one)' }); continue; }
     const alive = isAlive(pgid);
     if (alive === false) proven.push({ attempt_id: a.attempt_id, pgid, proof: 'group_gone' });
     else unproven.push({ attempt_id: a.attempt_id, why: alive === true ? `its process group ${pgid} is still running` : `whether its process group ${pgid} runs cannot be read here` });
@@ -320,10 +354,12 @@ export function retireRefusal(S, { proven = [], unproven = [] } = {}) {
   const live = liveAttempts(S, ids);
   if (!live.length) return null;
   const why = unproven.filter(u => live.includes(u.attempt_id)).map(u => `${u.attempt_id}: ${u.why}`);
-  return `attempt(s) ${live.join(', ')} are live or not proven quiescent${why.length ? ` (${why.join('; ')})` : ''}; nothing was retired or changed. `
-    + 'A running process: let it end (or stop it), then retire again. A live attempt of a state this engine loads: `resume` from the '
-    + 'run\'s own worktree settles it (if that worktree is gone, add it again at its recorded path on the run\'s branch). '
-    + 'A process group nothing can prove gone: it stays as it is, and `archive` without --retire copies every byte out meanwhile';
+  const head = `attempt(s) ${live.join(', ')} are live or not proven quiescent${why.length ? ` (${why.join('; ')})` : ''}; nothing was retired or changed. `
+    + 'A running process: let it end (or stop it), then retire again. ';
+  const tail = 'A process group nothing can prove gone: it stays as it is, and `archive` without --retire copies every byte out meanwhile';
+  // F1: a state load refuses (legacy_state) cannot be resumed: never point it at resume
+  return head + (unretired(S).length ? '' : 'A live attempt: `resume` from the run\'s own worktree settles it (if that worktree is gone, add it '
+    + 'again at its recorded path on the run\'s branch). ') + tail;
 }
 
 /**
