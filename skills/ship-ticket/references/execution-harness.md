@@ -409,8 +409,8 @@ obligation as the route for a deferred future-stage row; every other row must be
 `scripts/engine-succession.mjs`). A succession run needs `config.pinnedBase` and the durable placement, and no
 `config.repoIdentity`. A moved merge base or an in-scope change after the review freeze becomes a successor generation in
 the same run (`run-engine.mjs succeed --input <record>`, record `{ kind: base|correction|mode, reason, paths?, rca? }`)
-instead of a new run. The same route repairs a red CI found after SHIP_READY, the commit and the push (seeded test P4-15; a
-correction outside every node's writes is refused, P4-15b). Supervised DAGs declare it; its routine base move is exercised end to end through the supervisor on a real engine and origin (`supervisor-base-drift.test.mjs`, ASTF-135; no live production run yet); it needs the prerequisites above. `succeed --plan true` names the transition the work tree asks for and writes nothing; `succeed
+instead of a new run. On a succession run the same route can repair a red CI found after SHIP_READY, the commit and the push (seeded test P4-15; a
+correction outside every node's writes is refused, P4-15b); the supervisor's own recovery of a red CI on any run is the recorded deviation of ASTF-156 (ship.md "CI and external failures"). Supervised DAGs declare it; its routine base move is exercised end to end through the supervisor on a real engine and origin (`supervisor-base-drift.test.mjs`, ASTF-135; no live production run yet); it needs the prerequisites above. `succeed --plan true` names the transition the work tree asks for and writes nothing; `succeed
 --prepare true`, run before a rebase, retains the current HEAD. A correction or mode record must name exactly the changed
 paths, all inside some node's writes (`succession_out_of_scope` otherwise; a `ui` run's own design-parity artifact, exact path, also counts: a correction may cover it for a real content correction, never to record a review result, which goes in the REVIEW event); a mode-only change is kind `mode`; no record
 gives `succession_record_missing`. The predecessor stays authoritative until the successor's one state commit: the

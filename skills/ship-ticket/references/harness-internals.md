@@ -278,7 +278,7 @@ warning on stderr; the exit code is unchanged). `run-log.mjs` refuses a ticket i
 
 ## Audit record (`config.auditRecord`)
 
-Opt-in boolean in the DAG config; absent or false changes nothing. Old records stay valid, and a new run may set it to true in the plan's DAG config (no default change). When true:
+Opt-in boolean in the DAG config; absent or false changes nothing beyond the one verdict every run records: each accepted original review record keeps `second_opinion_outcome` (null without a second opinion; ASTF-156, the merge step reads it). Old records stay valid, and a new run may set it to true in the plan's DAG config (no default change). When true:
 
 - An original review record also keeps `primary_outcome`, `second_opinion_outcome`, `second_opinion_identity` and `reconciliation`; on an original `outcome` is the primary's (equal to `primary_outcome`). A confirmation's `outcome` is the reconciled one (FAIL unless both reviewers PASS) and it keeps `primary_outcome`.
 - GATE lines and events gain `reasons`, `unit`, `review_execution` and the submitted outcomes.

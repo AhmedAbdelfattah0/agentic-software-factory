@@ -262,6 +262,24 @@ test('kill -9 at the first two hits of every act boundary and a live review acro
 // Exhaustive (Linux, when the supervisor code changes): every hit of every act boundary.
 exhaustiveTest('exhaustive: kill -9 at every hit of every act boundary across a full wave: 0 duplicate effects, or the op is preserved ambiguous (never replayed)', { skip: SKIP, timeout: 1800000 }, (t) => actBoundarySweep(t, Infinity));
 
+test('ASTF-156 (BRD 11.7): unpinned run: a merge base that moved while the reviewers were out gets fresh legs before the review is collected, never a freeze on a base nobody reviewed', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { slow: { primary: 500, second: 500 } } }]);
+  const wt = join(dir, 'wt', 'T1');
+  const git = (...a) => { const r = spawnSync('git', ['-C', wt, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  git('init', '-q', '-b', 'main'); git('commit', '-q', '--allow-empty', '-m', 'A'); git('checkout', '-q', '-b', 'feat');
+  const S = readState(dir, 'T1');
+  writeState(dir, 'T1', { ...S, config: { ...S.config, base: 'main' } });
+  assert.equal(child(dir, 'tick').status, 0); // the legs are launched on merge base A
+  git('commit', '-q', '--allow-empty', '-m', 'B'); git('branch', '-f', 'main', 'HEAD'); // rebased onto another base before collection
+  const J = await settleAll(dir);
+  assert.equal(count(dir, (e) => e.kind === 'agent' && e.leg === 'primary'), 2);
+  assert.equal(count(dir, (e) => e.kind === 'agent' && e.leg === 'second'), 2);
+  assert.equal(count(dir, (e) => e.kind === 'gate review'), 1);
+  // the collection TELLS the gate the merge base its reviewers saw: a move after this point is not what the freeze records
+  const collect = Object.values(J.ops).find((o) => o.op === 'review' && o.files?.input);
+  assert.equal(JSON.parse(readFileSync(collect.files.input, 'utf8')).reviewed_merge_base, git('merge-base', 'HEAD', 'main'));
+});
+
 test('a review in flight at session loss is collected exactly once from its receipt (§14.4 #4)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { slow: { primary: 1500, second: 1500 } } }]);
   const first = child(dir, 'tick'); // the session that dispatched the review ends here
