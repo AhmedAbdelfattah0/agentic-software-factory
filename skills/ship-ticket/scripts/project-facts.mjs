@@ -112,7 +112,12 @@ export async function putFacts(repo, entries) {
     const sources = e.sources && typeof e.sources === 'object' && !Array.isArray(e.sources) ? Object.entries(e.sources) : null;
     if (!sources) throw new Error(`fact ${e.id}: sources is the object \`capture\` returned, path to state`);
     if (!sources.length) throw new Error(`fact ${e.id} cites no source: it could never become stale`);
-    const moved = sources.flatMap(([p, was]) => { const now = stateOf(root, citedPath(p)); return now === was ? [] : [{ path: p, why: why(was, now) }]; });
+    const moved = sources.flatMap(([p, was]) => {
+      const path = citedPath(p); // an unsafe path is refused outright
+      let now = null;
+      try { now = stateOf(root, path); } catch { /* became unreadable since the capture (a symlink): changed */ }
+      return now === was ? [] : [{ path: p, why: why(was, now) }];
+    });
     if (moved.length) { changed.push({ id: e.id, changed: moved }); continue; }
     facts.set(e.id, { value: e.value, sources: Object.fromEntries(sources.map(([p, was]) => [citedPath(p), was])) });
     stored.push(e.id);
