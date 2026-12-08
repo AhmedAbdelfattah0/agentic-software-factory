@@ -932,7 +932,7 @@ const OTHER_MUTANTS = [
     'export const JSON_BOUNDS = Object.freeze({ depth: 99, nodes: 100001, array: 1999, string: 1999999 });',
     (mod) => { const over = [DEEP_ARR(65, 1), new Array(1025).fill(0), 'x'.repeat(1_000_001), Object.fromEntries(Array.from({ length: 100_000 }, (_, i) => [`k${i}`, 0]))].map((v) => mod.jsonBoundsProblem(v) !== null);
       return over.every(Boolean) ? true : over.some(Boolean) ? over.join() : false; }],
-  ['git overrides scrubbed', "const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));", 'const gitEnv = () => process.env;',
+  ['git overrides scrubbed', "const gitEnv = () => scrubbedGitEnv();", 'const gitEnv = () => process.env;',
     (mod, t) => {
       const plain = tmp(t, 'debate-plain-');
       const x = converged(t, { over: { workdir: plain }, r1: { workdir: plain }, r2: { workdir: plain } });
