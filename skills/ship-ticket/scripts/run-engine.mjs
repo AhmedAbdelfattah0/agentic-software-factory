@@ -675,9 +675,15 @@ async function initLocked(ctx, placement) {
     const listed = narrative.includes(dagDigest) || narrative.includes(dagDigest.replace(/^sha256:/, 'sha256-'));
     const binding = listed ? 'plan' : bound.length === 1 && normDigest(bound[0].dag_digest) === dagDigest ? 'dag_bound' : null;
     if (!binding) throw coded('dag_unbound', 'the DAG digest is neither in the approved plan nor in exactly one DAG_BOUND of this run');
+    // ASTF-165: a check the plan names no source for is added as a spec during the run, which only a formatted runner can report. A
+    // project whose runner has no supported format names a command for each check instead (with no command at all nothing ships).
+    if (dag.config.securityPolicy === 2 && !['sca', 'secrets', 'sast'].every(c => dag.config.securityChecks?.[c])
+      && !Object.values(dag.config.testCommands ?? {}).some(e => e.format))
+      throw coded('dag_invalid', 'config.securityChecks leaves a mandatory check open and no formatted config.testCommands runner could report an added verification: name all of sca, secrets and sast, or add a formatted runner');
     E.S = { schema: STATE_SCHEMA, ticket: ctx.ticket, run_id: ctx.runId, plan_digest: digest, dag_digest: dagDigest, binding,
       ...(classification ? { classification } : {}),
       authority_model: 2, // ASTF-133: authorized_by is a classed declaration (engine-authority.mjs authorizes)
+      ...(dag.config.securityPolicy === 2 ? { security_checks: 1 } : {}), // ASTF-165: mandatory checks need a verified source
       dag_file: resolve(ctx.dagFile), created_at: new Date().toISOString(), seq: 0, config: dag.config,
       pinned_exclusions: [...dag.config.candidateExclusions], risk_labels: [...new Set([...dag.config.riskLabels, ...dag.nodes.flatMap(n => n.risk)])],
       nodes: Object.fromEntries(dag.nodes.map(n => [n.id, { ...n, state: 'pending', attempts: 0, retries: 0, fps: null }])),

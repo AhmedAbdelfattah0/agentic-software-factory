@@ -49,7 +49,7 @@ export function planNarrativeDigest(text) {
 export const DAG_SCHEMA = 'ship-ticket-engine-dag-v1';
 const CONFIG_FIELDS = ['provider', 'modelMap', 'permissionMode', 'billing', 'width', 'memoryBudgetMb', 'timeoutMs', 'budget',
   'candidateExclusions', 'testCommands', 'base', 'riskLabels', 'acceptanceIds', 'unitRecheckCeiling', 'unitReview',
-  'securityPolicy', 'catalogDigest', 'controlCoverage', 'auditRecord', 'testKinds', 'pinnedBase', 'repoIdentity', 'durableRun', 'earlyChecks', 'stagePolicy',
+  'securityPolicy', 'catalogDigest', 'controlCoverage', 'securityChecks', 'auditRecord', 'testKinds', 'pinnedBase', 'repoIdentity', 'durableRun', 'earlyChecks', 'stagePolicy',
   'hostClaimRequired'];
 CONFIG_FIELDS.push('succession', 'redEnvironment'); // PR-4b (S3-min, P4): opt-in in-run succession and its declared RED environment
 
@@ -112,7 +112,8 @@ export const securityOn = (S) => S?.config?.securityPolicy === 2;
 /** Every refusal code the engine half of Wave B introduced (security-plan.mjs keeps its own SECURITY_CODES). */
 export const ENGINE_SECURITY_CODES = Object.freeze(['security_policy_required', 'security_pairs_mismatch', 'catalog_unavailable', 'control_unproven',
   'addendum_conflict', 'addendum_outside_contract', 'addendum_required', 'reassess_unclassified', 'reassess_stale',
-  'security_review_stale', 'security_row_escape', 'security_outcome_escape', 'security_reapproval', 'security_na_disputed']);
+  'security_review_stale', 'security_row_escape', 'security_outcome_escape', 'security_reapproval', 'security_na_disputed',
+  'security_check_missing', 'security_check_unproven']);
 /** A boundary id: printable (no control character or line break), no edge whitespace, at most 200 characters; ':' allowed. */
 export const BOUNDARY_ID = /^[^\s\x00-\x1f\x7f\x85\u2028\u2029](?:[^\x00-\x1f\x7f\x85\u2028\u2029]{0,198}[^\s\x00-\x1f\x7f\x85\u2028\u2029])?$/;
 /** The pair id '<boundary>:<control>' (review rule_rows subject_id). */
@@ -157,6 +158,23 @@ export function pairProblem(p, nodesById, { needPinned = true } = {}) {
 const J = JSON.stringify;
 
 /**
+ * ASTF-165: how the plan verifies each mandatory check: { command: <testCommands name> } (the project's own tool, run in the
+ * proof) or { notApplicable: <reason> } (the reviewer judges it). An omitted category is owed work at reassess, not an error.
+ * Secret scanning applies to every change. A project CI job is not a source.
+ */
+function validateSecurityChecks(c, bad) {
+  if (c.securityChecks === undefined) return;
+  if (!isObj(c.securityChecks)) bad('config.securityChecks must map sca | secrets | sast to { command } or { notApplicable }');
+  for (const [k, v] of Object.entries(c.securityChecks)) {
+    if (!['sca', 'secrets', 'sast'].includes(k)) bad(`config.securityChecks.${k}: unknown category (sca | secrets | sast)`);
+    const keys = isObj(v) ? Object.keys(v).join() : '';
+    if (!['command', 'notApplicable'].includes(keys) || typeof v[keys] !== 'string' || !v[keys].trim()) bad(`config.securityChecks.${k} must be exactly { command: <testCommands name> } or { notApplicable: <reason> }`);
+    if (keys === 'command' && !Object.hasOwn(c.testCommands ?? {}, v.command)) bad(`config.securityChecks.${k}.command must name a testCommands entry`);
+    if (keys === 'notApplicable' && k === 'secrets') bad('config.securityChecks.secrets cannot be notApplicable: secret scanning applies to every change');
+  }
+}
+
+/**
  * Policy-2 config: securityPolicy (only 2), catalogDigest ('sha256:<hex>'), controlCoverage (each pair
  * its own spec(s), each spec a named redSpecs entry under its node's writes, no spec shared between
  * pairs). None of the three is defaulted, so a legacy DAG's bytes and bound config are unchanged.
@@ -166,10 +184,12 @@ function validateSecurity(nodes, c, bad) {
   if (p !== undefined && p !== 2) bad('config.securityPolicy must be 2 (omit it only for a run approved before the policy cutoff)');
   if (p !== 2) {
     if (c.controlCoverage !== undefined || c.catalogDigest !== undefined) bad('config.controlCoverage and config.catalogDigest need config.securityPolicy 2');
+    if (c.securityChecks !== undefined) bad('config.securityChecks needs config.securityPolicy 2');
     return;
   }
   if (typeof c.catalogDigest !== 'string' || !DIGEST_RE.test(c.catalogDigest)) bad('config.catalogDigest must be sha256:<hex> of the catalog the plan was approved against');
   if (!Array.isArray(c.controlCoverage)) bad('config.controlCoverage must be an array of { boundary, control, node, specs } ([] is an evidenced empty assessment)');
+  validateSecurityChecks(c, bad);
   const byId = Object.fromEntries(nodes.map(n => [n.id, n]));
   const pairs = new Set(), specs = new Map();
   for (const pair of c.controlCoverage) {
