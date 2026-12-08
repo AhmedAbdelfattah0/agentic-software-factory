@@ -2356,7 +2356,7 @@ test('ASTF-168 (V-08, BRD 18.3): a reopened session lists the unfinished run in 
   await waitOps();
   const CANARY = 'ghp_CANARYsecret0123456789';
   const j = JSON.parse(readFileSync(journalPaths(o.stateDir, J().wave_id).file, 'utf8'));
-  writeFileSync(journalPaths(o.stateDir, j.wave_id).file, JSON.stringify({ ...j, blocked: { other: { code: 'x', reason: CANARY } } }));
+  writeFileSync(journalPaths(o.stateDir, j.wave_id).file, JSON.stringify({ ...j, blocked: { 'T-1': { code: 'x', reason: CANARY } } }));
   const snapshot = () => [fx.repo, o.stateDir].flatMap((root) => readdirSync(root, { recursive: true, withFileTypes: true }).filter((e) => e.isFile())
     .map((e) => join(e.parentPath ?? e.path, e.name)).sort().map((f) => `${f} ${readFileSync(f).toString('base64')}`));
   const before = snapshot();
@@ -2366,8 +2366,10 @@ test('ASTF-168 (V-08, BRD 18.3): a reopened session lists the unfinished run in 
   const [row] = seen.runs;
   assert.deepEqual([row.ticket, row.run_id, row.wave_id], ['T-1', 'run-1', j.wave_id], seen.text);
   assert.match(row.summary, /^T-1: /);
-  assert.ok(row.resume.endsWith(` run --wave '${o.manifestPath}'`), row.resume);
+  assert.ok(row.resume.endsWith(` run --wave '${o.manifestPath}' --state-dir '${o.stateDir}'`), row.resume);
   assert.doesNotMatch(seen.text, /CANARY/);
+  assert.match(row.summary, /blocked \(x\)/, 'the Blocked ticket\'s own record was read: its code is shown, its text is not');
+  writeFileSync(journalPaths(o.stateDir, j.wave_id).file, JSON.stringify(j));
   for (let i = 0; i < 2; i++) { await (await fx.runModule('supervisor.mjs')).tick(o, deps); await waitOps(); } // the explicit resume
   assert.equal(initOps(J).filter((x) => x.result?.outcome === 'ran').length, 1, 'the finished init is not repeated');
 });

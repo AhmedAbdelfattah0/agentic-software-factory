@@ -4,11 +4,13 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, realpathSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import * as SUP from './supervisor.mjs';
-import { makeWorld, worldDeps, opts, effects, journal } from './supervisor.test-helper.mjs';
+import { listRuns } from './engine-list.mjs';
+import { makeWorld, worldDeps, opts, effects, journal, journalFile } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 import { fixture } from './engine-test-fixture.mjs';
 
@@ -88,4 +90,16 @@ test('ASTF-168: a finished operation that left a process behind is named in the 
   const r = await bounded(dir);
   assert.equal(r.out.tickets.T1, 'owner', JSON.stringify(r.out));
   assert.deepEqual(r.out.leftover_processes?.map((l) => [l.ticket, l.op]), [['T1', 'rtest:T1:drive:s1']], JSON.stringify(r.out));
+});
+
+test('ASTF-168: `list` names a dependent ticket of the wave that nothing was dispatched for yet', { skip: SKIP, timeout: 180000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }, { key: 'T2', deps: ['T1'] }]);
+  for (const w of ['T1', 'T2']) { const wt = join(dir, 'wt', w); spawnSync('git', ['init', '-q'], { cwd: wt }); }
+  await SUP.tick(opts(dir), worldDeps(dir));
+  const repo = join(dir, 'wt', 'T2'), marker = join(dir, 'repo-marker');
+  mkdirSync(join(repo, '.git', 'ai-skills', 'ship-ticket'), { recursive: true });
+  writeFileSync(join(repo, '.git', 'ai-skills', 'ship-ticket', 'T1.supervised.json'), JSON.stringify({ wave_id: 'W-S', ticket: 'T1', run_id: 'run-T1', journal: journalFile(dir) }));
+  const { runs } = listRuns({ repoRoot: repo });
+  assert.deepEqual(runs.map((r) => [r.ticket, r.status]).filter(([k]) => k === 'T2'), [['T2', 'not_started']], JSON.stringify(runs));
+  assert.ok(runs.find((r) => r.ticket === 'T2').resume.includes('--state-dir'), 'resumed on the journal that records it');
 });

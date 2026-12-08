@@ -880,6 +880,8 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
   table governs; a code it does not list goes to the owner; the listed Factory
   codes are resolved in scope), or an unresolved
   `strong` model ([references/execution-harness.md](references/execution-harness.md));
+- **a reopened session:** unfinished work from an ended session waits for the user's explicit
+  resume (Resume; never inside an execution already running);
 - **destructive or shared-state actions:** squashing, resetting or deleting work
   you did not create (unknown WIP history), a force-push, deleting a remote
   branch, changing shared staging or a shared database, or a production-changing
@@ -983,9 +985,8 @@ message look like completion.
 ## Resume
 
 - **Reopened session** (BRD 18.3): the earlier session ended and the user has not
-  said to resume. First run `run-engine.mjs list --repo <repo>` (read-only; it
-  lists dispatched work, so for a plan approved but never started, read its
-  RUN-STATE). Tell the user in plain language what
+  said to resume. First run `run-engine.mjs list --repo <repo>` (read-only; for a
+  plan approved but never started by any `run`, read its RUN-STATE). Tell the user in plain language what
   is unfinished, then **WAIT_FOR_USER** for an explicit resume. Start no `run`, edit
   nothing and change nothing outside until then. A request that itself says to
   resume or continue that work is the resume. Never ask them to repeat the task or
