@@ -184,7 +184,7 @@ export function feasibility({ policy, config, nodes, ticket, repoRoot, riskLabel
   if (notExec.length) throw coded('runner_not_executable', `config.testCommands ${notExec.join(', ')} does not resolve to an executable file`);
   if (!sp) return { signal_prescan: [] };
   const writes = [...new Set(nodes.flatMap(n => n.writes ?? []).filter(w => /.\.[A-Za-z0-9]+$/.test(w.split('/').pop())))].sort();
-  const gaps = sp.inventoryGaps({ files: writes, surfacePaths: (block?.surfaces ?? []).map(s => s.path) });
+  const gaps = sp.inventoryGaps({ files: writes, surfacePaths: (block?.surfaces ?? []).map(s => s.path), notSurfaces: (config.notSurfaces ?? []).map(c => c.signal_id) }); // ASTF-199
   if (gaps.length) throw coded('surface_inventory_incomplete', `DAG-written path(s) raise a surface signal but no §3a surface lists them: ${gaps.map(g => `${g.path} (${g.kinds.join(', ')})`).join('; ')}`);
   const by = new Map();
   for (const s of sp.reassessSignals({ paths: writes, c5: true })) by.set(s.path, [...(by.get(s.path) ?? []), s.kind]);

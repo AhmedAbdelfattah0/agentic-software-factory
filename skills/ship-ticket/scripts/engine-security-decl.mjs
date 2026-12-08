@@ -27,6 +27,8 @@ import { classedAuthority, securityEvents } from './engine-authority.mjs';
 const h = (v) => createHash('sha256').update(JSON.stringify(v)).digest('hex').slice(0, 12);
 const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;
 const OUTCOMES = ['PASS', 'FAIL'];
+/** ASTF-199: how a builder says a signalled file is no boundary (the worker brief and the classification request). */
+export const NOT_A_BOUNDARY = 'A new-route, auth-or-middleware-change or migration-or-rls-change signal on code that serves no production boundary (a test, a helper nothing registers) is classified { "signal_id", "reason", "no_boundary": "<path[:symbol]>" }: the reason says what production behaviour and registration you checked, and no_boundary cites the code that shows it. A file name or folder is never the reason. If the code is registered, imported into request handling, or you cannot tell, declare the surface.';
 /** Whether run `S` takes declarations (a classed policy-2 run). */
 export const declarationsOn = (S) => classedAuthority(S) && securityOn(S);
 const decls = (S) => S?.security?.declarations ?? [];
@@ -57,7 +59,7 @@ export function recordDeclaration(S, a, item, out) {
  * classifications of signals the input does not classify, never of a signal the review rejected and never one only a
  * confirmation would see. `dropped` (keys from droppedKey) are left out. -> { surfaces, classifications }
  */
-export function declaredInputs(S, { approved = [], input = {}, dropped = new Set() } = {}) {
+export function declaredInputs(S, { approved = [], input = {}, dropped = new Set(), stale = new Set() } = {}) {
   const bound = new Map([...approved, ...(input.surfaces ?? [])].map(s => [s.boundary_id, JSON.stringify(s)]));
   const surfaces = [];
   for (const s of decls(S).flatMap(d => d.surfaces)) {
@@ -69,13 +71,49 @@ export function declaredInputs(S, { approved = [], input = {}, dropped = new Set
   const rejected = new Set(S?.security?.rejected ?? []);
   const taken = new Set((input.classifications ?? []).map(c => c.signal_id));
   const classifications = [];
-  for (const c of decls(S).flatMap(d => d.classifications)) {
-    if (taken.has(c.signal_id) || rejected.has(c.signal_id) || dropped.has(droppedKey('classification', c))) continue;
+  for (const [source, c] of claimSources(S)) {
+    if (taken.has(c.signal_id) || rejected.has(claimsOn(S) && c.no_boundary !== undefined ? claimId(c) : c.signal_id) || dropped.has(droppedKey('classification', c)) || stale.has(claimKey(source, c))) continue;
     taken.add(c.signal_id);
     classifications.push(c);
   }
   return { surfaces, classifications };
 }
+// ---- ASTF-199: a path or line signal that is not a trust boundary (BRD 4.2, 14.2-14.4) -----------------------------------
+// A claim is a classification with `no_boundary`: the plan's (config.notSurfaces) or a builder's. It counts only with a reason and a
+// cited file that exists, for the bytes the signalled file had when first used, and the independent reviewer must PASS it.
+
+/** Whether run `S` takes these claims (init records security_applicability 1; an older run keeps its meaning). */
+export const claimsOn = (S) => declarationsOn(S) && S.security_applicability === 1;
+const claimSources = (S) => [...(claimsOn(S) ? (S.config?.notSurfaces ?? []).map(c => ['plan', c]) : []), ...decls(S).flatMap(d => d.classifications.map(c => [d.id, c]))];
+const claimKey = (source, c) => `${source}|${c.signal_id}`;
+// The review subject of a claim carries its own identity: a verdict binds to the reason and citation the reviewer was given, and a
+// rejection rejects that claim (new evidence is judged anew), while a plain classification is rejected for its signal (ASTF-134).
+const claimId = (c) => `${c.signal_id}#${h([c.signal_id, c.reason, c.no_boundary])}`;
+const idsOf = (declared) => (declared?.classifications ?? []).map(id => { const c = (declared.claims ?? []).find(x => x.signal_id === id); return c ? claimId(c) : id; });
+
+/**
+ * gate reassess: check every claim against the candidate. `read(path)` returns the file's bytes or null; `cited(citation)` says
+ * whether it names real code. Records the digest each claim was first used with. -> { stale: Set (claim keys that no longer count),
+ * changed: [signal@digest] of the files that changed under a claim (a new request, never one an unchanged file repeats) }
+ */
+export function surfaceClaims(S, { read, cited }) {
+  const stale = new Set(), changed = new Set();
+  if (!claimsOn(S)) return { stale, changed: [] };
+  for (const [source, c] of claimSources(S)) {
+    if (c.no_boundary === undefined) continue;
+    const key = claimKey(source, c), bytes = read(c.signal_id.slice(c.signal_id.indexOf('@') + 1));
+    const now = bytes === null ? 'absent' : createHash('sha256').update(bytes).digest('hex');
+    S.security ??= {};
+    const was = (S.security.claims ??= {})[key] ??= now;
+    if (was !== now) changed.add(`${c.signal_id}:${now}`);
+    const real = cited(c.no_boundary);
+    if (real) (S.security.cited ??= {})[key] = true;
+    else if (S.security.cited?.[key]) changed.add(`${c.signal_id}:lost:${c.no_boundary}`); // it verified before: a new request
+    if (was !== now || !nonEmpty(c.reason) || !real) stale.add(key);
+  }
+  return { stale, changed: [...changed].sort() };
+}
+
 /** The identity of a declared item reassess could not read (S.security.dropped). */
 export const droppedKey = (type, x) => `${type}:${type === 'surface' ? x.boundary_id : x.signal_id}:${h(x)}`;
 
@@ -156,7 +194,7 @@ export function checkUnprovenRefusal(S, proof) {
 export function securitySubjects(S, kind = 'original') {
   if (!declarationsOn(S) || !['original', 'confirmation'].includes(kind)) return null;
   const r = S.security?.reassessed;
-  const surf = r?.declared?.surfaces ?? [], cls = r?.declared?.classifications ?? [];
+  const surf = r?.declared?.surfaces ?? [], cls = idsOf(r?.declared);
   return [...surf.map(id => `surface:${id}`), ...cls.map(id => `classification:${id}`), ...(checksOn(S) ? CHECK_CATEGORIES.map(c => `check:${c}`) : []), 'omissions', ...openOmissions(S).map(o => `omission:${o.id}`)];
 }
 
@@ -245,7 +283,7 @@ export function unjudgedRefusal(S) {
   const last = (S?.review_chain ?? []).filter(r => ['original', 'confirmation'].includes(r.kind)).at(-1);
   const row = (subject) => (last?.security_rows ?? []).find(x => x.subject === subject);
   const r = S?.security?.reassessed?.declared;
-  const open = [...(r?.surfaces ?? []).map(id => `surface:${id}`), ...(r?.classifications ?? []).map(id => `classification:${id}`), ...(checksOn(S) ? CHECK_CATEGORIES.map(c => `check:${c}`) : [])].filter(k => row(k)?.outcome !== 'PASS');
+  const open = [...(r?.surfaces ?? []).map(id => `surface:${id}`), ...idsOf(r).map(id => `classification:${id}`), ...(checksOn(S) ? CHECK_CATEGORIES.map(c => `check:${c}`) : [])].filter(k => row(k)?.outcome !== 'PASS');
   return open.length ? no('security_unjudged', open.map(k => `${k} is relied on, but the latest review ${last?.review_execution ?? '(none)'} did not judge it on this candidate`)) : null;
 }
 
@@ -273,10 +311,12 @@ export function securityRequest(S) {
   if (p.kind === 'unclassified') {
     const paths = [...new Set(p.paths)];
     const node = ownerOf(S, paths[0]) ?? Object.keys(S.nodes)[0];
-    return ask(p.seq, `classification of ${p.signals.join(', ')} (${p.candidate_id})`, `sec-classify-${node}-${h(p.signals)}`, { node, reason: `reassess raised signals no one classified (${p.signals.join(', ')}): the builder classifies them or declares the boundary they introduce`,
+    // ASTF-199: a rejected or outdated claim is a new request, not "no progress" on the old one
+    const again = claimsOn(S) ? [(S.security.rejected ?? []).filter(x => p.signals.includes(x.replace(/#[0-9a-f]{12}$/, ''))), p.stale ?? []] : [[], []];
+    return ask(p.seq, `classification of ${p.signals.join(', ')} (${p.candidate_id})`, `sec-classify-${node}-${h(again.flat().length ? [p.signals, again] : p.signals)}`, { node, reason: `reassess raised signals no one classified (${p.signals.join(', ')}): the builder classifies them or declares the boundary they introduce`,
       brief_text: [`NODE=sec-classify-${node}`, '# ship-ticket security classification',
         `gate reassess raised these security signals that no surface or classification covers: ${JSON.stringify(p.signals)}.`,
-        'Examine each path. For a new or changed trust boundary, declare it as a surface (boundary_id, kind, path, principals). A signal that is not a boundary gets a classification with its reason and cited facts. Declare them in your ship-ticket-report under "security": { "surfaces": [...], "classifications": [...] }. Never declare away a real boundary: an independent reviewer judges every declaration against the code.', ''].join('\n') });
+        `Examine each path. For a new or changed trust boundary, declare it as a surface (boundary_id, kind, path, principals). A signal that is not a boundary gets a classification with its reason and cited facts. ${claimsOn(S) ? `${NOT_A_BOUNDARY} ` : ''}Declare them in your ship-ticket-report under "security": { "surfaces": [...], "classifications": [...] }. Never declare away a real boundary: an independent reviewer judges every declaration against the code.`, ''].join('\n') });
   }
   if (p.kind === 'checks') {
     const node = S.config?.controlCoverage?.[0]?.node ?? Object.keys(S.nodes)[0];

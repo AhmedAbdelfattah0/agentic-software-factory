@@ -201,7 +201,8 @@ pair has no spec and is not in the DAG; listing it is `security_pairs_mismatch`.
 `init` also checks two more things. First, the obligation matrix must verify
 (section 12, `disposition_*` or `plan_block_invalid`). Second, every file-shaped DAG
 write (a basename with an extension) whose PATH alone raises a surface-introducing
-signal (test-named or not) must be a listed surface (`surface_inventory_incomplete`).
+signal (test-named or not) must be a listed surface or be claimed in `config.notSurfaces`
+(`surface_inventory_incomplete`).
 Line-based signals and extensionless or directory writes are not seen here; reassess
 checks them, within its own limits (section 13, L4). The run records `policy_version` 3,
 or 4 with test kinds. An engine that does not know these versions refuses the run
@@ -227,8 +228,8 @@ an additive `SECURITY_ADDENDUM`, owner or factory class, adds them: ASTF-134). A
 different kind, path or principals is refused `bad_input`. No classification, by reason,
 by cited facts or both, closes a `new-route`, `auth-or-middleware-change` or
 `migration-or-rls-change` signal on a path that is not an approved surface (facts never
-add a boundary): it closes only through an input surface at that path whose pairs cover
-the signal's control class. On a path that is an approved surface a classification can
+add a boundary): it closes through an input surface at that path whose pairs cover
+the signal's control class, or through a checked "not a boundary" claim (below). On a path that is an approved surface a classification can
 close such a signal. That is intended: the owner approved that file as a surface in the
 plan and a mechanical signal can be a false alarm. The engine does not store the
 classification's facts, reason or evidence (the reassess output lists only the ids in
@@ -237,6 +238,31 @@ keeping them for review is the orchestrator's responsibility. An approved surfac
 not stored: every later `gate reassess` call must supply them again, or the signal
 reopens (it fails closed). A surface outside the Design Contract is a REAPPROVAL basis
 (re-approval re-enters Plan Mode and presents the revised plan with `ExitPlanMode`).
+
+**A signal is not a surface (ASTF-199, BRD 4.2, 14.2-14.4).** A path or line match asks
+for an investigation. A test, or a helper nothing registers, under a route-like folder is
+closed by a claim `{ signal_id, reason, no_boundary: <path[:symbol]> }`, from the plan
+(`config.notSurfaces`) or a builder's `security.classifications`. The orchestrator's gate
+input cannot make one. A claim counts only when all of these hold:
+
+- it has a reason and its citation names real code in the candidate (read at each
+  reassessment; after a base move the generation's fresh review judges it on the new base);
+- the signalled file has the bytes it had when the claim was first used (a later edit
+  reopens the signal, and a fresh claim or a surface is owed);
+- the independent reviewer PASSes its `classification:<signal_id>` row on the candidate,
+  having checked content, imports or registration and production behaviour. A FAIL row
+  rejects that claim: the same reason and citation never count again, and new evidence (for
+  example after a repair removed the registration) is judged anew. The reviewer is given each
+  claim's reason and citation, and the row's subject (`classification:<signal_id>#<claim>`)
+  binds the verdict to them.
+
+It is no filename exemption: the detector is unchanged, and a name or folder is never a
+reason. It removes no approved pair. A dependency update that changes how an existing
+boundary behaves (request parsing, authorization) still owes that boundary's controls: it
+is an approved or declared surface, and the review's `omissions` row looks for a missed one.
+Runs started before this rule (no `security_applicability`) keep their old meaning.
+Limits: the digest covers the signalled file only, so a registration added in another file
+is for the reviewer to find; the claim's truth is the reviewer's judgment, not a parser's.
 
 **Proving a pair spec (attribution rule).** A located result (a TAP `location`, its own
 or inherited from an ancestor test, or a jest/vitest file) is matched to the spec by
@@ -376,13 +402,11 @@ kills mutants that re-add a detector or inventory narrowing (per signal kind); t
 separately tagged tests `[S104]` and `[S105]` kill the lowering-guard and reopen-pass
 narrowings.
 
-**Accepted friction.** A path with an `api/` segment matches `ROUTE_DIR`, so a file
-there, test-named or not, raises `new-route` and needs a surface, as on format 2
-(probed: `apps/api/src/services/order.service.ts` raises `new-route` path-only). So
-does a test-named file whose path or lines raise a surface signal anywhere. That is correct for a gate that cannot tell a test from a served file by
-name: list the file as a surface. The S2 catalog entries and per-surface facts reduce
-the pair cost of such surfaces generically. No exemption record (`c5_exempted`) and
-no per-file review row exist: the surface's pairs carry the obligation.
+**Signals on files that are no boundary.** A path with an `api/` segment matches
+`ROUTE_DIR`, so a file there, test-named or not, raises `new-route`
+(`apps/api/package.json` included). The signal is raised for every file alike; whether the
+file is a boundary is decided by evidence: list it as a surface, or claim that it is none
+("A signal is not a surface", above). No exemption record exists.
 
 **Approvals made under the old name rule.** A block approved while the name rule
 applied can drop a pair on a test-named surface whose own path raises the auth
@@ -423,12 +447,7 @@ The end-to-end paths are covered by the ubuntu and macOS harness legs.
 
 **Follow-ups (not done in S1).**
 
-- **F4, test files that raise a surface signal.** Under the current behaviour
-  (accepted friction above), such files need a surface, as on format 2. Any way to
-  reduce this friction (for example from the project's own test configuration) is
-  pending an owner decision. It is not authorized for implementation, and it may never
-  be a filename exemption.
-
+- **F4, test files that raise a surface signal.** Settled by ASTF-199: evidence, never a filename exemption.
 - The legacy golden embeds the catalog digest. A legitimate catalog change
   invalidates it: the separate catalog-digest test ("R2 N3") fails with a message
   pointing at the regeneration recipe in
