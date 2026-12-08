@@ -30,3 +30,19 @@ export const successionExpected = (c, { placement } = {}) => c?.succession !== u
 
 /** THE predicate: a run that follows its base, can run RED and declares no config.redEnvironment. */
 export const redEnvironmentMissing = (c, nodes, opts) => isObj(c) && c.redEnvironment === undefined && successionExpected(c, opts) && redPossible(c, nodes);
+
+/**
+ * ASTF-135: runs whose trusted START was approved before this instant were approved before recovery became the default. init keeps
+ * them as approved, never asking for a re-approval: a RED-capable run without a RED environment runs as before (a declared succession
+ * as written; a defaulted one is a recorded skip), and a supplied pin that would change what init admits (a check that reads the base)
+ * is a recorded skip. Later ones are refused at init like at preflight (red_environment_required) and keep every check on the pinned
+ * base. Finalized by the owner at merge, as SECURITY_POLICY_CUTOFF. ASTF-173: also the only runs an unsupervised run may be taken over
+ * from without a wave line (wave.mjs checkPlanBinding): a plan approved later always carries its wave line.
+ */
+export const RECOVERY_DEFAULTS_CUTOFF = '2026-12-09T00:00:00.000Z';
+/** Whether a START was approved strictly before RECOVERY_DEFAULTS_CUTOFF (approved_at, else timestamp; missing or unparseable fails closed). */
+export function recoveryDefaultsLegacy(start) {
+  const at = start?.approved_at ?? start?.timestamp;
+  const t = typeof at === 'string' ? Date.parse(at) : NaN;
+  return Number.isFinite(t) && t < Date.parse(RECOVERY_DEFAULTS_CUTOFF);
+}

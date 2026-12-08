@@ -106,7 +106,7 @@ import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
-import { parseManifest, verifyWave, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
+import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
 import { readRun, nextStep, ARTIFACT_REFUSALS } from './engine-accepted.mjs';
 import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
@@ -124,7 +124,7 @@ import { enginePaths, exists } from './lib/run-placement.mjs';
 import { AUTHORITY_EVENTS, runStateEvents } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
-import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote } from './publish-ops.mjs';
+import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS } from './publish-ops.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
@@ -508,6 +508,8 @@ const defaultDeps = () => ({
   archiveRun: (t) => archiveViaEngine(t),
   prMerged: (rec) => prMergedViaGh(rec),
   publishIdentity, // ASTF-152: the work tree's remote names one github.com repository (a seam only: a test world has no real remote)
+  adoptDelivery: (t, S, env) => adoptDelivery(t, S, { gh: ghRunner(env) }), // ASTF-173 (a seam only, as above)
+  rebindTakeover: (t, head) => rebindTakeover(t, head), // ASTF-173
   verifyRemoteBase, // the recorded merge base is in the remote base branch (a seam only, as above)
   gh: (env) => ghRunner(env), // ASTF-158: the deployment reads (deploy-ops observeDeployment); a seam only so a test can serve a fake GitHub per ticket
   observeMerge: (input, env) => runProbe(input, { gh: ghRunner(env) }), // ASTF-157: the owner-merge observation (merge-ops' read-only probe, in process)
@@ -563,8 +565,122 @@ function loadWave(manifestPath, deps, { routes: checkRoutes = true } = {}) {
   // ever merge: a configuration error refused up front (the sweep skips it, like the route check), never a wait
   if (checkRoutes && mergeStrategyOf(p.manifest) === 'automatic' && publicationOf(p.manifest) !== 'pull_request')
     return { ok: false, code: 'wave_automatic_merge_needs_publication', problems: [{ code: 'wave_automatic_merge_needs_publication', detail: 'merge_strategy automatic needs publication: pull_request (the merge acts only on the PR the supervisor published)' }] };
-  return { ok: true, partial, unbound, manifest: p.manifest, digest: p.digest, merge_strategy: mergeStrategyOf(p.manifest), review_routes: routes.all, second_routes: routes.second,
+  // ASTF-173: the tickets bound as approved runs taken over without a wave line (wave.mjs adoptBinding, re-checked by every verify)
+  const adopted = Object.entries(isObj(v.tickets) ? v.tickets : {}).filter(([, x]) => x?.ok && x.adopted === true).map(([k]) => k);
+  return { ok: true, partial, unbound, adopted, manifest: p.manifest, digest: p.digest, merge_strategy: mergeStrategyOf(p.manifest), review_routes: routes.all, second_routes: routes.second,
     publication: publicationOf(p.manifest) };
+}
+
+// ---------------------------------------------------------------------------------------------------- ASTF-173 take-over
+
+/**
+ * ASTF-173: the review routes of a run taken over (its builders already ran) checked BEFORE the first tick binds the journal, so a
+ * route problem is a refusal the owner fixes in the manifest, never a permanent Block of a journal already bound: every builder ran on
+ * a mapped model, an eligible primary exists (the DAG's strong tier, or the manifest's `primary` routes: host routing, never approval),
+ * and a task owing two reviews has an approved second-opinion route independent of one. -> null | { code, reason }.
+ */
+export function adoptRouteProblem(manifest, t, S) {
+  const builders = [...new Set((S?.builders ?? []).map((b) => b?.identity).filter((x) => typeof x === 'string'))];
+  const unmapped = builders.filter((b) => /:provider-default$/.test(b));
+  if (unmapped.length) return { code: 'adopt_routes_unmapped', reason: `${t.key}: a builder ran on ${unmapped.join(', ')}: the model it used is not recorded, so no reviewer can be shown independent of it; this run cannot be taken over (archive it and start a new run of the approved plan)` };
+  const primaries = [...strongOf(S), ...reviewRoutesOf(manifest, 'primary')].filter((c) => !builtBy(builders, routeId(c)));
+  if (!primaries.length) return { code: 'adopt_review_route_missing', reason: `${t.key}: every primary reviewer route built this run (builders: ${builders.join(', ') || 'none recorded'}): add a review_routes entry { role: primary, provider, model } of another model to the manifest` };
+  let light = false;
+  try { light = obligations(recompute({ S, ctx: { repoRoot: t.worktree } }).cls, S).reviewers === 1; } catch { light = false; }
+  const seconds = reviewRoutesOf(manifest, 'second_opinion').filter((c) => !builtBy(builders, routeId(c)) && primaries.some((p) => reviewPair(routeId(p), routeId(c))));
+  if (!light && !seconds.length) return { code: 'adopt_review_route_missing', reason: `${t.key}: the task owes two reviews and no second_opinion route of the manifest is independent of its builders and of an eligible primary: add one` };
+  return null;
+}
+
+/**
+ * ASTF-173 (BRD 15.6, 18.5, 18.6): the delivery state a run taken over inherits, reconciled on the FIRST tick, before the journal is
+ * bound (a problem is a refusal the owner fixes, in the branch or in the manifest, never a park of a journal already bound to it).
+ * Under `publication: pull_request` the branch must already carry exactly one OPEN same-repository PR (the evidence that delivery to a
+ * PR was part of this work) and the local branch must equal the published remote head: unpushed local commits are never published
+ * silently, and a remote that moved on is never overwritten. The record (`doc.adopted[key]`, written with the binding) also names
+ * what the engine's take-over rebind kept and restored and the nodes it still builds. -> { rec } | { code, reason }.
+ */
+export function adoptRecord(ctx, t, S, publication) {
+  if (S?.run_id !== t.run_id) return { code: 'adopt_state_unreadable', reason: `the engine state of ${t.key} is not run ${t.run_id}: nothing of it is acted on` };
+  const rec = {};
+  if (publication === 'pull_request') {
+    const d = ctx.deps.adoptDelivery(t, S, ctx.deps.env);
+    if (!d.ok) return { code: d.code, reason: `${t.key}: ${d.reason}` };
+    rec.pr = d.pr; rec.head = d.head;
+  }
+  // BRD 15.2: hand edits the author COMMITTED to done nodes' files are kept as those nodes' output: the engine's rebind, take-over mode
+  // (only bytes equal to the inherited head; nothing uncommitted), whose answer is the one record of what is kept and what still runs
+  if ((S.attempts ?? []).some((a) => LIVE.includes(a.status))) ctx.deps.reconcile(t); // an earlier boot's attempt: the engine's own sweep
+  const head = rec.head ?? gitIn(t.worktree, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']).stdout.trim();
+  rec.head = head; // the branch head this run was taken over at: only it and the Factory's own recorded commits may follow (adoptedBranchMoved)
+  const r = ctx.deps.rebindTakeover(t, head);
+  if (!r.ok) return { code: r.code, reason: `${t.key}: ${r.reason}` };
+  if (r.kept.length) rec.kept = r.kept;
+  if (r.restored.length) rec.restored = r.restored;
+  rec.rerun = r.rerun; // nodes not done after it (never built): the engine builds them
+  return { rec };
+}
+
+/**
+ * ASTF-173 (BRD 15.2, 15.6): a taken-over branch may carry only the head it was taken over at and the commits the Factory recorded
+ * since (a base-move merge commit, the SHIP commit). Anything else is a commit made by hand afterwards: never moved onto a new base or
+ * published silently. -> null | { parked, reason }.
+ */
+export function adoptedBranchMoved(J, t, S) {
+  const rec = J.doc.adopted?.[t.key];
+  // a base move or a commit in flight is settled by its own path first (its result names the commit it made)
+  if (!rec?.head || syncOpen(J, t.key) || Object.values(J.doc.ops).some((o) => o.ticket === t.key && o.op === 'commit' && o.state !== 'recorded')) return null;
+  const ok = new Set([rec.head, ...(S?.succession?.generations ?? []).map((g) => g?.git?.new_head),
+    ...Object.values(J.doc.ops).filter((o) => o.ticket === t.key).flatMap((o) => [o.result?.commit, o.result?.head])].filter((x) => typeof x === 'string'));
+  const now = gitIn(t.worktree, ['rev-parse', '--verify', '--quiet', `refs/heads/${t.branch}^{commit}`]).stdout.trim();
+  if (!now || ok.has(now)) return null;
+  return { parked: 'adopt_branch_moved', reason: `${t.branch} is at ${now}: neither the head it was taken over at (${rec.head}) nor a commit the Factory recorded; a commit made after the take-over is never moved or published silently: remove it, or push it to its PR yourself and take the run over again in a new wave` };
+}
+
+/** ASTF-173: the engine's `rebind --head` (take-over mode), one bounded call -> { ok } | { ok: false, code, reason }. */
+export function rebindTakeover(t, head, { run = spawnSync, timeout = SUCCEED_BOUND_MS } = {}) {
+  const r = run(process.execPath, [RUN_ENGINE, 'rebind', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id, '--head', head,
+    '--reason', 'take-over: the hand edits committed to the inherited head are kept as the nodes\' output (BRD 15.2); reviewed and proved as the candidate'],
+  { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
+  let out = null;
+  try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
+  if (r.status === 0 && out?.takeover) return { ok: true, kept: out.takeover.kept, restored: out.takeover.restored,
+    rerun: Object.entries(out.nodes ?? {}).filter(([, n]) => n?.state !== 'done').map(([id]) => id) };
+  let code = null;
+  try { code = JSON.parse(r.stdout)?.code ?? null; } catch { /* not JSON */ }
+  return { ok: false, code: code ?? 'adopt_rebind_failed', reason: String(r.stderr ?? '').trim().split('\n').at(-1) || `run-engine rebind exited ${r.status}` };
+}
+
+
+/** The default `adoptDelivery`: the inherited branch and PR, read once (bounded remote reads, gh read-only). */
+export function adoptDelivery(t, S, { gh = ghRunner(process.env) } = {}) {
+  const no = (code, reason) => ({ ok: false, code, reason });
+  const remote = S?.base?.remote ?? S?.config?.pinnedBase?.remote ?? 'origin', base = S?.base?.ref ?? S?.config?.base;
+  if (!REMOTE_RE.test(String(remote)) || !BRANCH_RE.test(String(base ?? '')) || base === 'HEAD') return no('adopt_target_unknown', `the run names no remote and base branch to publish against (${remote}/${base}): set publication none`);
+  const idr = publishIdentity(t.worktree, remote);
+  if (!idr.ok) return no('adopt_target_unknown', idr.reason);
+  if (typeof S?.base?.identity === 'string' && S.base.identity.toLowerCase() !== idr.identity.toLowerCase()) return no('publish_identity_mismatch', `remote ${remote} names ${idr.identity}, the run is bound to ${S.base.identity}`);
+  const ls = gitIn(t.worktree, ['ls-remote', '--', remote, `refs/heads/${t.branch}`]);
+  const rp = ls.status === 0 ? parseLsRemote(ls.stdout, `refs/heads/${t.branch}`) : { state: 'unavailable' };
+  if (rp.state === 'unavailable' || rp.state === 'invalid') return no('adopt_remote_unreadable', `${remote} refs/heads/${t.branch} could not be read: checked again next tick`);
+  if (rp.state === 'absent') return no('adopt_pr_missing', `${t.branch} was never pushed, so no PR carries this work: publication pull_request is not part of it; set publication none (or push the branch and open its PR yourself)`);
+  const local = gitIn(t.worktree, ['rev-parse', '--verify', '--quiet', `refs/heads/${t.branch}^{commit}`]).stdout.trim();
+  if (local !== rp.oid) {
+    if (gitIn(t.worktree, ['cat-file', '-e', `${rp.oid}^{commit}`]).status === 0 && gitIn(t.worktree, ['merge-base', '--is-ancestor', rp.oid, local]).status === 0)
+      return no('adopt_unpushed_commits', `${t.branch} carries local commits ${rp.oid}..${local} that were never pushed: the Factory never publishes them silently; push them yourself (a fast-forward) or remove them, then run again`);
+    return no('adopt_remote_diverged', `${remote}/${t.branch} is at ${rp.oid}, which the local ${t.branch} (${local || 'unreadable'}) does not contain: someone pushed other work; reconcile the branch yourself (never forced), then run again`);
+  }
+  const g = strictGithub(`https://${idr.identity}`);
+  const r = gh(['pr', 'list', '--repo', `github.com/${g.owner}/${g.repo}`, '--head', t.branch, '--state', 'open', '--limit', '100', '--json', PR_FIELDS]);
+  let prs = null;
+  try { prs = r.status === 0 ? JSON.parse(r.stdout) : null; } catch { prs = null; }
+  if (!Array.isArray(prs)) return no('adopt_pr_unreadable', 'gh pr list failed: checked again next tick');
+  const mine = prs.filter((p) => isObj(p) && p.state === 'OPEN' && p.headRefName === t.branch && p.baseRefName === base && p.isCrossRepository === false
+    && String(p.headRepositoryOwner?.login).toLowerCase() === g.owner && String(p.headRepository?.name).toLowerCase() === g.repo && Number.isSafeInteger(p.number));
+  if (mine.length !== 1) return no(mine.length ? 'adopt_pr_ambiguous' : 'adopt_pr_missing', mine.length ? `${t.branch} has ${mine.length} open PRs into ${base} (${mine.map((p) => `#${p.number}`).join(', ')}): close all but the one this work belongs to`
+    : `${t.branch} has no open same-repository PR into ${base}: publication pull_request is not part of this work; set publication none, or open its PR yourself`);
+  if (mine[0].headRefOid !== rp.oid) return no('adopt_remote_unreadable', `PR #${mine[0].number} reads head ${mine[0].headRefOid}, the branch is at ${rp.oid}: checked again next tick`);
+  return { ok: true, pr: mine[0].number, head: rp.oid };
 }
 
 /**
@@ -629,6 +745,9 @@ const waitOf = (file) => {
   return Math.min(...d.judgments.map((j) => Number(/retry_after_ms=(\d+)/.exec(String(j.reason))?.[1] ?? 60000)));
 };
 function readText(file) { try { const b = readFileSync(file); return b.length > OUTPUT_CAP ? null : b.toString('utf8'); } catch { return null; } }
+
+/** ASTF-200: a finished agent's whole output (a Codex transcript passes OUTPUT_CAP long before its final message). */
+function readReply(file) { try { const b = readFileSync(file); return b.length > 64 * OUTPUT_CAP ? null : b.toString('utf8'); } catch { return null; } }
 
 /** The op's files in its ticket's run directory (deterministic from the op id). */
 export function opFiles(dir, id) {
@@ -852,7 +971,7 @@ async function caught(J, ticket, e, stage, fallback, extra = {}, ctx = null) {
 function classifyOutcome(ctx, o, env) {
   if (env.launch_error) return o.spec_kind === 'agent' ? { outcome: 'refused', at: ctx.deps.now(), code: env.launch_error.code, reason: env.launch_error.reason }
     : { outcome: 'nothing_ran', cause: env.launch_error.code, reason: env.launch_error.reason }; // the launch never started (a fork or admission failure): retried
-  if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', at: ctx.deps.now(), exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), out: o.files.out };
+  if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', at: ctx.deps.now(), exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), truncated: env.truncated === true, out: o.files.out };
   const t = ctx.ticket(o.ticket);
   const S = t ? ctx.deps.readState(t) : null;
   const out = readJsonFile(o.files.out);
@@ -1144,6 +1263,11 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
 const RETRYABLE_REFUSALS = new Set(['spawn_failed', 'subscription_unverified']);
 const legRetryable = (o) => o?.state === 'recorded' && (o.result?.outcome === 'failed' || (o.result?.outcome === 'refused' && RETRYABLE_REFUSALS.has(o.result.code))
   || (o.result?.outcome === 'ran' && !isObj(agentJson(o))));
+/**
+ * ASTF-200 (BRD 17.4): the provider ran and answered, but not with an artifact. Unlike a provider failure (paced, never a Block),
+ * asking the same model the same thing again is bounded: ENVIRONMENT_RETRIES such replies, each retry told why.
+ */
+const unreadableReply = (o) => o?.state === 'recorded' && o.result?.outcome === 'ran' && !agentFailed(o) && !isObj(agentJson(o));
 /** ASTF-141: the agent route of one configured candidate, on the run's billing. */
 const routeOf = (S, c) => ({ provider: c.provider, modelMap: { strong: c.model }, billing: S?.config?.billing });
 /**
@@ -1222,9 +1346,15 @@ async function challengeStep(J, ctx, t, S, facts) {
   // one asked before a base move (or any later generation) is never recorded for the successor candidate: it is asked again
   const asked = { base: S.base?.merge_base ?? null, g: S.succession?.g ?? 0 };
   const stale = (x) => isObj(x?.asked) && (x.asked.base !== asked.base || x.asked.g !== asked.g);
-  let k = 0, o = null;
+  let k = 0, o = null, unread = [];
   // a failed or unusable attempt stays as evidence and the next generation asks again, paced
-  for (;; k++) { o = J.op(opId(repo, t.key, 'challenge', `v${round}.r${k}`)); if (o?.state === 'recorded' && (stale(o) || !(answerOf(o) && readAnswer(S, answerOf(o)).ok))) continue; break; }
+  for (;; k++) {
+    o = J.op(opId(repo, t.key, 'challenge', `v${round}.r${k}`));
+    if (o?.state !== 'recorded') break;
+    if (stale(o)) continue;
+    if (answerOf(o) && readAnswer(S, answerOf(o)).ok) break;
+    if (o.result?.outcome === 'ran' && !agentFailed(o)) unread.push(o);
+  }
   const prior = J.op(opId(repo, t.key, 'challenge', `v${round}.r${k - 1}`));
   // ...and routine drift is recovered BEFORE a challenge is asked or its answer recorded (its generation then makes that answer stale)
   if (!o || !live(o)) {
@@ -1238,6 +1368,7 @@ async function challengeStep(J, ctx, t, S, facts) {
     }
   }
   if (!o) {
+    if (unread.length >= ENVIRONMENT_RETRIES) return { blocked: await J.block(t.key, 'planning_challenge_unreadable', `${unread.length} challenge replies did not answer the contract`, { op_id: unread.at(-1).op_id }) }; // ASTF-200
     const w = prior && !stale(prior) ? providerWait(ctx, k, prior.result.at, 'challenge') : null; // a superseded answer is no failure: asked again at once
     if (w) return w;
     const c = pool[(at + k) % pool.length];
@@ -1245,13 +1376,14 @@ async function challengeStep(J, ctx, t, S, facts) {
     return { dispatched: [await launch(J, ctx, t, { op: 'challenge', gen: `v${round}.r${k}`, bound: AGENT_BOUND_MS, route: routeOf(S, c), requested: { provider: c.provider, model: c.model }, nodeId: 'planning-challenge', record: { asked },
       prompt: `You are the independent planning challenger (BRD 5.7). The run's risk rose after it started. Challenge the approved plan ${t.plan} against the requirements and the changes now in the worktree: correctness, security, completeness. Do not edit anything.\n`
         + `Reply with ONLY one compact JSON object, keys in this order: ${JSON.stringify({ ...request, verdict: 'AGREE | CHANGES_REQUESTED', findings: [{ id: 'C1', status: 'new | maintained | conceded | confirmed', severity: 'blocker | major | minor', note: '...' }] })}\n`
-        + `AGREE only when no blocker or major stands. Name the affected files in each note. Earlier findings (concede or confirm each once corrected, else maintain): ${JSON.stringify(last?.findings ?? [])}` })] };
+        + `AGREE only when no blocker or major stands. Name the affected files in each note. Earlier findings (concede or confirm each once corrected, else maintain): ${JSON.stringify(last?.findings ?? [])}`
+        + (unread.length ? `\n${answerOf(unread.at(-1)) ? `Your previous reply did not answer the contract: ${((r) => r.why ?? r.code)(readAnswer(S, answerOf(unread.at(-1))))}.` : FORMAT_NOTE}` : '') })] };
   }
   if (live(o)) return { waiting: 'planning challenge live' };
   const stamp = launchStamp(o);
   if (stamp.mismatch) return { blocked: await J.block(t.key, PROVENANCE_MISMATCH, `${o.op_id}: ${stamp.mismatch}`, { op_id: o.op_id }) };
   try {
-    const r = await ctx.deps.challenge(t, { objective: S.plan_digest, authorized_by: 'factory:supervisor', challenger: stamp.identity, response: answerOf(o), source: `${o.op_id} sha256:${createHash('sha256').update(readText(o.files.out) ?? '').digest('hex')}` }, { wave: ctx.manifest?.wave_id });
+    const r = await ctx.deps.challenge(t, { objective: S.plan_digest, authorized_by: 'factory:supervisor', challenger: stamp.identity, response: answerOf(o), source: `${o.op_id} sha256:${createHash('sha256').update(readReply(o.files.out) ?? '').digest('hex')}` }, { wave: ctx.manifest?.wave_id });
     return { challenged: r.verdict ?? r.code };
   } catch (e) {
     if (e.fault) throw e; // ASTF-171: a crash is not a refusal
@@ -1277,7 +1409,8 @@ function strongRoute(S, failed, now) {
  */
 function agentFailed(o) {
   if (o?.result?.outcome !== 'ran') return true;
-  const text = readText(o.files.out);
+  if (cutOff(o)) return false; // ASTF-200: it answered at length; what was cut off is unreadable, not a provider fault
+  const text = readReply(o.files.out);
   if (text === null) return true;
   const msg = finalMessage(o.route.provider, text);
   return msg.is_error === true || typeof msg.text !== 'string';
@@ -1293,13 +1426,53 @@ export function owedRemedies(S, { unit = null, kind, rca = null }) {
   const remedies = [rca, devRca].filter(Boolean).map(note);
   return remedies.length > 1 ? remedies : remedies[0] ?? null;
 }
+/** Whether the prose before a reply's object starts no JSON object of its own and leaves no bracket unclosed or unopened. */
+function plainProse(p) {
+  if (/\{\s*["}]/.test(p)) return false;
+  let depth = 0;
+  for (const c of p) { if (c === '{' || c === '[') depth++; else if ((c === '}' || c === ']') && depth-- === 0) return false; }
+  return depth === 0;
+}
+/** Whether valid JSON text names one key twice in one object (JSON.parse would silently keep the last verdict). */
+function repeatsKey(json) {
+  const seen = [];
+  for (const m of json.matchAll(/("(?:\\.|[^"\\])*")(\s*:)?|[{}]/g)) {
+    if (m[0] === '{') seen.push(new Set());
+    else if (m[0] === '}') seen.pop();
+    else if (m[2]) { const k = JSON.parse(m[1]), keys = seen.at(-1); if (keys?.has(k)) return true; keys?.add(k); }
+  }
+  return false;
+}
+/**
+ * ASTF-200: the one JSON value a reply gives, or null. The whole message (fences stripped), or the one object the message ENDS with
+ * after prose. Anything that leaves a choice is null: a second object, text after the object, a broken or truncated enclosing one,
+ * a repeated key.
+ */
+export function replyJson(text) {
+  const s = text.trim().replace(/^```(?:json)?\s*|\s*```$/g, '');
+  const read = (json) => { const v = JSON.parse(json); return repeatsKey(json) ? null : v; };
+  try { return read(s); } catch { /* prose around it */ }
+  if (!s.endsWith('}')) return null;
+  for (let i = s.indexOf('{'); i >= 0; i = s.indexOf('{', i + 1)) {
+    let v;
+    try { v = read(s.slice(i)); } catch { continue; }
+    return plainProse(s.slice(0, i)) ? v : null;
+  }
+  return null;
+}
+/** ASTF-200: told to a reviewer or challenger asked again after a reply that could not be read. */
+const FORMAT_NOTE = 'Your previous reply could not be read. Reply with exactly ONE JSON object of the form asked above and nothing else: no prose before or after it.';
+/** Whether the launcher cut this op's output at its capture cap, as recorded. One recorded before the flag keeps the old read limit. */
+const cutOff = (o) => o.result?.truncated ?? (o.result?.outcome === 'ran' && sizeOf(o.files.out) > OUTPUT_CAP);
+function sizeOf(file) { try { return statSync(file).size; } catch { return 0; } }
 /** The final message of a finished agent op as JSON, or null. */
-function agentJson(o) {
-  const text = readText(o.files.out);
+export function agentJson(o) {
+  if (cutOff(o)) return null; // ASTF-200: an earlier message of a cut-off transcript is never the verdict
+  const text = readReply(o.files.out);
   if (text === null) return null;
   const msg = finalMessage(o.route.provider, text);
   if (msg.is_error || typeof msg.text !== 'string') return null;
-  try { return JSON.parse(msg.text.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')); } catch { return null; }
+  return replyJson(msg.text);
 }
 
 /**
@@ -1308,7 +1481,7 @@ function agentJson(o) {
  * would drop (empty, whitespace, over-length) stays in the list, so it fails the every-model equality (round 2).
  */
 function reportedModels(o) {
-  const text = readText(o.files.out);
+  const text = readReply(o.files.out);
   if (text === null) return null;
   try { const names = reportedModelNames(o.route.provider, text); return Array.isArray(names) && names.length ? names : null; } catch { return null; }
 }
@@ -1420,6 +1593,9 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const pairs = (p, s) => reviewPair(routeId(p), routeId(s), Boolean(unit) && facts.risky === true);
   let strong;
   try { strong = routeCandidates('strong', S?.config ?? {}); } catch (e) { return { blocked: await J.block(t.key, 'review_route_refused', `primary: ${e.message}`) }; }
+  // ASTF-173: the manifest's `primary` routes (host routing, like the second-opinion routes) follow the DAG's strong tier, so a run whose
+  // every tier is its one builder model still has an independent primary; independence is decided per route below as for every route
+  strong = distinctRoutes([...strong, ...reviewRoutesOf(ctx.manifest, 'primary')]).map((r) => ({ ...r, tier: 'strong' }));
   if (!strong.length) return { blocked: await J.block(t.key, 'review_route_refused', 'primary: strong tier requires modelMap.strong on a verified adapter; refusing an unresolved model') };
   // every leg's route is resolved (the carrier's own refusals, second-opinion provenance) before any leg is launched
   for (const [name, c] of [...strong.map((r) => ['primary', r]), ...soRoutes.map((r, i) => [soName(i), r])]) {
@@ -1438,7 +1614,10 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const pickPrimary = (name, pool) => {
     const { o, k, failed } = attemptsOf(name);
     if (o) return { o, k, failed, route: { provider: o.route.provider, model: o.route.modelMap.strong } };
-    const c = chooseRoute(pool, failuresOf(failed), ctx.deps.now(), ROUTE_PACING);
+    const unread = failed.filter(unreadableReply);
+    const answers = pool.filter((p) => unread.filter((x) => x.route.provider === p.provider && x.route.modelMap.strong === p.model).length < ENVIRONMENT_RETRIES);
+    if (unread.length && !answers.length) return { o: null, k, failed, unread };
+    const c = chooseRoute(answers, failuresOf(failed), ctx.deps.now(), ROUTE_PACING);
     return { o: null, k, failed, route: c.route, wait: c.route ? null : { parked: 'provider_failed', leg: name, attempts: failed.length, retry_after_ms: c.retry_after_ms } };
   };
   const secondEligible = (p) => soRoutes.map((r, i) => i).filter((i) => !built(soRoutes[i]) && (!p || pairs(p, soRoutes[i])));
@@ -1453,18 +1632,26 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     if (!open.length) return { blocked: await J.block(t.key, blockedBy(soRoutes), `no eligible second-opinion route: ${exhausted(soRoutes)}${mapAll}`) };
     return { blocked: await J.block(t.key, 'second_opinion_not_distinct', `no approved second-opinion route is independent of an eligible primary (${primaries.map(routeId).join(', ')} / ${open.map(routeId).join(', ')})`) };
   }
+  const unreadable = async (R) => ({ blocked: await J.block(t.key, 'review_leg_unreadable', `no eligible route gave a readable JSON artifact in ${ENVIRONMENT_RETRIES} replies (${R.unread.length} unreadable in all)`, { op_id: R.unread.at(-1).op_id }) });
   const P = pickPrimary('primary', pool);
+  if (P.unread) return unreadable(P);
   const primaryRoute = P.route ? routeOf(S, P.route) : null;
   if (!P.o) {
     if (P.wait) return P.wait;
     started.push(await launch(J, ctx, t, { op: `${prefix}.primary`, gen: legGen(P.k), bound: AGENT_BOUND_MS, route: primaryRoute, requested: requestedOf(P.route), nodeId: `${prefix}-primary`,
-      prompt: reviewPrompt(t, 'primary', kind, rx, facts, null, [], rcaNote, null, kind === 'confirmation' ? rejectionsRested(J, repo, t, S, rx, unit) : []) }));
+      prompt: reviewPrompt(t, 'primary', kind, rx, facts, null, [], rcaNote, null, kind === 'confirmation' ? rejectionsRested(J, repo, t, S, rx, unit) : []) + (P.failed.some(unreadableReply) ? FORMAT_NOTE : '') }));
   }
   // the second opinion: ONE attempt per approved route, in order; the next only once the previous is recorded unusable. When every approved
   // route's attempt of a round is spent (unusable), the next round starts under a derived generation after the paced wait (ASTF-147), never a Block.
   // A route a builder's default model makes ineligible never gets an attempt: it is spent from the start. A route the carrier refuses for a
   // permanent reason is never spent: the round stays, and the ticket is Blocked below.
-  const eligible = secondEligible(P.route);
+  // ASTF-200: a route that answered unreadably ENVIRONMENT_RETRIES times is not asked again; with none left the ticket is Blocked below
+  const unreadOf = (i) => { const found = []; for (let k = 0; ; k++) { const o = leg(soName(i), k); if (!o) return found; if (unreadableReply(o)) found.push(o); } };
+  const open = secondEligible(P.route);
+  const mute = open.filter((i) => unreadOf(i).length >= ENVIRONMENT_RETRIES);
+  const taking = (i) => { for (let k = 0; ; k++) { const o = leg(soName(i), k); if (!o) return false; if (o.state !== 'recorded' || secondVerdict(o).usable || secondVerdict(o).mismatch) return true; } };
+  const eligible = open.filter((i) => !mute.includes(i) || taking(i));
+  if (open.length && !eligible.length) return { blocked: await J.block(t.key, 'second_opinion_unavailable', `no approved second-opinion route gave a readable review in ${ENVIRONMENT_RETRIES} replies (${mute.map((i) => `${routeId(soRoutes[i])}: ${unreadOf(i).at(-1).op_id}`).join('; ')})`) };
   let soRound = 0;
   for (; eligible.length; soRound++) if (!eligible.every((i) => spent(leg(soName(i), soRound)))) break;
   if (soRound > 0 && eligible.every((i) => !leg(soName(i), soRound))) {
@@ -1478,12 +1665,13 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     const o = leg(soName(i), soRound);
     // an ineligible route (it built, or it is the primary reviewer itself) is never launched, and an artifact it already left never counts
     if (!eligible.includes(i) && !(o && !live(o) && secondVerdict(o).mismatch)) {
+      if (mute.includes(i)) continue;
       attempts.push({ op_id: o?.op_id ?? null, outcome: 'ineligible', why: built(soRoutes[i]) ? `${blockedBy([soRoutes[i]])}: ${exhausted([soRoutes[i]])}` : `not independent of the primary ${P.route ? routeId(P.route) : '(none)'}` });
       continue;
     }
     if (!o) {
       started.push(await launch(J, ctx, t, { op: `${prefix}.${soName(i)}`, gen: legGen(soRound), bound: null, route: soRoute(soRoutes[i]), requested: requestedOf(soRoutes[i]),
-        nodeId: `${prefix}-${soName(i)}`, prompt: reviewPrompt(t, 'second', kind, rx, facts, null, [], rcaNote) }));
+        nodeId: `${prefix}-${soName(i)}`, prompt: reviewPrompt(t, 'second', kind, rx, facts, null, [], rcaNote) + (unreadOf(i).length ? FORMAT_NOTE : '') }));
       so = 'started';
     } else if (live(o)) so = 'live';
     else {
@@ -1536,9 +1724,10 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   }
   const R = pickPrimary('reconcile', [P.route, ...primaries.filter((c) => routeId(c) !== routeId(P.route))]), r = R.o;
   if (!r) {
+    if (R.unread) return unreadable(R);
     if (R.wait) return R.wait;
     return { dispatched: [await launch(J, ctx, t, { op: `${prefix}.reconcile`, gen: legGen(R.k), bound: AGENT_BOUND_MS, route: routeOf(S, R.route), nodeId: `${prefix}-reconcile`,
-      prompt: reviewPrompt(t, 'reconcile', kind, rx, facts, artifacts, earlierFixFindings(reviewRecordsOf(S)), null, asm) })] };
+      prompt: reviewPrompt(t, 'reconcile', kind, rx, facts, artifacts, earlierFixFindings(reviewRecordsOf(S)), null, asm) + (R.failed.some(unreadableReply) ? FORMAT_NOTE : '') })] };
   }
   if (live(r)) return { waiting: 'reconcile leg live' };
   const input = r.result?.outcome === 'ran' ? agentJson(r) : null;
@@ -1752,10 +1941,13 @@ async function recover(J, ctx, t, S) {
       if (r || !legRetryable(o)) break;
       failed_.push(o);
     }
+    const unread = failed_.filter(unreadableReply); // ASTF-200
     if (!o) {
       let strong;
       try { strong = routeCandidates('strong', S?.config ?? {}); } catch (e) { return { blocked: await J.block(t.key, 'review_route_refused', `rca: ${e.message}`) }; }
-      const pick = strong.length ? chooseRoute(strong, failuresOf(failed_), ctx.deps.now(), ROUTE_PACING) : { route: null };
+      const answers = strong.filter((p) => unread.filter((x) => x.route.provider === p.provider && x.route.modelMap.strong === p.model).length < ENVIRONMENT_RETRIES);
+      if (unread.length && (strong.length ? !answers.length : unread.length >= ENVIRONMENT_RETRIES)) return { blocked: await J.block(t.key, 'rca_unreadable', `${unread.length} RCA replies held no readable record`, { op_id: unread.at(-1).op_id }) };
+      const pick = strong.length ? chooseRoute(answers, failuresOf(failed_), ctx.deps.now(), ROUTE_PACING) : { route: null };
       if (strong.length && !pick.route) return { parked: 'provider_failed', leg: 'rca', attempts: failed_.length, retry_after_ms: pick.retry_after_ms };
       const failed = reviewRecordsOf(S).filter((x) => x.outcome === 'FAIL').map((x) => ({ kind: x.kind, review_execution: x.review_execution, fix_findings: x.fix_findings ?? [], findings: (x.findings ?? []).filter((f) => f.disposition === 'fix').map((f) => ({ id: f.id, paths: f.paths, approach: f.approach ?? null })) }));
       const findings = work.map(({ key, occurrences, since_rca, approaches, record_ids }) => ({ key, occurrences, since_rca, approaches, record_ids }));
@@ -1765,6 +1957,7 @@ async function recover(J, ctx, t, S) {
           ...(remedy.edited ? [`It had already changed ${JSON.stringify(remedy.changed ?? 'the work (the paths are unknown)')}: those edits are in the work tree now. Diagnose why it failed, keep what is valid of them and say what must change; never revert the tree wholesale.`] : [])] : []),
         ...(refusal ? [`Your previous RCA was refused by the engine: ${refusal}. Fix exactly that.`] : []),
         'Find why the earlier attempts failed (symptom or cause, misunderstood requirement, wrong approach, insufficient verification, model capability) and name a CHANGED approach: restating the earlier repair in other words is not a change.',
+        ...(unread.length ? [FORMAT_NOTE] : []),
         'Reply with ONLY JSON { "cause": string (why the earlier attempts failed), "evidence": [string] (cite EACH finding you answer by its key above, e.g. "rx-1:F1 failed twice because ..."; a record id or a path alone is no evidence), "remedy": string (what now changes, concretely), "verification": string (how the change is verified), "paths": [string] (the files the remedy may change), "finding_keys": [string] (optional: when given, exactly the keys above; one RCA answers them all), "path": "succession" | "blocked" }.', ''].join('\n\n');
       return { rca: await launch(J, ctx, t, { op: 'rca', gen: k ? `${rx}.r${k}` : rx, bound: AGENT_BOUND_MS, nodeId: 'rca', prompt,
         // BRD 12.12, 17.3: the diagnosis of a repeat runs on the strong tier (a reviewer-class role: it builds nothing, so no builder identity is created)
@@ -2318,7 +2511,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   mkdirSync(paths.dir, { recursive: true });
   const byKey = new Map(w.manifest.tickets.map((t) => [t.key, t]));
   const repos = new Map();
-  const ctx = { deps, strategy: w.merge_strategy, secondRoutes: w.second_routes, publication: w.publication, ticket: (k) => byKey.get(k) ?? null,
+  const ctx = { deps, strategy: w.merge_strategy, secondRoutes: w.second_routes, publication: w.publication, ticket: (k) => byKey.get(k) ?? null, adopted: new Set(w.adopted),
     manifest: w.manifest, launch, act, // manifest/launch/act: PR-6b merge-ops
     agentJson, agentFailed, providerWait, strongRoute, agentBound: AGENT_BOUND_MS, // ASTF-156: CI recovery's diagnosis reuses the RCA's agent op and the provider pacing
     repo: (t) => { if (!repos.has(t.key)) repos.set(t.key, deps.repoOf(t)); return repos.get(t.key); } };
@@ -2335,9 +2528,22 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         J.doc.tick = null; await J.commit();
         return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_unapproved', unbound: w.unbound, reason: 'no ticket of the wave is bound to this manifest' } };
       }
+      // ASTF-173: a run taken over without a wave line already built and may already be published: its routes and the delivery state it
+      // inherits are checked BEFORE the journal is bound, so every problem is a refusal the owner fixes, never a journal bound to it
+      const adoptedRecs = {};
+      if (!J.doc.binding) for (const k of w.adopted) {
+        const t = byKey.get(k);
+        const a = adoptRecord(ctx, t, deps.readState(t), w.publication);
+        const r = a.rec ? adoptRouteProblem(w.manifest, t, deps.readState(t)) ?? a : a; // routes after the rebind: kept bytes may owe two reviews
+        if (!r.rec) { J.doc.tick = null; await J.commit(); return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: r.code, reason: r.reason } }; }
+        adoptedRecs[k] = r.rec;
+      }
       // PR-6a: `publication` joins the binding only when authorized, so a manifest without the key binds exactly as PR-5b
-      if (!J.doc.binding) J.doc.binding = { manifest_digest: w.digest, merge_strategy: w.merge_strategy, review_routes: w.review_routes, ...(w.publication !== 'none' ? { publication: w.publication } : {}) };
-      else if (J.doc.binding.manifest_digest !== w.digest || J.doc.binding.merge_strategy !== w.merge_strategy
+      if (!J.doc.binding) {
+        J.doc.binding = { manifest_digest: w.digest, merge_strategy: w.merge_strategy, review_routes: w.review_routes, ...(w.publication !== 'none' ? { publication: w.publication } : {}),
+          ...(w.adopted.length ? { adopted: w.adopted } : {}) };
+        if (w.adopted.length) J.doc.adopted = adoptedRecs; // ASTF-173: in the same commit as the binding
+      } else if (J.doc.binding.manifest_digest !== w.digest || J.doc.binding.merge_strategy !== w.merge_strategy
         || JSON.stringify(J.doc.binding.review_routes ?? null) !== JSON.stringify(w.review_routes) || (J.doc.binding.publication ?? 'none') !== w.publication) {
         J.doc.tick = null; await J.commit();
         return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_plan_changed', reason: 'the manifest (its merge strategy, review routes or publication) changed since this wave started: a plan change is the owner\'s' } };
@@ -2522,6 +2728,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
           out.tickets[key] = { released: released.length === 1 ? released[0] : released };
           return;
         }
+        // ASTF-173: a run taken over is acted on only with the record its first tick made (one bound later never was reconciled)
+        if (ctx.adopted.has(key) && !J.doc.adopted?.[key]) { out.tickets[key] = { parked: 'adopt_not_reconciled', reason: `${key} was bound without a wave line after this wave started, so the delivery state it inherits was never reconciled: take it over in a wave of its own` }; release(key); return; }
+        if (J.doc.adopted?.[key] && !J.doc.ship_ready[key]) { const m = adoptedBranchMoved(J, byKey.get(key), deps.readState(byKey.get(key))); if (m) { out.tickets[key] = m; release(key); return; } }
         // ASTF-171: a crash an engine command of this ticket recorded is counted before anything is launched for it again
         for (const o of opsOf(J, key).filter((x) => x.result?.fault)) {
           const hit = await factoryFault(J, key, o.result.fault, o.op, o.op_id);
@@ -2908,6 +3117,8 @@ export function installPlan({ manifestPath, stateDir, home = homedir(), remove =
  */
 function waveRuntime(cmd, manifestPath, stateDir, deps = {}) {
   const refused = (code, reason) => ({ code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, reason } });
+  const older = takeoverRuntimeProblem(manifestPath, import.meta.url); // ASTF-173: never handed to a version that cannot take it over
+  if (older) return refused(older.code, older.problems[0].detail);
   let found;
   try { found = waveRuntimeChoice(manifestPath, import.meta.url); } catch (e) { return refused(e.code ?? 'runtime_unavailable', e.message); }
   if (!found) return null;

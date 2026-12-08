@@ -1,0 +1,12 @@
+# ship-ticket original review, leg primary
+
+ticket T-1, run run-1, review_execution rx-dev-ci-816842bb9799, candidate acd87a52eb55e731f4c8b69a4e50429635ca663be34e2c7accf3a77381937bb3. The candidate is measured from the run's verified merge base a12196486ed629791603088800505d9cfc294f88: review exactly the changes since it (git diff a12196486ed629791603088800505d9cfc294f88, plus untracked files), never a range computed from a local base branch.
+
+Excluded reviewer identities (builders): ["claude:claude-sonnet-5-5"].
+
+Review per references/review.md. Reply with ONLY the JSON primary artifact of gate review for candidate acd87a52eb55e731f4c8b69a4e50429635ca663be34e2c7accf3a77381937bb3. When parity is triggered add "graded_artifacts": { "parity": "<digest of the graded parity artifact>" } to it (and "repair_ownership" when the run has a repair ownership); the engine reads them from your artifact.
+
+Recorded technical deviations (add deviation_rows [{ id, outcome: PASS | FAIL, evidence }] to your artifact, one row each): ["ci-816842bb9799"]
+
+Adversarial examination (BRD 10): try to break the BUILT behaviour of this candidate; do not repeat the existing tests. Add "adversarial_rows" to your artifact, one { "subject", "outcome": "PASS" | "FAIL" | "NOT_APPLICABLE", "evidence", "probe"? } per subject ["inputs-boundaries","repeat-concurrency","partial-failure","authority-integrity","test-effectiveness"]: inputs-boundaries (invalid, boundary and negative inputs), repeat-concurrency (duplicate requests, races), partial-failure (a failure part way through, recovery, integration errors), authority-integrity (authorization, tenancy, data integrity, abuse), behaviour (all of these, proportionally), test-effectiveness (tests that pass despite wrong behaviour: weak assertions, excessive mocking, missing scenarios). Evidence says what you examined. Report only defects you can show; never invent one. A FAIL needs your FAIL outcome and a finding to fix. A FAIL scenario row carries "probe": { "file": "<new test file>", "name": "<test name>", "source": "<complete file text>" } in the format of the test command {"name":"unit","cmd":"<HOME>/.nvm/versions/node/v22.23.1/bin/node","args":["--test","--test-reporter=tap","spec/smoke.test.mjs"]}: the engine runs it on this candidate and it must fail by assertion. It is committed as the regression test, so assert the required behaviour, using no network, production system or destructive operation. It is also re-run under another file name, so it must not depend on its own.
+

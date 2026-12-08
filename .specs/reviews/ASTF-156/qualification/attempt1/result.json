@@ -1,0 +1,18 @@
+{
+ "code": 2,
+ "out": {
+  "schema": "ship-ticket-supervisor-v1",
+  "outcome": "settled",
+  "wave_id": "W-Q",
+  "tickets": {
+   "T-1": "blocked"
+  },
+  "reasons": {
+   "T-1": {
+    "code": "second_opinion_provenance_mismatch",
+    "reason": "re5c6cff44e0c:T-1:review.second:rx-dev-ci-ebc1b5c3408a: route claude:claude-opus-4-8 requested, the provider reports it served claude-opus-4-8, claude-fable-5-2"
+   }
+  },
+  "ticks": 79
+ }
+}

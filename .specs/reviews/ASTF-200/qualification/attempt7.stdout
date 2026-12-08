@@ -1,0 +1,40 @@
+{
+ "code": 0,
+ "out": {
+  "schema": "ship-ticket-supervisor-v1",
+  "outcome": "settled",
+  "wave_id": "W-Q",
+  "tickets": {
+   "T-1": "shipped"
+  },
+  "reasons": {},
+  "ticks": 52
+ }
+}
+repo <SCRATCH>/qual/attempt7/tmp/run-engine-test-AdMkGT/repo 
+bare <SCRATCH>/qual/attempt7/tmp/run-engine-test-AdMkGT/origin.git
+blocked {} 
+ship_ready {"merge":"awaiting_owner_merge","shipped":true,"pr":{"repo":"acme/widget","number":7,"url":"https://github.com/acme/widget/pull/7","base":"main"},"pushed":"b66de469314c667343fbfdb440ecec031d39ba53"}
+drive recorded ran 
+commit recorded published 
+push recorded published 
+pr recorded published 
+merge.validate recorded validated 
+ci.diagnose recorded ran 
+ci.deviate recorded recorded deviation_recorded
+drive recorded ran 
+review.primary recorded ran 
+review.second recorded ran 
+review recorded refused incomplete_contract
+review.primary recorded ran 
+review.second recorded ran 
+review recorded collected 
+gate.ship-ready recorded ran 
+commit recorded published 
+push recorded published 
+pr recorded published 
+merge.validate recorded validated 
+b66de46 Plan T-1
+816842b Plan T-1
+a121964 base
+0a21ede init
