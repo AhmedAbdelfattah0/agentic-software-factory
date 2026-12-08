@@ -829,7 +829,7 @@ async function caught(J, ticket, e, stage, fallback, extra = {}, ctx = null) {
 function classifyOutcome(ctx, o, env) {
   if (env.launch_error) return o.spec_kind === 'agent' ? { outcome: 'refused', at: ctx.deps.now(), code: env.launch_error.code, reason: env.launch_error.reason }
     : { outcome: 'nothing_ran', cause: env.launch_error.code, reason: env.launch_error.reason }; // the launch never started (a fork or admission failure): retried
-  if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', at: ctx.deps.now(), exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), out: o.files.out };
+  if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', at: ctx.deps.now(), exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), ...(env.truncated ? { truncated: true } : {}), out: o.files.out };
   const t = ctx.ticket(o.ticket);
   const S = t ? ctx.deps.readState(t) : null;
   const out = readJsonFile(o.files.out);
@@ -1241,7 +1241,7 @@ async function challengeStep(J, ctx, t, S, facts) {
   const stamp = launchStamp(o);
   if (stamp.mismatch) return { blocked: await J.block(t.key, PROVENANCE_MISMATCH, `${o.op_id}: ${stamp.mismatch}`, { op_id: o.op_id }) };
   try {
-    const r = await ctx.deps.challenge(t, { objective: S.plan_digest, authorized_by: 'factory:supervisor', challenger: stamp.identity, response: answerOf(o), source: `${o.op_id} sha256:${createHash('sha256').update(readText(o.files.out) ?? '').digest('hex')}` }, { wave: ctx.manifest?.wave_id });
+    const r = await ctx.deps.challenge(t, { objective: S.plan_digest, authorized_by: 'factory:supervisor', challenger: stamp.identity, response: answerOf(o), source: `${o.op_id} sha256:${createHash('sha256').update(readReply(o.files.out) ?? '').digest('hex')}` }, { wave: ctx.manifest?.wave_id });
     return { challenged: r.verdict ?? r.code };
   } catch (e) {
     if (e.fault) throw e; // ASTF-171: a crash is not a refusal
@@ -1267,6 +1267,7 @@ function strongRoute(S, failed, now) {
  */
 function agentFailed(o) {
   if (o?.result?.outcome !== 'ran') return true;
+  if (o.result.truncated) return false; // ASTF-200: it answered at length; what was cut off is unreadable, not a provider fault
   const text = readReply(o.files.out);
   if (text === null) return true;
   const msg = finalMessage(o.route.provider, text);
@@ -1320,7 +1321,8 @@ export function replyJson(text) {
 /** ASTF-200: told to a reviewer or challenger asked again after a reply that could not be read. */
 const FORMAT_NOTE = 'Your previous reply could not be read. Reply with exactly ONE JSON object of the form asked above and nothing else: no prose before or after it.';
 /** The final message of a finished agent op as JSON, or null. */
-function agentJson(o) {
+export function agentJson(o) {
+  if (o.result?.truncated) return null; // ASTF-200: an earlier message of a cut-off transcript is never the verdict
   const text = readReply(o.files.out);
   if (text === null) return null;
   const msg = finalMessage(o.route.provider, text);
@@ -1792,11 +1794,12 @@ async function recover(J, ctx, t, S) {
       failed_.push(o);
     }
     const unread = failed_.filter(unreadableReply); // ASTF-200
-    if (!o && unread.length >= ENVIRONMENT_RETRIES) return { blocked: await J.block(t.key, 'rca_unreadable', `${unread.length} RCA replies held no readable record`, { op_id: unread.at(-1).op_id }) };
     if (!o) {
       let strong;
       try { strong = routeCandidates('strong', S?.config ?? {}); } catch (e) { return { blocked: await J.block(t.key, 'review_route_refused', `rca: ${e.message}`) }; }
-      const pick = strong.length ? chooseRoute(strong, failuresOf(failed_), ctx.deps.now(), ROUTE_PACING) : { route: null };
+      const answers = strong.filter((p) => unread.filter((x) => x.route.provider === p.provider && x.route.modelMap.strong === p.model).length < ENVIRONMENT_RETRIES);
+      if (unread.length && (strong.length ? !answers.length : unread.length >= ENVIRONMENT_RETRIES)) return { blocked: await J.block(t.key, 'rca_unreadable', `${unread.length} RCA replies held no readable record`, { op_id: unread.at(-1).op_id }) };
+      const pick = strong.length ? chooseRoute(answers, failuresOf(failed_), ctx.deps.now(), ROUTE_PACING) : { route: null };
       if (strong.length && !pick.route) return { parked: 'provider_failed', leg: 'rca', attempts: failed_.length, retry_after_ms: pick.retry_after_ms };
       const failed = reviewRecordsOf(S).filter((x) => x.outcome === 'FAIL').map((x) => ({ kind: x.kind, review_execution: x.review_execution, fix_findings: x.fix_findings ?? [], findings: (x.findings ?? []).filter((f) => f.disposition === 'fix').map((f) => ({ id: f.id, paths: f.paths, approach: f.approach ?? null })) }));
       const findings = work.map(({ key, occurrences, since_rca, approaches, record_ids }) => ({ key, occurrences, since_rca, approaches, record_ids }));

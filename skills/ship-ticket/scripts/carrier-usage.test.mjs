@@ -60,14 +60,14 @@ test('PR-5 prepareAgentTask: a read-only REVIEW-phase task (review legs, RCA) ro
   assert.equal(c.model_tier, 'strong', 'routeModel: REVIEW is always strong');
   assert.equal(c.model, 'claude-opus-x', 'model = modelMap[tier]');
   assert.deepEqual(c.args, ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'dontAsk',
-    '--setting-sources', 'project', '--strict-mcp-config', ...claudeSettingsArgs('subscription'), '--tools', 'Read,Grep,Glob', '--model', 'claude-opus-x'], 'an explicit read-only tool surface and nothing of the person\'s own settings or MCP servers');
+    '--setting-sources', 'project', '--strict-mcp-config', ...claudeSettingsArgs('subscription', process.env, process.platform, fx.repo), '--tools', 'Read,Grep,Glob', '--model', 'claude-opus-x'], 'an explicit read-only tool surface and nothing of the person\'s own settings or MCP servers');
   assert.ok(!prepareDispatch(config(fx, { modelMap: { strong: 'x' } })).args.includes('--tools'), 'writers keep their tool surface');
   // the same unresolved-strong refusal as the writer carrier: no modelMap.strong, or an unverified adapter
   assert.throws(() => prepareAgentTask(task({ modelMap: {} })), /strong tier requires modelMap.strong/);
   assert.throws(() => prepareAgentTask(task({ provider: 'gemini', executable: 'gemini', args: ['x'] })), /strong tier requires modelMap.strong/);
   // codex: always the read-only sandbox, whatever the config says
   const x = prepareAgentTask(task({ provider: 'codex', modelMap: { strong: 'gpt-x' } }));
-  assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules', ...codexAuthArgs(), '-s', 'read-only', '-m', 'gpt-x', '-']);
+  assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '--ignore-user-config', ...codexAuthArgs(), '-s', 'read-only', '-m', 'gpt-x', '-']);
   assert.throws(() => prepareAgentTask(task({ provider: 'codex', modelMap: { strong: 'gpt-x' }, sandbox: 'workspace-write' })), /read-only/);
   assert.throws(() => prepareAgentTask(task({ permissionMode: 'acceptEdits' })), /read-only/);
   assert.throws(() => prepareAgentTask(task({ phase: 'BUILD' })), /REVIEW/);
@@ -104,9 +104,9 @@ test('REPAIR redSpecs require non-empty RED evidence before dispatch', (t) => {
 test('verified adapters build exact verified flags and reject smuggled arguments', (t) => {
   const fx = fixture(t);
   const c = prepareDispatch(config(fx, { modelMap: { strong: 'opus' }, risk: ['auth'] }));
-  assert.deepEqual(c.args, ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'auto', '--setting-sources', 'project', '--strict-mcp-config', ...claudeSettingsArgs('subscription'), '--model', 'opus']);
+  assert.deepEqual(c.args, ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'auto', '--setting-sources', 'project', '--strict-mcp-config', ...claudeSettingsArgs('subscription', process.env, process.platform, fx.repo), '--model', 'opus']);
   const x = prepareDispatch(config(fx, { provider: 'codex', complexity: 'low', modelMap: { economy: 'gpt-mini' } }));
-  assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules', ...codexAuthArgs(), '-s', 'workspace-write', '-m', 'gpt-mini', '-']);
+  assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '--ignore-user-config', ...codexAuthArgs(), '-s', 'workspace-write', '-m', 'gpt-mini', '-']);
   assert.throws(() => prepareDispatch(config(fx, { args: ['--model', 'haiku'] })), /builds its own/);
   assert.throws(() => prepareDispatch(config(fx, { permissionMode: 'bypassPermissions' })), /permissionMode/);
   assert.throws(() => prepareDispatch(config(fx, { permissionMode: 'plan' })), /permissionMode/);

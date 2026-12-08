@@ -70,7 +70,7 @@ test('a cross-provider alternate launches that provider and is recorded under it
   chmodSync(codex, 0o755);
   init(fx); down(fx, 'm-one');
   ok(fx.cli('drive'));
-  assert.match(readFileSync(join(fx.root, 'codex.log'), 'utf8'), /exec --json --ephemeral --ignore-user-config --ignore-rules -s workspace-write -m x-one -/);
+  assert.match(readFileSync(join(fx.root, 'codex.log'), 'utf8'), /exec --json --ephemeral --ignore-user-config -s workspace-write -m x-one -/);
   assert.deepEqual(fx.readState().builders.map((b) => b.identity), ['codex:x-one']);
 });
 

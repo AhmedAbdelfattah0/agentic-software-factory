@@ -712,7 +712,8 @@ test('ASTF-200 (real engine): an error envelope printed with exit 0 is a provide
   let now = Date.now(); w.deps.now = () => (now += 60 * 60_000);
   await w.run(() => Boolean(w.evidence()), 12);
   w.art('primary-original', { provider_error: 'usage limit reached' });
-  await w.run(() => w.launches().length >= 5, 30);
+  const primaries = () => w.launches().filter((l) => l.startsWith('primary ')).length;
+  await w.run(() => primaries() >= 5, 30);
   assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
 });
 

@@ -7,7 +7,7 @@
  * Provider adapters use only flags verified against the installed CLIs
  * (Claude Code 2.1.339, Codex CLI 0.166.0):
  *   claude -p --output-format json --no-session-persistence --permission-mode <m> --setting-sources project --strict-mcp-config --settings <exclusions> [--model <id>]
- *   codex exec --json --ephemeral --ignore-user-config --ignore-rules -s <sandbox> [-m <id>] -        (prompt on stdin)
+ *   codex exec --json --ephemeral --ignore-user-config -s <sandbox> [-m <id>] -        (prompt on stdin)
  * Gemini and Antigravity were not installed to verify; they run only from an
  * explicit trusted executable + argument template, with no model injection and
  * no usage parsing.
@@ -278,7 +278,7 @@ function adapterArgs(config, model, billing, { permissionMode, sandbox, readOnly
     args = ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', mode,
       // ASTF-200: a routed agent takes nothing of the person's own configuration (user and local settings carry advisorModel, hooks,
       // plugins, permissions and CLAUDE.md; MCP servers are configured outside them). Verified on Claude Code 2.1.339.
-      '--setting-sources', 'project', '--strict-mcp-config', ...claudeSettingsArgs(billing, env),
+      '--setting-sources', 'project', '--strict-mcp-config', ...claudeSettingsArgs(billing, env, process.platform, config.workdir ?? null),
       // PR-5 read-only agent tasks: only the built-in read tools and no MCP server (verified on Claude Code 2.1.331 --help:
       // `--tools <tools...>` "Built-in tools to make available", `--strict-mcp-config` with no --mcp-config: none)
       ...(readOnlyTools ? ['--tools', 'Read,Grep,Glob'] : []),
@@ -287,7 +287,7 @@ function adapterArgs(config, model, billing, { permissionMode, sandbox, readOnly
     if (config.args !== undefined || config.executable !== undefined) fail('codex adapter builds its own verified arguments');
     if (!CODEX_SANDBOXES.has(sandbox)) fail('unsupported codex sandbox');
     executable = 'codex';
-    args = ['exec', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules', ...codexAuthArgs(env), '-s', sandbox, ...(model ? ['-m', model] : []), '-'];
+    args = ['exec', '--json', '--ephemeral', '--ignore-user-config', ...codexAuthArgs(env), '-s', sandbox, ...(model ? ['-m', model] : []), '-'];
   } else {
     // Unverified providers: trusted template only, never model injection.
     if (typeof config.executable !== 'string' || !/^[A-Za-z0-9_.\/:\\ -]{1,512}$/.test(config.executable))

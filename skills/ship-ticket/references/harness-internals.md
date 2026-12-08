@@ -46,17 +46,17 @@ headless agent CLI that this harness relies on.
 - **Verified adapters:** Claude and Codex arguments are built from flags checked
   against Claude Code 2.1.339 and Codex CLI 0.166.0:
   `claude -p --output-format json --no-session-persistence --permission-mode <acceptEdits|auto|dontAsk|manual> --setting-sources project --strict-mcp-config --settings <exclusions> [--model <id>]`
-  and `codex exec --json --ephemeral --ignore-user-config --ignore-rules -s <read-only|workspace-write> [-m <id>] -`. `permissionMode` defaults to `auto` (Claude Code's native Auto Mode, documented for `claude -p`: its classifier normally approves routine actions such as running the project's tests without a per-command allowlist, where `acceptEdits` denies Bash commands that have no allow rule). Auto Mode needs a supported model and can be disabled by an admin (`disableAutoMode`); the classifier can still block an action, and in `claude -p` the run then continues, so a worker's report is checked (`blockers`) before its node is done. Auto Mode is not an OS sandbox: ownership is still verified from the work-tree diff. `config.permissionMode` overrides the default (`acceptEdits` is the stricter choice; see https://code.claude.com/docs/en/permission-modes). Caller `args` are rejected, so `--model` cannot be smuggled in. `--model`/`-m`
+  and `codex exec --json --ephemeral --ignore-user-config -s <read-only|workspace-write> [-m <id>] -`. `permissionMode` defaults to `auto` (Claude Code's native Auto Mode, documented for `claude -p`: its classifier normally approves routine actions such as running the project's tests without a per-command allowlist, where `acceptEdits` denies Bash commands that have no allow rule). Auto Mode needs a supported model and can be disabled by an admin (`disableAutoMode`); the classifier can still block an action, and in `claude -p` the run then continues, so a worker's report is checked (`blockers`) before its node is done. Auto Mode is not an OS sandbox: ownership is still verified from the work-tree diff. `config.permissionMode` overrides the default (`acceptEdits` is the stricter choice; see https://code.claude.com/docs/en/permission-modes). Caller `args` are rejected, so `--model` cannot be smuggled in. `--model`/`-m`
   is emitted only when `modelMap` maps the routed tier; otherwise the provider
   default runs (`model: "provider-default"`). Hooks are not disabled (no `--bare`), so
   PostToolUse guards such as nn-guard still run.
 
 - **A routed agent runs without the person's own configuration:** no user or local settings (`advisorModel`,
-  hooks, plugins, permissions), no `~/.claude/CLAUDE.md` or rules, no MCP server, no auto memory, no Codex
-  `config.toml` or rules; with a personal Codex `AGENTS.md`, an isolated Codex home sharing only the login.
+  hooks, plugins, permissions), no `CLAUDE.md` from their home or any folder above the work tree, no MCP server, no auto memory, no Codex
+  `config.toml` (command rules still apply); with a personal Codex `AGENTS.md`, an isolated Codex home sharing only the login.
   The repository's own settings and instructions still load. Login is untouched: from user settings a
   subscription agent gets only proxy, certificate and OAuth-token variables; authorized API billing also gets
-  the other non-model variables and the authentication helpers.
+  the provider and cloud authentication variables and helpers.
 
 - **Prompts** go on stdin, never on argv (process listings, Windows length limits).
 
