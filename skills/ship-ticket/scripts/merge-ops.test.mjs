@@ -660,7 +660,7 @@ async function wave(t, tickets, { strategy = 'automatic', world = {}, publicatio
       spawnSync('git', ['init', '-q', '--bare', remote]); m('remote', 'add', 'origin', remote);
       rmSync(wt, { recursive: true, force: true }); m('worktree', 'add', '-q', '-b', manifest.tickets[i].branch, wt);
       t.after(() => { rmSync(main, { recursive: true, force: true }); rmSync(remote, { recursive: true, force: true }); });
-    } else { g('init', '-q'); writeFileSync(join(wt, 'a.txt'), x.key); g('add', 'a.txt'); g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'c'); }
+    } else { g('init', '-q', '-b', 'main'); writeFileSync(join(wt, 'a.txt'), x.key); g('add', 'a.txt'); g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'c'); }
     heads[x.key] = g('rev-parse', 'HEAD');
     // the engine's own candidate id of the clean head commit (base HEAD: an empty change set) is the reviewed candidate
     const cand = JSON.parse(spawnSync(process.execPath, [join(HERE, 'candidate-id.mjs'), '--repo', wt, '--base', 'HEAD', '--exclude', '.specs'], { encoding: 'utf8' }).stdout).candidate_id;
