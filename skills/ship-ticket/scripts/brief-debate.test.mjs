@@ -1760,6 +1760,9 @@ test('[c-bounds] one bounds gate at every untrusted JSON entry: depth, nodes, ar
   // Refused BY the gate, on the array's length: no round is validated or re-serialized. That, not a wall clock, is what bounds the
   // work (ASTF-201: parsing this ~96 MB line alone made a 5 s bound fail on slow runners).
   assert.deepEqual(r.errors.map((e) => e.message), ['the attestation JSON is out of bounds: an array longer than 1024 elements']);
+  const unread = new Array(1025);
+  Object.defineProperty(unread, 0, { enumerable: true, get() { throw new Error('an element of an over-long array was read'); } });
+  assert.equal(B.jsonBoundsProblem({ rounds: unread }), 'an array longer than 1024 elements', 'refused on the length, before any element');
   assert.ok(codes(withAtt({ ...att, rounds: Array.from({ length: 1025 }, (_, i) => ({ ...att.rounds[1], n: i + 1 })) })).includes('debate_attestation_invalid'), 'more rounds than the JSON array bound (1024; D11: no round-count cap)');
   assert.ok(codes(withAtt({ ...att, note: 'x'.repeat(2_000_000) })).includes('debate_attestation_invalid'), 'an oversized string');
   assert.ok(codes(pre(x, planText(x.narr, [x.line.replace('"minutes":12', '"minutes":1e400')]))).includes('debate_attestation_invalid'), 'a non-finite number');
