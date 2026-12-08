@@ -47,15 +47,37 @@ const covered = (p, writes) => writes.some((w) => p === w || p.startsWith(w + '/
 export function baseTip(worktree, remote, ref) {
   const g = runner(worktree);
   if (!SAFE.test(String(remote)) || !SAFE.test(String(ref))) return no('base_tip_unreadable', `${JSON.stringify(remote)}/${JSON.stringify(ref)} is not a remote and branch`);
-  const ls = g(['ls-remote', '--', remote, `refs/heads/${ref}`], { timeout: REMOTE_TIMEOUT_MS });
+  const url = remoteUrlOf(g, remote);
+  if (!url) return no('base_tip_unreadable', `remote ${remote} has no single configured URL`);
+  const ls = g(['ls-remote', '--', url, `refs/heads/${ref}`], { timeout: REMOTE_TIMEOUT_MS });
   const tip = ls.status === 0 ? ls.stdout.split('\n').map((l) => l.split(/\s+/)).find(([, name]) => name === `refs/heads/${ref}`)?.[0] ?? null : null;
   if (!tip || !OID.test(tip)) return no('base_tip_unreadable', `ls-remote ${remote} refs/heads/${ref} gave no commit (exit ${ls.status ?? ls.error?.code})`);
-  const has = () => g(['cat-file', '-e', `${tip}^{commit}`]).status === 0;
-  if (!has()) {
-    const f = g(['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', remote, `refs/heads/${ref}`], { timeout: REMOTE_TIMEOUT_MS });
-    if (f.status !== 0 || !has()) return no('base_tip_unreadable', `the remote base tip ${tip} could not be fetched from ${remote} (${first(f)})`);
-  }
-  return { ok: true, tip };
+  const f = fetchObjects(worktree, remote, ref, tip);
+  return f ? no('base_tip_unreadable', f) : { ok: true, tip };
+}
+
+/** The ONE configured URL of `remote` (never an option, never one of several), or null: what the pin reads (remote-identity.mjs remoteUrl). */
+function remoteUrlOf(g, remote) {
+  const r = g(['config', '--get-all', `remote.${remote}.url`]);
+  const urls = r.status === 0 ? r.stdout.split('\n').map((s) => s.trim()).filter(Boolean) : [];
+  return urls.length === 1 && !urls[0].startsWith('-') ? urls[0] : null;
+}
+
+/**
+ * ASTF-135: bring commit `oid` of `remote`'s branch `ref` into the object store when it is not there yet, OBJECTS ONLY: fetched from the
+ * remote's one configured URL with an empty refmap and no FETCH_HEAD, so no configured fetch refspec (one mapping onto a local branch
+ * included) ever updates a ref. The one base fetch of the base move, the pre-init read and a dependent's merge commit.
+ * -> null | the reason it could not be fetched.
+ */
+export function fetchObjects(worktree, remote, ref, oid) {
+  const g = runner(worktree);
+  const has = () => g(['cat-file', '-e', `${oid}^{commit}`]).status === 0;
+  if (has()) return null;
+  if (!SAFE.test(String(remote)) || !SAFE.test(String(ref))) return `${JSON.stringify(remote)}/${JSON.stringify(ref)} is not a remote and branch`;
+  const url = remoteUrlOf(g, remote);
+  if (!url) return `remote ${remote} has no single configured URL`;
+  const f = g(['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', '--refmap=', '--', url, `refs/heads/${ref}`], { timeout: REMOTE_TIMEOUT_MS });
+  return f.status === 0 && has() ? null : `${oid} could not be fetched from ${remote} ${ref} (${first(f)})`;
 }
 
 /** The work tree as a tree object (a temporary index: HEAD, then `add -A`), never touching the real index. -> oid | null */

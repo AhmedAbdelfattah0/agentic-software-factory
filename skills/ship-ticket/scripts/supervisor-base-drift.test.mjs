@@ -943,6 +943,57 @@ test('ASTF-135 C1: main advanced after the workspace was created and its tip was
   assert.deepEqual([w.S().base.merge_base, w.wtSha('HEAD')], [tip, tip], 'the run follows the base before its first build');
 });
 
+test('ASTF-135 F1: every base fetch is objects only (a configured refspec onto a local branch never moves it, pre-init and in a base move); a DAG the approved plan does not bind is never acted on', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = driftWave(t, { workspace: true, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
+  const old = w.o.sha('main');
+  w.o.git('branch', 'mirror', old); // a local branch nobody has checked out, which a configured fetch refspec maps origin's main onto
+  w.o.git('config', '--add', 'remote.origin.fetch', '+refs/heads/main:refs/heads/mirror');
+  const tracking = w.o.sha('refs/remotes/origin/main');
+  const tip = w.land({ 'docs/after-workspace.md': 'landed after the workspace was made\n' });
+  await w.run((J) => initOp(J)?.result?.outcome === 'ran' || Boolean(J.blocked['T-1']), 4);
+  assert.equal(w.S().base.sha, tip, 'the tip was fetched and pinned');
+  assert.deepEqual([w.o.sha('mirror'), w.o.sha('refs/remotes/origin/main')], [old, tracking], 'the pre-init fetch moved no ref');
+  await w.run((J) => synced(J) || Boolean(J.blocked['T-1']));
+  const tip2 = w.land({ 'docs/later.md': 'a second change\n' });
+  await w.run((J) => synced(J, 2) || Boolean(J.blocked['T-1']));
+  assert.deepEqual([w.S().base.merge_base, w.o.sha('mirror'), w.o.sha('refs/remotes/origin/main')], [tip2, old, tracking], 'the base move fetched objects only');
+  // a DAG edited after approval (its digest no longer in the plan): nothing is fetched for it, init refuses it as unbound
+  const u = driftWave(t, { workspace: true, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
+  writeFileSync(join(u.wt, '.specs/plans/T-1.dag.json'), readFileSync(join(u.wt, '.specs/plans/T-1.dag.json'), 'utf8') + '\n');
+  assert.equal(u.wtGit('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-am', 'the DAG changed after approval').status, 0); // a clean work tree
+  const utip = u.land({ 'docs/x.md': 'x\n' });
+  await u.run((J) => initOp(J)?.state === 'recorded', 4);
+  assert.notEqual(initOp(u.J()).result.outcome, 'ran', 'never initialized');
+  assert.notEqual(u.wtGit('cat-file', '-e', `${utip}^{commit}`).status, 0, 'nothing was fetched for an unbound DAG');
+});
+
+test('ASTF-135 F2: a supplied pin never changes what an EARLIER approval admits: a declaration only the pinned base carries, or a local base with local-only commits, is a recorded skip with the original behaviour; a later approval keeps the check on the pinned base', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const DECL = { '.ship-ticket/test-triggers.json': JSON.stringify({ version: 1, tags: { money: ['regression'] } }) + '\n' };
+  const onTip = (w) => { w.land(DECL, 'a test-triggers declaration lands on main'); assert.equal(w.wtGit('fetch', '-q', 'origin').status, 0); assert.equal(w.wtGit('merge', '-q', '--ff-only', 'origin/main').status, 0); };
+  // approved before the cutoff: the local main lags (no declaration there), the ticket branch holds the upstream commit
+  const early = driftWave(t, { workspace: true, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
+  onTip(early);
+  await early.run((J) => initOp(J)?.state === 'recorded' || Boolean(J.blocked['T-1']), 4);
+  assert.equal(initOp(early.J()).result.outcome, 'ran', JSON.stringify(initOp(early.J()).result));
+  const S = early.S();
+  assert.deepEqual([S.base, S.config.succession, S.test_kinds, defaultsEvent(S)[0].skipped?.code], [undefined, undefined, undefined, 'pin_changes_admission'], 'started as approved, the skip recorded');
+  // approved after the cutoff: the mandatory check reads the pinned (effective) base and refuses
+  const late = await p2Wave(t, { startAt: '2026-12-10T00:00:00Z' });
+  onTip(late);
+  await late.run((J) => initOp(J)?.state === 'recorded', 4);
+  assert.equal(initOp(late.J()).result.cause, 'test_kinds_policy_required', JSON.stringify(initOp(late.J()).result));
+  // a local base carrying a local-only commit: a pin would stop the run at its first reassess (base_moved_local): never supplied
+  const div = driftWave(t, { workspace: true, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
+  // (the ticket branch was cut from it: merge-base(HEAD, local main) is the local-only commit, never the remote base)
+  writeFileSync(join(div.wt, 'docs', 'local.md'), 'only here\n');
+  assert.equal(div.wtGit('add', 'docs/local.md').status, 0);
+  assert.equal(div.wtGit('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'local only').status, 0);
+  div.o.git('update-ref', 'refs/heads/main', div.wtSha('HEAD'));
+  await div.run((J) => initOp(J)?.state === 'recorded' || Boolean(J.blocked['T-1']), 4);
+  assert.equal(initOp(div.J()).result.outcome, 'ran');
+  assert.deepEqual([div.S().base, defaultsEvent(div.S())[0].skipped?.code], [undefined, 'base_local_diverged']);
+});
+
 test('ASTF-135 C4: a NOT-initialized dependent that init will pin follows its merged dependency on its own branch only: the caller checkout (main checked out, dirty, behind) is never written', { skip: SKIP, timeout: 600000 }, async (t) => {
   const w = driftWave(t, { workspace: true, dependency: true, config: { pinnedBase: undefined, succession: undefined, redEnvironment: undefined } });
   w.deps.publishIdentity = () => ({ ok: true, identity: 'acme/widget' }); // the dependency's remote names the repository it was published to
@@ -981,6 +1032,27 @@ test('ASTF-135 C3: a planning challenge answered on the old base is never record
   assert.ok(!recorded.source.startsWith(`${old.op_id} `), `the answer given on the old base is never recorded: ${recorded.source}`);
   const used = challenges(w.J()).find((x) => recorded.source.startsWith(`${x.op_id} `));
   assert.ok(used && used.seq_at >= w.S().succession.generations.at(-1).at_seq, 'the recorded answer was asked after the move, of the candidate on the new base');
+});
+
+test('ASTF-135 F3: a base that cannot be read on the collection tick never lets an answer given before a move be recorded: it waits, then the move and a fresh challenge follow', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = driftWave(t);
+  await w.run(() => w.S().nodes.a.state === 'done', 12);
+  const at = w.wtSha('HEAD').slice(0, 12);
+  const line = `risk-floor: floor=STANDARD; classes=none; claimed=STANDARD; ai=STANDARD; final=STANDARD; paths=1; matched=0; base=${at}; head=planned; declaration=none`;
+  writeFileSync(w.fx.stateFile(), JSON.stringify({ ...w.S(), classification: { complexity: 'medium', severity: 'STANDARD', base: at, line, debate_attested: false } }));
+  w.art('rca-rca', { v: 1, request_id: 'post-start-1', plan_version: 'v1', plan_digest: w.S().plan_digest, verdict: 'AGREE', findings: [] });
+  const challenges = (J) => Object.values(J.ops).filter((x) => x.op === 'challenge');
+  await w.run((J) => challenges(J).length === 1);
+  const old = challenges(w.J())[0];
+  const tip = w.land({ 'docs/unrelated.md': 'merged by someone else\n' });
+  const url = w.wtGit('config', '--get', 'remote.origin.url').stdout.trim();
+  assert.equal(w.wtGit('config', 'remote.origin.url', join(w.fx.root, 'offline.git')).status, 0); // the base cannot be read now
+  for (let i = 0; i < 3; i++) await (await w.fx.runModule('supervisor.mjs')).tick(w.opts, w.deps);
+  assert.equal(w.S().challenges, undefined, 'nothing recorded while the base cannot be read');
+  assert.equal(w.wtGit('config', 'remote.origin.url', url).status, 0);
+  await w.run(() => (w.S().challenges ?? []).length === 1 || Boolean(w.J().blocked['T-1']), 20);
+  assert.equal(w.S().base.merge_base, tip);
+  assert.ok(!w.S().challenges[0].source.startsWith(`${old.op_id} `), w.S().challenges[0].source);
 });
 
 test('ASTF-135 C3 (ship-ready path): a challenge owed after an accepted one-reviewer review, answered before the base moved, is collected only after the move: asked again, never recorded for the old candidate', { skip: SKIP, timeout: 900000 }, async (t) => {

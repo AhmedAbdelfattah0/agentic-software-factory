@@ -167,7 +167,8 @@ export function defaultRecovery(root, doc, placement) {
  * does not have (`ls-remote --exit-code` exit 2) is a skip. -> { pin } | { skip: { code, reason } }
  */
 export function suppliedPin(root, config) {
-  try { return { pin: pinBaseRecord(root, config) }; } catch (e) {
+  let pin;
+  try { pin = pinBaseRecord(root, config); } catch (e) {
     if (!['base_unverified', 'base_remote_unavailable', 'remote_ambiguous'].includes(e?.code)) throw e;
     if (e.code !== 'base_remote_unavailable') return { skip: { code: e.code, reason: e.message } };
     const base = namedBase(config);
@@ -178,6 +179,10 @@ export function suppliedPin(root, config) {
     if (!absent) throw e;
     return { skip: { code: 'base_ref_missing', reason: `${config.pinnedBase.remote} has no branch ${base}: ${e.message}` } };
   }
+  // F2: a local base branch carrying commits the pin lacks is what a pinned run's first reassess refuses (base_moved_local, the
+  // owner's): an unpinned run measures from that branch and is not stopped by it, so a pin init would only supply is not supplied
+  if (pin.local !== undefined) return { skip: { code: 'base_local_diverged', reason: `the local ${namedBase(config)} carries commits the remote base lacks (merge base ${pin.local ?? 'none'}, the pin ${pin.base.merge_base})` } };
+  return { pin };
 }
 
 /**

@@ -473,14 +473,21 @@ live in the run's `S.config` (with the matching policy version), never in the DA
 re-approved. A SUPPLIED pin never stops an approved run: its refusal at `init` is a recorded skip (the run starts as approved,
 without recovery), and a base branch the reachable remote does not have (`ls-remote --exit-code` exit 2) is `base_ref_missing`.
 Only a remote that cannot be read, or whose tip is not fetched, refuses `init` (`base_remote_unavailable`, retried by the
-supervisor, never recorded as a skip); before `init` the supervisor fetches the tip of the base the DAG names (the same `baseTip`
-read), so a base that advanced after the workspace was made is pinned at its current tip. `init` records `FACTORY_DEFAULTS` with
+supervisor, never recorded as a skip); before `init` the supervisor fetches the tip of the base that the DAG the approved plan
+binds names (the same `baseTip` read), so a base that advanced after the workspace was made is pinned at its current tip. Every
+base fetch (that one, a base move's, a dependent's merge commit: `base-recovery.mjs fetchObjects`) fetches objects only, from the
+remote's one configured URL with an empty refmap and no FETCH_HEAD: no configured refspec ever moves a ref. A pin is not supplied
+either where it would change what `init` admits: a local base branch the ticket branch was cut from carrying commits the remote
+lacks (a pinned run's reassess refuses it, `base_local_diverged`), or, for a START before `RECOVERY_DEFAULTS_CUTOFF`, a base-reading
+admission (the test-kinds declaration) that refuses only at the pinned base (`pin_changes_admission`; the declaration is then read
+where it was, and a later approval keeps the check on the pinned base). `init` records `FACTORY_DEFAULTS` with
 what it supplied, or the reason it supplied nothing (`declared`, `legacy_placement`, `repo_identity`, `base_unnamed`,
-`base_not_a_branch`, `head_detached`, `red_environment_undeclared`, `remote_unresolved`, `base_ref_missing`, `base_unverified`).
+`base_not_a_branch`, `head_detached`, `red_environment_undeclared`, `remote_unresolved`, `base_ref_missing`, `base_unverified`,
+`base_local_diverged`, `pin_changes_admission`).
 `preflight` reports the same decision as `base_drift_recovery` (a missing remote branch is found only by `init`'s pin read).
 One predicate (`lib/red-environment.mjs`) decides whether a run that follows its base, declared or supplied, owes
 `config.redEnvironment`: `preflight` and `wave.mjs one` refuse such a plan (`red_environment_required`), and `init` refuses it
-only for a START after `RED_ENVIRONMENT_CUTOFF` (`engine-dag.mjs`; parked as permanent: only a re-approved DAG changes it), so an
+only for a START after `RECOVERY_DEFAULTS_CUTOFF` (`engine-dag.mjs`; parked as permanent: only a re-approved DAG changes it), so an
 earlier approval runs as approved and is never re-approved.
 A ticket branch needs no upstream: the pin is the commit the remote's one URL names. A run initialized before this change keeps
 its recorded `S.config` and is never converted: one pinned at `init` (ASTF-131) runs on its pinned runtime copy; one without
@@ -495,7 +502,8 @@ before the merge is armed again; a merge `prevented` only by `base_moved` on a s
 its own branch only (`syncBase` with `pinned`; the local base branch is only checked for local-only commits, never written); an
 unpinned one keeps the local-base fast-forward. A planning challenge (ASTF-140) is a check point too: drift is recovered before a
 challenge is asked or its answer recorded, and each attempt records the base and generation it was asked on, so an answer given
-before a move is never recorded for the successor candidate (it is asked again, unpaced). A tip that is the pinned one is no drift; an unreadable remote leaves the engine's own base checks in charge.
+before a move is never recorded for the successor candidate (it is asked again, unpaced); on a succession run an answer is
+recorded only after a successful read shows the base unchanged (an unreadable base parks `challenge_base_unverified`). A tip that is the pinned one is no drift; an unreadable remote leaves the engine's own base checks in charge.
 Every check runs before anything is written (planSync writes git objects only): the work tree is read as tree T (a temporary index,
 `add -A`) and merged with `git merge-tree --write-tree --merge-base=<old base> <new tip> T` into tree R, and the ticket alone is
 Blocked, nothing moved, on `base_rewound` (the old base is not an ancestor of the tip: a force-push or rewind is not routine),

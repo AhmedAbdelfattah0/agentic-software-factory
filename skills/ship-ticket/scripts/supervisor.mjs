@@ -136,7 +136,7 @@ import { securityRequest, securitySubjects, checkResults, exactRel } from './eng
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
 import { cleanupWorkspace } from './workspace-cleanup.mjs'; // ASTF-160
-import { baseTip, planSync, applySync, syncRefs, pin, unpin, advanceLocalBase, localBaseDiverged, blobAt, fileBlob, markerLines, blobContent, isAncestor } from './base-recovery.mjs'; // ASTF-135
+import { baseTip, fetchObjects, planSync, applySync, syncRefs, pin, unpin, advanceLocalBase, localBaseDiverged, blobAt, fileBlob, markerLines, blobContent, isAncestor } from './base-recovery.mjs'; // ASTF-135
 // ---- PR-6b merge (end) ----
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1181,6 +1181,12 @@ async function challengeStep(J, ctx, t, S, facts) {
   if (!o || !live(o)) {
     const drift = runQuiet(S) ? await baseSyncStep(J, ctx, t, S, 'challenge') : null;
     if (drift) return drift;
+    // F3: on a succession run an answer is recorded only after a SUCCESSFUL read shows the base is still the one it was asked on (an
+    // unreadable base, or drift not recovered yet, waits: never an answer of the old base recorded for whatever the base is now)
+    if (o && syncable(S)) {
+      const tip = ctx.deps.baseTip(t.worktree, S.base.remote, S.base.ref);
+      if (!tip.ok || tip.tip !== S.base.merge_base) return { parked: 'challenge_base_unverified', reason: tip.ok ? `${S.base.remote}/${S.base.ref} moved to ${tip.tip}: followed first` : tip.reason, retry_after_ms: ROUTE_WAIT_MS };
+    }
   }
   if (!o) {
     const w = prior && !stale(prior) ? providerWait(ctx, k, prior.result.at, 'challenge') : null; // a superseded answer is no failure: asked again at once
@@ -2123,10 +2129,16 @@ function inWorktreeFile(t, rel) {
  * drift recovery's own read, base-recovery.mjs baseTip), so a base that advanced after the workspace was made is pinned at its current
  * tip instead of holding init forever (base_remote_unavailable: "not in the local repository"). The engine's pin verification is
  * unchanged; a failed read leaves init to refuse as always. A config.repoIdentity run reads its remote by its bound snapshot: untouched.
+ * Only the DAG the approved plan binds (its digest in the plan, as init's own binding reads it) is acted on, and the read fetches
+ * objects only (baseTip: the remote's one URL, an empty refmap): no ref of the repository is ever updated by it.
  */
 function prefetchBase(deps, t) {
+  let raw = null, plan = null;
+  try { raw = readFileSync(resolve(t.worktree, t.dag)); plan = readFileSync(resolve(t.worktree, t.plan), 'utf8'); } catch { return; }
+  const hex = createHash('sha256').update(raw).digest('hex');
+  if (!plan.includes(`sha256:${hex}`) && !plan.includes(`sha256-${hex}`)) return; // an unbound DAG: init refuses it (dag_unbound), nothing is read for it
   let c = null;
-  try { c = JSON.parse(readFileSync(resolve(t.worktree, t.dag), 'utf8'))?.config; } catch { return; }
+  try { c = JSON.parse(raw.toString('utf8'))?.config; } catch { return; }
   if (!isObj(c) || c.base === 'HEAD' || !pinnableBase(c.base) || c.repoIdentity !== undefined) return;
   deps.baseTip(t.worktree, isObj(c.pinnedBase) ? c.pinnedBase.remote : DEFAULT_PIN_REMOTE, c.base);
 }
@@ -2832,11 +2844,8 @@ export function syncBase(t, { merge, remote, base, pinned = false }) {
   if (!BRANCH_RE.test(String(t.branch)) || !REMOTE_RE.test(String(remote)) || !BRANCH_RE.test(String(base))) return no('the merge target is not a valid remote and branch');
   const on = g(['symbolic-ref', '-q', 'HEAD']);
   if (on.status !== 0 || on.stdout.trim() !== `refs/heads/${t.branch}`) return no(`the work tree is not on ${t.branch}`);
-  const has = () => g(['cat-file', '-e', `${merge}^{commit}`]).status === 0;
-  if (!has()) {
-    const f = g(['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', remote, `refs/heads/${base}`]);
-    if (f.status !== 0 || !has()) return no(`the merge commit ${merge} is not available from ${remote}/${base} (fetch exit ${f.status ?? f.error?.code})`);
-  }
+  const fetched = fetchObjects(t.worktree, remote, base, merge); // ASTF-135: objects only, from the remote's one URL (never a ref update)
+  if (fetched) return no(`the merge commit ${merge} is not available from ${remote}/${base}: ${fetched}`);
   // an UNPINNED run measures from the LOCAL base branch: a local `<base>` behind the merge commit is brought forward FIRST (fast-forward
   // only), so a failure leaves the dependent unmoved and never dispatchable. A local `<base>` that already holds the merge commit (equal
   // or ahead: the owner pulled) needs nothing. One checked out in ANOTHER work tree is advanced there only as `git pull --ff-only` would:

@@ -481,7 +481,7 @@ test('ASTF-135 preflight: a NEW RED-capable plan that names its base and declare
   assert.notEqual(r.base_drift_recovery.skipped?.code, 'red_environment_undeclared', JSON.stringify(r.base_drift_recovery));
   assert.equal(r.base_drift_recovery.skipped?.code, 'remote_unresolved', 'this fixture has no origin: init reports why it supplies nothing');
   // an approved plan of the old shape is never re-approved: init binds it as it is (this file runs the legacy placement, where the
-  // rule never applies; the durable placement, before and after RED_ENVIRONMENT_CUTOFF: supervisor-base-drift.test.mjs "D2")
+  // rule never applies; the durable placement, before and after RECOVERY_DEFAULTS_CUTOFF: supervisor-base-drift.test.mjs "D2")
   assert.equal(initCode(bad.cli('init', { dag: bad.dagFile })), 'ok');
   assert.equal(bad.readState().config.succession, undefined);
 });
