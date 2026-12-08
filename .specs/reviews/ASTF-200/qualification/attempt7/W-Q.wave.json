@@ -1,0 +1,27 @@
+{
+ "schema": "ship-ticket-wave-v1",
+ "wave_id": "W-Q",
+ "endpoint": "SHIP_READY",
+ "merge_strategy": "owner",
+ "heavy_slots": 1,
+ "review_routes": [
+  {
+   "role": "second_opinion",
+   "provider": "claude",
+   "model": "claude-opus-4-8"
+  }
+ ],
+ "publication": "pull_request",
+ "tickets": [
+  {
+   "key": "T-1",
+   "plan": ".specs/plans/T-1.md",
+   "run_id": "run-1",
+   "worktree": "<SCRATCH>/qual/attempt7/tmp/run-engine-test-AdMkGT/repo",
+   "branch": "feat/T-1-widget",
+   "deps": [],
+   "dep_mode": "merged",
+   "resources": []
+  }
+ ]
+}
