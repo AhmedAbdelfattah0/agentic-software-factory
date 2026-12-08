@@ -19,7 +19,7 @@ import { armAttempt } from './lib/deadline.mjs';
 import { retryEvent, securityEvents, classedAuthority, actorClass } from './engine-authority.mjs';
 import { deviationReview, applyDeviationRows, standingObjectiveFail, openDeviations } from './engine-deviation.mjs'; // ASTF-133
 import { claimsOn, surfaceClaims, declaredInputs, droppedKey, recordPending, securityRowsRefusal as declRowsRefusal, applySecurityRows, omissionRefusal, unjudgedRefusal, checkMissingRefusal, checkUnprovenRefusal, checkSpecs, checkResults, unverifiedChecks } from './engine-security-decl.mjs'; // ASTF-134
-import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
+import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef, openFailure } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
 import { checkedIdentity, identityStage } from './engine-identity.mjs';
@@ -309,7 +309,7 @@ async function reviewGate(E, given, candidate) {
       ?? declRowsRefusal(S, input, E.securityRows); // ASTF-134: the reviewer's own judgment of the declarations and of omitted boundaries
     if (refusal) return refusal;
     const disputed = input.kind === 'confirmation' ? disputedRefusal(S, sec) : null; // F12a: a repair never clears a disputed drop
-    if (disputed) return disputed;
+    if (disputed) return owedDispute(S, candidate, disputed);
     // What this review covered: ship-ready refuses once the catalog or the addendum set moves past it.
     if (input.kind === 'original') v.record.security_coverage = coverageOf(sec);
     if (input.kind === 'original') disputes = naDisputes(input, sec);
@@ -412,6 +412,8 @@ export async function runProof(E, { only = null, resolved = null, failures = nul
     try { rows = await failedControls(E, failures.inputs.candidate_id, commands, spec_results, never); }
     catch (e) { rows = [{ name: 'controls', exit_code: null, error: `control evaluation failed: ${e.message}`, class: 'verification' }]; }
     if (rows.length) failures.rec = recordProofFailure(E, failures.rec, rows, failures.inputs, failures.phase);
+    // ASTF-164: an earlier failure none of whose subjects failed in this complete run is resolved: a later one is a new regression
+    if (!never.size) for (const r of E.S.proof_failures ?? []) if (r !== failures.rec && !r.resolved_seq && !r.failed.some(f => rows.some(x => x.name === f.name))) r.resolved_seq = E.S.seq;
     consumeRerun(E); // the run is complete: a diagnosed re-run is spent
   }
   await E.commit();
@@ -508,6 +510,7 @@ async function shipReadyGate(E, input, candidate) {
   if (securityOn(S)) {
     sec = await securityContext(E, candidate);
     const refusal = shipSecurityRefusal(S, sec);
+    if (refusal?.code === 'security_na_disputed') owedDispute(S, candidate, refusal);
     if (refusal) return owed ? { ...refusal, reasons: [...refusal.reasons, ...owed.reasons] } : refusal; // ASTF-124: an owed RED is never hidden
     // F12a: a format-3 run ships only with a complete obligation matrix, which the decision prints.
     const shipped = shipObligations(sec);
@@ -621,6 +624,9 @@ async function shipReadyGate(E, input, candidate) {
     return gateNo('proof_diagnosis_invalid', [...(v.ok ? [] : v.reasons), `proof_diagnosis given, but ship-ready runs no proof now (${v.ok ? 'the proof of this candidate already passed' : 'see the other reasons'})`],
       { judgment_point: true, ...(v.ok ? {} : { missing: v.missing }) }); // ASTF-124: an owed RED (red_missing) stays among the reasons
   }
+  // ASTF-164: a control still unproven on a bound proof is asked again of the same code (securityRequest: a correction that changed nothing)
+  const still = !v.ok && v.reasons.includes('control_unproven') ? openFailure(S, candidate, S.local_proof?.inputs?.merge_base) : null;
+  if (still && S.local_proof?.candidate_id === candidate && (S.deviations ?? []).some(d => d.id.startsWith('sec-proof-') && d.seq > still.seq)) still.held_seq = S.seq;
   // ASTF-164 (BRD 14.8, 19.7): every security subject's outcome on this candidate's proof, reported with a refusal and with SHIP_READY
   const outcomesOf = () => (sec && E.S.local_proof?.candidate_id === candidate
     ? securityOutcomes(E.S, { candidate, pairs: controlPairs(E, sec, candidate), specs: sec.events.pairs, dropped: sec.na }) : []);
@@ -922,6 +928,15 @@ export const naDisputes = (input, sec) => {
   return [...new Set([...primary, ...second])].sort();
 };
 
+/**
+ * ASTF-164 (BRD 14.9): a refused dispute is the Factory's to resolve, add-only: the next reassessment owes the disputed pairs as
+ * controls (ADD_CONTROLS), so their specs, addendum and implementation follow like any added pair.
+ */
+function owedDispute(S, candidate, refusal) {
+  if (declarationsOnRun(S)) { S.security.dispute_owed = true; recordPending(S, candidate, null); delete S.security.reassessed; }
+  return refusal;
+}
+
 /** Add `disputes` to the run-wide dispute list: add-only, sorted, never replaced by a later review (a RETRY cannot launder one). */
 export function recordDisputes(S, disputes, reviewExecution) {
   if (!disputes.length) return;
@@ -1102,6 +1117,9 @@ async function reassessGate(E, input, candidate) {
     declaredUsed.claims = relied.map(c => ({ signal_id: c.signal_id, reason: c.reason, no_boundary: c.no_boundary }));
   }
   S.security ??= {};
+  const disputedOwed = S.security.dispute_owed && res.outcome !== 'REAPPROVAL'
+    ? (S.security.disputed_na ?? []).filter(k => !securityEvents(S).pairs.some(p => pairKey(p) === k)) : [];
+  if (disputedOwed.length) res = { ...res, outcome: 'ADD_CONTROLS', delta_pairs: [...new Set([...(res.delta_pairs ?? []), ...disputedOwed])] };
   if (res.outcome === 'REAPPROVAL') {
     if (declarationsOnRun(S)) recordPending(S, candidate, null); // ASTF-134: the owner's (BRD 7.2): nothing for the Factory to add
     S.security.reapproval = { candidate_id: candidate, basis: res.reapproval_basis, seq: S.seq ?? 0 };

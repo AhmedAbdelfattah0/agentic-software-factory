@@ -310,8 +310,13 @@ function proofRequest(S, ask) {
   if (rec.diagnoses?.length && rec.diagnoses.every(d => d.classification === 'transient_infrastructure')) return null; // a diagnosed re-run is due
   const failed = [...new Set(securityFailures(S, rec))].sort();
   if (!failed.length) return null;
+  const seq = Math.max(rec.seq, rec.held_seq ?? 0);
+  // another correction recorded since: the code is about to change, so the next proof speaks first
+  if ((S.deviations ?? []).some(d => d.seq > seq && !d.id.startsWith('sec-proof-'))) return null;
+  // the same failure on a new merge base, or again after a proof that passed it, is a new request, not "no progress" on the old one
+  const passes = (S.proof_failures ?? []).filter(r => r.resolved_seq && securityFailures(S, r).some(n => failed.includes(n))).length;
   const node = fixerOf(S, failed);
-  return ask(Math.max(rec.seq, rec.held_seq ?? 0), `${failed.join(', ')} (${rec.candidate_id})`, `sec-proof-${node}-${h(failed)}`, { node,
+  return ask(seq, `${failed.join(', ')} (${rec.candidate_id})`, `sec-proof-${node}-${h([failed, rec.merge_base ?? null, passes])}`, { node,
     reason: `mandatory security verification did not pass (${failed.join(', ')}): the builder fixes the cause and the proof runs again`,
     brief_text: [`NODE=sec-proof-${node}`, '# ship-ticket security remediation',
       `The proof of this change did not pass this mandatory security verification: ${JSON.stringify(failed)} (proof failure ${rec.id}).`,
@@ -319,6 +324,9 @@ function proofRequest(S, ask) {
 }
 /** The node that implements what failed: the owner of a declared surface of the boundary, else the node built on the spec node. */
 function fixerOf(S, failed) {
+  // a check that did not pass is its spec's to repair: the owner of that file
+  const specFile = failed.map(n => /^check (\w+)/.exec(n)?.[1]).filter(Boolean).flatMap(c => checkSource(S, c)?.specs ?? [])[0]?.file;
+  if (specFile && failed.every(n => !n.startsWith('control ')) && ownerOf(S, specFile)) return ownerOf(S, specFile);
   const boundaries = new Set(failed.map(n => /^control (.+):[^:]+$/.exec(n)?.[1]).filter(Boolean));
   const declared = decls(S).flatMap(d => d.surfaces).find(x => boundaries.has(x.boundary_id));
   const ids = Object.keys(S.nodes ?? {});

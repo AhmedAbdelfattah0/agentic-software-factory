@@ -15,7 +15,9 @@ const CHECK = { failed: 'FAILED', skipped: 'NOT_VERIFIED', missing: 'NOT_VERIFIE
 /** `pairs`: ship-ready's per-pair proof ({ boundary, control, proven }); `dropped`: the approved pairs a cited fact removed. */
 export function securityOutcomes(S, { candidate, pairs = [], dropped = [], specs = [] }) {
   const proof = S.local_proof?.candidate_id === candidate ? S.local_proof : null;
-  const failedOn = (name) => (S.proof_failures ?? []).find(r => r.failed.some(f => f.class === 'verification' && f.name === name));
+  // a check spec's row carries its status ('check sast (failed)'); a diagnosed re-run, or the same candidate, fixed nothing
+  const failedOn = (name) => (S.proof_failures ?? []).find(r => r.candidate_id !== candidate && !r.rerun
+    && r.failed.some(f => f.class === 'verification' && f.name.replace(/ \([^()]*\)$/, '') === name));
   const passed = (name, evidence) => {
     const was = name === null ? null : failedOn(name);
     return was ? { outcome: 'FIXED_AND_VERIFIED', evidence, failed_on: { candidate_id: was.candidate_id, failure: was.id } } : { outcome: 'PASSED', evidence };
@@ -50,7 +52,8 @@ export function securityOutcomes(S, { candidate, pairs = [], dropped = [], specs
     if (r.outcome === 'NOT_APPLICABLE') return row(name, { outcome: 'NOT_APPLICABLE', justification: r.evidence });
     if (!accepted) return row(name, { outcome: r.outcome === 'FAIL' ? 'FAILED' : 'NOT_VERIFIED', evidence: r.evidence });
     if (!found.includes(r.subject)) return row(name, { outcome: 'PASSED', evidence: r.evidence });
-    return row(name, { outcome: 'FIXED_AND_VERIFIED', evidence: `${last.kind} review ${last.review_execution} of this candidate` });
+    const probe = r.probe && S.adversarial_verified?.candidate_id === candidate ? `probe ${r.probe.file} "${r.probe.name}" passes; ` : 'no probe, the reviewer\'s judgment; ';
+    return row(name, { outcome: 'FIXED_AND_VERIFIED', evidence: `${probe}${last.kind} review ${last.review_execution} of this candidate` });
   });
   return [...controls, ...checks, ...na, ...examined];
 }

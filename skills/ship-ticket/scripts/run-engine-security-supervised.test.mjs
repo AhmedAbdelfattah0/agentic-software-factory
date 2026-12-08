@@ -868,3 +868,16 @@ test('C15 supervised: a control correction that changes nothing at all Blocks th
   assert.equal(Jd().blocked['T-1'].code, 'security_no_progress', trail());
   assert.ok(!shipped(fx));
 });
+
+test('C17 supervised: a skipped control spec with a passing command, and a correction that changes nothing, Blocks rather than parks', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
+  const fx = secRun(t, { ...quiet, 'sec-proof-impl': {} }, { runners: [], checks: ALL_UNIT });
+  const last = fx.ids.at(-1);
+  // it fails by assertion before the implementation (RED), and is skipped once the implementation exists: the command exits 0
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')), api: { write: { [SEC_SPEC]:
+    specFor(fx.ids.slice(0, -1), 'src/impl.txt') + `test(${J(last)}, (t) => { if (fs.existsSync('src/impl.txt')) return t.skip('tool unavailable'); assert.fail('not implemented'); });\n` } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 60), `blocked: ${trail()}`);
+  assert.equal(Jd().blocked['T-1'].code, 'security_no_progress', trail());
+  assert.ok(!shipped(fx));
+});

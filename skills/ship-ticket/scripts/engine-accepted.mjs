@@ -318,6 +318,9 @@ function shipReady({ S, X, at }, rev) {
 export const ARTIFACT_REFUSALS = new Set(['security_rows_missing', 'security_rows_unbacked', 'security_row_escape', 'security_outcome_escape', 'incomplete_contract',
   'adversarial_rows_missing', 'adversarial_rows_unbacked', 'adversarial_probe_unsupported']); // ASTF-166
 
+/** ASTF-164: the refusals a failed proof gives: only these are answered by the correction of a security verification. */
+const PROOF_REFUSALS = new Set(['missing_local_proof', 'control_unproven', 'proof_failed', 'proof_failure_unresolved', 'proof_remediation_required', 'proof_entry_timeout', 'security_check_unproven']);
+
 /** null when `gate` has no refusal since its own last acceptance; else { kind: identity_unavailable | no_progress | refused, key, at }. */
 function refusalOf(S, gate, ix, X = null) {
   const events = S.events ?? [];
@@ -330,7 +333,10 @@ function refusalOf(S, gate, ix, X = null) {
       && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && ['DEVIATION_RECORDED', 'SECURITY_DECLARED'].includes(x.type)))
     || (gate === 'ship-ready' && e.code === 'security_check_unproven' && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && x.type === 'DEVIATION_RECORDED')) // ASTF-165
     // ASTF-164: a proof refusal answered by the corrective work of a security verification that did not pass (securityRequest) is no latch
-    || ((gate === 'ship-ready' || gate === 'prove') && (S.deviations ?? []).some(d => d.id.startsWith('sec-proof-') && d.seq > (e.seq ?? 0))));
+    || ((gate === 'ship-ready' || gate === 'prove') && PROOF_REFUSALS.has(e.code) && (S.deviations ?? []).some(d => d.id.startsWith('sec-proof-') && d.seq > (e.seq ?? 0)))
+    // ...and a disputed dropped pair by the deviation that adds its control (add-only), judged by a fresh original
+    || (gate === 'review' && e.code === 'security_na_disputed' && (S.deviations ?? []).some(d => d.controls?.length && d.seq > (e.seq ?? 0)))
+    || (gate === 'ship-ready' && e.code === 'security_na_disputed' && (S.deviations ?? []).some(d => d.controls?.length && d.seq > (e.seq ?? 0))));
   // ASTF-165 (BRD 17.3, 17.4): a refusal of the reviewers' artifact on a classed run leaves the review dispatchable: the
   // supervisor collects it again, carrying what it found, paced
   const recollect = (e) => gate === 'review' && classedAuthority(S) && ARTIFACT_REFUSALS.has(e.code);

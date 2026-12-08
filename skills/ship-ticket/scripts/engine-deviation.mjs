@@ -21,6 +21,7 @@
  * no accepted original covered refuses a confirmation, ship-ready, next and publication (deviation_unreviewed): the deviation
  * itself authorizes one fresh original review of the combined candidate it is bound to (deviationAuthorization, BRD 12.7).
  */
+import { omits } from './gate.mjs'; // ASTF-164
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute, posix, join } from 'node:path';
 import { findingRecurrence, reviewRecordsOf, answeredGenerations } from './gate.mjs';
@@ -269,6 +270,8 @@ export function deviationGateRefusal(S, kind, input, rows) {
     const got = rows.map(r => r.id);
     const missing = ids.filter(id => !got.includes(id)), unknown = got.filter(id => !ids.includes(id)), dup = got.filter((id, i) => got.indexOf(id) !== i);
     if (missing.length || unknown.length || dup.length) return no('deviation_review_missing', [`deviation_rows ${shape} must name each recorded deviation exactly once: missing ${missing.join(', ') || 'none'}, unknown ${unknown.join(', ') || 'none'}, repeated ${dup.join(', ') || 'none'}`]);
+    const partial = rows.filter(r => r.outcome === 'PASS' && omits(r)); // ASTF-164
+    if (partial.length) return no('deviation_review_missing', [`deviation row(s) ${partial.map(r => r.id).join(', ')} PASS with a non-empty omitted[]: what was left out is not verified`]);
     return null;
   }
   if ((kind === 'review' && input?.kind === 'confirmation') || kind === 'ship-ready') {
