@@ -612,6 +612,7 @@ test('ASTF-173 factoryEvidence: the Factory\'s own evidence below the mark (a la
   assert.equal(factoryEvidence(evidenceOf(kept), 'T-2'), false, 'another ticket\'s evidence is not this one\'s');
   assert.equal(factoryEvidence('someone wrote this below the mark\n---\nOpened by the ship-ticket Factory.', 'T-1'), false);
   assert.equal(factoryEvidence(evidenceOf(keptBody(kept, 'NEW EVIDENCE\n')), 'T-1'), false);
+  assert.equal(factoryEvidence(`${evidenceOf(kept)}\nA note the user appended.\n`, 'T-1'), false, 'text after the footer is the user\'s: never replaced');
   assert.equal(authorOf(keptBody(kept, body)), AUTHOR_BODY.trimEnd(), 'replacing it keeps the author\'s text');
 });
 

@@ -252,6 +252,8 @@ const joinCapped = (items, sep) => items.map((x) => (isOverflow(x) ? overflowLin
 const OBJECTIVE = [/^(\d+\.\s*)?what\s*&\s*why\b/i, /^(\d+\.\s*)?(objective|goal|summary|problem)\b/i];
 const LIMITS = [/^(\d+\.\s*)?risks?\s*&\s*unknowns\b/i, /^(\d+\.\s*)?(known\s+)?limitations?\b/i, /^(\d+\.\s*)?residuals?\b/i];
 const firstSection = (planText, res) => { for (const re of res) { const x = planSection(planText, re); if (x) return x; } return ''; };
+/** The last line of every evidence body (publishBody); factoryEvidence requires the body to END with it. */
+const FOOTER = 'Opened by the ship-ticket Factory. It never merges, deploys or changes a tracker item; the run\'s delivery choice decides the merge.';
 /**
  * ASTF-155 (B32): the PR body, built ONLY from the approved plan (its narrative, RUN-STATE removed) and the engine's own records,
  * deterministic for one candidate (no clock, no host data), so a resumed publication re-creates the same bytes and the PR is
@@ -316,7 +318,7 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
   out.push(open.length ? `Open obligations deferred to a later stage: ${joinCapped(capList(open.map((o) => `${String(o.row ?? '?')} -> ${String(o.deferred_stage ?? '?')}`)), ', ')}.` : 'Open obligations deferred to a later stage: none recorded.', '');
   const limits = firstSection(planText, LIMITS);
   out.push('## Limitations', '', limits || `None stated in the plan (${NR}).`, '');
-  out.push('---', 'Opened by the ship-ticket Factory. It never merges, deploys or changes a tracker item; the run\'s delivery choice decides the merge.', '');
+  out.push('---', FOOTER, '');
   // every section gets its own character budget, so a long record shortens ITS section and never removes another (the six
   // sections and the header always survive; BODY_MAX bounds the whole)
   const parts = [];
@@ -346,7 +348,8 @@ export const authorOf = (body) => { const b = unix(body), i = b.indexOf(EVIDENCE
  * the same PR (a new wave, so no recorded digest) replaces it; anything else below the mark is not the Factory's and is never overwritten.
  */
 export const factoryEvidence = (evidence, key) => typeof evidence === 'string' && typeof key === 'string'
-  && evidence.startsWith(`Ticket ${key} (reference only: this PR closes no ticket), run `) && evidence.includes('\n---\nOpened by the ship-ticket Factory.');
+  && evidence.startsWith(`Ticket ${key} (reference only: this PR closes no ticket), run `)
+  && evidence.replace(/\r\n/g, '\n').trimEnd().endsWith(`\n---\n${FOOTER}`); // text appended after the footer is the user's
 /** The kept-author body: the author's text, the mark, then the evidence. */
 export const keptBody = (current, evidence) => `${authorOf(current) ? `${authorOf(current)}\n\n` : ''}${EVIDENCE_MARK}\n${evidence}`;
 
