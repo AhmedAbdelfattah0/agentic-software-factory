@@ -8,7 +8,7 @@
  */
 import { readFileSync, writeFileSync, cpSync, rmSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { fixture, warmFakeClaude, passReview, failReview, confirmReview, primaryReview } from './engine-test-fixture.mjs';
+import { fixture, warmFakeClaude, passReview, failReview, confirmReview, primaryReview, examRows } from './engine-test-fixture.mjs';
 import { Oracle, cliAsync } from './engine-oracle.test-helper.mjs';
 
 const J = JSON.stringify;
@@ -276,7 +276,7 @@ export class Driver {
           input = { ...failReview(rx, cand, path, fx.prompt('ffix')), ...consumed };
           input.primary.acceptance_criteria = rows.map((r, i) => (i === 0 ? { ...r, outcome: 'FAIL' } : r));
         }
-        return this.gate({ ...a, rx }, 'review', input);
+        return this.gate({ ...a, rx }, 'review', { ...input, adversarial_rows: examRows() }); // ASTF-166: an original review owes its examination
       }
       case 'fconf': {
         const S = this.raw(), rx = S.review_chain.at(-1).review_execution;
