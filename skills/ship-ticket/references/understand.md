@@ -198,8 +198,10 @@ A parity check against a *moving* reference passes vacuously.
 
 **Read what earlier tasks discovered first:** `node scripts/project-facts.mjs get
 --repo <worktree>`. Use the `facts` it returns without rediscovering them;
-discover only what is `stale` or not there yet, then store it with `put --repo
-<worktree> --file <json outside the worktree>`: `[{ "id", "value", "sources" }]`.
+discover only what is `stale` or not there yet. `get` only reads, so it runs inside
+Plan Mode; `put` writes, so run it as the first action after plan approval, before
+any source edit (it binds each fact to what its sources hold at that moment):
+`put --repo <worktree> --file <json outside the worktree>`, with `[{ "id", "value", "sources" }]`.
 Facts cover the stack, the commands, CI and verification, deployment, git and
 branching conventions, and the repository's instructions. `sources` are the
 repository paths the fact was read from: the files themselves, each directory
