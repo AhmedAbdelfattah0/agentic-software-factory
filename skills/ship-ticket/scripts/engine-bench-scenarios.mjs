@@ -364,7 +364,7 @@ async function s8(meter) {
   const shows = { primary_pass_with_second_opinion_fix: fixPass, primary_pass_with_second_opinion_fail_not_applicable: soFail,
     finding_ids_reused_across_executions: reused, candidate_moves_before_confirmation: movingCandidate, audit_record_enabled: auditRecorded };
   return { shows, ok: fixPass.refusal.code === 'outcome_inconsistent' && fixPass.chain_after.length === 0
-    && soFail.result.code === 'review_accepted' && soFail.recorded_outcome === 'PASS' && soFail.recorded_has_second_opinion_outcome === false
+    && soFail.result.code === 'review_accepted' && soFail.recorded_outcome === 'PASS' && soFail.recorded_has_second_opinion_outcome === true /* ASTF-156: every original records the verdict */
     && soFail.chain_after[0]?.findings[0]?.disposition === 'not applicable'
     && reused.first.code === 'review_accepted' && reused.second_without_retry.code === 'retry_unauthorized' && reused.second_with_owner_retry.code === 'review_accepted'
     && reused.finding_ids_in_chain.join() === 'rx-1:F1,rx-2:F1'

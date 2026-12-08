@@ -229,18 +229,66 @@ check is a previously declared degradation, not a check to poll forever.
   (locally or on any hosted provider; the project defines its CI, the Factory consumes its
   result). Read the failure, find the root cause and correct it under the corrective-iteration
   rule ([SKILL.md](../SKILL.md)). Never mutate the reviewed commit in place, amend or force-push.
-  On a run with `config.succession` (execution-harness.md "Base and candidate succession"), a
-  cause inside the ticket's approved write set is a `correction` generation: a renewed
-  task-specific proof, one fresh independent review of the corrected candidate, `ship-ready`,
-  then a follow-up commit pushed fast-forward, in the same run and with no owner RETRY.
-  Status: seeded test P4-15 only; a live run is still required before this is operational.
-  Limits: without `config.succession` the candidate is not repaired in place (`init` supplies it by
-  default where the run is eligible, execution-harness.md "Routine base drift"; not yet live-qualified). A cause outside every node's writes (`succession_out_of_scope`),
-  such as a failure already on the base branch, is a separate corrective run
+  **Supervised recovery (ASTF-156, any run, Manual and Automatic delivery; `scripts/ci-recovery.mjs`).**
+  A hard red of the published head's required CI is evidence, not a terminal record (the red
+  capture stays beside the validation or merge op; a terminal refusal such as a closed PR, a moved
+  head or a moved base is never routed, and in Manual it is the owner's hand-off at once, before
+  any CI wait; an original review recorded before every original carried the second opinion's
+  verdict does not make a red terminal, though it alone still refuses the merge). A red whose jobs
+  ran no step on no runner, on positive evidence (every job's steps read, none executed, no runner
+  name and no runner id, the attempt's whole job list read), has exactly those runs re-requested ONCE per head (`ci.rerun`,
+  each run and its jobs re-read right before its own POST), never a re-run of a job that executed;
+  still red, it is diagnosed. One read-only diagnosis per captured failure (`ci.diagnose`, the RCA's
+  strong route; new evidence on the same head is diagnosed again) classifies it implementation,
+  test, transient or external from the failing checks, annotations and failed log tails (the same
+  field defect twice Blocks; a reply recorded without a field code never counts as the same
+  defect). A provider that failed (including an error printed with exit 0) cools
+  its route and an alternate is tried. External (or transient) parks that ticket and re-reads the
+  SAME head on the existing back-off: a later green continues, nothing is Blocked. Implementation or
+  test is one recorded factory deviation (`ci-<head>`, `authorized_by: factory:supervisor`,
+  idempotent by id, reserved like any deviation) naming the diagnosis' exact paths, which are all its
+  work may write, each exactly (never as a directory to write under, even when the node's write set
+  covers it; whether a file outside the approved write set exists is read from the published head's
+  tree in any letter case): drive, the deviation's fresh original review, the proof and SHIP_READY of the new
+  candidate, then a follow-up commit on the published head pushed fast-forward to the SAME PR, whose
+  body is updated to the new evidence (never a second PR), and its CI is validated again (pending CI
+  of a corrected head is re-read, paced, never handed over). Recurrence follows BRD 12.8-12.12 with
+  the engine's review identity convention (`repeats`/`distinct`): the candidates are all earlier
+  corrected attempts of the ticket (one defect can surface through another check), shown to the
+  diagnosis with their causes and approaches; a correction answers `repeats: "<identity>"` with `same_approach`,
+  or `distinct: true`, and a missing or unknown answer is an unreadable reply. Identity is the
+  repeated one's, else the attempt's own (`ci-<head>`), so rewording never resets a count and a
+  distinct failure starts at 1. The run of one approach counts as the engine's does (a changed
+  approach starts a new run); its 3rd occurrence needs a root-cause analysis with a changed
+  approach, which rides in the deviation, so its fresh original owes the existing `rca_verdict`
+  (carried out, approach changed; false never PASSes; a successor generation's review judges it
+  too). Any repeat of an identity whose RCA correction was made Blocks. Termination rests on that
+  judgment, as in the engine's review loop; there is no task-wide cap. Refused (that ticket alone is Blocked): a CI definition outside the
+  approved write set (any letter case), an existing file outside it (only new files are added), a
+  RED spec on a run that cannot re-establish RED, a correction spanning nodes, and no progress (the
+  same head red again, an RCA naming no changed approach, or a repeat of the RCA'd failure). Status:
+  seeded fake-provider tests only, not live-qualified. The follow-up commit's parent is the
+  commit this ticket last pushed (or the head of a base move made after it). Delivery on the default config (no `config.pinnedBase`, no
+  `config.auditRecord`): every original review records the second opinion's verdict, and the review
+  freeze records the merge base it reviewed (the supervisor binds each review leg to the merge base it
+  was launched on: a base that moved before collection gets fresh reviewers). A second opinion that said FAIL does not by itself refuse delivery:
+  the review gate's final disposition decides when the accepted original passed, nothing overflowed
+  and every one of its findings was refuted with evidence (BRD 12.4, 12.5); the verdict stays
+  recorded. The range of record is the PR's base branch with that
+  merge base as both its tip and merge base, and only while the local proof of record ran on the
+  same merge base: the candidate id is a delta digest, so a branch moved onto another base keeping
+  its bytes keeps it, and a proof on a merge base the review never saw (or a record without the
+  reviewed merge base) binds no range (`range_unbound`). A green head is SHIPPED (Manual) or merged
+  (Automatic) only while the live base tip and merge base both equal that reviewed merge base; an
+  advanced base or a branch that absorbed unreviewed commits is refused (`base_moved`,
+  `range_moved`). On a
+  run with `config.succession` the `correction` generation (execution-harness.md "Base and
+  candidate succession", seeded test P4-15) remains an alternative route (`init` supplies it by default where the run is eligible, execution-harness.md
+  "Routine base drift"). A cause already on the
+  base branch is diagnosed external here; its repair is a separate corrective run
   ([SKILL.md](../SKILL.md) "Standing corrective authority", not yet operational: its plan still
-  needs `ExitPlanMode` approval), never part of this generation. Without `config.succession`
-  a red CI stays FAIL. A security finding or any other owner-reserved class stays with the owner.
-  The separate-run route has no seeded or live qualification.
+  needs `ExitPlanMode` approval). A security finding or any other owner-reserved class stays
+  with the owner.
 - A host, network, rate-limit, PR-service, tracker-service or explicitly
   rerunnable CI infrastructure failure pauses only that external operation.
 - On resume, recompute the same candidate ID, verify the approved-plan digest and

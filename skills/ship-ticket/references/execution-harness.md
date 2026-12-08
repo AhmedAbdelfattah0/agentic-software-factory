@@ -409,8 +409,8 @@ obligation as the route for a deferred future-stage row; every other row must be
 `scripts/engine-succession.mjs`). A succession run needs `config.pinnedBase` and the durable placement, and no
 `config.repoIdentity`. A moved merge base or an in-scope change after the review freeze becomes a successor generation in
 the same run (`run-engine.mjs succeed --input <record>`, record `{ kind: base|correction|mode, reason, paths?, rca? }`)
-instead of a new run. The same route repairs a red CI found after SHIP_READY, the commit and the push (seeded test P4-15; a
-correction outside every node's writes is refused, P4-15b). Supervised DAGs declare it; its routine base move is exercised end to end through the supervisor on a real engine and origin (`supervisor-base-drift.test.mjs`, ASTF-135; no live production run yet); it needs the prerequisites above. `succeed --plan true` names the transition the work tree asks for and writes nothing; `succeed
+instead of a new run. On a succession run the same route can repair a red CI found after SHIP_READY, the commit and the push (seeded test P4-15; a
+correction outside every node's writes is refused, P4-15b); the supervisor's own recovery of a red CI on any run is the recorded deviation of ASTF-156 (ship.md "CI and external failures"). Supervised DAGs declare it; its routine base move is exercised end to end through the supervisor on a real engine and origin (`supervisor-base-drift.test.mjs`, ASTF-135; no live production run yet); it needs the prerequisites above. `succeed --plan true` names the transition the work tree asks for and writes nothing; `succeed
 --prepare true`, run before a rebase, retains the current HEAD. A correction or mode record must name exactly the changed
 paths, all inside some node's writes (`succession_out_of_scope` otherwise; a `ui` run's own design-parity artifact, exact path, also counts: a correction may cover it for a real content correction, never to record a review result, which goes in the REVIEW event); a mode-only change is kind `mode`; no record
 gives `succession_record_missing`. The predecessor stays authoritative until the successor's one state commit: the
@@ -1501,10 +1501,11 @@ and the owner approves nothing again (BRD 6.2, 18.7, 23.4). There is no second e
 - **Publication** (BRD 15.6). The inherited head stays an ancestor of what is published: the SHIP commit sits on it (or, after a
   base move, on the generation merge commit above it), or the inherited head itself is published when it already is the
   reviewed candidate. The push is a fast-forward; the inherited PR is reused and its body keeps the author's text above an
-  evidence mark (only the part below it is the evidence a re-run verifies and replaces). If that PR is no longer open, no
-  other PR is opened (`adopt_pr_gone`). The author's body is read again right before the edit, and its digest is kept in the
-  act marker: an interrupted edit whose PR still shows exactly that body is proven not applied and runs again (a new
-  generation), never a permanent `pr_body_mismatch`.
+  evidence mark (only the part below it is the evidence a re-run verifies and replaces). It is published through ASTF-156's
+  follow-up PR step (the recorded PR is THE PR, `keep_author`): never `gh pr create`, so a PR that is no longer open stops the
+  ticket (`pr_prior_not_open`), and a CI correction of a taken-over run keeps the inherited head below it (fast-forward) and
+  the same PR. The author's body is read again right before each edit; an interrupted edit whose PR still shows the earlier
+  evidence (or none yet) is proven not applied by its probe and made once more, never a permanent `pr_body_mismatch`.
 - **A run pinned to another Factory version** is executed only by that version (INV-26), which may have no take-over: such a
   ticket is refused by name before any hand-over (`adopt_runtime_pinned`). Finish it with its own version, or archive it and
   start a new run of the approved plan.

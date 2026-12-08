@@ -32,7 +32,7 @@ import { LIVE, groupIdentity } from './engine-quiesce.mjs';
 import { restoreCheckFailed } from './engine-units.mjs';
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const FIELDS = ['id', 'objective', 'authorized_by', 'reason', 'node', 'paths', 'brief', 'replaces', 'controls'];
+const FIELDS = ['id', 'objective', 'authorized_by', 'reason', 'node', 'paths', 'brief', 'replaces', 'rca', 'controls']; // ASTF-156: `rca` { cause, remedy, verification? }: the fresh original judges it (rca_verdict)
 const PLAN_ROOTS = ['.specs', '.spec'];
 const OUTCOMES = ['PASS', 'FAIL'];
 const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;
@@ -45,7 +45,7 @@ const exactRel = (p) => typeof p === 'string' && p.length > 0 && p.length <= 512
 /** The deviation's canonical content (idempotency: the same id with other content is a conflict). */
 function canonical(d) {
   return JSON.stringify({ objective: normDigest(d.objective), authorized_by: d.authorized_by, reason: d.reason, node: d.node,
-    paths: [...(d.paths ?? [])], brief: d.brief ?? null, brief_digest: d.brief_digest ?? null, replaces: [...(d.replaces ?? [])],
+    paths: [...(d.paths ?? [])], brief: d.brief ?? null, brief_digest: d.brief_digest ?? null, replaces: [...(d.replaces ?? [])], ...(d.rca ? { rca: d.rca } : {}),
     ...(d.controls ? { controls: d.controls } : {}) });
 }
 /** The digest of a brief's bytes (bound at record time; dispatch verifies it, engine-attempts.mjs runAttempt). */
@@ -75,6 +75,8 @@ function shape(input) {
   const d = { ...input, paths: input.paths ?? [], replaces: input.replaces ?? [] };
   if (!SAFE_ID.test(d.id ?? '')) return no('deviation_invalid', ['id must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}']);
   if (!nonEmpty(d.reason)) return no('deviation_invalid', ['reason (the purpose and its relation to the approved objective) is required']);
+  if (d.rca !== undefined && !(isObj(d.rca) && nonEmpty(d.rca.cause) && nonEmpty(d.rca.remedy) && (d.rca.verification === undefined || typeof d.rca.verification === 'string') && d.brief !== undefined))
+    return no('deviation_invalid', ['rca must be { cause, remedy, verification? } (strings) on corrective work (a brief)']);
   if (typeof d.node !== 'string') return no('deviation_invalid', ['node (the node whose purpose the deviation serves) is required']);
   if (!Array.isArray(d.paths) || d.paths.some(p => !exactRel(p))) return no('deviation_invalid', ['paths must be exact repository-relative paths (no glob, no ., .. or absolute path)']);
   if (!Array.isArray(d.replaces) || d.replaces.some(x => typeof x !== 'string')) return no('deviation_invalid', ['replaces must be an array of node or repair ids']);
@@ -129,7 +131,9 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
       return no('deviation_invalid', [`${p} is a directory${dir ? '' : ' holding another node\'s write paths'}: a deviation names exact files`]);
     const other = Object.entries(S.nodes).find(([id, x]) => id !== d.node && (x.writes ?? []).includes(p)); // D2: never another node's declared write
     if (other) return no('deviation_invalid', [`${p} is a declared write of node ${other[0]}: a deviation names new exact files`]);
-    const taken = (S.deviations ?? []).find(x => x.paths.some(q => q === p || q.startsWith(p + '/'))); // N5: never re-claims or widens over another deviation's paths
+    // N5: never re-claims or widens over another deviation's paths; ASTF-156: corrective work (a brief) naming a path its node already
+    // writes claims nothing, it SCOPES the work to exact paths (a later correction may name the file an earlier one changed)
+    const taken = !(d.brief !== undefined && owns(S, p, n.writes)) && (S.deviations ?? []).find(x => x.paths.some(q => q === p || q.startsWith(p + '/')));
     if (taken) return no('deviation_invalid', [`${p} equals or contains a path of deviation ${taken.id}: a deviation names new exact files`]);
   }
   // ASTF-134: controls are judged by THE add-only addendum rules (securityEvents), on the state this deviation would leave
@@ -159,8 +163,10 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
     for (const j of S.judgments.filter(x => x.node === id)) retained.push({ judgment: j });
     S.judgments = S.judgments.filter(x => x.node !== id);
   };
-  const added = d.paths.filter(p => !n.writes.includes(p)); // the paths the approved write set did not have
-  n.writes = uniq([...n.writes, ...d.paths]);
+  // the paths the node's write set does not already OWN (the engine's ownership rule: a directory covers its files, a deviation-added
+  // path only itself), decided before the set grows; only they widen it (ASTF-156: a covered path adds nothing and resets nothing)
+  const added = d.paths.filter(p => !owns(S, p, n.writes));
+  n.writes = uniq([...n.writes, ...added]);
   if (replacesNode) {
     retained.push({ node: d.node, state: n.state, reason: n.reason ?? null, fps: n.fps ?? null, promptFile: n.promptFile, attempts: n.attempts ?? 0,
       ...(n.deviation_request ? { deviation_request: n.deviation_request } : {}) });
@@ -168,7 +174,7 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
     delete n.deviation_request;
     takeJudgments(d.node);
     restoreCheckFailed(S, d.node);
-  } else if (n.state === 'failed' && d.paths.length) { // reactive: the node failed for want of these paths
+  } else if (n.state === 'failed' && added.length) { // reactive: the node failed for want of these paths (ASTF-156: paths it already wrote add nothing: no reset)
     retained.push({ node: d.node, state: 'failed', reason: n.reason ?? null, ...(n.deviation_request ? { deviation_request: n.deviation_request } : {}) });
     Object.assign(n, { state: 'pending', reason: null });
     delete n.deviation_request;
@@ -204,7 +210,7 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
   note(S, 'DEVIATION_RECORDED', { id: d.id, node: d.node, paths: d.paths, actor, ...(work ? { work } : {}),
     ...(d.replaces.length ? { replaces: d.replaces } : {}), candidate_id: candidate });
   const rec = { id: d.id, seq: S.seq, objective: S.plan_digest, authorized_by: d.authorized_by, actor, reason: d.reason, node: d.node,
-    paths: d.paths, added, ...(d.brief !== undefined ? { brief: d.brief, brief_digest: d.brief_digest } : {}),
+    paths: d.paths, added, ...(d.brief !== undefined ? { brief: d.brief, brief_digest: d.brief_digest } : {}), ...(d.rca ? { rca: { cause: d.rca.cause, remedy: d.rca.remedy, ...(d.rca.verification !== undefined ? { verification: d.rca.verification } : {}) } } : {}),
     // the candidate a fresh original review of this deviation must name: now (paths only), else its work's output (completeRepair)
     replaces: d.replaces, ...(d.controls ? { controls: structuredClone(d.controls) } : {}), work, retained, candidate_id: candidate, bound: work ? null : { candidate, seq: S.seq }, frozen_candidate: S.freeze?.candidate ?? null, content: canonical(d),
     recorded_at: new Date().toISOString() };
@@ -359,6 +365,16 @@ export function deviationLatchHolds(S, code, candidate) {
 
 /** Every deviation-added path: owned EXACTLY (never as a subtree) at the runtime ownership check and in the scope record (Codex-5). */
 export const exactPaths = (S) => new Set((S?.deviations ?? []).flatMap(d => d.added ?? []));
+/**
+ * Whether `p` lies in write set `allowed`: under an entry, except that a deviation-added path is owned exactly, never as a subtree (Codex-5).
+ * `work`: the id of a deviation's corrective work item; ASTF-156: the paths that deviation NAMED are exact for it too, whether or not they
+ * widened the node's set (a named file covered by the node's directory never becomes a directory the work may write under).
+ */
+export function owns(S, p, allowed, work = null) {
+  const exact = exactPaths(S);
+  const named = new Set(work ? (S?.deviations ?? []).find(d => d.work === work)?.paths ?? [] : []);
+  return allowed.some(w => (exact.has(w) || named.has(w) ? p === w : under(p, [w])));
+}
 
 /**
  * The supervisor's read: the first failed node of a classed run whose builder recorded what it needs outside its write set

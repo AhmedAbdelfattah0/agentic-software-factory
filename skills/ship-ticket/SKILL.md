@@ -857,9 +857,12 @@ merge, never Done before the merge.
 Transport or service failures pause only the missing idempotent SHIP operation;
 resume after verifying the same candidate ID. A deterministic red CI result or
 any candidate-byte change is **FAIL** and never silently reopens REVIEW, except the
-documented correction route for a red CI ([references/ship.md](references/ship.md) "CI and
-external failures"): a correction generation with a fresh independent review, on a run with
-`config.succession` (seeded test P4-15 only; not yet live-qualified); without it the outcome stays FAIL.
+documented recovery of a red required CI ([references/ship.md](references/ship.md) "CI and
+external failures"): under the supervisor, on any run (ASTF-156), the red head is diagnosed and
+corrected by a recorded factory deviation with a fresh independent review, then republished to the
+same PR; it is FAIL only when that recovery cannot resolve it. Seeded fake-provider tests only; not
+live-qualified; the follow-up commit itself waits on ASTF-135. On the default config a green head is
+delivered against the range its review and proof ran on (ship.md names it).
 
 ## When execution may yield
 
@@ -932,9 +935,8 @@ write set is resolved without a fresh owner approval; a cause outside it that th
 needs is a recorded technical deviation of the same run, also without a fresh approval, as stated below:
 
 - a cause inside the ticket's approved write set: the corrective-iteration rule
-  ([references/ship.md](references/ship.md) "CI and external failures"); for a red CI found after
-  the commit this holds only on a `config.succession` run (seeded test P4-15 only; not yet
-  live-qualified), otherwise it is FAIL;
+  ([references/ship.md](references/ship.md) "CI and external failures"); a red required CI of the
+  published head is recovered by the supervisor on any run (ASTF-156, seeded tests only);
 - a cause outside it that the approved objective needs (BRD 7.2, 13.12): a recorded technical
   deviation of THIS run (`run-engine.mjs deviate`, [references/execution-harness.md](references/execution-harness.md)):
   the exact paths join the write set, the corrective work runs through the engine's repair
@@ -968,11 +970,11 @@ Use **FAIL** for:
   within the plan's recorded ship threshold is a follow-up, not a failure);
 - a reviewer result overflows with blockers or majors;
 - candidate identity changes unexpectedly during REVIEW or before commit;
-- a deterministic CI failure without a recovery route: on any run without `config.succession`
-  every such failure is FAIL; on a `config.succession` run (seeded test P4-15 only; not yet
-  live-qualified) it is FAIL only when the corrective-iteration rule cannot resolve it (two
-  rounds without progress, or an owner-reserved class); the route is in
-  [references/ship.md](references/ship.md) "CI and external failures";
+- a deterministic CI failure the supervisor's recovery cannot resolve: no progress (the same
+  head red again after its correction, a third occurrence of the same failure whose root-cause
+  analysis names no changed approach, or the same failure after that correction), a correction
+  that would change a CI definition, an existing file outside the write set or a RED spec, or an
+  owner-reserved class; the route is in [references/ship.md](references/ship.md) "CI and external failures";
 - an unfixable correctness or security defect remains inside the approved scope.
 
 All other in-scope work is **CONTINUE** or **AUTO_FIX**.

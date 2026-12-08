@@ -453,7 +453,7 @@ test('ASTF-173 the inherited PR closed after the take-over: no second PR is open
   await s.run(() => Object.values(s.journal()?.ops ?? {}).some((o) => o.op === 'push')); // the PR step has not started yet
   const st = s.gh(); st.prs[0].state = 'CLOSED'; writeFileSync(join(h.fx.root, 'gh.json'), JSON.stringify(st));
   await s.run(() => Boolean(s.journal()?.blocked?.['T-1']));
-  assert.equal(s.J().blocked['T-1'].code, 'adopt_pr_gone', JSON.stringify(s.J().blocked));
+  assert.equal(s.J().blocked['T-1'].code, 'pr_prior_not_open', JSON.stringify(s.J().blocked)); // ASTF-156's successor rule: never a second PR
   assert.equal(s.gh().calls.includes('pr create'), false, 'no second PR');
 });
 
@@ -511,7 +511,7 @@ test('ASTF-173 an interrupted edit of the inherited PR (its body still the one r
   await s.run(() => Boolean(s.journal()?.ship_ready?.['T-1']) || Object.keys(s.journal()?.blocked ?? {}).length > 0);
   const J = s.J();
   assert.deepEqual(J.blocked, {}, 'never a permanent pr_body_mismatch');
-  assert.ok(Object.values(J.ops).some((o) => o.op === 'pr' && o.result?.cause === 'edit_not_applied'), 'the interrupted edit is recorded as not applied');
+  assert.ok(Object.values(J.ops).some((o) => o.op === 'pr' && o.result?.outcome === 'nothing_ran' && o.result.via), 'the interrupted edit is proven not applied by its probe');
   assert.equal(J.ship_ready['T-1'].publication.pr.number, 41);
   const body = s.gh().prs[0].body;
   assert.ok(body.startsWith(AUTHOR_BODY.trimEnd()) && body.includes(EVIDENCE_MARK));
@@ -622,8 +622,8 @@ const RUN_MUTANTS = [
   ['supervisor.mjs', 'later hand commit followed', '  if (!now || ok.has(now)) return null;', '  return null;', 'a later hand commit'],
   ['supervisor.mjs', 'unreconciled ticket stepped', "        if (ctx.adopted.has(key) && !J.doc.adopted?.[key]) {", '        if (false) {', 'adopt_not_reconciled'],
   ['supervisor.mjs', 'two open PRs taken', '  if (mine.length !== 1) return no(', '  if (mine.length < 1) return no(', 'adopt_pr_ambiguous'],
-  ['publish-ops.mjs', 'interrupted edit never retried', "  if (r.outcome === 'not_applied' && r.code === 'edit_not_applied' && o.op === 'pr')", '  if (false)', 'interrupted edit'],
-  ['publish-ops.mjs', 'kept-author body verified whole', 'bodyDigest(s.keep_author ? evidenceOf(bodyOf(m)) ?? \'\' : bodyOf(m))', 'bodyDigest(bodyOf(m))', 'the composite shape'],
+  ['publish-ops.mjs', 'inherited PR body taken as recorded only', "  const priorHolds = s.keep_author ? evidenceOf(p.body ?? '') === null || ev(p.body) === s.prior_body_sha256 : live === s.prior_body_sha256;", '  const priorHolds = live === s.prior_body_sha256;', 'the composite shape'],
+  ['publish-ops.mjs', 'kept-author body verified whole', "  const ev = (b) => (s.keep_author ? bodyDigest(evidenceOf(b ?? '') ?? '') : bodyDigest(b ?? ''));", "  const ev = (b) => bodyDigest(b ?? '');", 'the composite shape'],
   ['wave.mjs', 'older pinned version handed over', '  const older = takeoverRuntimeProblem(manifestPath);\n  if (older) return older;\n', '', 'pinned to another'],
   ['supervisor.mjs', 'committed hand edits not kept', '  const r = ctx.deps.rebindTakeover(t, head);\n', '  const r = { ok: true, kept: [], restored: [], rerun: [] };\n', 'the composite shape'],
   ['run-engine.mjs', 'uncommitted bytes accepted', "      if (st.status !== 0 || st.stdout.trim()) throw coded('rebind_takeover_uncommitted'", "      if (false) throw coded('rebind_takeover_uncommitted'", 'a remote someone else moved'],
@@ -632,8 +632,8 @@ const RUN_MUTANTS = [
   ['supervisor.mjs', 'unpushed commits published', "      return no('adopt_unpushed_commits',", "      if (false) return no('adopt_unpushed_commits',", 'what cannot be taken over'],
   ['supervisor.mjs', 'no independent primary needed', "  if (!primaries.length) return { code: 'adopt_review_route_missing'", "  if (false) return { code: 'adopt_review_route_missing'", 'what cannot be taken over'],
   ['supervisor.mjs', 'manifest primary routes ignored', "  strong = distinctRoutes([...strong, ...reviewRoutesOf(ctx.manifest, 'primary')])", "  strong = distinctRoutes([...strong])", 'part of the work is still uncommitted'],
-  ['publish-ops.mjs', 'a second PR opened', "  if (s.keep_author) return { outcome: 'refused', code: 'adopt_pr_gone'", "  if (false) return { outcome: 'refused', code: 'adopt_pr_gone'", 'the inherited PR closed'],
-  ['publish-ops.mjs', 'inherited head refused as a parent', '  if (s.parent === s.adopted_head) return null;\n', '', 'part of the work is still uncommitted'],
+  ['publish-ops.mjs', 'a second PR opened', '      ...(Number.isSafeInteger(prevPr?.number) ? {', '      ...(false ? {', 'the inherited PR closed'],
+  ['publish-ops.mjs', 'inherited head refused as a parent', '  if (s.parent === s.adopted_head || s.parent === s.prior_oid) return null;', '  if (s.parent === s.prior_oid) return null;', 'part of the work is still uncommitted'],
   ['publish-ops.mjs', 'inherited head never published as it is', "const asIs = typeof s.adopted_head === 'string' && h.head === s.adopted_head && !h.delta.length;", 'const asIs = false;', 'hold all the work'],
   ['base-recovery.mjs', 'identical base change protected', '    && !(entry(T, p) !== null && entry(T, p) === entry(newBase, p)));', ');', 'merge base is newer than the pin'],
 ];
