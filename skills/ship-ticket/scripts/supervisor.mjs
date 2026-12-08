@@ -1187,7 +1187,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // that one to the gate (which records no other): a base that moved before collection gets fresh legs; an unreadable base waits
   const mb = !unit && kind === 'original' && S?.base == null ? reviewMergeBase(t.worktree, S?.config?.base) : null;
   if (mb === undefined) return { waiting: 'review merge base unreadable' };
-  const opx = mb ? `${opx0}.b-${mb.slice(0, 10)}` : opx0;
+  const opx = mb ? `${opx0}.b-${mb}` : opx0;
   const legGen = (r) => (r ? `${opx}.r${r}` : opx);
   const leg = (name, r = 0) => J.op(opId(repo, t.key, `${prefix}.${name}`, legGen(r)));
   // ASTF-147 (BRD 17.3, 17.4, 17.8): a leg that FAILED (the provider or process, not a refused route) is retried under a derived generation,
