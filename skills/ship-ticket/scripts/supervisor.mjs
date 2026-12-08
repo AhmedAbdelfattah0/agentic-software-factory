@@ -125,12 +125,13 @@ import { AUTHORITY_EVENTS, runStateEvents } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
 import { engineCommand, heavyCommand } from './engine-host-claim.mjs'; // ASTF-185: which launches claim the ticket's resources
-import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS } from './publish-ops.mjs';
+import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS, approvedPlan } from './publish-ops.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mjs'; // ASTF-171
 import { observeWait, causeOf, digest } from './wait-report.mjs'; // ASTF-198
+import { factsOf, reportOf, renderOutcome, renderStatus, renderSummary, eventsOf } from './status-report.mjs'; // ASTF-169
 import { deliverReports, reportingAuthorized } from './defect-report.mjs'; // ASTF-172
 import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
 import { deviationRequest, openDeviations } from './engine-deviation.mjs'; // ASTF-133
@@ -741,6 +742,31 @@ function reportWaits(J, ctx, manifest, out) {
     const report = observeWait(waits, key, { results, live, cause, now, quietMs });
     if (report) (out.persistent_waits ??= {})[key] = report;
   }
+}
+/**
+ * ASTF-169: what a report needs and cleanup takes away (the engine run is archived with its work tree) is snapshotted into
+ * `report[ticket]` of the journal: title, verification, review, security, cost and the ticket's timer. Never blocks the tick.
+ */
+function recordFacts(J, ctx, manifest) {
+  for (const t of manifest.tickets) {
+    try {
+      const ended = Boolean(J.doc.ship_ready[t.key] || J.doc.blocked[t.key] || J.doc.handed_off?.[t.key]);
+      if (!ended && !opsOf(J, t.key).length) continue;
+      const r = ((J.doc.report ??= {})[t.key] ??= { started_at: ctx.deps.now() });
+      if (ended) r.ended_at ??= ctx.deps.now();
+      else delete r.ended_at;
+      const S = ctx.deps.readState(t);
+      if (!S) continue;
+      Object.assign(r, factsOf(S));
+      if (typeof S.plan_digest === 'string' && !r.title) { const { title } = approvedPlan(t, S); if (title !== t.key) r.title = title; }
+    } catch { /* a report is never a reason to stop: the fact stays unknown */ }
+  }
+}
+/** ASTF-169: the batch's reports from the manifest and journal as they stand (`ended`: the state `run` stopped a ticket on). */
+function reportsOf(manifest, doc, now, ended = {}) {
+  const deliveries = Object.fromEntries(manifest.tickets.map((t) => [t.key, deliveryOf(doc?.ship_ready?.[t.key])]));
+  const items = reportOf(manifest, doc, { now, deliveries, ended });
+  return { items, status: renderStatus(manifest, operatorView(manifest, doc), items), summary: renderSummary(manifest, doc, items) };
 }
 /** ASTF-142: an op of the ticket actually launched (a pid) and did not end nothing_ran; until then its stacked-base gate holds. */
 const dispatchedOf = (J, key) => dispatchedOps(opsOf(J, key));
@@ -2832,6 +2858,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       }
       reapAll(J); // a failed cleanup of a finished deployment command's checkout is retried every tick
       reconcile();
+      recordFacts(J, ctx, w.manifest); // before cleanup archives the run
       await cleanupPass(J, w.manifest, deps, out);
       // `unknown`: holders kept because their state cannot be read (the owner's to look at: the slot stays held until they can be)
       const unread = J.doc.slots.filter((e) => nodeStates[e.id]?.evidence === 'unknown').map((e) => e.id);
@@ -2843,6 +2870,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         for (const k of out.version_unknown) out.tickets[k] ??= { parked: 'version_unknown', reason: 'its worktree no longer locates its run, so this code cannot show the run to be its own version' };
       }
       reportWaits(J, ctx, w.manifest, out);
+      recordFacts(J, ctx, w.manifest);
       J.doc.tick = null;
       await J.commit();
       if (J.doc.defects) out.factory_defects = Object.values(J.doc.defects);
@@ -2894,6 +2922,8 @@ export async function sweep({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, de
 
 /** ASTF-152: the pause between the ticks of `run`, and the identical ticks (nothing live, nothing moved) after which `run` reports and ends. */
 export const RUN_PACE_MS = 5000;
+/** ASTF-169 (BRD 19.1): the interval at which `run` writes the status of the batch while it is active. */
+export const REPORT_INTERVAL_MS = 15 * 60 * 1000;
 export const RUN_STALLED_TICKS = 3;
 export const RUN_SWEEP_EVERY = 5;
 /** Consecutive ticks another process held the journal before `run` reports it (it never signals the holder: D10). */
@@ -2938,12 +2968,44 @@ export function deliveryOf(r, obs) {
  */
 export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
   const sleep = depsIn.sleep ?? delay, pace = Number.isFinite(depsIn.runPaceMs) ? depsIn.runPaceMs : RUN_PACE_MS;
-  const callDeps = { ...depsIn }; delete callDeps.sleep; delete callDeps.runPaceMs; delete callDeps.closeTracker; delete callDeps.warn;
+  const callDeps = { ...depsIn }; delete callDeps.sleep; delete callDeps.runPaceMs; delete callDeps.closeTracker; delete callDeps.warn; delete callDeps.report; delete callDeps.reportIntervalMs;
   // ASTF-168: a day-long hold never ends `run`, so the tick's `long_hold` flag is said once per ticket while it waits (retries unchanged)
   const warn = depsIn.warn ?? ((line) => {
     if (!process.stderr.listenerCount('error')) process.stderr.on('error', () => {}); // a closed reader (EPIPE) never ends the wait
     process.stderr.write(`${line}\n`);
   }), told = new Set();
+  // ASTF-169: plain-language status, events and outcomes from recorded facts only; writing one never changes what `run` does
+  const say = depsIn.report ?? ((text) => {
+    if (!process.stderr.listenerCount('error')) process.stderr.on('error', () => {});
+    process.stderr.write(`${text}\n\n`);
+  });
+  const now = depsIn.now ?? Date.now, every = depsIn.reportIntervalMs ?? REPORT_INTERVAL_MS;
+  let saidAt = now();
+  /** Announce what is new. Recorded in the journal BEFORE it is written, so a resumed or concurrent `run` never repeats it. */
+  const announce = async (waveId, ended, finalKeys, stopped) => {
+    try {
+      const { manifest } = withDefaults(callDeps).readManifest(manifestPath);
+      const { fresh, reports } = await withJournal(journalPaths(stateDir, waveId), waveId, async (J) => {
+        const reports = reportsOf(manifest, J.doc, now(), ended), told = (J.doc.announced ??= {}), fresh = [];
+        const once = (id, value, text) => { if (told[id] !== value) { told[id] = value; fresh.push(text); } };
+        for (const e of eventsOf(manifest, J.doc)) once(`event:${e.id}`, true, e.text);
+        for (const x of reports.items) if (finalKeys.includes(x.key)) once(`outcome:${x.key}`, x.kind, renderOutcome(x));
+        if (stopped && manifest.tickets.length > 1) once('summary', digest(reports.items.map((x) => [x.key, x.kind])), reports.summary);
+        if (fresh.length) await J.commit();
+        return { fresh, reports };
+      }, { hooks: depsIn.hooks });
+      if (!stopped && now() - saidAt >= every) { fresh.push(reports.status); saidAt = now(); }
+      for (const text of fresh) say(text);
+      return reports;
+    } catch { return null; } // a busy journal or an unwritable stream: `status` and the result of `run` still say it
+  };
+  /** The end of `run`: the outcomes are announced, and returned ahead of the technical result. */
+  const finish = async (code, out, per, finalKeys = Object.keys(per)) => {
+    const reports = typeof out.wave_id === 'string' ? await announce(out.wave_id, per, finalKeys, true) : null;
+    if (!reports) return { code, out };
+    const { schema, outcome, ...rest } = out;
+    return { code, out: { schema, outcome, final_outcomes: Object.fromEntries(reports.items.map((x) => [x.key, renderOutcome(x)])), ...(reports.items.length > 1 ? { summary: reports.summary } : {}), ...rest } };
+  };
   let last = null, same = 0, ticks = 0, busy = 0;
   for (;;) {
     const r = await tick({ manifestPath, stateDir }, ticks ? callDeps : { ...callDeps, newRun: true });
@@ -3017,17 +3079,19 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
       const failed = [];
       for (const k of due) { let ok = false; try { ok = (await depsIn.closeTracker(k)) === true; } catch { ok = false; } if (ok) await trackerDone({ manifestPath, stateDir, ticket: k }, callDeps); else failed.push(k); }
       if (!failed.length) continue;
-      return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: failed, tracker_close_failed: failed, tickets: per, reasons, ticks, ...notes } }; // the tracker could not be closed: handed over, never retried in a tight loop
+      return finish(3, { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: failed, tracker_close_failed: failed, tickets: per, reasons, ticks, ...notes }, per); // the tracker could not be closed: handed over, never retried in a tight loop
     }
-    if (due.length) return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: due, tickets: per, reasons, ticks, ...notes } };
+    // a closure this session is about to make is not the task's end: its outcome is said when `run` runs again after `tracker-done`
+    if (due.length) return finish(3, { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: due, tickets: per, reasons, ticks, ...notes }, per, Object.keys(per).filter((k) => end(k) && !due.includes(k)));
     const done = keys.length > 0 && keys.every((k) => end(k));
-    if (done) return { code: keys.every((k) => per[k] === 'shipped') ? 0 : 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'settled', wave_id: r.out.wave_id, tickets: per, reasons, ticks, ...notes } };
+    if (done) return finish(keys.every((k) => per[k] === 'shipped') ? 0 : 2, { schema: SUPERVISOR_SCHEMA, outcome: 'settled', wave_id: r.out.wave_id, tickets: per, reasons, ticks, ...notes }, per);
+    if (typeof r.out.wave_id === 'string') await announce(r.out.wave_id, {}, keys.filter((k) => end(k) && end(k) !== 'tracker_due'), false);
     const sig = JSON.stringify([r.out.outcome, per]); // op ids change every tick (a probe, a validation): only the tickets' states say whether anything moved
     const open = keys.filter((k) => !end(k)), delivering = open.length > 0 && open.every((k) => dl(k)?.wait); // the pace follows the delivery only when nothing else is open
     const moving = open.some((k) => dl(k)?.moving); // a deployment or trigger in flight: the self-ending wait, never a stall
     same = !liveOps && !keys.some(waits) && !moving && sig === last ? same + 1 : 0;
     last = sig;
-    if (same >= (open.some((k) => dl(k)?.wait) ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, ...notes, reason: 'nothing is running and nothing moved: each ticket above names its blocker (a delivery stall names the deployment or cleanup it waits for; the tick keeps observing it); fix its cause and run again (state and evidence are kept)' } };
+    if (same >= (open.some((k) => dl(k)?.wait) ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return finish(2, { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, ...notes, reason: 'nothing is running and nothing moved: each ticket above names its blocker (a delivery stall names the deployment or cleanup it waits for; the tick keeps observing it); fix its cause and run again (state and evidence are kept)' }, per);
     await sleep(Number.isFinite(depsIn.runPaceMs) ? pace : delivering ? RUN_DELIVERY_PACE_MS : pace);
   }
 }
@@ -3063,7 +3127,9 @@ export function status({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn 
   if (!p.ok) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: p.problems[0]?.code ?? 'wave_manifest_unreadable', problems: p.problems } };
   let doc;
   try { doc = readJournal(journalPaths(stateDir, p.manifest.wave_id), p.manifest.wave_id); } catch (e) { return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: e.code ?? 'journal_invalid', problems: [{ detail: e.message }] } }; }
-  return { code: 0, out: { outcome: 'status', ...operatorView(p.manifest, doc) } };
+  const reports = reportsOf(p.manifest, doc, deps.now());
+  const ended = reports.items.filter((x) => x.rec || x.blocked || x.handedOff).map(renderOutcome);
+  return { code: 0, out: { outcome: 'status', text: [reports.status, ...ended].join('\n\n'), ...operatorView(p.manifest, doc) } };
 }
 
 // ---------------------------------------------------------------------------------------------------- launchd (LaunchAgents)
@@ -3338,12 +3404,12 @@ export async function main(argv, deps = {}) {
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) {
     const k = rest[i]?.startsWith('--') ? rest[i].slice(2) : null;
-    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !['wave', 'state-dir', 'write', 'ticket'].includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
+    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !['wave', 'state-dir', 'write', 'ticket', 'format'].includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
     flags[k] = rest[i + 1];
   }
   if (cmd === 'tracker-done' && flags.wave && flags.ticket) return trackerDone({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket }, deps);
-  if (!['run', 'status', 'tick', 'sweep', 'install', 'uninstall'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true'))
-    throw Object.assign(new Error('usage: supervisor.mjs run|status|tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>]'), { usage: true });
+  if (!['run', 'status', 'tick', 'sweep', 'install', 'uninstall'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true') || (flags.format !== undefined && (cmd !== 'status' || flags.format !== 'text')))
+    throw Object.assign(new Error('usage: supervisor.mjs run|status|tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true] [--format text (status)] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>]'), { usage: true });
   const manifestPath = resolve(flags.wave);
   const stateDir = flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR();
   if (!isAbsolute(stateDir)) throw Object.assign(new Error('--state-dir must resolve to an absolute path'), { usage: true });
@@ -3352,13 +3418,16 @@ export async function main(argv, deps = {}) {
     await (deps.sleep ?? delay)(J.base + Math.floor((deps.random ?? Math.random)() * J.spread));
   }
   if (cmd === 'run') return run({ manifestPath, stateDir }, deps); // ASTF-152: the unified entry (ticks until SHIPPED, Blocked or stalled)
-  if (cmd === 'status') return status({ manifestPath, stateDir }, deps); // ASTF-153: the operator view, read-only
+  if (cmd === 'status') { // ASTF-153: the operator view, read-only; `--format text` is its plain-language report alone
+    const r = status({ manifestPath, stateDir }, deps);
+    return flags.format === 'text' && r.code === 0 ? { code: 0, out: r.out.text } : r;
+  }
   if (cmd === 'tick') return tick({ manifestPath, stateDir }, deps); // D10: no in-process time bound
   if (cmd === 'sweep') return sweep({ manifestPath, stateDir }, deps);
   return installPlan({ manifestPath, stateDir, remove: cmd === 'uninstall', write: flags.write === 'true', home: deps.home ?? homedir() }, deps);
 }
 
 if (isEntrypoint(import.meta.url)) {
-  main(process.argv.slice(2)).then(({ code, out }) => { process.stdout.write(JSON.stringify(out, null, 2) + '\n'); process.exitCode = code; },
+  main(process.argv.slice(2)).then(({ code, out }) => { process.stdout.write((typeof out === 'string' ? out : JSON.stringify(out, null, 2)) + '\n'); process.exitCode = code; },
     (e) => { process.stderr.write(`supervisor: ${e.message}\n`); process.exitCode = e.usage ? 1 : 2; });
 }

@@ -220,6 +220,15 @@ the turn still ends only in the states of the continuation table.
   `unsettled` (a leftover process group that stopped moving and left no usable
   result; it is not signalled and the operation is not replayed). Report any
   `leftover_processes` it names; do not say nothing is stuck while one is listed.
+- **Relay the Factory's own reports; never compose or re-derive them.** `run`
+  writes plain-language blocks to stderr (a status about every 15 minutes,
+  significant events, and each task's outcome once) and returns `final_outcomes`
+  (and `summary` for a batch) in its result. When a task ends, give its outcome
+  first, before any technical detail, in the user's language, keeping the headline
+  (`DONE & SHIPPED`, `READY - AWAITING OWNER ...`, `NOT DONE ...`), the facts, every
+  `unknown` and the action unchanged. For "status?" run
+  `supervisor.mjs status --wave <manifest> --format text`. After `tracker_due`,
+  close the item, run `tracker-done`, then `run` again: that run says the outcome.
 - **A delegate you started yourself** (research, a planning debate, any task
   outside the Engine) is collected from its process exit and the result it was
   asked to produce (the relay's result file, the returned schema). Run it as a

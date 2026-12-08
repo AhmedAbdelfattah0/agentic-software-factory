@@ -900,7 +900,7 @@ function prChild(mode, s) {
  * ASTF-153 (BRD 9.1, 21.1): the ONE SHIP commit is the Engine's, not a model's git write. The title and the plan's rendered text
  * are the approved plan's only (its narrative digest equals the run's plan_digest); any other bytes leave the key alone.
  */
-function approvedPlan(t, S) {
+export function approvedPlan(t, S) {
   let title = t.key, planText = '';
   try {
     const text = readFileSync(join(t.worktree, t.plan), 'utf8');
