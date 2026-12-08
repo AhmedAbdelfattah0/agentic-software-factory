@@ -72,7 +72,7 @@ test('a cross-provider alternate launches that provider and is recorded under it
   chmodSync(codex, 0o755);
   init(fx); down(fx, 'm-one');
   ok(fx.cli('drive'));
-  assert.match(readFileSync(join(fx.root, 'codex.log'), 'utf8'), /exec --json --ephemeral -s workspace-write --ignore-rules .*-c model_reasoning_effort=\w+ -m x-one -/);
+  assert.match(readFileSync(join(fx.root, 'codex.log'), 'utf8'), /exec --json --ephemeral -s workspace-write --ignore-rules .*-m x-one -/);
   assert.deepEqual(fx.readState().builders.map((b) => b.identity), ['codex:x-one']);
 });
 
@@ -190,7 +190,7 @@ test('exhausted planning routes are reported with each reason, never skipped', {
 test('a route whose isolation cannot be set up is unavailable and the next one is tried (ASTF-204)', async () => {
   const pass = { codex_route: { dispatch: { result: 'pass' }, fresh_result: { result: 'pass' } } };
   const r = await planRoute({ routes: [route('planner', 'codex', 'one'), route('planner', 'claude', 'two')], role: 'planner', host: 'claude:host', repo: '.', outDir: tmpdir(), relays: { codex: 'r', claude: 'r' },
-    probe: async ({ carrier }) => { if (carrier === 'codex') throw new Error('not an agent home'); return pass; } });
+    probe: async ({ carrier }) => { if (carrier === 'codex') throw new Error('no launcher'); return pass; } });
   assert.equal(r.route.model, 'two');
-  assert.match(r.tried[0].why, /setup: not an agent home/);
+  assert.match(r.tried[0].why, /setup: no launcher/);
 });

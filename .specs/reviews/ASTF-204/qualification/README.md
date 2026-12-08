@@ -7,7 +7,8 @@ Factory enforces model routing, role permissions and reviewer independence with 
 | Defect | Switch |
 |---|---|
 | A personal `advisorModel` made a second model answer a routed review (ASTF-200) | `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1` |
-| A personal Codex `allow` rule ran a command outside a read-only or workspace-write sandbox (ASTF-202, reproduced here) | `--ignore-rules` |
+| A personal Codex `allow` rule ran a command outside a read-only or workspace-write sandbox (ASTF-202, reproduced here) | `--ignore-rules` (builders: only where the repository has no `.codex/rules`) |
+| A model alias in user settings served another model than the routed one | builder `--settings` sets that variable empty |
 | A personal MCP server (outside the sandbox) started for a Codex reviewer | `--ignore-user-config` |
 
 ## Real roles, production arguments, subscription (`roles.mjs <repo> <scratch git repository>`; `stub.mjs` is the MCP server)
@@ -28,5 +29,7 @@ file were refused in both sandboxes.
 
 ## Both relays on the real subscriptions
 Completed, repository instructions seen, no advisor, no MCP tools.
+
+A Claude builder writing outside the repository is not new: `main`'s builder arguments did the same in a real run.
 
 Not verified: Windows, a keyring login, an MCP server signed in with OAuth, a live token refresh.

@@ -13,20 +13,29 @@ const CLI = join(dirname(fileURLToPath(import.meta.url)), 'counterpart.mjs');
 const POSIX_ONLY = process.platform === 'win32' && 'the fake codex is a POSIX script';
 const tmp = (t) => { const d = realpathSync(mkdtempSync(join(tmpdir(), 'counterpart-'))); t.after(() => rmSync(d, { recursive: true, force: true })); return d; };
 
-test('claude: a builder keeps the person\'s environment and may not deliver; a reviewer may only read', () => {
-  const builder = claudeRoleArgs(false, 'subscription', {}, 'linux');
-  assert.deepEqual(builder, ['--settings', JSON.stringify({ permissions: { deny: ['Bash(git commit:*)', 'Bash(git push:*)'] } })]);
+test('claude: a builder keeps the person\'s environment, may not deliver and runs the router\'s model; a reviewer may only read', (t) => {
+  const d = tmp(t);
+  mkdirSync(join(d, '.claude'));
+  writeFileSync(join(d, '.claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_DEFAULT_OPUS_MODEL: 'mine', OTHER: 'kept' } }));
+  const settings = { permissions: { deny: ['Bash(git commit:*)', 'Bash(git push:*)'] }, fallbackModel: [], env: { CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1', ANTHROPIC_DEFAULT_OPUS_MODEL: '' } };
+  assert.deepEqual(claudeRoleArgs(false, 'subscription', { HOME: d }, 'linux', 'opus'), ['--setting-sources', 'user,project', '--settings', JSON.stringify(settings)]);
+  assert.ok(!claudeRoleArgs(false, 'subscription', { HOME: d }, 'linux').at(-1).includes('OPUS'), 'no routed model: theirs applies');
   assert.deepEqual(claudeRoleArgs(true, 'subscription', {}, 'linux'), ['--setting-sources', 'project', '--strict-mcp-config', '--tools', 'Read,Grep,Glob']);
 });
 
-test('codex: no rules for either role; a reviewer without the person\'s config, a builder with MCP approval and no sandbox escape', (t) => {
+test('codex: a reviewer runs without the person\'s config or rules; a builder keeps their environment and any repository rules', (t) => {
   const d = tmp(t);
   mkdirSync(join(d, '.codex'));
-  writeFileSync(join(d, '.codex', 'config.toml'), 'model = "mine"\ncli_auth_credentials_store = "keyring"\n');
+  writeFileSync(join(d, '.codex', 'config.toml'), 'model = "mine"\ncli_auth_credentials_store = "keyring"\n[profiles.x]\ncli_auth_credentials_store = "file"\n');
   assert.deepEqual(codexRoleArgs(true, 'subscription', { HOME: d }), ['--ignore-user-config', '--ignore-rules', '--disable', 'apps', '--disable', 'plugins', '-c', 'cli_auth_credentials_store=keyring']);
-  const builder = codexRoleArgs(false, 'subscription', { HOME: d }).join(' ');
+  const repo = join(d, 'repo'), ruled = join(d, 'ruled');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  mkdirSync(join(ruled, '.git'), { recursive: true });
+  mkdirSync(join(ruled, '.codex', 'rules'), { recursive: true });
+  const builder = codexRoleArgs(false, 'subscription', { HOME: d }, repo).join(' ');
   assert.ok(builder.startsWith('--ignore-rules ') && !builder.includes('--ignore-user-config') && !builder.includes('--disable'));
   for (const c of ['approval_policy.granular.mcp_elicitations=true', 'approval_policy.granular.sandbox_approval=false', 'approval_policy.granular.rules=false', 'approval_policy.granular.request_permissions=false', 'approvals_reviewer=auto_review', 'model_provider=openai']) assert.ok(builder.includes(c), c);
+  assert.ok(!codexRoleArgs(false, 'subscription', { HOME: d }, ruled).includes('--ignore-rules'), 'a repository restriction is never dropped');
 });
 
 test('no routed agent gets a separate Codex home; a claude one gets no advisor and no auto memory', () => {

@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { scrubbedGitEnv } from './lib/git-env.mjs';
 
 /** ASTF-152: the variable by which the supervisor issues its engine commands (engine-supervised.mjs); never inherited by a model. */
@@ -25,8 +25,9 @@ export const BILLING_ENV = Object.freeze({
 });
 
 /*
- * ASTF-204: a routed agent runs in the person's own environment (their MCP servers, skills, CLIs and sign-in). The Factory
- * overrides only what decides the model, the role's permissions and a reviewer's side effects, with the CLIs' own switches.
+ * ASTF-204: a routed agent is the provider's own agent in the person's own environment (their configuration, MCP servers,
+ * skills, CLIs and sign-in). The Factory overrides, with the CLIs' own switches, only what was shown to conflict with the
+ * router's model, the role's permissions or a reviewer's independence.
  */
 /** What a read-only claude agent, which loads no user settings, still needs of them to reach and authenticate to the provider. */
 const NETWORK_ENV = ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS', 'CLAUDE_CODE_CERT_STORE', 'CLAUDE_CODE_CLIENT_CERT',
@@ -43,19 +44,30 @@ function userSettings(env) {
   try { return JSON.parse(readOwn(join(dir, 'settings.json'))) ?? {}; } catch { return {}; }
 }
 
+/** Their settings' `env` wins over the process's: an alias variable there would serve another model than the router chose. */
+const ALIAS_ENV = /^ANTHROPIC_DEFAULT_[A-Z]+_MODEL$/;
+
 /**
- * The permission arguments of a claude agent. A builder keeps the person's settings and gets the deny rules above. A read-only
- * agent loads no user settings (their hooks and permission rules could act), no MCP server and only the read tools; under
- * authorized API billing their authentication helpers are passed on.
+ * The arguments of a claude agent's role. A builder keeps the person's settings (not a work tree's local ones, which the
+ * subscription check does not see) with the deny rules above; no advisor, no fallback model and, for a routed model, none of
+ * their model aliases, so the model that runs is the one the router recorded. A read-only agent loads no user settings (their
+ * hooks and permission rules could act), no MCP server and only the read tools; under authorized API billing their
+ * authentication helpers are passed on.
  */
-export function claudeRoleArgs(readOnly, billing, env = process.env, platform = process.platform) {
-  const settings = readOnly ? {} : { permissions: { deny: BUILDER_DENY } };
-  if (readOnly && billing === 'api') { const own = userSettings(env); for (const k of AUTH_SETTINGS) if (typeof own[k] === 'string') settings[k] = own[k]; }
-  const args = readOnly ? ['--setting-sources', 'project', '--strict-mcp-config'] : [];
+export function claudeRoleArgs(readOnly, billing, env = process.env, platform = process.platform, model = null) {
+  let settings = {};
+  if (readOnly) {
+    if (billing === 'api') { const own = userSettings(env); for (const k of AUTH_SETTINGS) if (typeof own[k] === 'string') settings[k] = own[k]; }
+  } else {
+    const aliases = model ? Object.keys(userSettings(env).env ?? {}).filter((k) => ALIAS_ENV.test(k)) : [];
+    settings = { permissions: { deny: BUILDER_DENY }, fallbackModel: [], env: Object.fromEntries([['CLAUDE_CODE_DISABLE_ADVISOR_TOOL', '1'], ...aliases.map((k) => [k, ''])]) };
+  }
+  const args = ['--setting-sources', readOnly ? 'project' : 'user,project', ...(readOnly ? ['--strict-mcp-config'] : [])];
   if (Object.keys(settings).length) {
     const json = JSON.stringify(settings);
-    if (platform !== 'win32') args.push('--settings', json);
-    else { // a Windows .cmd shim takes no JSON argument: the same settings as a private file
+    // only a Windows .cmd shim takes no JSON argument: the same settings then go in a private file
+    if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(resolveWindowsCommand('claude', env))) args.push('--settings', json);
+    else {
       const file = join(tmpdir(), `ship-ticket-agent-${createHash('sha256').update(json).digest('hex').slice(0, 16)}.json`).replaceAll('\\', '/');
       if (!SAFE_ARG.test(file)) fail('claude: the temp folder path cannot be passed to a Windows shim; set TEMP to a path without spaces');
       writeFileSync(file, json, { mode: 0o600 });
@@ -65,20 +77,32 @@ export function claudeRoleArgs(readOnly, billing, env = process.env, platform = 
   return readOnly ? [...args, '--tools', 'Read,Grep,Glob'] : args;
 }
 
+/** Whether the repository holding `workdir` has Codex rules of its own. */
+function repositoryRules(workdir) {
+  for (let d = workdir; d; d = dirname(d)) {
+    if (existsSync(join(d, '.codex', 'rules'))) return true;
+    if (existsSync(join(d, '.git')) || d === dirname(d)) break;
+  }
+  return false;
+}
+
 /**
- * The permission arguments of a codex agent, placed after `exec`. Both roles ignore `.rules` files: an allow rule runs its
- * command outside the sandbox. A read-only agent also ignores the person's config.toml (MCP servers, which run outside the
- * sandbox) and the account's connectors and plugins; it keeps only where their sign-in is stored. A builder keeps all of
- * theirs; Codex's own reviewer approves its MCP calls, and no request to leave the sandbox is granted.
+ * The arguments of a codex agent's role, placed after `exec`. A read-only agent ignores the person's config.toml (MCP servers,
+ * which run outside the sandbox), the account's connectors and plugins, and every `.rules` file (an allow rule runs its
+ * command outside the sandbox; the read-only sandbox already refuses what a forbid rule would). It keeps only where their
+ * sign-in is stored. A builder keeps all of their environment; Codex's own reviewer approves its MCP calls and no request
+ * to leave the sandbox is granted. It ignores `.rules` only where the repository has none, so a repository's restrictions
+ * are never dropped.
  */
-export function codexRoleArgs(readOnly, billing, env = process.env) {
+export function codexRoleArgs(readOnly, billing, env = process.env, workdir = null) {
   if (readOnly) {
     const dir = env.CODEX_HOME || (homeOf(env) && join(homeOf(env), '.codex'));
-    const store = dir && /^\s*cli_auth_credentials_store\s*=\s*["']([a-z]+)["']/m.exec(readOwn(join(dir, 'config.toml')) ?? '')?.[1];
+    const top = (dir && readOwn(join(dir, 'config.toml')))?.split(/^\s*\[/m)[0] ?? '';
+    const store = /^\s*cli_auth_credentials_store\s*=\s*["']([a-z]+)["']/m.exec(top)?.[1];
     return ['--ignore-user-config', '--ignore-rules', '--disable', 'apps', '--disable', 'plugins', ...(store ? ['-c', `cli_auth_credentials_store=${store}`] : [])];
   }
   const granular = ['mcp_elicitations=true', 'sandbox_approval=false', 'rules=false', 'skill_approval=false', 'request_permissions=false'];
-  return ['--ignore-rules', ...[...granular.map((g) => `approval_policy.granular.${g}`), 'approvals_reviewer=auto_review',
+  return [...(repositoryRules(workdir) ? [] : ['--ignore-rules']), ...[...granular.map((g) => `approval_policy.granular.${g}`), 'approvals_reviewer=auto_review',
     ...(billing === 'subscription' ? ['model_provider=openai'] : [])].flatMap((c) => ['-c', c])];
 }
 

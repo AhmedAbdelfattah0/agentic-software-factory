@@ -32,6 +32,7 @@ function findCodex(env) {
  */
 export function counterpartEnv(provider, base = process.env, { cli = null } = {}) {
   const env = childEnv(provider, 'subscription', base);
+  if (WIN) env.NoDefaultCurrentDirectoryInExePath = '1'; // a relay's shell must not take a `codex` from the work tree
   if (provider !== 'codex') return { env, ready: true, dispose: () => {} };
   const real = cli ?? findCodex(env);
   if (!real) return { env, ready: false, dispose: () => {} };
@@ -84,7 +85,7 @@ function main(argv) {
   if (!['codex', 'claude'].includes(provider) || dash !== '--' || !command) throw new Error('usage: counterpart.mjs codex|claude -- <command> [args...]');
   const { env, ready, dispose } = counterpartEnv(provider);
   if (!ready) throw new Error('codex is not on PATH');
-  run(launchSpec(WIN ? resolveWindowsCommand(command, env) : command, args, env), env, dispose);
+  try { run(launchSpec(WIN ? resolveWindowsCommand(command, env) : command, args, env), env, dispose); } catch (err) { dispose(); throw err; }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

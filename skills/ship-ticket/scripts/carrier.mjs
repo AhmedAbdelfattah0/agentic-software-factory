@@ -7,7 +7,7 @@
  * Provider adapters use only flags verified against the installed CLIs
  * (Claude Code 2.1.339, Codex CLI 0.173.0):
  *   claude -p --output-format json --no-session-persistence --permission-mode <m> <role permissions> [--model <id>]
- *   codex exec --json --ephemeral -s <sandbox> <role permissions> -c model_reasoning_effort=<e> [-m <id>] -        (prompt on stdin)
+ *   codex exec --json --ephemeral -s <sandbox> <role permissions> [-m <id>] -        (prompt on stdin)
  * Gemini and Antigravity were not installed to verify; they run only from an
  * explicit trusted executable + argument template, with no model injection and
  * no usage parsing.
@@ -269,7 +269,7 @@ function resolveRoute(phase, config) {
 }
 
 /** The verified adapters' exact argument lists (or an unverified provider's trusted template), extracted unchanged from prepareDispatch. */
-function adapterArgs(config, model, billing, { permissionMode, sandbox, tier, readOnlyTools = false, env = process.env }) {
+function adapterArgs(config, model, billing, { permissionMode, sandbox, readOnlyTools = false, env = process.env }) {
   let executable, args;
   if (config.provider === 'claude') {
     if (config.args !== undefined || config.executable !== undefined) fail('claude adapter builds its own verified arguments');
@@ -278,14 +278,15 @@ function adapterArgs(config, model, billing, { permissionMode, sandbox, tier, re
     executable = 'claude';
     args = ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', mode,
       // ASTF-204: the person's environment, with the role's own permissions (provider-env.mjs)
-      ...claudeRoleArgs(readOnlyTools, billing, env),
+      ...claudeRoleArgs(readOnlyTools, billing, env, process.platform, model),
       ...(model ? ['--model', model] : [])];
   } else if (config.provider === 'codex') {
     if (config.args !== undefined || config.executable !== undefined) fail('codex adapter builds its own verified arguments');
     if (!CODEX_SANDBOXES.has(sandbox)) fail('unsupported codex sandbox');
     executable = 'codex';
-    args = ['exec', '--json', '--ephemeral', '-s', sandbox, ...codexRoleArgs(readOnlyTools || sandbox === 'read-only', billing, env),
-      '-c', `model_reasoning_effort=${readOnlyTools || tier === 'strong' ? 'high' : 'medium'}`, ...(model ? ['-m', model] : []), '-'];
+    args = ['exec', '--json', '--ephemeral', '-s', sandbox,
+      ...codexRoleArgs(readOnlyTools || sandbox === 'read-only', billing, env, typeof config.workdir === 'string' ? config.workdir : null),
+      ...(model ? ['-m', model] : []), '-'];
   } else {
     // Unverified providers: trusted template only, never model injection.
     if (typeof config.executable !== 'string' || !/^[A-Za-z0-9_.\/:\\ -]{1,512}$/.test(config.executable))
@@ -377,7 +378,7 @@ export function prepareDispatch(config) {
 
   const { tier, model, modelResolution, verified } = resolveRoute(config.phase, config);
   const { executable, args } = adapterArgs(config, model, billing, {
-    permissionMode: config.permissionMode ?? 'auto', sandbox: config.sandbox ?? 'workspace-write', tier });
+    permissionMode: config.permissionMode ?? 'auto', sandbox: config.sandbox ?? 'workspace-write' });
   return {
     provider: config.provider, phase: config.phase, node_id: config.nodeId, executable, args, workdir, repoRoot,
     attempt_id: config.attemptId ?? 'att-' + randomUUID(), role: config.role ?? DEFAULT_ROLE[config.phase],
