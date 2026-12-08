@@ -379,8 +379,13 @@ const behindPath = () => join(stateDir(), 'behind');
 
 function cacheBehind(behind) {
   try {
-    if (behind > 0) { mkdirSync(stateDir(), { recursive: true }); writeFileSync(behindPath(), String(behind)); }
-    else rmSync(behindPath(), { force: true });
+    if (behind > 0) {
+      mkdirSync(stateDir(), { recursive: true });
+      // rename, never rewrite in place: the notice hook reads this while the check runs beside it
+      const tmp = `${behindPath()}.${process.pid}.tmp`;
+      writeFileSync(tmp, String(behind));
+      renameSync(tmp, behindPath());
+    } else rmSync(behindPath(), { force: true });
   } catch { /* best effort: the session then hears nothing, or hears it until the next check */ }
 }
 
