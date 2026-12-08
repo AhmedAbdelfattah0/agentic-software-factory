@@ -1316,8 +1316,8 @@ function startStep(ctx, S, key, rerun) {
   const f = S?.proof_failures?.at(-1);
   if (!PROOF_RED.has(key.code) || f?.candidate_id !== key.candidate_id || !f.failed.length || !f.failed.every(neverStarted)) return null;
   const startOnly = (r) => r.candidate_id === key.candidate_id && r.failed.every(neverStarted);
-  const since = S.proof_failures.findLast((r) => !startOnly(r))?.seq ?? 0;
-  const first = S.proof_failures.find((r) => r.seq > since && startOnly(r));
+  // by position, never by seq: records carried over from an adopted run keep that run's sequence numbers
+  const first = S.proof_failures[S.proof_failures.findLastIndex((r) => !startOnly(r)) + 1];
   const attempts = (S.events ?? []).filter((e) => e.type === 'GATE' && e.gate === key.gate && !e.ok && e.seq >= first.seq).length;
   if (attempts < ENVIRONMENT_RETRIES || ctx.deps.newRun) return rerun(`gate ${key.gate}`, {});
   const what = f.failed.map((x) => `${x.name} ${JSON.stringify(S.config.testCommands?.[x.name]?.cmd ?? null)}: ${x.error ?? x.spawn_error ?? x.error_code}`).join('; ');

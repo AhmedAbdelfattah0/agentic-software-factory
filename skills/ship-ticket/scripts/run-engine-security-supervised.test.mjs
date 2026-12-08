@@ -925,9 +925,15 @@ test('U5 supervised: a missing tool at an ignored repository path is an external
   const fx = scanRun(t, './node_modules/.bin/astf205');
   writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'node_modules/\n', { flag: 'a' });
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const { until, Jd, trail } = await supervise(t, fx);
+  const { until, tick, Jd, trail } = await supervise(t, fx);
   assert.ok(await until(() => parkedOnTool(trail()), 30), trail());
   assert.deepEqual([fx.readState().deviations ?? [], Jd().blocked], [[], {}]);
+  // history carried over from an adopted run has its own sequence numbers
+  fx.editState((S) => S.proof_failures.unshift({ id: 'proof-failure-0-adopted', candidate_id: 'adopted', seq: 99999, failed: [{ name: 'scan', class: 'verification' }] }));
+  const before = trail();
+  await tick();
+  assert.match(trail(), /proof_command_unavailable/, before);
+  assert.doesNotMatch(trail(), /supervisor_error|factory_fault/);
 });
 
 test('U2 supervised: a scanner script the repository lacks is corrected by the Factory, proved, and judged by the independent reviewer before SHIP_READY', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
