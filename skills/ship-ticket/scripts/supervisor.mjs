@@ -1616,7 +1616,7 @@ async function collect(J, ctx, t, { prefix, kind, rx, opx = rx, input, provenanc
       full = { ...input, repair_prompt_file: brief };
     }
   }
-  return { collecting: await launch(J, ctx, t, { op: prefix, gen: g.gen, argv: engineArgv(unit ? 'gate unit-review' : 'gate review', t, dagFallback(t, S) ? ['--dag', dagFallback(t, S)] : []), bound: GATE_BOUND_MS, input: full, collect: { rx, kind, ...(unit ? { unit } : {}) }, record: provenance }),
+  return { collecting: await launch(J, ctx, t, { op: prefix, gen: g.gen, argv: engineArgv(unit ? 'gate unit-review' : 'gate review', t, dagArgs(t, ctx.deps.readState(t))), bound: GATE_BOUND_MS, input: full, collect: { rx, kind, ...(unit ? { unit } : {}) }, record: provenance }),
     ...(g.nothing ? { nothing_ran: { count: g.nothing, last_cause: g.last?.result?.cause ?? null } } : {}) };
 }
 
@@ -2129,6 +2129,7 @@ function dagFallback(t, S) {
   try { if (lstatSync(S.dag_file).isFile()) return null; } catch { /* gone: the manifest's DAG below */ }
   return inWorktreeFile(t, t.dag) ? resolve(t.worktree, t.dag) : null;
 }
+const dagArgs = (t, S) => { const f = dagFallback(t, S); return f ? ['--dag', f] : []; };
 /** A regular file whose real path is the worktree-relative path itself: lstat never blocks (a FIFO is refused unread), and a symlink anywhere in the path (also a parent) is refused. */
 function inWorktreeFile(t, rel) {
   try {
