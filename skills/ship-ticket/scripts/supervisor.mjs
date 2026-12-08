@@ -1321,7 +1321,8 @@ export function replyJson(text) {
 /** ASTF-200: told to a reviewer or challenger asked again after a reply that could not be read. */
 const FORMAT_NOTE = 'Your previous reply could not be read. Reply with exactly ONE JSON object of the form asked above and nothing else: no prose before or after it.';
 /** Whether the launcher cut this op's output at its capture cap, as recorded. One recorded before the flag keeps the old read limit. */
-const cutOff = (o) => o.result?.truncated ?? (o.result?.outcome === 'ran' && readText(o.files.out) === null);
+const cutOff = (o) => o.result?.truncated ?? (o.result?.outcome === 'ran' && sizeOf(o.files.out) > OUTPUT_CAP);
+function sizeOf(file) { try { return statSync(file).size; } catch { return 0; } }
 /** The final message of a finished agent op as JSON, or null. */
 export function agentJson(o) {
   if (cutOff(o)) return null; // ASTF-200: an earlier message of a cut-off transcript is never the verdict

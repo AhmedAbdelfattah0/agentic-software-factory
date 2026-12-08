@@ -31,6 +31,7 @@ test('ASTF-200: an earlier message of a cut-off transcript is never the verdict'
   appendFileSync(out, `${'x'.repeat(1024 * 1024)}\n`);
   assert.deepEqual(agentJson(op({ truncated: false })), { outcome: 'PASS' }, 'a long complete transcript is read');
   assert.equal(agentJson(op({})), null, 'recorded before the flag: a long one stays unread');
+  assert.equal(agentJson({ ...op({}), files: { out: join(dir, 'gone') } }), null, 'a missing transcript');
 });
 
 test('ASTF-200: a claude child loads no auto memory and keeps only the connection and authentication settings of the person', (t) => {
