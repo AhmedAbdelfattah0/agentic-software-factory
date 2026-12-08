@@ -121,6 +121,41 @@ ${SAMPLER}  const envelope = (code, signal, error) => {
 });
 `;
 
+/** `text` with its ONE occurrence of `at` replaced (a moved anchor fails at import, never silently). */
+const once = (text, at, by) => { const [head, tail, ...more] = text.split(at); if (tail === undefined || more.length) throw new Error(`launcher anchor: ${at}`); return head + by + tail; };
+
+/**
+ * ASTF-198: the supervisor's own operations (spec.sweep) run LAUNCHER plus an end-of-command sweep of its own group. Derived,
+ * so the worker and carrier launcher stays byte-identical.
+ */
+const SWEEP = `  // ASTF-198: the command has ended, and this launcher is the LEADER of its own group, so every other member is a process that
+  // command left behind (an orphaned waiter): ownership holds by construction, at the one moment it can be proven. Only for a
+  // caller that asks (spec.sweep). A process in a group of its own (a daemon, an engine worker) is never touched.
+  const sweep = (ours) => {
+    if (!spec.sweep || process.platform === 'win32') return 0;
+    const members = () => {
+      try {
+        const r = require('node:child_process').spawnSync('ps', ['-A', '-o', 'pid=,pgid=,stat='], { encoding: 'utf8', timeout: 5000, maxBuffer: 67108864 });
+        if (r.status !== 0) return [];
+        const rows = r.stdout.split('\\n').map((l) => l.trim().split(/\\s+/));
+        if (!rows.some((c) => Number(c[0]) === process.pid && Number(c[1]) === process.pid)) return []; // not the leader: nothing is provably ours
+        return rows.filter((c) => Number(c[1]) === process.pid && Number(c[0]) !== process.pid && Number(c[0]) !== r.pid && Number(c[0]) !== ours && !/^Z/.test(c[2])).map((c) => Number(c[0]));
+      } catch { return []; }
+    };
+    const seen = new Set();
+    for (let k = 0; k < 3; k++) {
+      const left = members();
+      if (!left.length) break;
+      for (const p of left) { seen.add(p); try { process.kill(p, 'SIGKILL'); } catch {} }
+    }
+    return seen.size;
+  };
+`;
+const SWEEPING_LAUNCHER = [
+  ["  const envelope = (code, signal, error) => {\n    stopSampler();\n", SWEEP + "  const envelope = (code, signal, error) => {\n    const sampling_ps = sm.ps && sm.ps.pid;\n    stopSampler();\n    const swept = sweep(sampling_ps);\n"],
+  ["      ...(size > ", "      ...(swept ? { swept_processes: swept } : {}), ...(size > "],
+].reduce((text, [at, by]) => once(text, at, by), LAUNCHER);
+
 /** Schema of the sealed launcher's result frame (engine-io.mjs decodeSealedFrame). */
 export const SEALED_SCHEMA = 'ship-ticket-sealed-result-v1';
 
@@ -302,6 +337,7 @@ export function launcherArgs(spec) {
       ...(spec.testHooks ? { testHooks: spec.testHooks } : {}), ...sample })];
   }
   const durable = typeof spec.envelopeFile === 'string' ? Object.fromEntries(DURABLE_KEYS.map(k => [k, spec[k]])) : {};
-  return ['-e', LAUNCHER, JSON.stringify({ file: spec.file, args: spec.args, shell: spec.shell, ...durable, ...sample })];
+  const sweep = spec.sweep === true && typeof spec.envelopeFile === 'string';
+  return ['-e', sweep ? SWEEPING_LAUNCHER : LAUNCHER, JSON.stringify({ file: spec.file, args: spec.args, shell: spec.shell, ...durable, ...(sweep ? { sweep } : {}), ...sample })];
 }
 
