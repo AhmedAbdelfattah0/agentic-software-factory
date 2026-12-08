@@ -2593,7 +2593,9 @@ export function deliveryOf(r, obs) {
  */
 export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
   const sleep = depsIn.sleep ?? delay, pace = Number.isFinite(depsIn.runPaceMs) ? depsIn.runPaceMs : RUN_PACE_MS;
-  const callDeps = { ...depsIn }; delete callDeps.sleep; delete callDeps.runPaceMs; delete callDeps.closeTracker;
+  const callDeps = { ...depsIn }; delete callDeps.sleep; delete callDeps.runPaceMs; delete callDeps.closeTracker; delete callDeps.warn;
+  // ASTF-168: a day-long hold never ends `run`, so the tick's `long_hold` flag is said once per ticket while it waits (retries unchanged)
+  const warn = depsIn.warn ?? ((line) => process.stderr.write(`${line}\n`)), told = new Set();
   let last = null, same = 0, ticks = 0, busy = 0;
   for (;;) {
     const r = await tick({ manifestPath, stateDir }, ticks ? callDeps : { ...callDeps, newRun: true });
@@ -2605,6 +2607,11 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
       continue;
     }
     busy = 0;
+    for (const [k, v] of Object.entries(r.out.tickets ?? {})) {
+      if (!v?.long_hold || told.has(k)) continue;
+      told.add(k);
+      warn(JSON.stringify({ schema: SUPERVISOR_SCHEMA, notice: 'long_hold', wave_id: r.out.wave_id, ticket: k, held: v.held, attempts: v.attempts, op_id: v.op_id }));
+    }
     if (ticks % RUN_SWEEP_EVERY === 0) await sweep({ manifestPath, stateDir }, callDeps);
     let doc = null;
     if (typeof r.out.wave_id === 'string') { try { doc = readJournal(journalPaths(stateDir, r.out.wave_id), r.out.wave_id); } catch { doc = null; } }

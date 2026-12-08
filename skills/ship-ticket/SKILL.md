@@ -205,6 +205,8 @@ the turn still ends only in the states of the continuation table.
   you cannot tell, run it again: a second `run` beside a live one only reports
   `busy`, a finished operation is collected from its result, and nothing is
   repeated. Never write a marker, a polling loop or a `sleep` watcher around it.
+  A hold that has lasted a day does not end `run`: it writes one `long_hold` line
+  per ticket to stderr and keeps retrying. Report that hold and its cause.
   Its answer names what is left: `stalled` with each ticket's blocker, or
   `unsettled` (a leftover process group that stopped moving and left no usable
   result; it is not signalled and the operation is not replayed). Report any

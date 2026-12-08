@@ -107,3 +107,17 @@ test('ASTF-168: `list` names a dependent ticket of the wave that nothing was dis
   spawnSync('git', ['init', '-q'], { cwd: other });
   assert.deepEqual(listRuns({ repoRoot: other }).runs, [], 'another repository sees none of this wave');
 });
+
+test('ASTF-168: a hold that never clears is said once while `run` keeps waiting for it (no Block, no cancellation)', { skip: SKIP, timeout: 180000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'held' } }]);
+  const notices = [];
+  let now = 1e12, pauses = 0;
+  const sleep = async () => {
+    if (++pauses > 40) throw new Error('STILL_WAITING');
+    now += 2 * 60 * 60_000; // longer than the longest pacing wait
+    await waitFor(() => Object.values(journal(dir)?.ops ?? {}).every((o) => !o.pid || o.state === 'recorded' || done(o)), 'work ended', { ms: 5000 });
+  };
+  await assert.rejects(SUP.run(opts(dir), { ...worldDeps(dir, { now: () => now }), sleep, runPaceMs: 0, warn: (l) => notices.push(JSON.parse(l)) }), /STILL_WAITING/);
+  assert.deepEqual(notices.map((n) => [n.notice, n.ticket, n.held]), [['long_hold', 'T1', 'admission']]);
+  assert.deepEqual(journal(dir).blocked, {});
+});
