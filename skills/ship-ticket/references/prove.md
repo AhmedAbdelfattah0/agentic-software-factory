@@ -484,6 +484,9 @@ itself was unavailable, the record instead carries every untested family plus
 `rule_inventory: unavailable`; consumers must accept that declared fallback and
 must not require invented IDs. A verdict it cannot parse is a FAIL.
 
+PROVE shows the planned controls engage. The separate examination of the built behaviour, and the engine's run of the
+probes it writes, belongs to the original review ([review.md](review.md) "Adversarial rows").
+
 ## Tests and docs
 
 **`test-quality` runs once**, over the whole final test diff — ordinary tests and
