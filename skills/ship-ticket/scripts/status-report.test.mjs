@@ -4,7 +4,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { run, status, main } from './supervisor.mjs';
-import { reportOf, renderOutcome, factsOf } from './status-report.mjs';
+import { reportOf, renderOutcome, factsOf, eventsOf } from './status-report.mjs';
 import { makeWorld, worldDeps, opts, journal, journalFile } from './supervisor.test-helper.mjs';
 import { groupAlive } from './engine-io.mjs';
 
@@ -47,7 +47,7 @@ test('ASTF-169 (V-08): two tasks on a controlled clock: periodic status, each ou
   assert.match(text.out, /^Batch W-S status:/);
 });
 
-test('ASTF-169: a blocked task says NOT DONE with the blocker code; recorded reason text (a canary secret) is never rendered; a report that cannot be written changes nothing', { skip: SKIP, timeout: 300000 }, async (t) => {
+test('ASTF-169: a blocked task says NOT DONE with the blocker code; recorded reason text (a canary secret) is never rendered', { skip: SKIP, timeout: 300000 }, async (t) => {
   const dir = world(t, [{ key: 'T1' }]);
   const CANARY = 'ghp_CANARYsecretCANARYsecretCANARY000';
   const said = [];
@@ -56,13 +56,40 @@ test('ASTF-169: a blocked task says NOT DONE with the blocker code; recorded rea
   J.blocked.T1 = { code: 'review_terminal', reason: CANARY };
   delete J.handed_off?.T1;
   writeFileSync(journalFile(dir), JSON.stringify(J));
-  const r = await drive(dir, said);
+  await drive(dir, said);
   const blocked = said.filter((x) => x.startsWith('NOT DONE - BLOCKED'));
   assert.equal(blocked.length, 1, said.join('\n---\n'));
   assert.match(blocked[0], /resolve the blocker review_terminal/);
   assert.ok(!said.join('\n').includes(CANARY) && !status(opts(dir), worldDeps(dir)).out.text.includes(CANARY));
-  const failing = await drive(dir, [], { report: () => { throw new Error('closed stream'); } });
-  assert.deepEqual([failing.code, failing.out.outcome, failing.out.tickets], [r.code, r.out.outcome, r.out.tickets]);
+});
+
+test('ASTF-169: a report that cannot be written never changes the run; the result still carries the outcome and a replay does not announce it again', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }]);
+  let tried = 0;
+  const r = await drive(dir, [], { report: () => { tried += 1; throw new Error('closed stream'); } });
+  assert.ok(tried > 0);
+  assert.deepEqual([r.out.outcome, r.out.tickets], ['settled', { T1: 'owner' }]);
+  assert.match(r.out.final_outcomes.T1, /^NOT DONE - BUILT AND REVIEWED/);
+  const again = [];
+  assert.equal((await drive(dir, again)).out.final_outcomes.T1.split('\n')[0], 'NOT DONE - BUILT AND REVIEWED, NOT PUBLISHED: T1');
+  assert.deepEqual(again, []);
+});
+
+test('ASTF-169: known verification, security and cost are rendered; error text and unrendered recorded detail never are; events name what is recorded', () => {
+  const facts = factsOf({ run_id: 'r1', ship_ready: { candidate_id: 'c' }, local_proof: { commands: [{ name: 'test', result: 'pass' }] }, config: {},
+    usage: [{ provider: 'claude', run_id: 'r1', reported_cost_usd: 1.5, cost_basis: 'list', input_tokens: 10 }] });
+  assert.deepEqual([facts.gated, facts.verification, facts.cost], [true, ['test pass'], ['$1.50 (list basis)']]);
+  assert.deepEqual(facts.security, ['no separate security check is configured for this run']);
+  const CANARY = 'ghp_CANARYsecretCANARYsecret';
+  const manifest = { wave_id: 'w', tickets: [{ key: 'A' }] };
+  const doc = { ship_ready: { A: { merge: 'merged', shipped: true, deploy_obligations: ['p'], deployment: { state: 'pending', environments: { p: { reason: CANARY } } }, cleanup: { outcome: 'deferred', reason: `cleanup_error:${CANARY}` } } },
+    waits: { A: { report: { cause: 'delivery', detail: CANARY } } }, report: { A: facts },
+    ops: { d: { ticket: 'A', op: 'ci.diagnose', head: 'abc' } }, unblocked: { A: [{ op_id: 'x', code: 'review_leg_failed' }] }, ci_recovery: { A: { head: 'abc', code: 'ci_pending' } } };
+  const [item] = reportOf(manifest, doc, { now: 0, deliveries: { A: { wait: 'deployment' } }, ended: { A: 'delivering:deployment' } });
+  const text = renderOutcome(item);
+  assert.ok(!text.includes(CANARY), text);
+  assert.match(text, /Cleanup: pending \(cleanup_error\)/);
+  assert.deepEqual(eventsOf(manifest, doc).map((e) => e.text), ['A: CI failed on the published head; the Factory is diagnosing it.', 'A: retried after review_leg_failed.', 'A: merged.']);
 });
 
 test('ASTF-169: only a Factory merge with its delivery ended is DONE; an owner merge, a pending cleanup, a red hand-off and unknown facts stay honest', () => {

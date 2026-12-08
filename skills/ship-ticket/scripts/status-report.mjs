@@ -5,9 +5,12 @@
  * a command's output, so nothing a project or provider wrote into one can leak into a report. What is not recorded is "unknown".
  */
 import { totalsByBasis } from './usage.mjs';
+import { checkResults } from './engine-security-decl.mjs';
 
 const SAFE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const word = (v, other = 'unknown') => (typeof v === 'string' && SAFE.test(v) ? v : other);
+/** A recorded cause as its code alone: what follows a `:` can be an error's own text. */
+const code = (v) => word(String(v ?? '').split(':')[0]);
 const PR_URL = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+$/;
 
 /** What one engine state says about verification, review, security and cost; a part it does not record is left out. */
@@ -17,8 +20,13 @@ export function factsOf(S) {
   if (Array.isArray(commands) && commands.length) out.verification = commands.map((c) => `${word(c?.name)} ${word(c?.result)}`);
   const reviews = (S?.review_chain ?? []).filter((r) => r?.outcome);
   if (reviews.length) out.review = reviews.map((r) => `${word(r.kind)} ${word(r.outcome)}${r.second_opinion_outcome ? `, second opinion ${word(r.second_opinion_outcome)}` : ''}`);
-  const shipReady = (S?.outbox ?? []).filter((e) => e?.event === 'SHIP_READY').at(-1);
-  if (shipReady) out.security = shipReady.security_checks?.length ? shipReady.security_checks.map((c) => `${word(c?.category)} ${word(c?.status)}`) : ['no separate security check recorded'];
+  if (S?.ship_ready) { // the engine's own gate passed: its mandatory checks, read as that gate read them
+    out.gated = true;
+    try {
+      const checks = checkResults(S, S.local_proof);
+      out.security = checks.length ? checks.map((c) => `${word(c.category)} ${word(c.status)}`) : ['no separate security check is configured for this run'];
+    } catch { /* unreadable: security stays unknown */ }
+  }
   try {
     const { bases } = totalsByBasis(S?.usage ?? [], S?.run_id ?? null);
     const cost = Object.entries(bases).map(([basis, b]) => `${b.reported_cost_usd === null ? 'unknown' : `$${b.reported_cost_usd.toFixed(2)}`} (${basis} basis${b.events_without_usage ? ', partial' : ''})`);
@@ -49,7 +57,7 @@ function deployLine(rec) {
   return state === 'verified' ? 'verified' : state === 'failed' ? 'FAILED' : state === 'needs_owner' ? 'waiting for the owner' : 'pending';
 }
 const trackerLine = (rec) => (rec?.tracker === 'closed' ? 'closed' : rec?.tracker === 'due' ? 'closure due' : 'not confirmed');
-const cleanupLine = (rec) => (rec?.cleanup?.outcome === 'cleaned' ? 'done' : rec?.cleanup ? `pending (${word(rec.cleanup.reason)})` : 'not done');
+const cleanupLine = (rec) => (rec?.cleanup?.outcome === 'cleaned' ? 'done' : rec?.cleanup ? `pending (${code(rec.cleanup.reason)})` : 'not done');
 
 /**
  * The outcome of one ticket as recorded -> { kind, headline, remaining, continuing, action }. `delivery` is the supervisor's
@@ -66,6 +74,7 @@ function verdict({ rec, blocked, handedOff, delivery, ended, wait }) {
     if (state === 'failed') return v('deploy_failed', 'NOT DONE - DEPLOYMENT FAILED', 'a verified deployment, tracker closure and cleanup', 'no; running again re-reads the deployment', 'fix or re-run the failed deployment, then run again');
     if (state === 'needs_owner') return v('awaiting_deploy', 'READY - AWAITING OWNER DEPLOYMENT', 'the deployment, tracker closure and cleanup', 'no; a run after your deployment records it', 'deploy the merged revision, then run again');
     if (delivery.why?.deployment === 'obligations_unknown') return v('deploy_unknown', 'NOT DONE - DEPLOYMENT REQUIREMENT UNKNOWN', 'confirming whether a deployment is required', 'no', 'confirm the deployment of the merged revision yourself');
+    if (delivery.end === 'tracker_due' && ended === 'tracker_close_failed') return v('tracker_close_failed', 'NOT DONE - TRACKER CLOSURE FAILED', 'tracker closure and cleanup', 'no', 'close the tracker item, then record it with `supervisor.mjs tracker-done` and run again');
     if (delivery.end === 'tracker_due') return v('tracker_due', 'NOT DONE - TRACKER CLOSURE PENDING', 'tracker closure and cleanup', 'yes, once this session closes the tracker item', 'none');
     if (delivery.wait === 'cleanup') return v('cleanup', 'NOT DONE - DELIVERED, CLEANUP PENDING', 'local cleanup', ended ? 'no, this run stopped; running again retries it' : 'yes', ended ? 'clear the cleanup reason below, then run again' : 'none');
     return v('deploy_pending', 'NOT DONE - DEPLOYMENT PENDING', 'a verified deployment, tracker closure and cleanup', ended ? 'no, this run stopped; running again resumes the checks' : 'yes', ended ? 'check the deployment on its host, then run again' : 'none');
@@ -84,7 +93,7 @@ function verdict({ rec, blocked, handedOff, delivery, ended, wait }) {
     const why = codes(rec.validation?.failures) || codes(rec.failures) || codes(rec.reasons);
     return v('handoff', 'NOT DONE - HANDED TO THE OWNER', `a passing delivery${why ? ` (${why})` : ''}, merge, tracker closure`, 'no', `check ${pr ?? 'the branch'} and resolve ${why || 'what stopped its validation'}`);
   }
-  return v('open', 'NOT DONE', `delivery (current state: ${word(ended)}${wait ? `, waiting on ${word(wait.cause)}` : ''})`,
+  return v('open', 'NOT DONE', `delivery (current state: ${word(ended)}${wait ? `, waiting on ${code(wait.cause)}` : ''})`,
     ended ? 'no, this run stopped' : 'unknown', ended ? 'fix the cause the run result names, then run again' : 'none');
 }
 
@@ -98,12 +107,12 @@ export function reportOf(manifest, doc, { now, deliveries = {}, ended = {} }) {
   });
 }
 
-// a delivery record or a hand-off exists only past the engine's SHIP_READY, whose gates include verification and review
+// `gated`: the engine state recorded SHIP_READY, whose gates include verification and review
 const recorded = (list, gated) => (list?.length ? list.join('; ') : gated ? 'passed its engine gate (details unknown)' : 'unknown');
 
 /** The terminal message of one task: the outcome first, the technical lines after it. */
 export function renderOutcome(x) {
-  const gated = Boolean(x.rec) || x.handedOff;
+  const gated = x.facts.gated === true;
   return [
     `${x.headline}: ${x.title}`,
     x.kind === 'done' ? 'The change is merged, delivered and closed. No action is required from you.' : `Remaining: ${x.remaining}.`,
@@ -111,7 +120,7 @@ export function renderOutcome(x) {
     `Pull request: ${x.pr ?? 'none recorded'}`,
     `Verification: ${recorded(x.facts.verification, gated)}`,
     `Review: ${recorded(x.facts.review, gated)}`,
-    `Security: ${recorded(x.facts.security, false)}`,
+    `Security: ${recorded(x.facts.security, gated)}`,
     `Merge: ${mergeLine(x.rec)} | Deployment: ${deployLine(x.rec)} | Tracker: ${trackerLine(x.rec)} | Cleanup: ${cleanupLine(x.rec)}`,
     `Time: ${x.elapsed} | Reported build cost (reviews not included): ${x.facts.cost?.join('; ') ?? 'unknown'}`,
   ].join('\n');
@@ -122,7 +131,7 @@ export function renderStatus(manifest, view, items) {
   const lines = items.map((x) => {
     const row = view.tickets[x.key] ?? {};
     const delivery = x.rec ? `merge ${mergeLine(x.rec)}, deployment ${deployLine(x.rec)}, tracker ${trackerLine(x.rec)}, cleanup ${cleanupLine(x.rec)}` : 'not published';
-    const note = x.blocked ? ` (${word(x.blocked.code)})` : row.persistent_wait ? ` (waiting on ${word(row.persistent_wait.cause)})` : '';
+    const note = x.blocked ? ` (${word(x.blocked.code)})` : row.persistent_wait ? ` (waiting on ${code(row.persistent_wait.cause)})` : '';
     return `- ${x.key}: ${word(row.state)}${note} | ${delivery} | ${x.elapsed}`;
   });
   return [`Batch ${word(manifest.wave_id)} status:`, ...lines].join('\n');
@@ -144,7 +153,7 @@ export function renderSummary(manifest, doc, items) {
     `Blocked: ${list((x) => x.kind === 'blocked')}`,
     `Unresolved: ${list((x) => x.kind !== 'done')}`,
     `Factory bugs: ${Object.values(doc?.defects ?? {}).map((d) => `${word(d.code)}${d.issue_url ? ` ${word(d.issue_url)}` : ''}`).join(', ') || 'none recorded'}`,
-    `Metrics: ${ops.length} operations, ${ops.filter((o) => o.op?.startsWith('review.')).length} review operations, ${recoveries} recoveries.`,
+    `Metrics: ${ops.length} operations, ${ops.filter((o) => o.op?.startsWith('review.')).length} review operations, ${recoveries} recorded retries.`,
   ].join('\n');
 }
 
@@ -154,9 +163,8 @@ export function eventsOf(manifest, doc) {
   const add = (id, text) => out.push({ id, text });
   for (const { key } of manifest.tickets ?? []) {
     const rec = doc?.ship_ready?.[key];
-    const ci = doc?.ci_recovery?.[key];
-    if (ci?.head) add(`ci:${key}:${ci.head}`, `${key}: CI failed on the published head; the Factory is diagnosing it.`);
-    for (const u of doc?.unblocked?.[key] ?? []) add(`recovered:${key}:${u.op_id}:${u.code}`, `${key}: recovered from ${word(u.code)}.`);
+    for (const o of Object.values(doc?.ops ?? {})) if (o.ticket === key && o.op === 'ci.diagnose') add(`ci:${key}:${o.head}`, `${key}: CI failed on the published head; the Factory is diagnosing it.`);
+    for (const u of doc?.unblocked?.[key] ?? []) add(`retried:${key}:${u.op_id}:${u.code}`, `${key}: retried after ${word(u.code)}.`);
     if (Object.values(doc?.ops ?? {}).some((o) => o.ticket === key && o.op === 'rca')) add(`rca:${key}`, `${key}: a repeated review finding escalated to root-cause analysis.`);
     if (rec?.merge === 'merged') add(`merged:${key}`, `${key}: merged.`);
     if (rec?.deployment?.state === 'verified') add(`deployed:${key}`, `${key}: deployment verified.`);

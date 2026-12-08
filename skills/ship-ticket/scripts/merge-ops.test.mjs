@@ -2566,6 +2566,7 @@ test('ASTF-169 (end to end): an automatic delivery says DONE & SHIPPED once, onl
   assert.equal(done.out.final_outcomes.T1, message);
   await reporting(dir, said);
   assert.equal(headlines(said, 'DONE & SHIPPED').length, 1, 'a resumed run never announces completion again');
+  assert.equal(said.filter((x) => x === 'T1: merged.').length, 1, 'the merge event is said once over three runs');
 });
 
 test('ASTF-169 (end to end): a green PR awaiting the owner, a failed deployment and a pending deployment each end with their own message, never DONE & SHIPPED', { skip: SKIP, timeout: 300000 }, async (t) => {

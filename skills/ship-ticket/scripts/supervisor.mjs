@@ -13,6 +13,7 @@
  *   supervisor.mjs run    --wave <manifest> [--state-dir <dir>]   ASTF-152: THE entry of every approved task (a batch of one or N): `tick` repeated
  *                          (and `sweep` now and then) until every ticket is SHIPPED (an Automatic merge: delivered, ASTF-158), Blocked or the batch stalls; no scheduler install
  *   supervisor.mjs tick   --wave <manifest> [--state-dir <dir>]   one-shot, under the journal lock (a held lock is a no-op)
+ *   supervisor.mjs status --wave <manifest> [--state-dir <dir>] [--format text]   read-only: the operator view; `text` is the plain-language report (ASTF-169)
  *   supervisor.mjs sweep  --wave <manifest> [--state-dir <dir>]   recovery and duration telemetry, never under the journal lock
  *   supervisor.mjs install|uninstall --wave <manifest> [--state-dir <dir>] [--write true]
  *     prints the two LaunchAgent plists (tick, sweep) and their paths; only `--write true` writes (or removes) them, and only
@@ -2983,21 +2984,28 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
   let saidAt = now();
   /** Announce what is new. Recorded in the journal BEFORE it is written, so a resumed or concurrent `run` never repeats it. */
   const announce = async (waveId, ended, finalKeys, stopped) => {
+    let reports = null;
     try {
-      const { manifest } = withDefaults(callDeps).readManifest(manifestPath);
-      const { fresh, reports } = await withJournal(journalPaths(stateDir, waveId), waveId, async (J) => {
-        const reports = reportsOf(manifest, J.doc, now(), ended), told = (J.doc.announced ??= {}), fresh = [];
+      const { manifest } = withDefaults(callDeps).readManifest(manifestPath), paths = journalPaths(stateDir, waveId);
+      /** What `doc` holds that was not announced yet, marked in it as told. */
+      const unsaid = (doc) => {
+        const reports = reportsOf(manifest, doc, now(), ended), told = (doc.announced ??= {}), fresh = [];
         const once = (id, value, text) => { if (told[id] !== value) { told[id] = value; fresh.push(text); } };
-        for (const e of eventsOf(manifest, J.doc)) once(`event:${e.id}`, true, e.text);
+        for (const e of eventsOf(manifest, doc)) once(`event:${e.id}`, true, e.text);
         for (const x of reports.items) if (finalKeys.includes(x.key)) once(`outcome:${x.key}`, x.kind, renderOutcome(x));
         if (stopped && manifest.tickets.length > 1) once('summary', digest(reports.items.map((x) => [x.key, x.kind])), reports.summary);
-        if (fresh.length) await J.commit();
         return { fresh, reports };
-      }, { hooks: depsIn.hooks });
-      if (!stopped && now() - saidAt >= every) { fresh.push(reports.status); saidAt = now(); }
-      for (const text of fresh) say(text);
-      return reports;
-    } catch { return null; } // a busy journal or an unwritable stream: `status` and the result of `run` still say it
+      };
+      const write = (text) => { try { say(text); } catch { /* an unwritable stream: `status` and the result of `run` still say it */ } };
+      const seen = unsaid(readJournal(paths, waveId)); // lock-free: the lock is taken only when there is something to record
+      reports = seen.reports;
+      if (seen.fresh.length) {
+        const fresh = await withJournal(paths, waveId, async (J) => { const u = unsaid(J.doc); if (u.fresh.length) await J.commit(); return u.fresh; }, { hooks: depsIn.hooks });
+        fresh.forEach(write);
+      }
+      if (!stopped && now() - saidAt >= every) { saidAt = now(); write(reports.status); }
+    } catch { /* a busy journal: announced on a later tick or run */ }
+    return reports;
   };
   /** The end of `run`: the outcomes are announced, and returned ahead of the technical result. */
   const finish = async (code, out, per, finalKeys = Object.keys(per)) => {
@@ -3079,7 +3087,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
       const failed = [];
       for (const k of due) { let ok = false; try { ok = (await depsIn.closeTracker(k)) === true; } catch { ok = false; } if (ok) await trackerDone({ manifestPath, stateDir, ticket: k }, callDeps); else failed.push(k); }
       if (!failed.length) continue;
-      return finish(3, { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: failed, tracker_close_failed: failed, tickets: per, reasons, ticks, ...notes }, per); // the tracker could not be closed: handed over, never retried in a tight loop
+      return finish(3, { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: failed, tracker_close_failed: failed, tickets: per, reasons, ticks, ...notes }, { ...per, ...Object.fromEntries(failed.map((k) => [k, 'tracker_close_failed'])) }); // the tracker could not be closed: handed over, never retried in a tight loop
     }
     // a closure this session is about to make is not the task's end: its outcome is said when `run` runs again after `tracker-done`
     if (due.length) return finish(3, { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: due, tickets: per, reasons, ticks, ...notes }, per, Object.keys(per).filter((k) => end(k) && !due.includes(k)));
