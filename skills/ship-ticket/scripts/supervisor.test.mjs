@@ -1616,8 +1616,12 @@ test('ASTF-143 real engine: one agreed slot: T-1 holds it through its real drive
   assert.deepEqual([t1.out.held, t1.out.slots.agreed, t1.out.slots.held_by], [{ 'T-2': 'held_slot' }, 1, ['T-1']]);
   assert.ok(t1.out.slots.running.every((k) => k === 'T-1'), JSON.stringify(t1.out.slots)); // the real drive may already have ended
   await waitOps();
-  const t2 = await sup.tick(o, deps); // the real drive ran; T-1 (pending, between ops) keeps its slot for its review legs
+  const t1b = await sup.tick(o, deps); // the real drive ran; T-1 proves before its review (ASTF-126) and keeps its slot
   assert.equal(J().ops[Object.values(J().ops).find((x) => x.op === 'drive').op_id].result.outcome, 'ran');
+  assert.match(t1b.out.tickets['T-1']?.launched?.op_id ?? '', /:gate\.prove:/, JSON.stringify(t1b.out.tickets));
+  assert.equal(t1b.out.held?.['T-2'], 'held_slot', 'one slot: T-2 waits while T-1 proves');
+  await waitOps();
+  const t2 = await sup.tick(o, deps); // the proof passed; T-1 (pending, between ops) keeps its slot for its review legs
   assert.equal(reason(0), 'pending/resumable', 'after a real drive the run is resumable');
   assert.ok(t2.out.tickets['T-1']?.dispatched, JSON.stringify(t2.out.tickets));
   assert.equal(t2.out.held?.['T-2'], 'held_slot', 'one slot: T-2 waits while T-1 is in flight');

@@ -25,7 +25,7 @@ import { neededPaths, openDeviations, owns } from './engine-deviation.mjs'; // A
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 import { recordDeclaration } from './engine-security-decl.mjs'; // ASTF-134
 
-const MAX_PROVE_BATCHES = 2, MAX_REVIEW_REPAIRS = 1, MAX_RETRIES = 1;
+const MAX_REVIEW_REPAIRS = 1, MAX_RETRIES = 1;
 const UNSETTLED = ['intent', 'launched'];
 /** The schema of the completion envelope the engine's own launcher writes (launcher.mjs). */
 const ENVELOPE_SCHEMA = 'ship-ticket-engine-envelope-v1';
@@ -584,8 +584,9 @@ async function runAttempt(E, job) {
   const risk = job.risk ?? item.risk ?? [], severity = S.classification?.severity;
   const own = S.classification?.complexity === 'high' ? 'high' : (job.complexity ?? item.complexity ?? 'medium');
   const tierOf = (complexity) => routeModel(job.phase, { risk, complexity, model: item.modelTier, severity });
-  // ASTF-148/141 (BRD 17.6): escalate a worker whose work stopped progressing: a stalled node, an RCA's remedy, a second PROVE batch. Never elapsed time.
-  const escalate = (item.stalls ?? 0) > 0 || item.unsuccessful === true || item.kind === 'rca' || job.escalate === true;
+  // ASTF-148/141 (BRD 17.6): escalate a worker whose work stopped progressing: a stalled node, an RCA's remedy, a repeated proof failure. Never elapsed time.
+  const escalate = (item.stalls ?? 0) > 0 || item.unsuccessful === true || item.kind === 'rca'
+    || (item.kind === 'deviation' && String(item.deviation).startsWith('proof-failure-') && (S.proof_failures?.length ?? 0) > 1);
   const drop = () => { if (briefCopy) rmSync(briefCopy, { force: true }); };
   const unavailable = [];
   let route;
@@ -719,7 +720,7 @@ const repairRounds = (S, r) => (r.kind === 'review' ? S.rounds.review_repairs : 
  * REPAIR authorization from engine state alone: the gate review chain and the round counters. A
  * 'unit-review' repair goes through the same path with its unit's review chain (engine-unit-review.mjs).
  */
-function authorize(S, r, batchOpen) {
+function authorize(S, r) {
   if (r.kind === 'review' || r.kind === 'unit-review') {
     const rx = r.review_execution;
     // Canonical gate.mjs gateReview record only: { kind:'original', outcome, findings: [{ id, severity, paths }], write_set }.
@@ -739,10 +740,6 @@ function authorize(S, r, batchOpen) {
   if (r.kind === 'deviation') {
     if (!(S.deviations ?? []).some(d => d.id === r.deviation && d.work === r.id)) return { code: 'repair_unauthorized', reason: `no recorded deviation ${r.deviation} owns ${r.id}` };
     return { allowed: r.writes, phase: 'BUILD' };
-  }
-  if (r.kind === 'prove') {
-    if (S.rounds.prove_repair_batches >= MAX_PROVE_BATCHES && !batchOpen && r.batch === undefined) return { code: 'round_limit', reason: 'two PROVE repair batches already used' };
-    return { allowed: r.writes, phase: 'PROVE' };
   }
   return { code: 'repair_unauthorized', reason: `unknown repair kind ${r.kind}` };
 }
@@ -772,10 +769,9 @@ function startsFrom(E, r, transient) {
 /** Authorized repairs, each through the RED barrier; counters move only on a real dispatch. */
 export async function runRepairs(E, transient) {
   const { S } = E;
-  let batchOpen = false;
   for (const r of S.repairs) {
     if (r.state !== 'pending' || S.judgments.length) continue;
-    const auth = authorize(S, r, batchOpen);
+    const auth = authorize(S, r);
     if (auth.code) { transient.push(judgment(auth.code, r.id, auth.reason)); continue; }
     if (!repairRedReady(E, r, transient)) continue;
     if (r.kind === 'review' && !startsFromFreeze(E, r, transient)) continue;
@@ -787,19 +783,13 @@ export async function runRepairs(E, transient) {
         const rounds = repairRounds(S, r);
         if (!r.round_held) rounds[r.review_execution] = (rounds[r.review_execution] ?? 0) + 1;
         r.round_held = true;
-      } else if (r.kind === 'rca') { r.round_held = true; // no review round and no PROVE batch is spent
-      } else if (r.kind === 'prove' && r.batch === undefined) { // ASTF-133: deviation work spends no PROVE budget
-        if (!batchOpen) { S.rounds.prove_repair_batches += 1; batchOpen = true; }
-        // ASTF-141: the batch is charged once for all its repairs, so one that waits out an outage resumes in it
-        for (const x of S.repairs) if (x.kind === 'prove' && x.batch === undefined && (x === r || x.state === 'pending')) x.batch = S.rounds.prove_repair_batches;
-      }
+      } else if (r.kind === 'rca') r.round_held = true; // no review round is spent
     };
     // Routed like the nodes it repairs: their risk labels, and high complexity if any is high (never weaker than the default).
     const affected = Object.values(S.nodes).filter(n => n.writes.some(w => r.writes.some(p => overlap(w, p))));
     const risk = [...new Set(affected.flatMap(n => n.risk ?? []))].sort();
     const complexity = r.complexity === 'high' || affected.some(n => n.complexity === 'high') ? 'high' : undefined; 
     await runAttempt(E, { kind: 'repair', item: r, phase: auth.phase, writes: r.writes, othersOwned: [], allowed: auth.allowed,
-      promptFile: r.promptFile, reviewExecution: r.review_execution ?? r.id, onLaunch, risk, complexity, transient,
-      escalate: r.kind === 'prove' && (r.batch ?? S.rounds.prove_repair_batches + (batchOpen ? 0 : 1)) >= 2 }); // a SECOND batch: the first did not fix it // an rca remedy names its own id (carrier: the round being repaired)
+      promptFile: r.promptFile, reviewExecution: r.review_execution ?? r.id, onLaunch, risk, complexity, transient }); // an rca remedy names its own id (carrier: the round being repaired)
   }
 }

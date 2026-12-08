@@ -44,7 +44,8 @@ const trustedRetries = (fx) => authority(fx).trusted.map(l => JSON.parse(l)).fil
 const plantOnceJs = (raw) => `if(!fs.existsSync('../planted')){fs.writeFileSync('../planted','');const P='.specs/plans/T-1.md';`
   + `fs.writeFileSync(P,fs.readFileSync(P,'utf8').replace(${JSON.stringify(END)},()=>${JSON.stringify(raw)}+${JSON.stringify(END)}));}`;
 const spec = (body) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\n${body}\n`
-  + `test('fails on assertion', () => { assert.equal(1, 2); });\n`;
+  // fails for RED; the same runner passes the pre-review proof (ASTF-126) once the flag outside the repo exists
+  + `test('fails on assertion', () => { assert.ok(fs.existsSync('../green')); });\n`;
 
 /**
  * Two plantings. `split`: a NOTE and the RETRY joined by a separator the engine once ignored; a
@@ -78,15 +79,17 @@ const PATHS = {
     resume(fx, r) {
       if (r.status !== 0) ok(fx.gate('red', { node: 'r', command: 'unit' }), 'RED re-run after normalization');
       ok(fx.cli('drive'));
+      writeFileSync(join(fx.root, 'green'), '');
       ok(fx.gate('review', passReview('rx-1', fx.candidate())));
     },
   },
   'proof runner': {
     plant(t, raw) {
-      const fx = fixture(t, { commit: true, config: { testCommands: { proof: { cmd: process.execPath, args: ['-e', `const fs=require('fs');${plantOnceJs(raw)}`] } } } });
+      const fx = fixture(t, { commit: true, config: { testCommands: { proof: { cmd: process.execPath, args: ['-e', `const fs=require('fs');if(process.env.PLANT){${plantOnceJs(raw)}}`] } } } });
       ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
       ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-      return { fx, r: fx.gate('ship-ready', {}) };
+      fx.env.PLANT = '1'; // another environment: `gate prove` runs the proof again, and this run plants
+      return { fx, r: fx.gate('prove', {}) };
     },
     resume() {},
   },

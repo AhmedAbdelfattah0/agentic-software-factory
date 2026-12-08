@@ -429,7 +429,7 @@ test('[S53] (j) init binds a format-3 plan with controlCoverage = the effective 
   assert.ok(sel.na_pairs.length > 0);
   const fx = obFx(t, { sel });
   assert.equal(initCode(fx.cli('init', { dag: fx.dagFile })), 'ok');
-  assert.equal(fx.readState().policy_version, 3);
+  assert.equal(fx.readState().policy_version, 103); // ASTF-126: +100
   // (d) a surface fact or citation changed after approval: the narrative no longer matches the START (never silently accepted)
   const text = readFileSync(fx.planFile, 'utf8');
   writeFileSync(fx.planFile, text.replaceAll('src/orders.ts:bearerOnly', 'src/orders.ts:bearerOnlyV2'));

@@ -457,18 +457,51 @@ test('ASTF-173 the inherited PR closed after the take-over: no second PR is open
   assert.equal(s.gh().calls.includes('pr create'), false, 'no second PR');
 });
 
-test('ASTF-173 a check that fails on the kept hand bytes stops the ticket by name; the hand bytes are never discarded or rebuilt', { skip: SKIP, timeout: 900000 }, async (t) => {
+const KEEP_HAND = /keep what their edits intend and everything the failure does not require changing.*never revert, regenerate or rewrite those files/;
+
+test('ASTF-173 a check that fails on the kept hand bytes gets targeted corrections that must keep them; corrections that change nothing Block by name; nothing is rebuilt or published', { skip: SKIP, timeout: 900000 }, async (t) => {
   const failsOnHand = { cmd: process.execPath, args: ['-e', "process.exit(require('fs').readFileSync('src/a.txt', 'utf8').includes('edited by hand') ? 1 : 0)"] };
   const { h, s, attempts0 } = await takeOver(t, { moved: false, config: { testCommands: { proof: failsOnHand, unit: PASS_CMD } } });
   s.passing('original', 'rx-1', predicted(h, s, {}));
-  const out = await s.run((o) => o.tickets?.['T-1']?.parked === 'gate_refused');
-  assert.equal(out.tickets['T-1'].stop_class, 'refused');
+  await s.run((o) => Boolean(s.journal()?.blocked['T-1']));
+  assert.equal(s.J().blocked['T-1'].code, 'proof_correction_no_effect', JSON.stringify(s.J().blocked));
   const S = s.S();
+  assert.ok(S.deviations.length >= 1, 'a correction was tried');
+  for (const d of S.deviations) assert.match(readFileSync(d.brief, 'utf8'), KEEP_HAND);
   assert.equal(S.ship_ready, undefined, 'never SHIP_READY on a failing check');
   assert.deepEqual(S.proof_failures.at(-1).failed.map((f) => f.name), ['proof'], 'the engine records which check failed, on the kept bytes');
   assert.equal(Object.values(s.J().ops).some((o) => ['commit', 'push', 'pr'].includes(o.op)), false, 'nothing published');
   assert.equal(readFileSync(join(h.wt, 'src/a.txt'), 'utf8'), 'a1 (edited by hand)\n', 'the hand bytes stay');
-  assert.deepEqual(attemptsOf(s.S()).a, attempts0.a);
+  assert.deepEqual(attemptsOf(S), attempts0, 'no builder ran again');
+});
+
+test('ASTF-173 a check on the kept hand bytes that needs one more line is corrected in place: the hand line is published with it, on top of the inherited head', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const needsLine = { cmd: process.execPath, args: ['-e', "process.exit(require('fs').readFileSync('src/a.txt', 'utf8').includes('needed line') ? 0 : 1)"] };
+  const { h, s, attempts0 } = await takeOver(t, { moved: false, config: { testCommands: { proof: needsLine, unit: PASS_CMD } } });
+  const fixed = 'a1 (edited by hand)\nneeded line\n';
+  const behaviour = JSON.parse(readFileSync(join(h.fx.root, 'behaviour.json'), 'utf8'));
+  h.fx.behave({ ...behaviour, unknown: { write: { 'src/a.txt': fixed } } }); // the correction brief names no NODE=
+  const cand = predicted(h, s, { 'src/a.txt': fixed });
+  await s.run(() => Boolean(s.S().deviations?.length));
+  const [d] = s.S().deviations;
+  assert.match(readFileSync(d.brief, 'utf8'), KEEP_HAND);
+  s.passing('original', 'rx-1', cand);
+  const primary = primaryReview(cand, { outcome: 'PASS', reviewer_identity: `claude:${PRIMARY.model}` });
+  s.art('primary-original', { ...primary, deviation_rows: [{ id: d.id, outcome: 'PASS', evidence: 'one line appended; the hand line is intact' }] });
+  const out = (await s.runEntry()).out;
+  assert.equal(out.tickets['T-1'], 'owner', JSON.stringify({ out, blocked: s.J().blocked }));
+  const S = s.S();
+  assert.equal(S.deviations.length, 1, 'one correction was enough');
+  assert.deepEqual(S.review_chain.map((r) => r.outcome), ['PASS']);
+  const reviews = Object.values(s.J().ops).filter((o) => /\.(primary|second)/.test(o.op_id) && o.files?.prompt);
+  assert.ok(reviews.length >= 2, 'both reviewers ran');
+  for (const o of reviews) assert.ok(readFileSync(o.files.prompt, 'utf8').includes(`git diff ${h.handHead}`), 'each reviewer is told where the hand edits are');
+  assert.ok(S.ship_ready, 'SHIP_READY');
+  assert.deepEqual(attemptsOf(S), attempts0, 'no builder ran again');
+  const published = originSha(h, `refs/heads/${BRANCH}`);
+  assert.notEqual(published, h.handHead);
+  assert.ok(ancestor(h, h.handHead, published), 'the inherited head stays an ancestor');
+  assert.equal(spawnSync('git', ['--git-dir', h.o.origin, 'show', `${published}:src/a.txt`], { encoding: 'utf8' }).stdout, fixed);
 });
 
 // ---- review round 1 (ASTF-173) ----

@@ -11,7 +11,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSy
 import { dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { launcherArgs, RELEASE_BYTE, SEALED_SCHEMA, STDOUT_CAP } from './launcher.mjs';
+import { launcherArgs, RELEASE_BYTE, SEALED_SCHEMA, STDOUT_CAP, ERR_CAP } from './launcher.mjs';
 import { sha, coded } from './engine-dag.mjs';
 import { END, parseRunState, malformedReason, eventLine } from './run-state.mjs';
 import { killGroup, quiesce, processInfo } from './engine-quiesce.mjs';
@@ -155,7 +155,7 @@ export function readIfExists(file) {
  * a pipe that carries the result frame; without it (workers) the launch is unchanged.
  */
 export function startLauncher({ spawnFn = spawn, spec, cwd, env, platform, files, sealed }) {
-  return spawnFn(process.execPath, launcherArgs({ ...spec, ...files, ...(sealed ? { sealed: true, report: sealed.report === true } : {}) }),
+  return spawnFn(process.execPath, launcherArgs({ ...spec, ...files, ...(sealed ? { sealed: true, report: sealed.report === true, errTail: sealed.errTail === true } : {}) }),
     { cwd, env, detached: platform !== 'win32', stdio: ['pipe', sealed ? 'pipe' : 'ignore', 'ignore'], windowsHide: true });
 }
 export const RELEASE = RELEASE_BYTE;
@@ -222,9 +222,15 @@ export function decodeSealedFrame(buf, attemptId) {
   if (!(h.exit_code === null || Number.isSafeInteger(h.exit_code)) || !(h.signal === null || typeof h.signal === 'string')
     || !(h.spawn_error === null || typeof h.spawn_error === 'string') || !flags
     || ![h.out_len, h.report_len, h.stdout_bytes, h.report_bytes].every(len)) return { reason: 'result frame header is malformed' };
-  if (buf.length !== nl + 1 + h.out_len + h.report_len) return { reason: `result is ${buf.length} bytes, its frame declares ${nl + 1 + h.out_len + h.report_len}` };
-  return { head: h, stdout: buf.subarray(nl + 1, nl + 1 + h.out_len), report: buf.subarray(nl + 1 + h.out_len) };
+  const errLen = h.err_len ?? 0;
+  if (!len(errLen)) return { reason: 'result frame header is malformed' };
+  const declared = nl + 1 + h.out_len + h.report_len + errLen;
+  if (buf.length !== declared) return { reason: `result is ${buf.length} bytes, its frame declares ${declared}` };
+  return { head: h, stdout: buf.subarray(nl + 1, nl + 1 + h.out_len), report: buf.subarray(nl + 1 + h.out_len, declared - errLen), err: buf.subarray(declared - errLen) };
 }
+
+/** A full tail starts mid-line: that fragment differs between runs of one failure, so it is dropped. */
+const wholeLines = (tail) => (tail.length < ERR_CAP ? tail : tail.subarray(tail.indexOf(10) + 1));
 
 /**
  * `gateRed` deps.spawnRunner (also the ship-ready proof runner and unit checks): the command
@@ -269,7 +275,7 @@ export function decodeSealedFrame(buf, attemptId) {
 export function gateRunner({ repoRoot, dir, platform, env, toSpec, alive, spawnFn, frameCloseMs = FRAME_CLOSE_MS }) {
   // S5: `forensic: false` writes no `.out` copy at all (an early check's stdout can echo a secret); `env` replaces the runner
   // environment for this one attempt (early checks run with every GIT_* variable removed, as standalone T0 does).
-  return async ({ attempt_id: id, command, report = false, forensic = true, env: runEnv = env }) => {
+  return async ({ attempt_id: id, command, report = false, forensic = true, diagnostics = false, env: runEnv = env }) => {
     if (typeof report !== 'boolean') throw coded('bad_input', `report must be true or false, not ${JSON.stringify(report)}`);
     if (report === true && platform !== 'darwin') {
       throw coded('channel_unsupported', `the runner report channel (/dev/fd/3) is unsupported on ${platform} (Linux: /dev/fd/N on a socketpair is ENXIO; win32: no /dev/fd)`);
@@ -277,7 +283,7 @@ export function gateRunner({ repoRoot, dir, platform, env, toSpec, alive, spawnF
     mkdirSync(dir, { recursive: true });
     const outFile = forensic ? join(dir, id + '.out') : null, envelopeFile = join(dir, id + '.envelope.json');
     const child = startLauncher({ spawnFn, spec: toSpec(command.cmd, command.args ?? []), cwd: repoRoot, env: runEnv, platform,
-      files: { outFile, envelopeFile, attemptId: id }, sealed: { report: report === true } });
+      files: { outFile, envelopeFile, attemptId: id }, sealed: { report: report === true, errTail: diagnostics === true } });
     const chunks = [];
     let got = 0;
     // Read the result pipe from the start: a large frame must never block the launcher's write.
@@ -321,6 +327,7 @@ export function gateRunner({ repoRoot, dir, platform, env, toSpec, alive, spawnF
       }
       return { exitCode: h.exit_code, stdout: frame.stdout.toString('utf8'), stderr: '', timedOut, quiescent, ...(h.spawn_error ? { spawn_error: h.spawn_error } : {}), // B59: a start failure whose group is unproven (win32) stays visible
         ...(h.truncated ? { truncated: true, stdout_bytes: h.stdout_bytes } : {}),
+        ...(diagnostics === true ? { diagnostics: wholeLines(frame.err).toString('utf8') } : {}), // ASTF-126: in memory only, never stored or logged
         ...(report === true ? { report: frame.report, report_eof: true, ...(h.report_truncated ? { report_truncated: true, report_bytes: h.report_bytes } : {}) } : {}) };
     })();
     done.catch(() => {});

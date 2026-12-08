@@ -34,7 +34,7 @@ const digest = (f) => 'sha256:' + createHash('sha256').update(readFileSync(f)).d
 const sha = (b) => 'sha256:' + createHash('sha256').update(b).digest('hex');
 const R2 = { runId: 'run-2' };
 
-const FAILING_SPEC = `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('fails on assertion', () => { assert.equal(1, 2); });\n`;
+const FAILING_SPEC = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\ntest('fails on assertion', () => { assert.equal(existsSync('src/api.txt'), true); });\n`;
 const TAP = { cmd: process.execPath, args: ['--test', '--test-reporter=tap', 'spec/api.test.mjs'], format: 'tap' };
 /** The archived TICKET-B run 1 shape (PLAN-S13 fact 6): api-red (32 specs there, 1 here) -> api-impl; web-red -> web-state -> web-ui. */
 const ARC_NODES = [
@@ -323,6 +323,7 @@ test('[D14] [BLOCKER] an original builder can never review its adopted outputs: 
   ok(fx.cli('init', { dag: fx.dagFile }, { runId: 'run-3' }));
   ok(fx.cli('adopt', { from: r2.out.archive }, { runId: 'run-3' }));
   assert.deepEqual(fx.readState().builders.map(b => `${b.identity}@${b.node}`).sort(), roster.map(b => `${b.identity}@${b.node}`).sort());
+  ok(fx.gate('prove', {}, { runId: 'run-3' }), 'ASTF-126: the adopting run proves before its review');
   for (const b of roster) {
     const r = reviewBy(fx, `rx-${b.node}`, b.identity, 'run-3');
     assert.equal(r.out?.code, 'reviewer_is_builder', `${b.identity} built ${b.node}: ${r.stdout}${r.stderr}`);
@@ -408,7 +409,7 @@ test('[R14] an adopted repoIdentity run keeps its own identity records, and its 
   const { fx, o } = identityRun(t);
   const dir = retireAndStart(fx);
   const pre = fx.readState();
-  assert.equal(pre.policy_version, 9);
+  assert.equal(pre.policy_version, 109);
   const a = adoptCli(fx, dir);
   ok(a);
   assert.equal(a.out.outcome, 'adopted');
@@ -416,7 +417,7 @@ test('[R14] an adopted repoIdentity run keeps its own identity records, and its 
   const S = fx.readState();
   assert.deepEqual(S.base, pre.base, 'adoption never touches the run\'s base of record');
   assert.equal(S.base.identity, 'github.com/acme/app');
-  assert.equal(S.policy_version, 9);
+  assert.equal(S.policy_version, 109);
   assert.deepEqual(S.events.filter(e => e.type === 'IDENTITY_BOUND').map(({ remote, identity }) => ({ remote, identity })), [{ remote: 'origin', identity: 'github.com/acme/app' }]);
   assert.equal(S.freeze, null, 'no freeze (nor its base) is adopted');
   const before = fx.runs().length;
@@ -426,6 +427,7 @@ test('[R14] an adopted repoIdentity run keeps its own identity records, and its 
   assert.equal(fx.runs().length, before, 'no builder re-dispatched');
   const cand = pinnedCandidate(fx);
   const review = () => fx.gate('review', passReview('rx-1', cand, { primary: primaryReview(cand, { reviewer_identity: 'gemini:pro' }) }), R2);
+  ok(fx.gate('prove', {}, R2)); // ASTF-126
   o.repoint('evil/other');
   const r = review();
   assert.equal(r.status, 2, r.stdout + r.stderr);

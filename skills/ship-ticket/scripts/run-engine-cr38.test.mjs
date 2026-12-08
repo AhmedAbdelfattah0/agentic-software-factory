@@ -40,20 +40,19 @@ const shipEvents = (fx) => runStateEvents(fx.planFile).filter(e => e.event === '
 
 // ------------------------------------------------------------------ MAJOR
 
-test('4505924540 a proof that changed the work tree proves nothing: a RETRY review of the new tree still needs a proof of it', { skip: WIN_SKIP }, (t) => {
+test('4505924540 a proof that changed the work tree proves nothing: no review or SHIP_READY follows, and the next tree needs a proof of its own', { skip: WIN_SKIP }, (t) => {
   // A testCommand that rewrites an undeclared file on EVERY run (codegen, --fix): the tree never holds still.
   const gen = { cmd: process.execPath, args: ['-e', "require('fs').writeFileSync('gen.txt', String(process.hrtime.bigint()))"] };
   const fx = fixture(t, { commit: true, config: { testCommands: { gen } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
-  ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-  refused(fx.gate('ship-ready', {}), 'candidate_mismatch');
+  refused(fx.gate('prove', {}), 'candidate_mismatch'); // ASTF-126: the proof first runs at the pre-review prove
   const lp = fx.readState().local_proof;
   assert.equal(lp.candidate_id, null, 'the proof is bound to no tree');
   assert.deepEqual(lp.dropped, ['candidate_mismatch']);
-  fx.appendRunState(retry('rx-2', 'rx-1'));
-  ok(fx.gate('review', passReview('rx-2', fx.candidate())), 'the owner retries the review on the tree the proof left');
-  refused(fx.gate('ship-ready', {}), 'candidate_mismatch');
-  assert.equal(fx.readState().attempts.filter(a => a.kind === 'proof').length, 2, 'the proof ran again for the reviewed tree');
+  refused(fx.gate('review', passReview('rx-1', fx.candidate()), { prove: false }), 'prove_required');
+  refused(fx.gate('prove', {}), 'candidate_mismatch');
+  assert.equal(fx.readState().attempts.filter(a => a.kind === 'proof').length, 2, 'the proof ran again for the tree the first one left');
+  assert.equal(fx.gate('ship-ready', {}).status, 2);
   assert.deepEqual(shipEvents(fx), [], 'SHIP_READY is never granted for a tree no proof tested');
 });
 
@@ -288,6 +287,7 @@ test('4505924536 4507607918 stored risk evidence is re-derived on every ship-rea
   writeFileSync(join(fx.repo, '.gitignore'), 'ev.png\n');
   writeFileSync(join(fx.repo, 'ev.png'), 'parity');
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  ok(fx.gate('prove', {}));
   const first = fx.gate('ship-ready', { risk_evidence: [{ kind: 'parity-measurements', path: 'ev.png' }] });
   assert.ok(first.out.reasons.includes('review_not_accepted'), first.stdout);
   assert.equal(fx.readState().risk_evidence[0].exists, true);

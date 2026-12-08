@@ -40,7 +40,8 @@ const editNarrativeJs = `const P='.specs/plans/T-1.md';fs.writeFileSync(P,fs.rea
 const editDagJs = `fs.appendFileSync(require('path').join(process.cwd(),'..','dag.json'),'\\n');`;
 const spec = (body, { hang = false } = {}) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\n`
   + `import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\n${body}\n`
-  + `test('fails on assertion', () => { assert.equal(1, 2); });\n${hang ? 'setTimeout(() => {}, 2500);\n' : ''}`; // D10: `hang` = runs 2.5 s, past a 1 s estimate (never killed)
+  // fails for RED; the same runner passes the pre-review proof (ASTF-126) once the flag outside the repo exists
+  + `test('fails on assertion', () => { assert.ok(fs.existsSync('../green')); });\n${hang ? 'setTimeout(() => {}, 2500);\n' : ''}`; // D10: `hang` = runs 2.5 s, past a 1 s estimate (never killed)
 const proofCmd = (body) => ({ proof: { cmd: process.execPath, args: ['-e', `const fs=require('fs');${body}`] } });
 
 const ok = (r, msg) => assert.equal(r.status, 0, `${msg ?? ''} ${r.stdout}${r.stderr}`);
@@ -126,6 +127,7 @@ const FORGE_ROWS = [
     ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
     ok(fx.gate('red', { node: 'r', command: 'unit' }));
     ok(fx.cli('drive'));
+    writeFileSync(join(fx.root, 'green'), '');
     ok(fx.gate('review', passReview('rx-1', fx.candidate())));
     return fx;
   }],
@@ -138,13 +140,14 @@ const FORGE_ROWS = [
     fx.setRunTimeout(WORKER_FAILURE_BOUND_MS);
     assert.notEqual(red.out.code, 'runner_timeout', red.stdout);
     assert.deepEqual(fx.readState().attempts.filter(a => a.kind === 'gate-red').map(a => a.status), ['exited'], red.stdout);
+    writeFileSync(join(fx.root, 'green'), '');
     ok(fx.gate('review', passReview('rx-1', fx.candidate())));
     return fx;
   }],
   ['proof runner (a DAG testCommand over builder code)', async (t) => {
     const fx = fixture(t, { commit: true, config: { testCommands: proofCmd(insertJs(FORGED)) } });
     ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
-    ok(fx.gate('review', passReview('rx-1', fx.candidate())));
+    ok(fx.gate('review', passReview('rx-1', fx.candidate()))); // ASTF-126: the pre-review prove runs the forging command
     fx.gate('ship-ready', {});
     return fx;
   }],
@@ -197,8 +200,7 @@ const QUIESCE_ROWS = [
   ['proof runner', 'proof', async (t) => {
     const fx = fixture(t, { commit: true, config: { testCommands: proofCmd('') } });
     ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
-    ok(fx.gate('review', passReview('rx-1', fx.candidate())));
-    return { fx, input: { gate: 'ship-ready', input: {} }, lock: null };
+    return { fx, input: { gate: 'prove', input: {} }, lock: null };
   }],
 ];
 
@@ -288,9 +290,8 @@ test('M1 a proof that edits the plan narrative never commits a local proof bound
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   const { gate } = await fx.engine(); // ASTF-131: the run is pinned by its CLI init
   const cand = fx.candidate();
-  ok(fx.gate('review', passReview('rx-1', cand)));
   const log = commitLog(fx);
-  const r = await (await fx.engine()).gate(fx.ctx({ gate: 'ship-ready', input: {}, hooks: log.hooks }));
+  const r = await (await fx.engine()).gate(fx.ctx({ gate: 'prove', input: {}, hooks: log.hooks }));
   assert.equal(r.code, 'approval_mismatch', JSON.stringify(r));
   assert.ok(log.states.length > 0, 'commits were observed');
   assert.ok(log.states.every(x => x.local_proof?.candidate_id !== cand), 'no committed state ever held a proof bound to the candidate');
