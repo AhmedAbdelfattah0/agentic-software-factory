@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import { securityOutcomes, outcomeLines } from './engine-security-outcomes.mjs';
 import { gateReview } from './gate.mjs';
 import { deviationGateRefusal } from './engine-deviation.mjs';
-import { securityRequest } from './engine-security-decl.mjs';
 import { passReview } from './engine-test-fixture.mjs';
 
 const X = 'a'.repeat(64), OLD = 'b'.repeat(64);
@@ -66,15 +65,4 @@ test('a deviation row that omitted something cannot PASS', () => {
   const row = (extra) => deviationGateRefusal(S, 'review', { kind: 'original' }, [{ id: 'd1', outcome: 'PASS', evidence: 'e', ...extra }]);
   assert.equal(row({}), null);
   assert.equal(row({ omitted: ['the proof'] })?.code, 'incomplete_contract');
-});
-
-test('the correction is asked once per failure: the same one again is no progress; after a fully verified proof it is asked afresh', () => {
-  const S = ({ seq = 1, clean = 0, deviations = [] } = {}) => ({ authority_model: 2, config: { securityPolicy: 2, controlCoverage: [] }, nodes: { a: { writes: ['src'] } },
-    security: { proof_clean: clean, pending: { kind: 'proof', failed: ['control api:C1'], failure: 'p1', candidate_id: X, seq } }, deviations, repairs: [] });
-  const first = securityRequest(S());
-  assert.match(first.id, /^sec-proof-a-/);
-  const done = [{ id: first.id, seq: 2 }];
-  assert.equal(securityRequest(S({ deviations: done })), null, 'its work is done: the next proof speaks');
-  assert.ok(securityRequest(S({ seq: 3, deviations: done })).blocked, 'the same failure again, nothing verified in between');
-  assert.notEqual(securityRequest(S({ seq: 5, clean: 1, deviations: done })).id, first.id, 'a regression after a verified proof');
 });

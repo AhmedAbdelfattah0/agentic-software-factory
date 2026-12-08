@@ -21,7 +21,7 @@
  */
 import { createHash } from 'node:crypto';
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
-import { note, isObj, under, securityOn, openFailure } from './engine-dag.mjs';
+import { note, isObj, under, securityOn } from './engine-dag.mjs';
 import { omits } from './gate.mjs';
 import { classedAuthority, securityEvents } from './engine-authority.mjs';
 
@@ -292,43 +292,6 @@ export function unjudgedRefusal(S) {
 
 // ---- the supervisor's read: what to record next ------------------------------------------------------------------------
 
-/** ASTF-164: the refusals a failed or incomplete proof gives. */
-export const PROOF_REFUSALS = new Set(['missing_local_proof', 'control_unproven', 'proof_failed', 'proof_failure_unresolved', 'proof_remediation_required', 'proof_entry_timeout', 'early_check_failed', 'security_check_unproven']);
-
-/**
- * ASTF-164 (BRD 14.8, 14.9): the security rows of a proof failure ('control <boundary>:<control>', 'check <category>', or the
- * command that is a check's source): mandatory evidence that is Failed or Not Verified.
- */
-export function securityFailures(S, rec) {
-  const commands = new Set(CHECK_CATEGORIES.map(c => checkSource(S, c)?.command).filter(Boolean));
-  return (rec?.failed ?? []).filter(f => f.class === 'verification' && (/^(control|check) /.test(f.name) || commands.has(f.name))).map(f => f.name);
-}
-/**
- * ASTF-164: a gate that refused over a security verification of THIS candidate records it as owed (the channel `checks` uses), so
- * the supervisor reads what is owed now, never the proof history. A diagnosed re-run not yet spent is not owed work.
- */
-export function owedProof(S, candidate, mergeBase) {
-  if (!declarationsOn(S)) return;
-  const rec = openFailure(S, candidate, mergeBase);
-  if (!rec || (rec.diagnoses?.length && rec.diagnoses.every(d => d.classification === 'transient_infrastructure'))) return;
-  const failed = [...new Set(securityFailures(S, rec))].sort();
-  // beside the recorded reassessment (the code did not change); what the checks channel already owes comes first
-  if (failed.length && !(S.security?.pending && S.security.pending.kind !== 'proof')) (S.security ??= {}).pending = { kind: 'proof', failed, failure: rec.id, candidate_id: candidate, seq: S.seq ?? 0 };
-}
-/** The node that repairs `name`: a check's spec file owner; a control's declared boundary owner, else the node built on its spec node. */
-function fixerOf(S, name) {
-  const category = /^check (\w+)/.exec(name)?.[1];
-  const specs = (category && checkSource(S, category)?.specs) || [];
-  const passed = (x) => (S.local_proof?.spec_results ?? []).some(r => r.file === x.file && r.name === x.name && r.status === 'pass');
-  const specFile = (specs.find(x => !passed(x)) ?? specs[0])?.file;
-  if (specFile && ownerOf(S, specFile)) return ownerOf(S, specFile);
-  const boundary = /^control (.+):[^:]+$/.exec(name)?.[1];
-  const declared = decls(S).flatMap(d => d.surfaces).find(x => x.boundary_id === boundary);
-  const ids = Object.keys(S.nodes ?? {});
-  const specNode = securityEvents(S).pairs.find(p => p.boundary === boundary)?.node ?? S.config?.controlCoverage?.[0]?.node;
-  return (declared && ownerOf(S, declared.path)) ?? ids.findLast(id => (S.nodes[id].deps ?? []).includes(specNode)) ?? specNode ?? ids[0];
-}
-
 const ownerOf = (S, path) => Object.entries(S.nodes ?? {}).find(([, n]) => under(path, n.writes ?? []))?.[0] ?? null;
 const workDone = (S, d) => !d.work || ['done', 'replaced'].includes((S.repairs ?? []).find(r => r.id === d.work)?.state);
 
@@ -357,15 +320,6 @@ export function securityRequest(S) {
       brief_text: [`NODE=sec-classify-${node}`, '# ship-ticket security classification',
         `gate reassess raised these security signals that no surface or classification covers: ${JSON.stringify(p.signals)}.`,
         `Examine each path. For a new or changed trust boundary, declare it as a surface (boundary_id, kind, path, principals). A signal that is not a boundary gets a classification with its reason and cited facts. ${claimsOn(S) ? `${NOT_A_BOUNDARY} ` : ''}Declare them in your ship-ticket-report under "security": { "surfaces": [...], "classifications": [...] }. Never declare away a real boundary: an independent reviewer judges every declaration against the code.`, ''].join('\n') });
-  }
-  if (p.kind === 'proof') { // one owner's failures per round; the next proof returns the rest
-    const node = fixerOf(S, p.failed[0]), mine = p.failed.filter(n => fixerOf(S, n) === node);
-    // no progress is the same failure with no fully verified proof since (S.security.proof_clean counts those)
-    return ask(p.seq, `${mine.join(', ')} (${p.candidate_id})`, `sec-proof-${node.slice(0, 40)}-${h([node, mine, S.security.proof_clean ?? 0])}`, { node,
-      reason: `mandatory security verification did not pass (${mine.join(', ')}): the builder fixes the cause and the proof runs again`,
-      brief_text: [`NODE=sec-proof-${node}`, '# ship-ticket security remediation',
-        `The proof of this change did not pass this mandatory security verification: ${JSON.stringify(mine)} (proof failure ${p.failure}).`,
-        'Find the cause and fix it: implement or repair the control, or repair the verification so that it really runs. Never skip, weaken or stub a verification: an independent reviewer judges the change. A file you must change outside your write set goes in needs_outside_ownership.', ''].join('\n') });
   }
   if (p.kind === 'checks') {
     const node = S.config?.controlCoverage?.[0]?.node ?? Object.keys(S.nodes)[0];

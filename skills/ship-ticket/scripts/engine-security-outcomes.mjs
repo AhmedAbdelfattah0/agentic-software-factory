@@ -6,7 +6,7 @@
  *   FIXED_AND_VERIFIED  an earlier recorded failure of the same subject, and this candidate's passing evidence
  *   NOT_APPLICABLE      with its justification (the cited fact, or the declared reason a reviewer judged)
  *   NOT_VERIFIED        mandatory evidence that is missing: skipped, absent, or no longer binding
- * FAILED and NOT_VERIFIED never ship: ship-ready's own refusals hold them, and the supervisor routes the correction.
+ * FAILED and NOT_VERIFIED never ship: the proof and ship-ready refusals hold them, and the supervisor's corrections resolve them.
  */
 import { checkResults } from './engine-security-decl.mjs';
 

@@ -832,12 +832,19 @@ const ALL_UNIT = { sca: { command: 'unit' }, secrets: { command: 'unit' }, sast:
 const broken = { impl: { write: { 'src/other.txt': 'half done' } } }; // the controls' implementation is missing: their specs fail in the proof
 
 test('C13 supervised: a control the proof does not prove is repaired by the Factory, never parked', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
-  const fx = secRun(t, { ...broken, 'sec-proof-impl': { write: { 'src/impl.txt': 'done' } } }, { runners: [], checks: ALL_UNIT });
+  const fx = secRun(t, broken, { runners: [], checks: ALL_UNIT });
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const { until, Jd, trail } = await supervise(t, fx);
-  assert.ok(await until(() => shipped(fx), 60), `the supervised run ships: ${trail()}`);
+  const { tick, Jd, trail } = await supervise(t, fx);
+  // ASTF-126's correction asks one node's write set at a time (its brief names no NODE): only the implementation's owner can fix it
+  const built = JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8'));
+  for (let i = 0; i < 80 && !shipped(fx) && !Object.keys(Jd()?.blocked ?? {}).length; i++) {
+    let last; try { last = fx.readState().deviations?.at(-1); } catch { last = undefined; }
+    if (last) fx.behave({ ...built, unknown: last.id.endsWith('-impl') ? { write: { 'src/impl.txt': 'done' } } : {} });
+    await tick();
+  }
+  assert.ok(shipped(fx), `the supervised run ships: ${trail()}`);
   assert.deepEqual(Jd().blocked, {});
-  assert.deepEqual(fx.readState().deviations.map(d => d.id.replace(/-[0-9a-f]{12}$/, '')), ['sec-proof-impl'], 'one correction, no owner line');
+  assert.deepEqual(fx.readState().deviations.map(d => d.id.replace(/^proof-failure-\d+-[0-9a-f]{8}-/, '')), ['api', 'impl'], 'one correction per node, no owner line');
   // ASTF-164: the failed controls are Fixed and Verified, linked to this candidate's passing evidence; the rest keeps its own outcome
   const ready = runStateEvents(fx.planFile).find(e => e.event === 'SHIP_READY');
   const of = (subject) => ready.security_outcomes.find(r => r.subject === subject);
@@ -846,15 +853,6 @@ test('C13 supervised: a control the proof does not prove is repaired by the Fact
   assert.match(control.evidence, /spec\/sec\.test\.mjs/);
   assert.ok(ready.security_outcomes.every(r => ['PASSED', 'FIXED_AND_VERIFIED', 'NOT_APPLICABLE'].includes(r.outcome)), J(ready.security_outcomes));
   assert.equal(of('examination test-effectiveness').outcome, 'PASSED', J(ready.security_outcomes));
-});
-
-test('C14 supervised: a control correction that fixes nothing Blocks the ticket with the evidence, never ships and never loops', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
-  const fx = secRun(t, { ...broken, 'sec-proof-impl': { write: { 'src/still.txt': 'no' } } }, { runners: [], checks: ALL_UNIT });
-  ok(fx.cli('init', { dag: fx.dagFile }));
-  const { until, Jd, trail } = await supervise(t, fx);
-  assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 60), `blocked: ${trail()}`);
-  assert.equal(Jd().blocked['T-1'].code, 'security_no_progress', trail());
-  assert.ok(!shipped(fx));
 });
 
 test('C16 a mandatory verification that is missing is Not Verified and does not ship', { skip: WIN_SKIP }, (t) => {
@@ -871,24 +869,11 @@ test('C16 a mandatory verification that is missing is Not Verified and does not 
   assert.ok(!shipped(fx));
 });
 
-test('C15 supervised: a control correction that changes nothing at all Blocks the ticket', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
-  const fx = secRun(t, { ...broken, 'sec-proof-impl': {} }, { runners: [], checks: ALL_UNIT });
+test('C15 supervised: a control correction that changes nothing Blocks the ticket with the evidence, never ships and never loops', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
+  const fx = secRun(t, broken, { runners: [], checks: ALL_UNIT });
   ok(fx.cli('init', { dag: fx.dagFile }));
   const { until, Jd, trail } = await supervise(t, fx);
-  assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 60), `blocked: ${trail()}`);
-  assert.equal(Jd().blocked['T-1'].code, 'security_no_progress', trail());
-  assert.ok(!shipped(fx));
-});
-
-test('C17 supervised: a skipped control spec with a passing command, and a correction that changes nothing, Blocks rather than parks', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
-  const fx = secRun(t, { ...quiet, 'sec-proof-impl': {} }, { runners: [], checks: ALL_UNIT });
-  const last = fx.ids.at(-1);
-  // it fails by assertion before the implementation (RED), and is skipped once the implementation exists: the command exits 0
-  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')), api: { write: { [SEC_SPEC]:
-    specFor(fx.ids.slice(0, -1), 'src/impl.txt') + `test(${J(last)}, (t) => { if (fs.existsSync('src/impl.txt')) return t.skip('tool unavailable'); assert.fail('not implemented'); });\n` } } });
-  ok(fx.cli('init', { dag: fx.dagFile }));
-  const { until, Jd, trail } = await supervise(t, fx);
-  assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 60), `blocked: ${trail()}`);
-  assert.equal(Jd().blocked['T-1'].code, 'security_no_progress', trail());
+  assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 80), `blocked: ${trail()}`);
+  assert.match(Jd().blocked['T-1'].code, /^proof_correction_no_/, trail());
   assert.ok(!shipped(fx));
 });

@@ -18,7 +18,7 @@ import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { retryEvent, securityEvents, classedAuthority, actorClass } from './engine-authority.mjs';
 import { deviationReview, applyDeviationRows, standingObjectiveFail, openDeviations } from './engine-deviation.mjs'; // ASTF-133
-import { claimsOn, surfaceClaims, declaredInputs, droppedKey, recordPending, securityRowsRefusal as declRowsRefusal, applySecurityRows, omissionRefusal, unjudgedRefusal, owedProof, PROOF_REFUSALS, checkMissingRefusal, checkUnprovenRefusal, checkSpecs, checkResults, unverifiedChecks } from './engine-security-decl.mjs'; // ASTF-134
+import { claimsOn, surfaceClaims, declaredInputs, droppedKey, recordPending, securityRowsRefusal as declRowsRefusal, applySecurityRows, omissionRefusal, unjudgedRefusal, checkMissingRefusal, checkUnprovenRefusal, checkSpecs, checkResults, unverifiedChecks } from './engine-security-decl.mjs'; // ASTF-134
 import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
@@ -1240,16 +1240,12 @@ async function failedControls(E, candidate, commands, spec_results, never = new 
     ...unverifiedChecks(checkResults(E.S, { commands, spec_results })).filter(c => c.source?.specs).map(c => ({ name: `check ${c.category} (${c.status})`, exit_code: null, class: 'verification' }))];
 }
 
-/** ASTF-164: a ship-ready or prove refusal over this candidate's security verification is recorded as owed work. */
-const owing = (gate) => async (E, input, candidate) => {
-  const v = await gate(E, input, candidate);
-  // a gate that accepted verified every mandatory control and check: a later failure is a new one, not "no progress" on an old one
-  if (v.ok && securityOn(E.S)) (E.S.security ??= {}).proof_clean = (E.S.security.proof_clean ?? 0) + 1;
-  else if (PROOF_REFUSALS.has(v.code)) owedProof(E.S, candidate, E.S.local_proof?.inputs?.merge_base);
-  // BRD 14.8: a refusal over a proof of this candidate reports the outcomes too (ASTF-126: usually gate prove's, before any review)
-  if (v.ok || v.security_outcomes || !securityOn(E.S) || E.S.local_proof?.candidate_id !== candidate) return v;
+/** ASTF-164 (BRD 14.8): a gate prove refusal over a proof of this candidate reports the security outcomes too. */
+async function reportingProve(E, input, candidate) {
+  const v = await checkedProve(E, input, candidate);
+  if (v.ok || !securityOn(E.S) || E.S.local_proof?.candidate_id !== candidate) return v;
   const sec = await securityContext(E, candidate);
   return sec.catalog.ok ? { ...v, security_outcomes: securityOutcomes(E.S, { candidate, pairs: controlPairs(E, sec, candidate), specs: sec.events.pairs, dropped: sec.na }) } : v;
-};
+}
 
-export const GATES = { rca: (E, input, candidate) => rcaGate(E, input, candidate), red: redGate, review: reviewGate, 'ship-ready': owing(shipReadyGate), 'unit-review': unitReviewGate, reassess: reassessGate, prove: owing(checkedProve) };
+export const GATES = { rca: (E, input, candidate) => rcaGate(E, input, candidate), red: redGate, review: reviewGate, 'ship-ready': shipReadyGate, 'unit-review': unitReviewGate, reassess: reassessGate, prove: reportingProve };

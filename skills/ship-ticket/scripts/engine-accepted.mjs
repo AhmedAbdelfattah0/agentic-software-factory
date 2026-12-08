@@ -46,7 +46,6 @@
  *
  * No state, event, policy row, refusal-class table, proposal record or resolver is added.
  */
-import { PROOF_REFUSALS } from './engine-security-decl.mjs'; // ASTF-164
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -342,11 +341,7 @@ function refusalOf(S, gate, ix, X = null) {
     || (gate === 'reassess' && classedAuthority(S) && securityOn(S) && ['reassess_unclassified', 'addendum_required', 'surface_inventory_incomplete', 'security_check_missing'].includes(e.code)
       && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && ['DEVIATION_RECORDED', 'SECURITY_DECLARED'].includes(x.type)))
     || ((gate === 'ship-ready' || gate === 'prove') && e.code === 'security_check_unproven' && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && x.type === 'DEVIATION_RECORDED')) // ASTF-165
-    // ASTF-164: a proof refusal answered by the corrective work of a security verification that did not pass (securityRequest) is no latch
-    || ((gate === 'ship-ready' || gate === 'prove') && PROOF_REFUSALS.has(e.code) && (S.deviations ?? []).some(d => d.id.startsWith('sec-proof-') && d.seq > (e.seq ?? 0)))
-    // ...and a proof refusal of an earlier base or candidate generation says nothing about this one, which runs its own proof
-    || ((gate === 'ship-ready' || gate === 'prove') && PROOF_REFUSALS.has(e.code) && (S.succession?.generations?.at(-1)?.at_seq ?? 0) > (e.seq ?? 0))
-    // ...and a disputed dropped pair by the deviation that adds its control (add-only), judged by a fresh original
+    // ASTF-164: a disputed dropped pair is answered by the deviation that adds its control (add-only), judged by a fresh original
     || (gate === 'review' && e.code === 'security_na_disputed' && (S.deviations ?? []).some(d => d.controls?.length && d.seq > (e.seq ?? 0)))
     || (gate === 'ship-ready' && e.code === 'security_na_disputed' && (S.deviations ?? []).some(d => d.controls?.length && d.seq > (e.seq ?? 0))));
   // ASTF-126 (BRD 9.9): the FIRST review refused for a stale proof is answered by gate prove (review() names it), never a stop;
