@@ -243,10 +243,12 @@ export function recordProofFailure(E, rec, rows, inputs, phase) {
 }
 
 // What differs between two runs of the same failure: times, durations, addresses, generated ids, temp paths, source positions.
-const INCIDENTAL = [[/\x1b\[[0-9;]*[A-Za-z]/g, ''], [/\d{4}-\d\d-\d\d[T ][\d:.]+(Z|[+-]\d\d:?\d\d)?/g, '#time'], [/\b\d\d:\d\d:\d\d(\.\d+)?\b/g, '#time'],
-  [/duration_ms:?\s*[\d.]+|\b\d+(\.\d+)?\s?(ms|µs|ns|s|sec|secs|seconds|m|min)\b/g, '#dur'], [/0x[0-9a-f]+|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{13,}\b|\b(?=[a-f]*\d)(?=\d*[a-f])[0-9a-f]{7,}\b|\b1\d{9}(\d{3})?\b/gi, '#id'],
+const INCIDENTAL = [[/\x1b\[[0-9;]*[A-Za-z]/g, ''], [/\d{4}-\d\d-\d\d[T ][\d:.,]+(Z|[+-]\d\d:?\d\d)?/g, '#time'], [/\b\d\d:\d\d:\d\d([.,]\d+)?\b/g, '#time'],
+  [/duration_ms:?\s*[\d.]+|\b\d+(\.\d+)?\s?(ms|µs|ns|s|sec|secs|seconds|m|min)\b/g, '#dur'], [/0x[0-9a-f]{8,}|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{13,}\b|\b(?=[a-f]*\d)(?=\d*[a-f])[0-9a-f]{7,}\b|\b1\d{9}(\d{3})?\b/gi, '#id'],
   [/(\/private)?\/(tmp|var\/folders)\/\S+|\b[A-Z]:\\\S*\\Temp\\\S+/g, '#tmp'], [/(\.[a-z]\w{0,4}|<\w+>|\w*file|localhost|\d+\.\d+\.\d+\.\d+|\[::1?\]):\d+(:\d+)?\b/gi, '$1:#'], [/:\d+:\d+\b|\bline \d+/gi, ':#'],
   [/(\.[a-z]\w{0,4})\(\d+,\d+\)/gi, '$1(#)'], [/^\s*\d+:\d+(?=\s)/, '#:#'], [/^(\s*(?:not )?ok) \d+/, '$1'], [/\b\d+ (passed|passing|skipped|total)\b/g, '# $1'], [/\b(pid|port|seed)([ =:]+)\d+/gi, '$1$2#']];
+// a totals line ("# fail 2", "Tests: 2 failed, 2 passed"): it moves whenever a failure is added, so it identifies nothing beside the failures
+const SUMMARY_LINE = /^(# fail \d+|\d+ (tests? )?(failing|failed|errors?)\b.*|(tests|test suites|test files):? .*\b\d+ failed\b.*|.*\b\d+ failed, [\d#]+ passed\b.*)$/i;
 const FAILURE_LINE = /fail|error|not ok|[✗✖✕×●]|\breceived\b[^:]{0,20}:|\bactual:|\bgot\b.*\bwant\b|assert|expected|exception|panic|traceback/i;
 /**
  * ASTF-126 (BRD 12.11, 17.4): the identity of WHAT a failing check reported: its failure lines (every line when none looks like one),
@@ -254,8 +256,9 @@ const FAILURE_LINE = /fail|error|not ok|[✗✖✕×●]|\breceived\b[^:]{0,20}:
  * output text reaches state, logs or reports.
  */
 export function failureSignature(text, repoRoot) {
-  const lines = String(text).split(repoRoot).join('.').split(/\r?\n/).map((l) => INCIDENTAL.reduce((x, [re, to]) => x.replace(re, to), l).replace(/\s+/g, ' ').trim()).filter(Boolean);
-  const failures = lines.filter((l) => FAILURE_LINE.test(l));
+  const lines = (repoRoot ? String(text).split(repoRoot).join('.') : String(text)).split(/\r?\n/).map((l) => INCIDENTAL.reduce((x, [re, to]) => x.replace(re, to), l).replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const found = lines.filter((l) => FAILURE_LINE.test(l)), detail = found.filter((l) => !SUMMARY_LINE.test(l));
+  const failures = detail.length ? detail : found; // a runner that prints only a count is judged on the count
   return lines.length ? [...new Set((failures.length ? failures : lines).map((l) => sha(l).slice(-16)))].sort().slice(0, 500).join(' ') : null;
 }
 /**
@@ -267,7 +270,7 @@ export async function recordResult(E, sink, name, a, result) {
   if (!result || (result.exitCode === 0 && !result.timedOut)) return;
   const never = (typeof result.error === 'string' && !result.error_code) || (result.error_code && a.pid === undefined) || typeof result.spawn_error === 'string';
   // ASTF-126: what the check reported, repository path ignored: the evidence of whether a correction changed anything
-  const output = failureSignature(`${result.stdout ?? ''}\n${result.diagnostics ?? ''}`, E.ctx.repoRoot);
+  const output = failureSignature(`${result.stdout ?? ''}\n${result.diagnostics ?? ''}`, E.ctx?.repoRoot);
   sink.rec = recordProofFailure(E, sink.rec, [{ name, ...(output ? { output } : {}), exit_code: result.exitCode ?? null, ...(result.timedOut ? { timed_out: true } : {}),
     ...(result.error ? { error: result.error } : {}), ...(result.error_code ? { error_code: result.error_code } : {}), ...(result.spawn_error ? { spawn_error: result.spawn_error } : {}), attempt_id: a.attempt_id,
     class: never ? 'infrastructure' : 'verification' }], sink.inputs, sink.phase);

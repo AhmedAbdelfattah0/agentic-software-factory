@@ -1422,6 +1422,24 @@ test('ASTF-126: a report that only gains lines, none of them failure-looking, is
   assert.equal(w.fx.readState().deviations.length, 3);
 });
 
+test('ASTF-126: a failure count beside the failures is not identity; alone it is; short hex results differ, millisecond stamps do not', async () => {
+  const { failureSignature } = await import('./engine-prove.mjs');
+  const sig = (s) => failureSignature(s, '/repo').split(' ');
+  for (const [one, two] of [['not ok 1 - a\n# fail 1', 'not ok 1 - a\nnot ok 2 - b\n# fail 2'], ['x a failed\nTests: 1 failed, 3 passed, 4 total', 'x a failed\nx b failed\nTests: 2 failed, 2 passed, 4 total'], ['Error: a\n1 failing', 'Error: a\nError: b\n2 failing']]) {
+    assert.ok(sig(one).every((l) => sig(two).includes(l)), `${one}: A is contained in A+B`);
+  }
+  assert.notDeepEqual(sig('4 tests failed'), sig('3 tests failed'));
+  assert.notDeepEqual(sig('FAIL expected 0x12, received 0x13'), sig('FAIL expected 0x12, received 0x14'));
+  assert.deepEqual(sig('ERROR 00:00:00,101 refused'), sig('ERROR 00:00:00,102 refused'));
+});
+
+test('ASTF-126 supervised: alternating failures get a root-cause correction before the Block', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const reports = ['A', 'B', 'A', 'B', 'A', 'B'];
+  const r = await corrections(t, 'console.log("error " + s.split("#")[0]); process.exit(1)', (n) => `${reports[n] ?? 'A'}#${n}`);
+  assert.equal(r.code, 'proof_correction_no_progress');
+  assert.match(readFileSync(r.S.deviations.at(-1).brief, 'utf8'), /state the root cause first/);
+});
+
 test('ASTF-126: a proof that fails in ship-ready\'s own re-proof is corrected by a technical deviation, not parked', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
   const testCommands = { proof: { cmd: process.execPath, args: ['-e', 'const fs = require("node:fs"); process.exit(fs.existsSync("../strict") && !fs.readFileSync("src/a.txt", "utf8").includes("fixed") ? 1 : 0)'] } };
   const w = await defaultRun(t, { a: { write: { 'src/a.txt': 'a1' } }, unknown: { write: { 'src/a.txt': 'fixed' } } }, { testCommands });

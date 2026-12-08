@@ -457,7 +457,7 @@ test('ASTF-173 the inherited PR closed after the take-over: no second PR is open
   assert.equal(s.gh().calls.includes('pr create'), false, 'no second PR');
 });
 
-const KEEP_HAND = /keep their intended behaviour and every one of their changes; never revert, regenerate or rewrite those files/;
+const KEEP_HAND = /keep what their edits intend and everything the failure does not require changing.*never revert, regenerate or rewrite those files/;
 
 test('ASTF-173 a check that fails on the kept hand bytes gets targeted corrections that must keep them; corrections that change nothing Block by name; nothing is rebuilt or published', { skip: SKIP, timeout: 900000 }, async (t) => {
   const failsOnHand = { cmd: process.execPath, args: ['-e', "process.exit(require('fs').readFileSync('src/a.txt', 'utf8').includes('edited by hand') ? 1 : 0)"] };
