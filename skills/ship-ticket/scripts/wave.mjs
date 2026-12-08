@@ -19,11 +19,18 @@
  * `{ role, provider, model, budget_ms? }` (role/provider safe ids, model a model id, budget_ms 1000..3600000: an informational duration estimate, never a kill bound, owner D10). It is shape-only
  * here: which provider ids exist is the carrier's adapter lookup, and which roles a supervised wave needs is the supervisor's
  * check (supervisor.mjs: a `second_opinion` route is needed only by a task that owes two reviews, ASTF-139). Bound to approval by the manifest digest like every key.
+ * ASTF-173: `primary` routes follow the DAG's strong tier as primary reviewer candidates (a run whose every tier is its builder's model).
  * PR-6a adds `publication` ('none' | 'pull_request', absent = none): whether the owner-approved wave authorizes the supervisor
  * to push each SHIP_READY ticket's branch and open its PR (never merge). Absent keeps the PR-5 owner_publish handoff.
  * DIGEST = sha256 of the manifest FILE BYTES (LF only; CRLF refused). It holds no plan digest (that would be circular).
  * BINDING: each ticket plan's narrative (outside the RUN-STATE block) carries exactly one line `wave: <WAVE-ID> sha256:<digest>`;
  * the ticket's START already binds the narrative (brief.mjs planDigest/startCheck), so no new authority event or START field.
+ * ASTF-173 TAKE-OVER (BRD 6.2, 18.7, 23.4): a plan with NO wave line is bound only as an approved run that was executed without the
+ * supervisor, taken over IN PLACE (`adoptionProblem`): its START verifies and was approved before RECOVERY_DEFAULTS_CUTOFF (so a plan
+ * approved later can never use it), the engine state of that run id exists, the worktree is on the ticket branch, and the manifest adds
+ * nothing the START did not approve (no dependency, Owner Merge, no deployment, Manual release). The manifest is then the orchestrator's
+ * host configuration (review routes, publication), re-checked at every verify; `publication: pull_request` additionally needs the
+ * branch's one open same-repository PR, which the supervisor checks and records on its first tick (supervisor.mjs adoptRecord).
  *
  * ONE APPROVED BATCH (ASTF-142): a manifest holds the WHOLE approved batch under one digest, so every ticket is bound to the one
  * approval. A ticket's optional `wave` is a PRESENTATION label (`waveLabels`): dependencies are validated across the whole batch
@@ -53,8 +60,8 @@ import { BEGIN, END, parseRunState } from './run-state.mjs';
 import { planDigest, startCheckInRepo } from './brief.mjs';
 import { checkShipReady } from './ship-ready-check.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
-import { redEnvironmentMissing, REDENV_ADVICE } from './lib/red-environment.mjs'; // ASTF-135: pure (no engine internals)
-import { resolvePinned, isSelf, waveRuntimeChoice, readRegular } from './engine-runtime.mjs'; // ASTF-131; readRegular: the one safe read (ASTF-147)
+import { redEnvironmentMissing, REDENV_ADVICE, recoveryDefaultsLegacy } from './lib/red-environment.mjs'; // ASTF-135: pure (no engine internals)
+import { resolvePinned, isSelf, waveRuntimeChoice, readRegular, ownDigest } from './engine-runtime.mjs'; // ASTF-131; readRegular: the one safe read (ASTF-147)
 
 export const WAVE_SCHEMA = 'ship-ticket-wave-v2';
 /** ASTF-154: v1 manifests were approved under the retired per-class scope; they stay valid for Manual only (see validateManifest). */
@@ -307,10 +314,10 @@ export function waveLines(planText) {
  * ticket's own START verified by the existing brief.mjs check. { ok, reason } with reason one of wave_line_missing, wave_line_duplicate,
  * wave_line_malformed, wave_id_mismatch, wave_digest_mismatch, start_check_failed:<codes>, plan_invalid.
  */
-export function checkPlanBinding(planText, { waveId, digest, runId, now, repo }) {
+export function checkPlanBinding(planText, { waveId, digest, runId, now, repo, adopt = null }) {
   const { lines, malformed } = waveLines(planText);
   if (malformed) return { ok: false, reason: 'wave_line_malformed' };
-  if (lines.length === 0) return { ok: false, reason: 'wave_line_missing' };
+  if (lines.length === 0) return adopt ? adoptBinding(planText, { runId, now, repo, adopt }) : { ok: false, reason: 'wave_line_missing' };
   if (lines.length > 1) return { ok: false, reason: 'wave_line_duplicate' };
   if (lines[0].wave_id !== waveId) return { ok: false, reason: 'wave_id_mismatch' };
   if (lines[0].digest !== digest) return { ok: false, reason: 'wave_digest_mismatch' };
@@ -321,14 +328,54 @@ export function checkPlanBinding(planText, { waveId, digest, runId, now, repo })
 }
 
 /**
+ * ASTF-173: why a listed ticket whose plan has NO wave line cannot be taken over as an approved run executed without the supervisor, or
+ * null. Pure: `facts` are read by verifyWave (`adoptFacts`). Every condition keeps the manifest from adding authority the START did not
+ * give: Automatic Merge, a deployment or a dependency would be new delivery decisions, so such a manifest needs a wave line (approval).
+ */
+export function adoptionProblem({ manifest, ticket, start, facts }) {
+  if (!recoveryDefaultsLegacy(start)) return 'adopt_start_after_cutoff';
+  if (facts?.state_run_id !== ticket.run_id) return facts?.state_run_id ? 'adopt_state_run_mismatch' : 'adopt_state_missing';
+  if (facts?.head_branch !== ticket.branch) return 'adopt_worktree_branch';
+  if (ticket.deps.length) return 'adopt_dependencies';
+  if (mergeStrategyOf(manifest) !== DEFAULT_MERGE_STRATEGY) return 'adopt_merge_strategy';
+  if ((manifest.deployment ?? []).length) return 'adopt_deployment';
+  if ((manifest.release_mode ?? DEFAULT_RELEASE_MODE) !== DEFAULT_RELEASE_MODE) return 'adopt_release_mode';
+  return null;
+}
+/** The binding of a take-over: the START verifies like any binding, then adoptionProblem; -> { ok, adopted: true } | { ok: false, reason: 'wave_line_missing', not_adoptable }. */
+function adoptBinding(planText, { runId, now, repo, adopt }) {
+  const missing = (why) => ({ ok: false, reason: 'wave_line_missing', not_adoptable: why });
+  let sc;
+  try { sc = startCheckInRepo(planText, { runId, now, repo }); } catch (e) { return missing(String(e.message).startsWith('plan_invalid') ? 'plan_invalid' : 'start_check_failed'); }
+  if (!sc.ok) return missing('start_check_failed:' + sc.errors.map((x) => x.code).join(','));
+  const start = parseRunState(planText)?.events.filter((e) => e.event === 'START' && e.run_id === runId).at(-1); // the START startCheck verified (the last of the run)
+  const why = adoptionProblem({ ...adopt, start });
+  return why ? missing(why) : { ok: true, reason: null, plan_digest: sc.digest, adopted: true };
+}
+
+/** ASTF-173: the facts adoptionProblem reads for ticket `t` (read-only): the run id of its engine state and the worktree's branch. */
+export function adoptFacts(t) {
+  let state_run_id = null, head_branch = null;
+  if (existsSync(t.worktree)) {
+    const P = enginePath(t.worktree, t.key, 'state.json');
+    if (typeof P === 'string' && existsSync(P)) { try { state_run_id = JSON.parse(readRegular(P))?.run_id ?? null; } catch { state_run_id = null; } }
+    const on = git(t.worktree, ['symbolic-ref', '-q', 'HEAD']);
+    if (on.status === 0 && on.stdout.trim().startsWith('refs/heads/') && topLevelProblem(t.worktree) === null) head_branch = on.stdout.trim().slice('refs/heads/'.length);
+  }
+  return { state_run_id, head_branch };
+}
+
+/**
  * Whole-wave binding: `plans` maps ticket key -> plan text (null/undefined = unreadable), `unlisted` is the text of other plans found
  * next to the wave (a plan claiming this wave that the manifest does not list is refused). Returns { ok, code: null|'wave_unapproved', tickets: {key: {ok, reason}}, unlisted: [name...] }.
  */
-export function checkBinding(manifest, digest, plans, { unlisted = {}, now } = {}) {
+export function checkBinding(manifest, digest, plans, { unlisted = {}, now, facts = {} } = {}) {
   const tickets = {};
   for (const t of manifest.tickets) {
     const text = plans[t.key];
-    tickets[t.key] = typeof text === 'string' ? checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: t.run_id, now, repo: t.worktree }) : { ok: false, reason: 'plan_unreadable' };
+    // ASTF-173: only a LISTED ticket's own plan may be taken over without a wave line (`facts` given); a copy never is (sameTicketPlan)
+    const adopt = facts[t.key] ? { manifest, ticket: t, facts: facts[t.key] } : null;
+    tickets[t.key] = typeof text === 'string' ? checkPlanBinding(text, { waveId: manifest.wave_id, digest, runId: t.run_id, now, repo: t.worktree, adopt }) : { ok: false, reason: 'plan_unreadable' };
   }
   const claimed = Object.entries(unlisted).filter(([, text]) => typeof text === 'string' && waveLines(text).lines.some((l) => l.wave_id === manifest.wave_id)).map(([name]) => name);
   const ok = Object.values(tickets).every((x) => x.ok) && claimed.length === 0;
@@ -606,7 +653,37 @@ function pinnedWave(cmd, manifestPath) {
   try { return JSON.parse(r.stdout); } catch { return { ok: false, code: 'handover_failed', problems: [{ code: 'handover_failed', detail: `the pinned wave.mjs at ${found.dir} gave no result` }] }; }
 }
 
+/**
+ * ASTF-173 (INV-26, BRD 23.4-23.6): a run pinned to ANOTHER Factory version is supervised only by that version, which may have no
+ * take-over, so a listed ticket whose plan has no wave line and whose run is pinned to a version other than this one is refused by
+ * name, before anything is handed over. -> null | { ok: false, code: 'adopt_runtime_pinned', problems }.
+ */
+export function takeoverRuntimeProblem(manifestPath, selfUrl = import.meta.url) {
+  let tickets;
+  try { tickets = JSON.parse(readRegular(manifestPath, { follow: true }))?.tickets; } catch { return null; }
+  if (!Array.isArray(tickets)) return null;
+  let mine = null;
+  for (const t of tickets) {
+    if (typeof t?.worktree !== 'string' || typeof t?.plan !== 'string' || typeof t?.key !== 'string' || !existsSync(t.worktree)) continue;
+    const text = readText(join(t.worktree, t.plan));
+    if (text === null || waveLines(text).lines.length || waveLines(text).malformed) continue;
+    const P = enginePath(t.worktree, t.key, 'state.json');
+    let S = null;
+    try { S = typeof P === 'string' ? JSON.parse(readRegular(P)) : null; } catch { S = null; }
+    const pinned = typeof S?.runtime?.digest === 'string' ? S.runtime.digest : null;
+    if (!pinned) continue;
+    try { mine ??= `sha256:${ownDigest(selfUrl)}`; } catch { mine = 'unreadable'; }
+    if (pinned !== mine) {
+      const detail = `${t.key}: its run is pinned to Factory runtime ${pinned} (skill_commit ${S.skill_commit ?? 'unknown'}), not this version (${mine}); a pinned run is executed only by its own version (INV-26), which cannot take over a run without a wave line. Finish it with that version, or archive it (run-engine.mjs archive --retire true) and start a new run of the approved plan`;
+      return { ok: false, code: 'adopt_runtime_pinned', problems: [{ code: 'adopt_runtime_pinned', detail }] };
+    }
+  }
+  return null;
+}
+
 export function verifyWave(manifestPath) {
+  const older = takeoverRuntimeProblem(manifestPath);
+  if (older) return older;
   const handed = pinnedWave('verify', manifestPath);
   if (handed) return handed;
   const text = readText(manifestPath, { follow: true }); // the owner's own file: an alias of it is allowed, a FIFO still never blocks here
@@ -655,7 +732,9 @@ export function verifyWave(manifestPath) {
       if (text === null) unreadable.push(join(dir, n)); else unlisted[join(dir, n)] = text;
     }
   }
-  const b = checkBinding(manifest, digest, plans, { unlisted });
+  // ASTF-173: the take-over facts of each listed ticket whose plan has no wave line (read here, so checkPlanBinding stays pure)
+  const facts = Object.fromEntries(manifest.tickets.filter((t) => typeof plans[t.key] === 'string' && waveLines(plans[t.key]).lines.length === 0).map((t) => [t.key, adoptFacts(t)]));
+  const b = checkBinding(manifest, digest, plans, { unlisted, facts });
   if (unreadable.length) {
     const u = [...new Set(unreadable)];
     return { ok: false, code: 'wave_unapproved', digest, wave_id: manifest.wave_id, release_mode: manifest.release_mode ?? DEFAULT_RELEASE_MODE, tickets: b.tickets,

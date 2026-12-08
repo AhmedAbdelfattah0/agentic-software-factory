@@ -18,7 +18,7 @@ import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { retryEvent, securityEvents, classedAuthority, actorClass } from './engine-authority.mjs';
 import { deviationReview, applyDeviationRows, standingObjectiveFail, openDeviations } from './engine-deviation.mjs'; // ASTF-133
-import { declaredInputs, droppedKey, recordPending, securityRowsRefusal as declRowsRefusal, applySecurityRows, omissionRefusal, unjudgedRefusal, checkMissingRefusal, checkUnprovenRefusal, checkSpecs, checkResults, unverifiedChecks } from './engine-security-decl.mjs'; // ASTF-134
+import { claimsOn, surfaceClaims, declaredInputs, droppedKey, recordPending, securityRowsRefusal as declRowsRefusal, applySecurityRows, omissionRefusal, unjudgedRefusal, checkMissingRefusal, checkUnprovenRefusal, checkSpecs, checkResults, unverifiedChecks } from './engine-security-decl.mjs'; // ASTF-134
 import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
@@ -1047,11 +1047,15 @@ async function reassessGate(E, input, candidate) {
   // classification wins, a rejected signal is never closed again); a declaration reassess cannot read is dropped alone and recorded
   const approved = sec.block?.surfaces ?? [];
   const dropped = () => new Set((S.security?.dropped ?? []).map(x => x.key));
-  let decl = declaredInputs(S, { approved, input, dropped: dropped() });
+  // ASTF-199: the claims that a signalled file is no boundary, checked against this candidate
+  const claims = surfaceClaims(S, { read: (p) => { try { return readFileSync(join(E.ctx.repoRoot, p)); } catch { return null; } },
+    cited: (c) => sec.sp.verifyCitations({ policy: 3, surfaces: [{ boundary_id: 'claim', path: c.split(':')[0], evidence: { claim: c } }] }, { root: E.ctx.repoRoot }).ok });
+  const outdated = () => (claims.changed.length ? { stale: claims.changed } : {});
+  let decl = declaredInputs(S, { approved, input, dropped: dropped(), stale: claims.stale });
   const run = (d) => sec.sp.reassess({ plan, catalog: sec.catalog, inventory: { candidate_id: candidate, surfaces: [...(input.surfaces ?? []), ...d.surfaces] },
     // PR-3: a stage run's declared artifacts (exact .specs/ paths of the RETAINED approved line) are inside the Design Contract
     changed: { contract_paths: [...designContract(Object.values(S.nodes)), ...requiredArtifacts(S.risk_labels, S.ticket), ...(S.stage ? retainedStagePolicy(S).artifacts : [])], files: changedFiles(E, E.candidatePaths ?? []) },
-    classifications: [...(input.classifications ?? []), ...d.classifications], addenda: sec.events.addenda.map(a => ({ pairs: a.pairs.map(pairKey) })) });
+    classifications: [...(input.classifications ?? []), ...d.classifications], addenda: sec.events.addenda.map(a => ({ pairs: a.pairs.map(pairKey) })), notSurfaces: claimsOn(S) ? d.classifications.filter(c => c.no_boundary !== undefined).map(c => c.signal_id) : [] });
   let res = run(decl);
   const unreadable = (r) => !r.ok && INPUT_REFUSALS.includes(r.code);
   if (unreadable(res) && (decl.surfaces.length || decl.classifications.length) && !unreadable(run({ surfaces: [], classifications: [] }))) {
@@ -1067,7 +1071,7 @@ async function reassessGate(E, input, candidate) {
       (S.security.dropped ??= []).push({ key: droppedKey(type, x), type, id: type === 'surface' ? x.boundary_id : x.signal_id, code: r.code, reasons: r.reasons ?? [], seq: S.seq ?? 0 });
       note(S, 'SECURITY_DECLARATION_DROPPED', { key: droppedKey(type, x), code: r.code });
     }
-    decl = declaredInputs(S, { approved, input, dropped: dropped() });
+    decl = declaredInputs(S, { approved, input, dropped: dropped(), stale: claims.stale });
     res = run(decl);
   }
   const used = decl;
@@ -1075,17 +1079,22 @@ async function reassessGate(E, input, candidate) {
     paths: Object.fromEntries(used.surfaces.map(x => [x.boundary_id, x.path])) };
   if (!res.ok) {
     if (res.code === 'classification_missing') {
-      if (declarationsOnRun(S)) recordPending(S, candidate, { kind: 'unclassified', signals: res.unclassified ?? [], paths: (res.signals ?? []).filter(x => (res.unclassified ?? []).includes(x.id)).map(x => x.path) }); // ASTF-134
+      if (declarationsOnRun(S)) recordPending(S, candidate, { kind: 'unclassified', ...outdated(), signals: res.unclassified ?? [], paths: (res.signals ?? []).filter(x => (res.unclassified ?? []).includes(x.id)).map(x => x.path) }); // ASTF-134
       return gateNo('reassess_unclassified', res.reasons, { unclassified: res.unclassified ?? [], signals: res.signals ?? [] });
     }
     // ASTF-134: a format-3 signalling path with no surface at it is owed a declared surface: the same correction as an unclassified signal
     if (res.code === 'surface_inventory_incomplete' && declarationsOnRun(S) && Array.isArray(res.gaps)) {
-      recordPending(S, candidate, { kind: 'unclassified', signals: res.gaps.map(g => `inventory-gap@${g.path}`), paths: res.gaps.map(g => g.path) });
+      recordPending(S, candidate, { kind: 'unclassified', ...outdated(), signals: claimsOn(S) ? res.gaps.flatMap(g => g.kinds.map(k => `${k}@${g.path}`)) : res.gaps.map(g => `inventory-gap@${g.path}`), paths: res.gaps.map(g => g.path) });
       return gateNo(res.code, res.reasons, { gaps: res.gaps });
     }
     if (['plan_block_missing', 'plan_block_invalid'].includes(res.code)) return gateNo('security_pairs_mismatch', res.reasons, { judgment_point: true });
     if (['catalog_missing', 'catalog_invalid'].includes(res.code)) return gateNo('catalog_unavailable', res.reasons, { judgment_point: true });
     return gateNo(res.code, res.reasons ?? []);
+  }
+  const relied = used.classifications.filter(c => claimsOn(S) && c.no_boundary !== undefined && declaredUsed.classifications.includes(c.signal_id));
+  if (relied.length) { // ASTF-199: resting on a claim, the review judges every classification used, one the gate input gave included
+    declaredUsed.classifications = res.classifications_used;
+    declaredUsed.claims = relied.map(c => ({ signal_id: c.signal_id, reason: c.reason, no_boundary: c.no_boundary }));
   }
   S.security ??= {};
   if (res.outcome === 'REAPPROVAL') {
