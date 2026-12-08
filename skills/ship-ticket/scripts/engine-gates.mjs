@@ -284,7 +284,7 @@ async function reviewGate(E, given, candidate) {
   const reclass = await reclassify(E, input.kind === 'confirmation' ? 'F4' : 'F1');
   const ob = classObligations(reclass.cls, S);
   const frozen = retry || byGeneration || !S.freeze ? candidate : S.freeze.candidate;
-  input = await confirmProbes(E, input); // ASTF-166: a still-shown defect fails the confirmation
+  input = await confirmProbes(E, input, candidate); // ASTF-166: a still-shown defect fails the confirmation
   S = E.S;
   const { units_consumed: consumedUnits, generation: _generation, ...review } = input;
   // W3-record: only the bound DAG's config.auditRecord sets recordVerdicts (never an input); absent, the policy is as before.

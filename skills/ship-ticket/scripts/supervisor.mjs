@@ -92,7 +92,7 @@
  * A hold is never a Block (PR-5b): the next attempt is paced (HOLD_RETRY_*), so the journal grows by at most one op per
  * HOLD_RETRY_MAX_MS per held op; after HOLD_LONG_MS the tick output flags `long_hold` for the owner, the retries continue.
  */
-import { examSubjects, probeRunner } from './engine-adversarial.mjs';
+import { examSubjects, probeRunner, owedProbes } from './engine-adversarial.mjs';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync, lstatSync, openSync, closeSync, fstatSync, statSync, constants as FS } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -1044,7 +1044,7 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
       : `Review per references/review.md. Reply with ONLY the JSON ${leg === 'primary' ? 'primary' : 'second_opinion'} artifact of gate review for candidate ${facts.candidate_id}.${leg === 'primary' ? ' When parity is triggered add "graded_artifacts": { "parity": "<digest of the graded parity artifact>" } to it (and "repair_ownership" when the run has a repair ownership); the engine reads them from your artifact.' : ''}`
         + (leg === 'primary' && reval.length ? ` ASTF-140 (BRD 11.5, 12.7): these findings were REJECTED by the review the repair answers. A rejection can rest on code the repair did not write: re-assess each against the repaired candidate and add "revalidated_rejections": [{ "finding_id", "source", "holds": true (the rejection still stands) | false (the finding now stands), "evidence" }] to your artifact, and list in "failed_findings" every repaired finding whose fix did not hold (an empty array when all held): ${JSON.stringify(reval)}` : '')
         + (rcaNote ? ` This candidate is the outcome of a recorded root-cause remedy (BRD 12.9-12.12). Judge, in addition to the full review, the remedy below and record it in your artifact as rca_verdict = { remedy_carried_out: boolean (carried out as recorded, by the changed work you read), approach_changed: boolean (a MATERIALLY different approach from the failed repairs: a reworded, padded or relocated restatement is not a change), evidence: string (what in the work shows it) }. A verdict of false on either means this review FAILs, with its finding: ${JSON.stringify(rcaNote)}` : ''),
-    ...(leg !== 'reconcile' && facts.refused ? [`The gate refused the previous review of this execution (${facts.refused.code}: ${JSON.stringify(facts.refused.reasons)}): return a complete, consistent artifact. What it found below is carried into this review by the supervisor: do not drop it, and make your verdict, findings and rows consistent with it (a FAIL row needs your FAIL and a finding to fix). ${JSON.stringify(facts.refused.carried)}`] : []),
+    ...(leg !== 'reconcile' && facts.refused ? [`The gate refused the previous review of this execution (${facts.refused.code}: ${JSON.stringify(facts.refused.reasons)}): return a complete, consistent artifact. What it found below is carried into this review by the supervisor: do not drop it, and make your verdict, findings and rows consistent with it (a FAIL row needs your FAIL and a finding to fix). ${JSON.stringify(facts.refused.carried)}${facts.refused.unverified_claims_to_reexamine ? ` Claims the engine did not accept, to examine again yourself: ${JSON.stringify(facts.refused.unverified_claims_to_reexamine)}` : ''}`] : []),
     // ASTF-133: the primary reviewer judges each recorded deviation's purpose against the approved objective (review.md "Deviation rows")
     ...(leg === 'primary' && kind === 'original' && facts.deviations?.length ? [`Recorded technical deviations (add deviation_rows [{ id, outcome: PASS | FAIL, evidence }] to your artifact, one row each): ${JSON.stringify(facts.deviations)}`] : []),
     // ASTF-134: every review (original or confirmation) judges the code of its own candidate, never only the builder's declarations
@@ -1052,7 +1052,8 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
       `security_rows subjects: ${JSON.stringify(facts.security_subjects)}`, ...(facts.security_checks?.length ? [`Security check sources: ${JSON.stringify(facts.security_checks)}`] : [])] : []),
     // ASTF-166 (BRD 10): the post-BUILD adversarial examination, by the independent primary reviewer on the built candidate
     ...(leg === 'primary' && kind === 'original' && facts.adversarial_subjects?.length ? [`Adversarial examination (BRD 10): try to break the BUILT behaviour of this candidate; do not repeat the existing tests. Add "adversarial_rows" to your artifact, one { "subject", "outcome": "PASS" | "FAIL" | "NOT_APPLICABLE", "evidence", "probe"? } per subject ${JSON.stringify(facts.adversarial_subjects)}: inputs-boundaries (invalid, boundary and negative inputs), repeat-concurrency (duplicate requests, races), partial-failure (a failure part way through, recovery, integration errors), authority-integrity (authorization, tenancy, data integrity, abuse), behaviour (all of these, proportionally), test-effectiveness (tests that pass despite wrong behaviour: weak assertions, excessive mocking, missing scenarios). Evidence says what you examined. Report only defects you can show; never invent one. A FAIL needs your FAIL outcome and a finding to fix.`
-      + (facts.adversarial_runner ? ` A FAIL scenario row carries "probe": { "file": "<new test file>", "name": "<test name>", "source": "<complete file text>" } in the format of the test command ${JSON.stringify(facts.adversarial_runner)}: the engine runs it on this candidate and it must fail by assertion. It is committed as the regression test, so assert the required behaviour, using no network, production system or destructive operation.` : '')] : []),
+      + (facts.adversarial_runner ? ` A FAIL scenario row carries "probe": { "file": "<new test file>", "name": "<test name>", "source": "<complete file text>" } in the format of the test command ${JSON.stringify(facts.adversarial_runner)}: the engine runs it on this candidate and it must fail by assertion. It is committed as the regression test, so assert the required behaviour, using no network, production system or destructive operation.` : '')
+      + (facts.adversarial_owed?.length ? ` Probes of earlier reviews are still owed (they must pass before delivery): ${JSON.stringify(facts.adversarial_owed)}. Only if one asserts something the requirements do not require, add "withdraws": ["<its file>"] to a row whose evidence says why.` : '')] : []),
     ''].join('\n\n');
 }
 
@@ -1255,17 +1256,22 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // nothing is lost or reviewed away, and the gate still judges the whole. Repeats are paced like a provider hold, never counted
   // into a Block. Only a refused input that cannot be carried (unreadable) Blocks.
   const refused = refusedReviews(J, repo, t, prefix, opx0);
-  // ASTF-166 (BRD 10.4): a probe the engine saw pass is unsupported, so that row is not carried (its finding is, for reconciliation)
-  const earlier = refused.map((o) => {
-    const i = refusedInput(o), gone = o.result?.code === 'adversarial_probe_unsupported' ? readJsonFile(o.files.out)?.subject : null;
-    return i && gone ? { ...i, adversarial_rows: list(i.adversarial_rows).filter((r) => r?.subject !== gone) } : i;
-  });
+  const earlier = refused.map(refusedInput);
   if (earlier.some((x) => x === null)) return { blocked: await J.block(t.key, 'review_refused', `a refused review of ${rx} found problems in a form that cannot be carried over: its input is kept on the op`, { op_id: refused.at(-1).op_id, gate_code: refused.at(-1).result.code }) };
   const opx = refused.length ? `${opx0}.f${refused.length}` : opx0;
   if (refused.length) {
     const wait = refused.length > 1 && !J.op(opId(repo, t.key, `${prefix}.primary`, opx)) ? providerWait(ctx, refused.length - 1, endedAt(refused.at(-1)), 'review_refused') : null;
     if (wait) return wait;
-    facts = { ...facts, refused: { code: refused.at(-1).result.code, reasons: refusalReasons(refused.at(-1)), carried: earlier.reduce((acc, x) => preserve(acc, x), {}) } };
+    // ASTF-166 (BRD 10.4): an adversarial row the engine could not accept (unsupported, unbacked, no usable probe) names its
+    // subject; it leaves everything carried so far, or no later review could differ from it. Its finding stays.
+    const unverified = [];
+    const carried = earlier.reduce((acc, x, n) => {
+      const next = preserve(acc, x), gone = readJsonFile(refused[n].files.out)?.subjects;
+      if (!Array.isArray(gone) || !next.adversarial_rows) return next;
+      unverified.push(...next.adversarial_rows.filter((r) => gone.includes(r?.subject)));
+      return { ...next, adversarial_rows: next.adversarial_rows.filter((r) => !gone.includes(r?.subject)) };
+    }, {});
+    facts = { ...facts, refused: { code: refused.at(-1).result.code, reasons: refusalReasons(refused.at(-1)), carried, ...(unverified.length ? { unverified_claims_to_reexamine: unverified } : {}) } };
   }
   const legGen = (r) => (r ? `${opx}.r${r}` : opx);
   const leg = (name, r = 0) => J.op(opId(repo, t.key, `${prefix}.${name}`, legGen(r)));
@@ -1759,7 +1765,7 @@ async function stepTicket(J, ctx, t) {
     // ASTF-133: next names a deviation's fresh original itself (facts.deviation_review: the engine authorizes it, no RETRY line)
     const generation = n.command.input?.generation; // ASTF-137: a generation authorizes its own fresh original (the engine's `next` names it); no RETRY is asked
     if (kind === 'original' && !generation && !n.facts?.deviation_review && !unit && (S?.review_chain ?? []).length) return requestAuthority(J, t.key, 'RETRY', 'a new original review after one already ran');
-    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id), security_subjects: !unit && S ? securitySubjects(S, kind) : null, adversarial_subjects: !unit && S && kind === 'original' ? examSubjects(S) : null, adversarial_runner: S && probeRunner(S.config) ? (({ name, cmd, args }) => ({ name, cmd, args }))(probeRunner(S.config)) : null, security_checks: !unit && S ? checkResults(S, S.local_proof) : [] }, generation, unit });
+    return ctx.taskGate?.(t.key) ?? review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id), security_subjects: !unit && S ? securitySubjects(S, kind) : null, adversarial_subjects: !unit && S && kind === 'original' ? examSubjects(S) : null, adversarial_owed: !unit && S && kind === 'original' && examSubjects(S) ? owedProbes(S).map((r) => ({ subject: r.subject, ...r.probe })) : [], adversarial_runner: S && probeRunner(S.config) ? (({ name, cmd, args }) => ({ name, cmd, args }))(probeRunner(S.config)) : null, security_checks: !unit && S ? checkResults(S, S.local_proof) : [] }, generation, unit });
   }
   // stop
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);

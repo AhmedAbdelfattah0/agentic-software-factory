@@ -3,7 +3,8 @@
 // the cause, and ship-ready runs it again.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, writeFileSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
+import { owedProbes } from './engine-adversarial.mjs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview, failReview, confirmReview, examRows, runStateEvents, waitUntil } from './engine-test-fixture.mjs';
@@ -81,10 +82,41 @@ test('A3 fail closed: no rows, unsupported findings and unbacked rows are refuse
   refused(fx.gate('review', examine(fx, [row(undefined)])), 'adversarial_rows_missing');
   const right = head + `test('${NAME}', () => { assert.equal(apply({ total: 0 }, { id: 'a', amount: 5 }).total, 5); });\n`;
   const r = refused(fx.gate('review', examine(fx, [row({ ...PROBE, source: right })])), 'adversarial_probe_unsupported');
-  assert.equal(r.out.subject, 'repeat-concurrency');
+  assert.deepEqual(r.out.subjects, ['repeat-concurrency']);
   refused(fx.gate('review', examine(fx, [row({ ...PROBE, source: 'import "./nothing-here.mjs";\n' })])), 'adversarial_probe_unsupported');
   assert.deepEqual(fx.readState().review_chain, []);
   assert.ok(!existsSync(join(fx.repo, PROBE.file)));
+});
+
+test('A8 a probe cannot leave the repository, keep a changed tree, or see a credential', { skip: SKIP }, (t) => {
+  const fx = built(t);
+  fx.env.DEPLOY_API_TOKEN = 'secret';
+  for (const file of ['.Git/hooks/pre-push', '../out.test.mjs']) refused(fx.gate('review', examine(fx, [row({ ...PROBE, file })])), 'adversarial_rows_missing');
+  symlinkSync(fx.root, join(fx.repo, 'link'));
+  refused(fx.gate('review', examine(fx, [row({ ...PROBE, file: 'link/out.test.mjs' })])), 'adversarial_rows_missing');
+  rmSync(join(fx.repo, 'link'));
+  const leak = PROBE.source + "test('env', () => assert.notEqual(process.env.DEPLOY_API_TOKEN, 'secret'));\n";
+  refused(fx.gate('review', examine(fx, [row({ ...PROBE, name: 'env', source: leak })]) ), 'adversarial_probe_unsupported') ;
+  const writes = PROBE.source.replace("test('", "(await import('node:fs')).writeFileSync('src/extra.txt', 'x');\ntest('");
+  refused(fx.gate('review', examine(fx, [row({ ...PROBE, source: writes })])), 'adversarial_probe_unsupported');
+  assert.deepEqual(fx.readState().review_chain, []);
+});
+
+test('A9 any command removes a probe an interrupted gate left, and restores a file it had replaced', { skip: SKIP }, (t) => {
+  const fx = built(t);
+  writeFileSync(join(fx.repo, 'test/ledger.test.mjs'), 'overwritten by a probe');
+  fx.editState((S) => { S.adversarial_overlay = { file: 'test/ledger.test.mjs', original: Buffer.from(ORDINARY).toString('base64'), created: null }; });
+  ok(fx.cli('drive'));
+  assert.equal(readFileSync(join(fx.repo, 'test/ledger.test.mjs'), 'utf8'), ORDINARY);
+  assert.equal(fx.readState().adversarial_overlay, undefined);
+});
+
+test('A10 a probed defect stays owed across a later original until it is withdrawn with evidence', () => {
+  const failed = { subject: 'repeat-concurrency', outcome: 'FAIL', evidence: 'x', probe: PROBE, first_failure: {} };
+  const pass = { subject: 'repeat-concurrency', outcome: 'PASS', evidence: 'x' };
+  const chain = (later) => ({ review_chain: [{ kind: 'original', adversarial_rows: [failed] }, { kind: 'original', adversarial_rows: [later] }] });
+  assert.deepEqual(owedProbes(chain(pass)), [failed]);
+  assert.deepEqual(owedProbes(chain({ ...pass, withdraws: [PROBE.file] })), []);
 });
 
 test('A4 a weak test is reported as a test-effectiveness finding and blocks delivery until it is repaired', { skip: SKIP }, (t) => {
@@ -134,12 +166,15 @@ process.stdin.on('end', () => {
     const unsupported = path.join(root, 'unsupported-once');
     const invent = fs.existsSync(unsupported);
     if (invent) { fs.rmSync(unsupported); bad = true; }
+    const bare = path.join(root, 'bare-once'), noProbe = fs.existsSync(bare);
+    if (noProbe) fs.rmSync(bare);
     const probe = invent ? { file: 'test/invented.test.mjs', name: 'x', source: "import test from 'node:test';\ntest('x', () => {});\n" } : ${JSON.stringify(PROBE)};
     out = { reviewer_identity: 'x', candidate_id: cand, reviewed_paths: ['src/ledger.mjs'], reasoned_exclusions: [],
       coverage_partitions: [{ identity: 'x', owned: ['src/'], outcome: bad ? 'FAIL' : 'PASS' }], acceptance_criteria: [{ criterion: 'AC1', outcome: bad ? 'FAIL' : 'PASS', evidence: 'ran it' }],
       rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/ledger.mjs:1' }], parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED', security_outcome: 'PASS',
       findings: bad ? [{ id: 'F1', severity: 'major', path: 'src/ledger.mjs' }] : [], overflow: false, outcome: bad ? 'FAIL' : 'PASS',
-      adversarial_rows: subjects.map((s) => (s === 'repeat-concurrency' && bad ? { subject: s, outcome: 'FAIL', evidence: 'a repeated operation is added twice', probe }
+      adversarial_rows: subjects.map((s) => (s === 'partial-failure' && noProbe ? { subject: s, outcome: 'FAIL', evidence: 'a claim with no probe' }
+        : s === 'repeat-concurrency' && bad ? { subject: s, outcome: 'FAIL', evidence: 'a repeated operation is added twice', probe }
         : { subject: s, outcome: 'PASS', evidence: 'examined ' + s })) };
   } else if (leg === 'second') out = { route: provider, reviewer_identity: 'y', candidate_id: cand, findings: [], overflow: false, outcome: 'PASS' };
   else {
@@ -180,11 +215,11 @@ async function supervise(t, fx) {
 }
 
 for (const unsupported of [false, true]) {
-  test(`A7 supervised end to end${unsupported ? ', after an unsupported finding is refused' : ''}: BUILD with a hidden defect -> examination fails it -> autonomous fix -> SHIP_READY`, { skip: SKIP, timeout: 900000 }, async (t) => {
+  test(`A7 supervised end to end${unsupported ? ', after a row with no probe and an unsupported finding are refused' : ''}: BUILD with a hidden defect -> examination fails it -> autonomous fix -> SHIP_READY`, { skip: SKIP, timeout: 900000 }, async (t) => {
     const fx = fixture(t, { commit: true, config: { testCommands: { unit: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', 'test/ledger.test.mjs'], format: 'tap' } },
       modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } }, nodes: [{ id: 'impl', writes: ['src', 'test'] }],
       behaviour: { impl: { write: { 'src/ledger.mjs': DEFECT, 'test/ledger.test.mjs': ORDINARY } }, 'repair-rx-1': { write: { 'src/ledger.mjs': FIXED, [PROBE.file]: PROBE.source } } } });
-    if (unsupported) writeFileSync(join(fx.root, 'unsupported-once'), '');
+    if (unsupported) for (const f of ['unsupported-once', 'bare-once']) writeFileSync(join(fx.root, f), '');
     ok(fx.cli('init', { dag: fx.dagFile }));
     const { until, trail, Jd } = await supervise(t, fx);
     assert.ok(await until(), `ships: ${trail()}`);

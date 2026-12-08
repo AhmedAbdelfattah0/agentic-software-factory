@@ -8,13 +8,18 @@
  * A FAIL scenario row is evidence only when the engine saw it (BRD 10.4): its `probe` { file, name, source }, a new test file,
  * is run on the frozen candidate by the existing RED runner and must fail by assertion. A probe that passes is refused. The
  * first failure is kept in the append-only review record. The repair commits the test; the confirmation and ship-ready run
- * both the committed file and the recorded source, and both must pass.
+ * both the committed file and the recorded source, and both must pass. That obligation outlives the review that raised it: a
+ * later original drops a probe only by naming its file in a row's `withdraws`, with that row's evidence.
  *
  * LIMITS: without a formatted, non-evidence testCommands runner no probe can run and a FAIL row rests on its finding; a PASS
- * row is the reviewer's judgment. The probe runs in the repository with the proof environment, like any committed test.
+ * row is the reviewer's judgment. A probe runs in the repository without credential variables and with a temporary HOME;
+ * there is no filesystem or network sandbox (the same residual as every test command). A probe that changes the tree does
+ * not count.
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, statSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, statSync, realpathSync } from 'node:fs';
+import { join, dirname, sep } from 'node:path';
+import { tmpdir } from 'node:os';
+import { baseCandidate } from './engine-base-read.mjs';
 import { gateRed, specResults } from './gate.mjs';
 import { note, estimateMs } from './engine-dag.mjs';
 import { retireRunner, leaderStart } from './engine-quiesce.mjs';
@@ -28,7 +33,27 @@ const OUTCOMES = ['PASS', 'FAIL', 'NOT_APPLICABLE'];
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const filled = (v) => typeof v === 'string' && v.trim().length > 0;
 const no = (code, reasons) => ({ ok: false, code, judgment_point: false, reasons });
-const SHAPE = '[{ subject, outcome: "PASS" | "FAIL" | "NOT_APPLICABLE", evidence, probe?: { file, name, source } }]';
+const SHAPE = '[{ subject, outcome: "PASS" | "FAIL" | "NOT_APPLICABLE", evidence, probe?: { file, name, source }, withdraws?: [file] }]';
+/** The gateRed verdicts that say the probe itself shows nothing; any other refusal is the runner's, not the probe's. */
+const NOT_SHOWN = new Set(['spec_not_failing', 'spec_missing', 'non_assertion_failure', 'spec_rewritten', 'spec_skipped']);
+const SECRET = /TOKEN|SECRET|PASSW|API_?KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|COOKIE|^GIT_|^SSH_|^AWS_|^NPM_CONFIG_/i;
+
+/** A probe is reviewer-written code: it gets no credential variable and a throwaway HOME. */
+const probeEnv = (env, home) => ({ ...Object.fromEntries(Object.entries(proofEnv(env)).filter(([k]) => !SECRET.test(k))), HOME: home, USERPROFILE: home });
+async function sealed(E, fn) {
+  const home = mkdtempSync(join(tmpdir(), 'ship-probe-home-'));
+  try { return await fn(probeEnv(E.ctx.env ?? process.env, home)); } finally { rmSync(home, { recursive: true, force: true }); }
+}
+
+/** A new file inside the repository, outside git metadata and plan records, with no link leading out of it. */
+function inRepo(root, file) {
+  if (!exactRel(file) || file.split('/').some((x) => x.toLowerCase() === '.git') || file.toLowerCase().startsWith('.specs/')) return false;
+  let d = dirname(join(root, file));
+  while (!existsSync(d)) d = dirname(d);
+  const real = realpathSync(d), top = realpathSync(root);
+  return real === top || (real.startsWith(top + sep) && !real.slice(top.length).split(sep).some((x) => x.toLowerCase() === '.git'));
+}
+const treeMoved = (E, candidate) => baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions).candidate_id !== candidate;
 
 export const adversarialOn = (S) => S?.adversarial === 1;
 
@@ -48,7 +73,8 @@ export function examRefusal(S, root, input, rows) {
   const want = input?.kind === 'original' ? examSubjects(S) : null;
   if (!want) return null;
   const missing = (why) => no('adversarial_rows_missing', [`the original review must carry adversarial_rows ${SHAPE}, one per subject ${want.join(', ')}: ${why}`]);
-  if (!Array.isArray(rows) || rows.some((r) => !isObj(r) || !OUTCOMES.includes(r.outcome) || !filled(r.evidence))) return missing('a row is absent or malformed');
+  if (!Array.isArray(rows) || rows.some((r) => !isObj(r) || !OUTCOMES.includes(r.outcome) || !filled(r.evidence)
+    || (r.withdraws !== undefined && !(Array.isArray(r.withdraws) && r.withdraws.every(filled))))) return missing('a row is absent or malformed');
   const got = rows.map((r) => r.subject);
   const absent = want.filter((s) => !got.includes(s)), odd = got.filter((s, i) => !want.includes(s) || got.indexOf(s) !== i);
   if (absent.length || odd.length) return missing(`missing ${absent.join(', ') || 'none'}, unknown or repeated ${odd.join(', ') || 'none'}`);
@@ -58,14 +84,14 @@ export function examRefusal(S, root, input, rows) {
   const failed = rows.filter((r) => r.outcome === 'FAIL');
   const fixes = (input.reconciliation?.dispositions ?? []).filter((d) => d?.disposition === 'fix');
   if (failed.length && !(input.primary?.outcome === 'FAIL' && fixes.length))
-    return no('adversarial_rows_unbacked', [`adversarial row(s) ${failed.map((r) => r.subject).join(', ')} FAIL: the primary must FAIL with a finding to fix`]);
+    return { ...no('adversarial_rows_unbacked', [`adversarial row(s) ${failed.map((r) => r.subject).join(', ')} FAIL: the primary must FAIL with a finding to fix`]), subjects: failed.map((r) => r.subject) };
   if (!probeRunner(S.config)) return null;
   for (const r of failed) {
     if (r.probe === undefined && r.subject === EFFECTIVENESS) continue; // a weak test is shown by reading it
     const p = r.probe;
-    if (!isObj(p) || !exactRel(p.file) || p.file.startsWith('.git/') || p.file.startsWith('.specs/') || !filled(p.name) || !filled(p.source))
-      return missing(`the FAIL row ${r.subject} needs probe { file, name, source }: a new test file that fails on this candidate`);
-    if (existsSync(join(root, p.file))) return missing(`probe file ${p.file} already exists: a probe is a new test file`);
+    if (!isObj(p) || !filled(p.name) || !filled(p.source) || !inRepo(root, p.file))
+      return { ...missing(`the FAIL row ${r.subject} needs probe { file, name, source }: a new test file in the repository that fails on this candidate`), subjects: [r.subject] };
+    if (existsSync(join(root, p.file))) return { ...missing(`probe file ${p.file} already exists: a probe is a new test file`), subjects: [r.subject] };
   }
   return null;
 }
@@ -103,14 +129,14 @@ function commandFor(E, runner, file) {
 }
 
 /** The status of the named test of `file` as the tree stands: pass | fail | missing | skip... | unrun. */
-async function runSpec(E, runner, spec) {
-  const command = commandFor(E, runner, spec.file), deps = runnerDeps(E);
+async function runSpec(E, runner, spec, env) {
+  const command = commandFor(E, runner, spec.file), deps = runnerDeps(E, env);
   const a = { attempt_id: deps.newAttemptId(), kind: 'proof', node: 'adversarial', status: 'intent', resources: [] };
   E.S.attempts.push(a);
   await E.commit();
   let result;
   try {
-    const launch = await deps.spawnRunner({ attempt_id: a.attempt_id, command, resources: [], env: proofEnv(E.ctx.env ?? process.env) });
+    const launch = await deps.spawnRunner({ attempt_id: a.attempt_id, command, resources: [], env });
     Object.assign(a, { pid: launch.pid, pgid: launch.pgid, leader_start: leaderStart(launch.pgid), status: 'running' });
     await E.commit();
     launch.release();
@@ -131,39 +157,54 @@ export async function probeDefects(E, input, rows, candidate) {
   if (!runner) return null;
   for (const r of rows.filter((x) => x.outcome === 'FAIL' && x.probe)) {
     const spec = { file: r.probe.file, name: r.probe.name };
-    const v = await withProbe(E, r.probe, async () => {
+    const v = await sealed(E, (env) => withProbe(E, r.probe, async () => {
       const got = await gateRed({ state: E.S, node: 'adversarial', command: commandFor(E, runner, spec.file), format: runner.format, specs: [spec],
-        baselineCandidate: candidate, timeoutMs: estimateMs(E.S.config.timeoutMs), resources: [], slot: { map: 'red_adversarial', key: `${input.review_execution}/${r.subject}` } }, runnerDeps(E));
+        baselineCandidate: candidate, timeoutMs: estimateMs(E.S.config.timeoutMs), resources: [], slot: { map: 'red_adversarial', key: `${input.review_execution}/${r.subject}` } }, runnerDeps(E, env));
       E.S = got.state;
       return got;
-    });
-    if (!v.ok && !['red_not_failing', 'spec_missing', 'spec_not_failing', 'spec_skipped'].includes(v.code) && v.judgment_point) return v; // the runner failed, not the probe
-    if (!v.ok) return { ...no('adversarial_probe_unsupported', [`the probe of ${r.subject} does not show the defect on this candidate (${v.code}): ${v.reasons.join('; ')}`]), subject: r.subject };
+    }));
+    const unsupported = (why) => ({ ...no('adversarial_probe_unsupported', [`the probe of ${r.subject} ${why}`]), subjects: [r.subject] });
+    if (!v.ok) {
+      if (!NOT_SHOWN.has(v.code)) { const { state: _state, ...out } = v; return out; } // the runner's refusal, not the probe's
+      return unsupported(`does not show the defect on this candidate (${v.code}): ${v.reasons.join('; ')}`);
+    }
+    if (treeMoved(E, candidate)) return unsupported('changed the work tree: a probe only reads it');
     r.first_failure = { candidate_id: candidate, attempt_id: v.evidence.attempt_id, spec_digest: v.evidence.spec_digests[spec.file] };
   }
   return null;
 }
 
-/** The accepted examination: the latest original of the chain. */
+/** The latest original of the chain: the examination of record. */
 const examined = (S) => S.review_chain.filter((r) => r.kind === 'original').at(-1);
-const owedProbes = (S) => (examined(S)?.adversarial_rows ?? []).filter((r) => r.outcome === 'FAIL' && r.probe && r.first_failure);
+/** Every probed defect of any original, unless a later original withdrew its test with evidence. */
+export function owedProbes(S) {
+  const owed = new Map();
+  for (const o of S.review_chain.filter((r) => r.kind === 'original')) {
+    for (const f of (o.adversarial_rows ?? []).flatMap((r) => r.withdraws ?? [])) owed.delete(f);
+    for (const r of o.adversarial_rows ?? []) if (r.outcome === 'FAIL' && r.probe && r.first_failure) owed.set(r.probe.file, r);
+  }
+  return [...owed.values()];
+}
 
-/** Every probe of the examination on the current tree: the committed file and the recorded source both pass. -> failures. */
-async function openProbes(E) {
+/** Every owed probe on the current tree: the committed file and the recorded source both pass. -> failures. */
+async function openProbes(E, candidate) {
   const runner = probeRunner(E.S.config), open = [];
   for (const r of owedProbes(E.S)) {
     const spec = { file: r.probe.file, name: r.probe.name };
-    const committed = existsSync(join(E.ctx.repoRoot, spec.file)) ? await runSpec(E, runner, spec) : 'missing';
-    const recorded = committed === 'pass' ? await withProbe(E, r.probe, () => runSpec(E, runner, spec)) : 'unrun';
+    const [committed, recorded] = await sealed(E, async (env) => {
+      const c = existsSync(join(E.ctx.repoRoot, spec.file)) ? await runSpec(E, runner, spec, env) : 'missing';
+      return [c, c === 'pass' ? await withProbe(E, r.probe, () => runSpec(E, runner, spec, env)) : 'unrun'];
+    });
     if (committed !== 'pass' || recorded !== 'pass') open.push(`${r.subject}: ${spec.file} "${spec.name}" is ${committed !== 'pass' ? `${committed} as committed` : `${recorded} as first recorded`}`);
   }
+  if (!open.length && owedProbes(E.S).length && treeMoved(E, candidate)) open.push('running the probes changed the work tree');
   return open;
 }
 
 /** A confirmation cannot pass while a probed defect is still shown: the engine's run overrides the reviewer's verdict. */
-export async function confirmProbes(E, input) {
+export async function confirmProbes(E, input, candidate) {
   if (input?.kind !== 'confirmation' || !adversarialOn(E.S) || input.primary?.outcome !== 'PASS') return input;
-  const open = await openProbes(E);
+  const open = await openProbes(E, candidate);
   if (!open.length) return input;
   note(E.S, 'ADVERSARIAL_UNFIXED', { review_execution: input.review_execution, open });
   return { ...input, primary: { ...input.primary, outcome: 'FAIL', failed_findings: [...(input.primary.checked_findings ?? [])], evidence: `engine: ${open.join('; ')}` } };
@@ -175,7 +216,7 @@ export async function examShipRefusal(E, candidate) {
   const rows = examined(E.S)?.adversarial_rows;
   if (!rows) return no('adversarial_unexamined', ['no post-BUILD adversarial examination is recorded for the accepted review']);
   if (E.S.adversarial_verified?.candidate_id === candidate && E.S.adversarial_verified.review_execution === examined(E.S).review_execution) return null;
-  const open = await openProbes(E);
+  const open = await openProbes(E, candidate);
   if (open.length) return no('adversarial_unfixed', open);
   E.S.adversarial_verified = { candidate_id: candidate, review_execution: examined(E.S).review_execution, probes: owedProbes(E.S).map((r) => r.probe.file) };
   return null;

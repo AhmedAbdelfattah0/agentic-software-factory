@@ -290,6 +290,7 @@ async function locked(ctx, fn, { load = true, waitMs, prefer, foreign = false } 
       // authority from the caller's plan, which is not the run's.
       E.foreign = foreignWorktree(E.S, ctx.repoRoot);
       if (E.foreign && !foreign) throw coded('worktree_mismatch', `engine state of ${E.S.ticket} belongs to the worktree ${E.S.durable.worktree}, not ${ctx.repoRoot}`);
+      if (!E.foreign) await restoreProbe(E); // ASTF-166: no command reads a probe an interrupted gate left
       if (!E.foreign) E.observe();
     }
     const out = await fn(E);
@@ -1096,7 +1097,6 @@ export async function gate(ctx) {
       if (generation && !successionOn(E.S)) gateInput(ctx.gate, ctx.input); // throws the frozen unknown-field bad_input
       if (rowsGiven && !E.S.deviations?.length) gateInput(ctx.gate, ctx.input); // ASTF-133: the same frozen bad_input
       if (secRowsGiven && !(securityOn(E.S) && classedAuthority(E.S))) gateInput(ctx.gate, ctx.input); // ASTF-134
-      await restoreProbe(E); // ASTF-166: before the candidate is read, a probe an interrupted gate left is removed
       const unbound = verifyBinding(E);
       if (unbound.length) return { gate: ctx.gate, candidate_id: null, ...unapplied(input, gateNo(unbound[0].code, unbound.map(j => j.reason), { judgment_point: true }), false) };
       if (ctx.gate === 'review' && input.units_consumed !== undefined && !unitReviewOn(E.S)) throw coded('bad_input', 'gate review: units_consumed needs a DAG with config.unitReview');

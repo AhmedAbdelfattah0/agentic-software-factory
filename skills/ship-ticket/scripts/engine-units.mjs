@@ -35,8 +35,8 @@ export const DEFAULT_UNIT_RECHECK_CEILING = 4;
 export const hasUnits = (S) => S.unit_checks !== undefined;
 
 /** `gate red`/proof/unit-check runner deps: durable commits, the launcher, binding re-check. */
-export function runnerDeps(E) {
-  const { ctx } = E, platform = ctx.platform ?? process.platform, env = ctx.env ?? process.env;
+export function runnerDeps(E, runEnv = null) { // `runEnv`: ASTF-166 probes run without credentials
+  const { ctx } = E, platform = ctx.platform ?? process.platform, env = runEnv ?? ctx.env ?? process.env;
   return io.gateRedDeps({ repoRoot: ctx.repoRoot, dir: E.P.attempts, platform, env, alive: E.alive, spawnFn: ctx.spawn,
     commit: async (snap) => { E.S = snap; await E.commit(); }, toSpec: (cmd, args) => spawnSpec(cmd, args, platform, env),
     verifyBinding: () => E.verifyBinding(), deadlineClock: ctx.deadlineClock });
