@@ -21,7 +21,7 @@ import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair, unitReviewOn, riskOf } from './engine-unit-review.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
 import { recordRepaired, candidateReader, canonPath } from './engine-succession.mjs';
-import { neededPaths, openDeviations, owns, deviationWaits, deviationReady, workReady, sharedRebinds, exactFor } from './engine-deviation.mjs'; // ASTF-133, ASTF-196
+import { neededPaths, openDeviations, owns, deviationWaits, deviationReady, workBlockers, sharedRebinds, exactFor } from './engine-deviation.mjs'; // ASTF-133, ASTF-196
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 import { recordDeclaration } from './engine-security-decl.mjs'; // ASTF-134
 
@@ -227,7 +227,11 @@ function recordOutcome(E, a, item, env) {
     recordDeclaration(S, a, item, out); // ASTF-134: a done builder's security declaration (add-only; nothing without one)
     if (a.kind === 'node') {
       item.fps = io.fingerprints(E.ctx.repoRoot, [...item.reads, ...item.writes]);
-      for (const [id, keys] of sharedRebinds(S, item.id, changed)) Object.assign(S.nodes[id].fps, io.fingerprints(E.ctx.repoRoot, keys)); // ASTF-196
+      for (const [id, keys, later] of sharedRebinds(S, item.id, changed)) { // ASTF-196
+        const now = io.fingerprints(E.ctx.repoRoot, keys);
+        if (!later) Object.assign(S.nodes[id].fps, now);
+        else if (keys.some(k => S.nodes[id].fps[k] !== now[k])) S.nodes[id].state = 'stale'; // overwritten: it writes again in this drive
+      }
     }
     else {
       if (item.kind === 'deviation') item.changed = [...changed]; // ASTF-156: what the corrective work ACTUALLY changed (ship-ready re-judges the RED specs among them)
@@ -709,7 +713,12 @@ export async function dispatchNodes(E, transient, { onIdle, hold } = {}) {
   const { S } = E;
   const limit = scope(S, E.ctx.until);
   // ASTF-196: a scoped drive also runs what a deviation makes its nodes wait for (a Set grows while it is walked)
-  if (limit) { const waits = deviationWaits(S); for (const id of limit) for (const x of [...(S.nodes[id].deps ?? []), ...(waits.get(id) ?? [])]) limit.add(x); }
+  if (limit) {
+    const waits = deviationWaits(S);
+    const work = (id) => S.repairs.filter(r => r.kind === 'deviation' && r.state === 'pending' && S.deviations.find(d => d.id === r.deviation).node === id).flatMap(r => workBlockers(S, r.deviation));
+    const unit = (x) => (S.deviations?.length && S.nodes[x].unit ? Object.keys(S.nodes).filter(k => S.nodes[k].unit === S.nodes[x].unit) : []); // verified only whole
+    for (const id of limit) for (const x of [...(S.nodes[id].deps ?? []), ...(waits.get(id) ?? []), ...work(id)]) for (const y of [x, ...unit(x)]) limit.add(y);
+  }
   const running = new Map();
   const waiting = new Set(); // ASTF-141: a node whose routes are all unavailable waits for a later drive, never spins in this one
   let failure = null;
@@ -797,7 +806,7 @@ export async function runRepairs(E, transient) {
     const auth = authorize(S, r);
     if (auth.code) { transient.push(judgment(auth.code, r.id, auth.reason)); continue; }
     if (!repairRedReady(E, r, transient)) continue;
-    if (r.kind === 'deviation' && !workReady(S, r.deviation)) continue; // ASTF-196: after the other writers
+    if (r.kind === 'deviation' && workBlockers(S, r.deviation).length) continue; // ASTF-196: after the other writers
     if (r.kind === 'review' && !startsFromFreeze(E, r, transient)) continue;
     if (r.kind === 'deviation' && r.old_candidate !== undefined && !startsFrom(E, r, transient)) continue; // ASTF-133: after the freeze
     if (r.kind === 'rca') { const c0 = baseCandidate(E.ctx.repoRoot, S, S.pinned_exclusions); r.start_candidate = c0.candidate_id ?? null; } // the remedy must change the work FROM HERE (a failed earlier remedy may have left edits)

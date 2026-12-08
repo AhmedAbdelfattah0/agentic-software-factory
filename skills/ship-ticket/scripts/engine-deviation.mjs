@@ -389,25 +389,30 @@ export function exactFor(S, node = null) {
  */
 export function owns(S, p, allowed, work = null, node = null) {
   const exact = node ? exactFor(S, node) : exactPaths(S); // a repair keeps every grant exact, an inherited one included
-  const named = new Set(work ? (S?.deviations ?? []).find(d => d.work === work)?.paths ?? [] : []);
+  const named = new Set();
+  for (let ids = work ? [work] : []; ids.length;) { // a replacement keeps the exact names of the work it replaced
+    const d = (S?.deviations ?? []).find(x => x.work === ids[0]);
+    for (const p of d?.paths ?? []) named.add(p);
+    ids = [...ids.slice(1), ...(d?.replaces ?? []).filter(x => x !== d.node && x !== ids[0])];
+  }
   return allowed.some(w => (exact.has(w) || named.has(w) ? p === w : under(p, [w])));
 }
 
 const clash = (a, b) => overlap(a.toLowerCase(), b.toLowerCase());
 
 /**
- * Whether `m` cannot finish before `id` does: it needs `id`, by deps or an added wait. Needing a node of another unit needs that
- * whole unit (a unit is verified, and its dependents released, only when all its nodes are done).
+ * Whether `m` cannot finish before `id` does: it needs `id`, by deps or an added wait. A DEPENDENCY on a node of another unit needs
+ * that whole unit (a unit is verified, and its dependents released, only when all its nodes are done); a wait needs only its node.
  */
 function orderedAfter(S, m, id, waits) {
   const seen = new Set(), todo = [m];
   while (todo.length) {
     const at = todo.pop(), own = S.nodes[at]?.unit;
-    const next = [...(S.nodes[at]?.deps ?? []), ...(waits.get(at) ?? [])].flatMap(x => {
+    const needed = (S.nodes[at]?.deps ?? []).flatMap(x => {
       const u = S.nodes[x]?.unit;
       return u && u !== own ? Object.keys(S.nodes).filter(k => S.nodes[k].unit === u) : [x];
     });
-    for (const x of next) {
+    for (const x of [...needed, ...(waits.get(at) ?? [])]) {
       if (x === id) return true;
       if (!seen.has(x)) { seen.add(x); todo.push(x); }
     }
@@ -438,10 +443,11 @@ export const deviationReady = (S, node, waits = deviationWaits(S)) => [...(waits
  * Corrective work of deviation `id` writes after every other node that writes a shared path it names is done: unlike its node, it
  * does not run again after them, so one ordered later would overwrite it.
  */
-export function workReady(S, id) {
+export function workBlockers(S, id) {
   const d = S.deviations.find(x => x.id === id), added = [...exactPaths(S)];
-  const shared = d.paths.filter(p => added.some(q => clash(p, q)));
-  return Object.entries(S.nodes).every(([m, n]) => m === d.node || ['done', 'cancelled'].includes(n.state) || !(n.writes ?? []).some(w => shared.some(p => clash(w, p))));
+  const writes = (S.repairs ?? []).find(r => r.kind === 'deviation' && r.deviation === id)?.writes ?? d.paths; // a replacement inherits paths
+  const shared = writes.filter(p => added.some(q => clash(p, q)));
+  return Object.entries(S.nodes).filter(([m, n]) => m !== d.node && !['done', 'cancelled'].includes(n.state) && (n.writes ?? []).some(w => shared.some(p => clash(w, p)))).map(([m]) => m);
 }
 
 /** The paths a deviation shares that `writes` may change. */
@@ -449,15 +455,15 @@ const sharedOf = (S, paths) => { const added = [...exactPaths(S)]; return paths.
 
 /**
  * After node `id` changed `changed`: a shared path among them is an authorized write, so it is no drift of the done nodes that write
- * it and ran before `id`. One ordered after `id` is left to go stale and write again; a node that only reads it always is.
- * -> the [node, fingerprint keys] to re-read.
+ * it and ran before `id`. One ordered after `id` is `later`: it must write again; a node that only reads it goes stale as ever.
+ * -> the [node, fingerprint keys, later] entries.
  */
 export function sharedRebinds(S, id, changed) {
   const shared = sharedOf(S, changed), waits = deviationWaits(S), out = [];
   for (const [m, x] of Object.entries(S.nodes)) {
-    if (m === id || x.state !== 'done' || !x.fps || orderedAfter(S, m, id, waits)) continue;
+    if (m === id || x.state !== 'done' || !x.fps) continue;
     const keys = Object.keys(x.fps).filter(k => shared.some(p => clash(k, p) && (x.writes ?? []).some(w => clash(w, p))));
-    if (keys.length) out.push([m, keys]);
+    if (keys.length) out.push([m, keys, orderedAfter(S, m, id, waits)]);
   }
   return out;
 }
@@ -466,7 +472,7 @@ export function sharedRebinds(S, id, changed) {
  * The shared paths node attempts still in flight may write: a change there is theirs until they settle (sharedRebinds), so it makes
  * no other node stale in a command that runs meanwhile (a `resume` beside a live worker).
  */
-export const inFlightShared = (S) => (S.attempts ?? []).filter(a => a.kind === 'node' && LIVE.includes(a.status)).flatMap(a => {
+export const inFlightShared = (S) => (S.attempts ?? []).filter(a => LIVE.includes(a.status)).flatMap(a => {
   const added = [...exactPaths(S)];
   return added.filter(q => (a.allowed ?? []).some(w => clash(w, q)));
 });

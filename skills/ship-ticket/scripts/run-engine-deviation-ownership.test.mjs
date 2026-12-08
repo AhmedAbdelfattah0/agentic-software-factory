@@ -166,9 +166,9 @@ test('corrective work on a finished node waits for a writer that depends on it, 
   fx.behave({ a: { write: { 'src/a.txt': 'a1' } }, b: { write: { [shared]: 'from-b' } }, c: { write: { 'src/c.txt': 'c1' } }, d: { write: { 'src/d.txt': 'd1' } }, fix: { write: { [shared]: 'from-b+fix' } } });
   assert.equal(fx.cli('drive', { until: 'a' }).status, 0);
   assert.equal(record(fx, { id: 'dev-fix', node: 'a', paths: [shared], brief: fx.prompt('fix') }).status, 0);
-  fx.cli('drive', { until: 'a' });
-  assert.equal(fx.runs('fix').length, 0, 'not before b');
-  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(fx.cli('drive', { until: 'a' }).status, 0); // the scope takes b in: the work runs after it
+  const order = fx.runs();
+  assert.ok(order.indexOf('fix') > order.indexOf('b'), `${order}`);
   assert.equal(fx.cli('drive').status, 0);
   assert.equal(readFileSync(join(fx.repo, shared), 'utf8'), 'from-b+fix');
 });
@@ -183,8 +183,7 @@ test('the node that waited writes again when the writer it waited for re-runs; a
   assert.equal(fx.readState().nodes.a.state, 'done');
   assert.equal(fx.cli('drive').status, 0);
   writeFileSync(join(fx.repo, 'src/c.txt'), 'changed outside'); // c, and b after it, run again
-  assert.equal(fx.cli('drive').status, 0);
-  assert.equal(fx.cli('drive').status, 0);
+  assert.equal(fx.cli('drive').status, 0); // one drive: it never reports done over the overwritten file
   assert.deepEqual(states(fx.readState()), ALL_DONE);
   assert.equal(readFileSync(join(fx.repo, shared), 'utf8'), 'from-b+a');
   assert.deepEqual(['a', 'b'].map((n) => fx.runs(n).length), [2, 2]);
@@ -208,8 +207,24 @@ test('ordering follows units, a live writer\'s shared change is not yet drift, a
   assert.deepEqual([...deviationWaits(unit)], [], 'b needs the unit, the unit needs a');
   const S = { nodes: { a: node(['src/a', 'src/gen/x']), b: node(['src/gen']), r: { ...node(['src/r']), fps: { 'src/gen': 'x' } } }, deviations: [{ id: '1', node: 'a', added: ['src/gen/x'] }] };
   S.nodes.a.deps = ['r'];
-  assert.deepEqual(sharedRebinds(S, 'a', ['src/gen/x']), [['b', ['src/gen']]], 'the reader r is not rebound');
-  assert.deepEqual(sharedRebinds(S, 'b', ['src/gen/x']), [], 'a waited for b: it goes stale and writes again');
+  assert.deepEqual(sharedRebinds(S, 'a', ['src/gen/x']), [['b', ['src/gen'], false]], 'the reader r is not rebound');
+  assert.deepEqual(sharedRebinds(S, 'b', ['src/gen/x']), [['a', ['src/gen/x'], true]], 'a waited for b: it writes again');
+  // a wait on one node of a unit is no wait on the whole unit
+  const w = deviationWaits({ nodes: { a: node(['src/a', 'src/b/y'], { unit: 'u' }), k: node(['src/k'], { unit: 'u' }), b: node(['src/b', 'src/k/z']) },
+    deviations: [{ id: '1', node: 'b', added: ['src/k/z'] }, { id: '2', node: 'a', added: ['src/b/y'] }] });
+  assert.deepEqual([...w].map(([k, v]) => [k, [...v]]), [['b', ['k']], ['a', ['b']]]);
   S.attempts = [{ kind: 'node', node: 'a', status: 'launched', allowed: S.nodes.a.writes }];
   assert.deepEqual(inFlightShared(S), ['src/gen/x']);
+});
+
+test('replacement work waits for and keeps exactly the paths it inherits; a live corrective attempt\'s shared change is not yet drift', async () => {
+  const { workBlockers, owns, inFlightShared } = await import('./engine-deviation.mjs');
+  const S = { nodes: { a: { writes: ['src/own', 'src/p'], state: 'done' }, b: { writes: ['src/p'], state: 'pending' } },
+    deviations: [{ id: '1', node: 'a', paths: ['src/p', 'src/own/new'], added: ['src/p'], work: 'deviation-1', replaces: [] },
+      { id: '2', node: 'a', paths: ['src/q'], added: [], work: 'deviation-2', replaces: ['deviation-1'] }],
+    repairs: [{ id: 'deviation-2', kind: 'deviation', deviation: '2', writes: ['src/q', 'src/p', 'src/own/new'] }],
+    attempts: [{ kind: 'repair', node: 'deviation-2', status: 'launched', allowed: ['src/q', 'src/p'] }] };
+  assert.deepEqual(workBlockers(S, '2'), ['b']);
+  assert.equal(owns(S, 'src/own/new/x.js', ['src/own/new'], 'deviation-2'), false);
+  assert.deepEqual(inFlightShared(S), ['src/p']);
 });
