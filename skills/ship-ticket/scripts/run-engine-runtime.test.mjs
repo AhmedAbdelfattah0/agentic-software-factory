@@ -570,6 +570,13 @@ test('a state that may exist but cannot be examined (a directory on the way deni
     assert.throws(() => resolvePinnedFor(fx), /state_unreadable/, 'never null (no run) for a state that may exist');
     const r = engineCli(L.engine, fx, 'status', join(fx.root, 'b-ran'));
     assert.notEqual(r.status, 0, 'refused, never run as a run without a pin');
+    // ASTF-190: a gate reports it as every other gate refusal, through the CLI and in process
+    const g = engineCli(L.engine, fx, 'gate prove', join(fx.root, 'b-ran'));
+    assert.equal(g.status, 2, g.stderr);
+    assert.deepEqual([g.out?.gate, g.out?.ok, g.out?.code, g.out?.judgment_point], ['prove', false, 'state_unreadable', true], g.stdout);
+    const { gate } = await import('./run-engine.mjs');
+    const direct = await gate({ repoRoot: fx.repo, ticket: 'T-1', runId: 'run-1', gate: 'prove', input: {} });
+    assert.deepEqual([direct.ok, direct.code, direct.judgment_point], [false, 'state_unreadable', true], JSON.stringify(direct));
   } finally { chmodSync(runDir, 0o755); } // before the fixture's cleanup
 });
 const resolvePinnedFor = (fx) => resolvePinnedFn(fx.repo, 'T-1', pathToFileURL(join(SCRIPTS, 'run-engine.mjs')).href);
