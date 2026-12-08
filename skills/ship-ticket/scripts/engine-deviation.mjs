@@ -380,7 +380,7 @@ export const exactPaths = (S) => new Set((S?.deviations ?? []).flatMap(d => d.ad
  * keeps its meaning (a directory stays a directory) when a deviation also names it. Without a node: every added path no node declared.
  */
 export function exactFor(S, node = null) {
-  const addedBy = (id) => new Set((S?.deviations ?? []).filter(d => d.node === id).flatMap(d => d.added ?? []));
+  const addedBy = (id) => new Set((S?.deviations ?? []).filter(d => (d.node ?? id) === id).flatMap(d => d.added ?? [])); // a grant naming no node stays exact for all
   if (node && S?.nodes?.[node]) return addedBy(node);
   const declared = new Set(Object.entries(S?.nodes ?? {}).flatMap(([id, n]) => { const mine = addedBy(id); return (n.writes ?? []).filter(w => !mine.has(w)); }));
   return new Set([...exactPaths(S)].filter(p => !declared.has(p)));
