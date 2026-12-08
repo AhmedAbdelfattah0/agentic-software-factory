@@ -1187,8 +1187,8 @@ test('Codex-2/N8: next counts only a PASSING prove (a completed failing generati
 // ASTF-126: the default supervised path (no config.earlyChecks in the approved DAG)
 const CHECK = { proof: { cmd: process.execPath, args: ['-e', 'process.exit(require("node:fs").readFileSync("src/a.txt", "utf8").includes("BROKEN") ? 1 : 0)'] } };
 
-async function defaultRun(t, behaviour, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], testCommands = CHECK } = {}) {
-  const fx = fixture(t, { commit: true, config: { testCommands, modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } },
+async function defaultRun(t, behaviour, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], testCommands = CHECK, strong = 'claude-strong-x' } = {}) {
+  const fx = fixture(t, { commit: true, config: { testCommands, modelMap: { strong, inherit: 'claude-inherit-x' } },
     nodes, behaviour });
   writeFileSync(join(fx.root, 'fake-reviewer.cjs'), FAKE_REVIEWER);
   const manifest = { schema: 'ship-ticket-wave-v1', wave_id: SUP_WAVE, endpoint: 'SHIP_READY', heavy_slots: 1,
@@ -1249,6 +1249,44 @@ test('ASTF-126: corrections that change bytes without fixing never starve the no
   const S = w.fx.readState();
   assert.deepEqual(S.deviations.map((d) => d.id.slice(-2)), ['-a', '-b'], J(S.deviations.map((d) => d.id)));
   assert.notEqual(S.deviations[0].id.slice(0, -2), S.deviations[1].id.slice(0, -2), 'a\'s correction changed bytes: a new failure');
+  assert.ok(S.review_chain?.length, J({ events: S.events.slice(-8), journal: w.Jd().blocked }));
+});
+
+test('ASTF-126: corrections that keep changing bytes while the same check fails escalate, ask for a root cause, then Block', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const built = { a: { write: { 'src/a.txt': 'BROKEN' } } };
+  // two strong models: escalation never takes the only model left to review the work
+  const w = await defaultRun(t, built, { strong: ['claude-strong-x', 'claude-strong-y'] });
+  const behave = () => w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': `BROKEN again ${w.fx.readState().deviations?.length ?? 0}` } } });
+  await w.drive((journal) => { behave(); return journal?.blocked?.['T-1']; });
+  assert.equal(w.Jd().blocked['T-1']?.code, 'proof_correction_no_progress', J(w.Jd().blocked));
+  const launches = () => readFileSync(join(w.fx.root, 'launches.log'), 'utf8').trim().split('\n');
+  const corrections = launches().filter((l) => l.startsWith('unknown '));
+  assert.deepEqual(corrections, ['unknown claude-inherit-x', 'unknown claude-strong-x', 'unknown claude-strong-x']);
+  const S = w.fx.readState();
+  assert.equal(S.deviations.length, 3);
+  assert.equal(S.proof_failures.length, 4);
+  const briefs = S.deviations.map((d) => readFileSync(d.brief, 'utf8'));
+  assert.deepEqual(briefs.map((b) => /state the root cause first and change the approach/.test(b)), [false, false, true]);
+  const before = [launches().length, w.ops().length];
+  let ticks = 0;
+  await w.drive(() => { behave(); return ticks++ >= 3; });
+  assert.deepEqual([launches().length, w.ops().length], before, 'nothing more is dispatched');
+  assert.ok(!w.ops().some(o => o.kind === 'agent' || o.op === 'gate.review'), J(w.ops().map(o => o.op)));
+});
+
+test('ASTF-126: corrections whose failing check set keeps changing continue past that point', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+  const check = (mark) => ({ cmd: process.execPath, args: ['-e', `process.exit(require("node:fs").readFileSync("src/a.txt", "utf8").includes("${mark}") ? 1 : 0)`] });
+  const built = { a: { write: { 'src/a.txt': 'X' } } };
+  const w = await defaultRun(t, built, { testCommands: { proof: check('X'), lint: check('Y'), types: check('Z') } });
+  const rounds = ['XY', 'Y', 'XZ', 'Z', 'fixed'];
+  await w.drive((journal) => {
+    const n = w.fx.readState().deviations?.length ?? 0;
+    // the behaviour of the NEXT correction: set before its dispatch, after its record
+    if (n) w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': rounds[n - 1] } } });
+    return w.fx.readState().review_chain?.length || journal?.blocked?.['T-1'];
+  });
+  const S = w.fx.readState();
+  assert.equal(S.deviations.length, 5, J({ deviations: S.deviations.map((d) => d.reason), journal: w.Jd().blocked }));
   assert.ok(S.review_chain?.length, J({ events: S.events.slice(-8), journal: w.Jd().blocked }));
 });
 
