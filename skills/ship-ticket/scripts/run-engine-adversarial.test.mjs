@@ -284,4 +284,9 @@ test('A12 restore never writes into a shared inode, never deletes a directory, a
   left(null);
   fx.cli('drive');
   assert.equal(readFileSync(join(file, 'sentinel'), 'utf8'), 'keep');
+  rmSync(file, { recursive: true });
+  writeFileSync(file, 'edited after the interruption');
+  fx.editState((S) => { S.adversarial_overlay = { file: 'test/ledger.test.mjs', original: null, created: null, wrote: PROBE.source }; });
+  fx.cli('drive');
+  assert.equal(readFileSync(file, 'utf8'), 'edited after the interruption');
 });

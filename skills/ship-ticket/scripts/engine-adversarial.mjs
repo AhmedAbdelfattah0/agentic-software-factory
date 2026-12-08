@@ -16,7 +16,7 @@
  * temporary HOME; there is no filesystem or network sandbox (the same residual as every test command). A probe that changes the tree does
  * not count.
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, statSync, lstatSync, rmdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, statSync, lstatSync, rmdirSync, chmodSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { baseCandidate } from './engine-base-read.mjs';
@@ -60,7 +60,8 @@ const realDirs = (root, dir) => dir === '.' || dir.split('/').every((_, i, parts
 /** Replace the file at `path` with a new one: bytes never go into an existing inode, which a hard or symbolic link may share. */
 function replaceFile(path, bytes, mode) {
   rmSync(path, { force: true });
-  writeFileSync(path, bytes, { flag: 'wx', ...(mode ? { mode } : {}) });
+  writeFileSync(path, bytes, { flag: 'wx' });
+  if (mode) chmodSync(path, mode); // creation applies the umask
 }
 const entry = (p) => { try { return lstatSync(p); } catch { return null; } };
 const treeMoved = (E, candidate) => baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions).candidate_id !== candidate;
@@ -112,12 +113,14 @@ export async function restoreProbe(E) {
   const o = E.S?.adversarial_overlay;
   if (!o) return;
   const root = E.ctx.repoRoot, path = join(root, o.file), parent = dirname(o.file);
-  if (realDirs(root, parent) && !entry(path)?.isDirectory()) {
+  const at = entry(path);
+  const edited = o.wrote !== undefined && at?.isFile() && readFileSync(path, 'utf8') !== o.wrote; // someone's work since: kept
+  if (realDirs(root, parent) && !at?.isDirectory() && !edited) {
     if (o.original === null) rmSync(path, { force: true });
     else replaceFile(path, Buffer.from(o.original, 'base64'), o.mode);
     // only the directories the overlay made, and only while empty: nothing is ever deleted recursively
     for (let d = parent; o.created && d.startsWith(o.created); d = dirname(d)) try { rmdirSync(join(root, d)); } catch { break; }
-  } else note(E.S, 'ADVERSARIAL_RESTORE_SKIPPED', { file: o.file }); // a link or directory took the path: the changed tree is left to be seen
+  } else note(E.S, 'ADVERSARIAL_RESTORE_SKIPPED', { file: o.file }); // the path was changed since: the changed tree is left to be seen
   delete E.S.adversarial_overlay;
   await E.commit();
 }
@@ -128,7 +131,7 @@ async function withProbe(E, probe, blocked, fn) {
   if (!inRepo(root, probe.file)) return blocked;
   let created = null;
   for (let d = dirname(probe.file); d !== '.' && !existsSync(join(root, d)); d = dirname(d)) created = d;
-  E.S.adversarial_overlay = { file: probe.file, original: existsSync(path) ? readFileSync(path).toString('base64') : null, mode: entry(path)?.mode & 0o777, created };
+  E.S.adversarial_overlay = { file: probe.file, original: existsSync(path) ? readFileSync(path).toString('base64') : null, mode: entry(path)?.mode & 0o777, created, wrote: probe.source };
   await E.commit();
   try {
     mkdirSync(dirname(path), { recursive: true });
