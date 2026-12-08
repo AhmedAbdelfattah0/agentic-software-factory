@@ -501,9 +501,10 @@ export async function publishStep(J, ctx, t, S, n, sup) {
   const pushedBefore = OID.test(priorPush?.oid ?? '') ? priorPush.oid : null;
   // a base move made AFTER that push has its own head (which carries it); otherwise the pushed commit is the branch head
   const moved = typeof genHead === 'string' && OID.test(genHead) ? genHead : null;
-  const after = pushedBefore && moved ? git(t.worktree, ['merge-base', '--is-ancestor', moved, pushedBefore], 30000).status : null;
+  const anc = pushedBefore && moved ? git(t.worktree, ['merge-base', '--is-ancestor', moved, pushedBefore], 30000) : null;
+  const after = anc ? anc.status : null; // null with `anc`: git timed out or was killed
   // only Git's own yes or no decides: an unreadable ancestry creates no op (its spec would keep a guessed parent for good)
-  if (after !== null && after !== 0 && after !== 1) return { parked: 'ancestry_unreadable', reason: `git merge-base --is-ancestor exit ${after}` };
+  if (anc && after !== 0 && after !== 1) return { parked: 'ancestry_unreadable', reason: `git merge-base --is-ancestor exit ${after}` };
   const head = pushedBefore && (!moved || after === 0) ? pushedBefore : moved;
   const bind = { worktree: t.worktree, ticket: t.key, branch: target.branch, merge_base: target.merge_base, candidate: pre.candidate,
     ...(head && head !== target.merge_base ? { parent: head, ...(head === pushedBefore ? { prior_oid: head } : {}) } : {}),
@@ -643,7 +644,8 @@ async function reprobe(J, ctx, o, sup) {
   const r = p.result ?? {};
   if (r.outcome === 'match') return J.move(o.op_id, 'recorded', { result: { outcome: 'published', how: 'probe', via: p.op_id, ...(r.facts ?? {}) } });
   // ASTF-156: the follow-up body edit proven not applied: this attempt is closed and the next generation makes the (guarded) edit
-  if (r.outcome === 'unapplied') return J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', via: p.op_id } });
+  // ONE remade attempt: an edit that again leaves the old body (refused by the host) stays ambiguous, probed and reported, never rewritten
+  if (r.outcome === 'unapplied' && !/\.r\d+$/.test(o.op_id)) return J.move(o.op_id, 'recorded', { result: { outcome: 'nothing_ran', via: p.op_id } });
   if (r.outcome === 'refused') { // a refusal, not a count: the probe and the Block in ONE commit; the op stays ambiguous
     blockIn(J, o.ticket, r.code ?? 'publish_refused', `${o.op_id} stays ambiguous: its probe ${p.op_id} refused ${r.code}`, { op_id: o.op_id });
     return probeOnce(J, o, `${p.op_id}: refused ${r.code}`);

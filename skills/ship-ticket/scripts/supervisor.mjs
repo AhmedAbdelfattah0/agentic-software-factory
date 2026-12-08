@@ -2657,7 +2657,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
         : waits(k) ? { held: parkedOf(k) === 'ci_pending' ? 'ci_pending' : parkedOf(k) === 'environment_fault' ? 'environment' : parkedOf(k) === 'ci_correction_transient' ? 'ci_correction' : selfEnding(parkedOf(k)) ? 'provider' : 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
         : decided(k) && !parkedOf(k) && !slotHold(k) ? { decision: decided(k) }
         : slotHold(k) && !parkedOf(k) ? { held: slotHold(k) }
-        : parkedOf(k) ? { parked: r.out.tickets[k].parked, reason: r.out.tickets[k].reason ?? null, cause: r.out.tickets[k].cause ?? null,
+        : parkedOf(k) ? { parked: r.out.tickets[k].parked, reason: r.out.tickets[k].reason ?? null, cause: r.out.tickets[k].cause ?? null, ...(r.out.tickets[k].retry_after_ms ? { retry_after_ms: r.out.tickets[k].retry_after_ms } : {}),
           waiting: Object.values(doc?.ops ?? {}).filter((o) => o.ticket === k && o.wait?.cause).map((o) => ({ op: o.op, cause: o.wait.cause })) }
           : unsure(k).length ? { ambiguous: unsure(k).map((o) => ({ op: o.op_id, probes: o.probes ?? 0 })) } : null]).filter(([, v]) => v));
     // running = a launched process of work that is moving: not an op waiting at intent, not an ambiguous op or the read-only probes of one
