@@ -114,7 +114,9 @@ const EXCLUSION = "The Codex plugin's Companion path (`codex-rescue` forwarder, 
 
 test('REVIEW carrier: approved carriers, exclusion, no shared broker, PID-set check and measured limits', () => {
   const t = doc('codex-cli.md');
-  assert.ok(t.includes('Approved REVIEW carriers are the read-only relay, `codex exec -s read-only` and `codex review`.'));
+  // ASTF-204: `codex review` takes none of a reviewer's limits, so it is not one
+  assert.ok(t.replaceAll('\n', ' ').includes('Approved REVIEW carriers are the read-only relay and `codex exec -s read-only`, both through `counterpart.mjs`.'));
+  assert.ok(t.includes('Do not use `codex review`'));
   assert.ok(t.includes(EXCLUSION));
   assert.ok(t.includes('Never shut down a broker another job may use; the approved carriers have no shared broker, so there is no start-versus-shutdown race and no timer or periodic cleanup.'));
   assert.ok(t.includes('a PID started during the run and alive after is a leak.'));
