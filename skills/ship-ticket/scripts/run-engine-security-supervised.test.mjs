@@ -958,17 +958,18 @@ test('U3 supervised: a repository scanner nothing makes runnable never ships; th
   assert.ok(!shipped(fx));
 });
 
-test('U6 the start attempts are the gate refusals of the current streak of start failures, on this run\'s events only', () => {
+test('U6 the retries of a command that cannot start are the reruns the supervisor launched, whatever the engine history holds', async () => {
   const key = { gate: 'prove', code: 'proof_failed', candidate_id: 'c1' };
   const broke = { name: 'scan', class: 'infrastructure', error: 'command failed to start (ENOENT)' };
-  const failed = (cls) => ({ type: 'PROOF_FAILED', candidate_id: 'c1', rows: [`scan:${cls}`] });
-  const refusal = { type: 'GATE', gate: 'prove', ok: false };
-  const run = (events, newRun = false) => startStep({ deps: { newRun } }, { config: {}, events,
-    proof_failures: [{ candidate_id: 'c1', seq: 99999, failed: [broke] }, { candidate_id: 'c1', seq: 1, failed: [broke] }] }, key, () => 'rerun');
-  const start = [failed('infrastructure'), refusal];
-  assert.equal(run(start), 'rerun');
-  assert.equal(run([failed('verification'), refusal, refusal, ...start]), 'rerun', 'earlier real failures and their holds are not starts');
-  assert.equal(run([...start, ...start, ...start]).parked, 'proof_command_unavailable');
-  assert.equal(run([...start, refusal, refusal]).parked, 'proof_command_unavailable', 'a rerun that records no new failure counts');
-  assert.equal(run([...start, ...start, ...start], true), 'rerun', 'an operator run tries once more');
+  const J = { doc: {}, commit: async () => {} };
+  // earlier real failures, mixed records and adopted sequence numbers on the same candidate
+  const S = { config: {}, events: [{ type: 'GATE', gate: 'prove', ok: false }, { type: 'GATE', gate: 'prove', ok: false }],
+    proof_failures: [{ candidate_id: 'c1', seq: 99999, failed: [{ name: 'unit', class: 'verification' }, broke] }, { candidate_id: 'c1', seq: 1, failed: [broke] }] };
+  const step = (newRun = false, launched = true) => startStep(J, { deps: { newRun } }, { key: 'T-1' }, S, key, async () => (launched ? { launched: {} } : { parked: 'lock_held' }));
+  assert.deepEqual(await step(false, false), { parked: 'lock_held' }, 'a rerun that did not launch is not counted');
+  assert.ok((await step()).launched);
+  assert.ok((await step()).launched);
+  assert.equal((await step()).parked, 'proof_command_unavailable', 'three runs in all');
+  assert.ok((await step(true)).launched, 'an operator run tries once more');
+  assert.equal((await step()).parked, 'proof_command_unavailable');
 });

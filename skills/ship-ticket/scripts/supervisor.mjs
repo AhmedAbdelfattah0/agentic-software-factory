@@ -1308,22 +1308,21 @@ function repoStart(t, S, x) {
   return spawnSync('git', ['check-ignore', '-q', '--', cmd], { cwd: t.worktree }).status === 1; // 1: not ignored
 }
 /**
- * ASTF-205: a start failure no code change answers, retried like any environmental failure (ENVIRONMENT_RETRIES gate runs, then held
- * until an operator `run`), the prerequisite named meanwhile: never a Block, never passed. Counted from the engine's own refusals, so
- * a rerun that writes no new failure record is bounded too.
+ * ASTF-205: a start failure no code change answers, retried like any environmental failure, then held until an operator `run`, the
+ * prerequisite named meanwhile: never a Block, never passed. The supervisor counts the reruns it launched itself, in its journal, per
+ * gate and candidate; nothing is reconstructed from the engine's history.
  */
-export function startStep(ctx, S, key, rerun) {
+export async function startStep(J, ctx, t, S, key, rerun) {
   const f = S?.proof_failures?.at(-1);
   if (!PROOF_RED.has(key.code) || f?.candidate_id !== key.candidate_id || !f.failed.length || !f.failed.every(neverStarted)) return null;
-  // counted on this run's events alone, by position: proof records carried over from an adopted run keep that run's sequence numbers
-  const events = S.events ?? [];
-  const failed = (e) => e.type === 'PROOF_FAILED' && e.candidate_id === key.candidate_id;
-  const after = events.findLastIndex((e) => failed(e) && !e.rows.every((r) => r.endsWith(':infrastructure'))) + 1; // an earlier verification failure's refusals are not starts
-  const from = Math.max(events.findIndex((e, i) => i >= after && failed(e)), after);
-  const attempts = events.slice(from).filter((e) => e.type === 'GATE' && e.gate === key.gate && !e.ok).length;
-  if (attempts < ENVIRONMENT_RETRIES || ctx.deps.newRun) return rerun(`gate ${key.gate}`, {});
+  const id = `${t.key}:${key.gate}:${key.candidate_id}`, done = J.doc.start_reruns?.[id] ?? 0;
+  if (done < ENVIRONMENT_RETRIES - 1 || ctx.deps.newRun) {
+    const r = await rerun(`gate ${key.gate}`, {});
+    if (r?.launched) { (J.doc.start_reruns ??= {})[id] = done + 1; await J.commit(); }
+    return r;
+  }
   const what = f.failed.map((x) => `${x.name} ${JSON.stringify(S.config.testCommands?.[x.name]?.cmd ?? null)}: ${x.error ?? x.spawn_error ?? x.error_code}`).join('; ');
-  return { parked: 'proof_command_unavailable', attempts, reason: `a mandatory check cannot start (${what}). Make that command executable on this host, then run again. Delivery stays blocked until it has run and passed.` };
+  return { parked: 'proof_command_unavailable', reruns: done, reason: `a mandatory check cannot start (${what}). Make that command executable on this host, then run again. Delivery stays blocked until it has run and passed.` };
 }
 /**
  * ASTF-126 (BRD 9.5, 11.1, 17.10): a pre-review proof that RAN and failed is corrected by the Factory before any reviewer is
@@ -2531,7 +2530,7 @@ async function stepTicket(J, ctx, t) {
   const gate = ['gate_refused', 'no_progress'].includes(n.code) ? n.facts?.key?.gate : null;
   if (gate === 'prove' || gate === 'ship-ready') {
     // ship-ready is corrected only where its own re-proof is the pre-review one; a command that cannot start is named on every run
-    const r = (gate === 'prove' || S?.config?.earlyChecks ? await proofCorrectionStep(J, ctx, t, S, n.facts.key) : null) ?? await startStep(ctx, S, n.facts.key, engineRun);
+    const r = (gate === 'prove' || S?.config?.earlyChecks ? await proofCorrectionStep(J, ctx, t, S, n.facts.key) : null) ?? await startStep(J, ctx, t, S, n.facts.key, engineRun);
     if (r) return r;
   }
   // Every other stop is the engine's own state (owner, judgment, unknown, refused, no_progress): PARKED, not journal-Blocked.
