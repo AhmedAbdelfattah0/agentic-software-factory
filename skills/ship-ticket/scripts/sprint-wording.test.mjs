@@ -226,7 +226,8 @@ test('ASTF-161: the five task sources, the #N rule, safe ids and local failures'
   has(understand, '**A bare `N` or `#N` names no source by itself.**');
   has(understand, 'Anything else, or evidence that disagrees, is ambiguous: ask.');
   assert.ok(!understand.includes('a bare number `1234`, `#1234`'), 'a number is never mapped to Azure DevOps by its shape');
-  has(understand, '`gh-<N>` for a GitHub issue; `md-<slug>` for a Markdown document');
+  has(understand, '`gh-<N>` for a GitHub issue of the checkout\'s own repository, and `gh-<N>-<6 hex');
+  has(understand, 'pass it as `--repo` on every read and on the closure');
   has(understand, 'A transient remote failure (timeout, 5xx, rate limit) is retried and stays local to that item');
   has(sprint, '**GitHub Issues:** a milestone or issue list');
   has(sprint, '**Markdown and direct requests:**');

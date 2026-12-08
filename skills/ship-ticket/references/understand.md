@@ -9,7 +9,7 @@ conditions; this carries how to satisfy them.
 |---|---|---|---|---|
 | `KEY-123`, `…/browse/KEY-123`, an `*.atlassian.net` URL | **Jira** | Atlassian connection (get issue) | the workflow transition to "Done" | PR URL in a ticket comment, or the dev-panel link if that integration exists |
 | `AB#1234`, a `dev.azure.com` / `visualstudio.com` work-item URL, a number that resolves to Azure DevOps (below) | **Azure DevOps** | `wit_get_work_item`, expanding relations | `wit_update_work_item` → the type's **completed-category state** | `wit_link_work_item_to_pull_request`, or `AB#<id>` in the PR description on GitHub |
-| a GitHub issue URL, `owner/repo#N`, a number that resolves to GitHub (below) | **GitHub Issues** | `gh issue view <N> --json number,url,title,body,state,assignees,labels,milestone,comments,parent,subIssues,blockedBy,blocking,closedByPullRequestsReferences`, keeping only fields the installed `gh issue view --help` lists (a `url` under `/pull/` is a pull request, not an issue: ask) | `gh issue close <N>` | a non-closing reference (`Refs #N`) in the PR description |
+| a GitHub issue URL, `owner/repo#N`, a number that resolves to GitHub (below) | **GitHub Issues** | `gh issue view <N> --repo <owner/repo> --json number,url,title,body,state,assignees,labels,milestone,comments,parent,subIssues,blockedBy,blocking,closedByPullRequestsReferences`, keeping only fields the installed `gh issue view --help` lists (a `url` under `/pull/` is a pull request, not an issue: ask) | `gh issue close <N> --repo <owner/repo>` | a non-closing reference (`Refs #N`, or `Refs owner/repo#N` for another repository) in the PR description |
 | a path to a Markdown document, including a `generate-ticket` ticket file | **Markdown** | read the whole file; its acceptance-criteria section is the criteria, its blockers/dependencies and links sections are the dependency facts and links | none: the source has no item | the file's path in the PR description |
 | a request in the user's own words | **Direct request** | the request text, kept verbatim in the plan | none: the source has no item | none |
 
@@ -26,9 +26,15 @@ DevOps. A GitHub remote means a GitHub issue only when `gh issue view` finds tha
 issue and nothing shows Azure Boards in use. Anything else, or evidence that
 disagrees, is ambiguous: ask.
 
+**The issue's repository is part of its identity.** Take `<owner/repo>` (with the
+host when it is not github.com) from the issue URL or `owner/repo#N`, else from the
+checkout's remote; record it in the plan, and pass it as `--repo` on every read and
+on the closure.
+
 **The ticket id.** Every source gives one safe id, used for the plan file, the
 branch and the manifest: the Jira key or Azure DevOps id as is; `gh-<N>` for a
-GitHub issue; `md-<slug>` for a Markdown document (its repository-relative path,
+GitHub issue of the checkout's own repository, and `gh-<N>-<6 hex of the SHA-256 of
+the lower-cased host/owner/repo>` for an issue of another one; `md-<slug>` for a Markdown document (its repository-relative path,
 lower case, only letters, digits and `-`, at most 24 characters after `md-`; when
 that cuts or collides, end it, within the 24, with 6 hex characters of the path's
 SHA-256); `req-<10 hex of the

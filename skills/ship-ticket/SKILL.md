@@ -6,7 +6,8 @@ description: |
   approval for a repo-grounded plan, build on a ticket branch, run the repository's
   own checks and applicable security/UI proof, perform a bounded independent
   review, then create one commit and PR, and close the ticket only after its PR
-  is merged and any required deployment is verified, never on green CI alone.
+  is merged and any required deployment is verified, never on green CI alone. A
+  Markdown document or direct request has no ticket to close.
 
   Takes one ticket key, work item ID, issue number or URL, a Markdown task
   document, or a direct request. Trigger for /ship-ticket,

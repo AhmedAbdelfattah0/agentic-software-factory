@@ -404,7 +404,8 @@ work is merged. The outcome is `ship_ready[<ticket>].cleanup` in the supervisor 
 A Markdown document or a direct request has no item to close: its manifest ticket
 says `tracker_sync: false` (only `md-` and `req-` ids may), the supervisor records
 `tracker: not_applicable` and no `tracker_due` is raised. A GitHub issue is closed
-like any tracker item, with `gh issue close`; its PR and commit messages carry no
+like any tracker item, with `gh issue close <N> --repo <owner/repo>` of the issue's own
+repository; its PR and commit messages carry no
 closing keyword (`Closes`, `Fixes`, `Resolves`).
 
 Each ticket has exactly one closer. Its own PR links the ticket with a non-closing
