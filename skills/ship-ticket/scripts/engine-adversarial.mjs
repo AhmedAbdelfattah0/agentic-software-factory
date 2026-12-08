@@ -82,7 +82,7 @@ export function examRefusal(S, root, input, rows) {
   const got = rows.map((r) => r.subject);
   const absent = want.filter((s) => !got.includes(s)), odd = got.filter((s, i) => !ALL_SUBJECTS.includes(s) || got.indexOf(s) !== i);
   if (absent.length || odd.length) return missing(`missing ${absent.join(', ') || 'none'}, unknown or repeated ${odd.join(', ') || 'none'}`);
-  const scenarios = rows.filter((r) => r.subject !== EFFECTIVENESS);
+  const scenarios = rows.filter((r) => r.subject !== EFFECTIVENESS && want.includes(r.subject)); // an extra row never stands in for an owed one
   if (rows.some((r) => r.subject === EFFECTIVENESS && r.outcome === 'NOT_APPLICABLE') || scenarios.every((r) => r.outcome === 'NOT_APPLICABLE'))
     return missing('test-effectiveness is always applicable, and at least one scenario was examined');
   const failed = rows.filter((r) => r.outcome === 'FAIL');

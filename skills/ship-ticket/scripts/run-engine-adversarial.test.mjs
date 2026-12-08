@@ -79,6 +79,8 @@ test('A3 fail closed: no rows, unsupported findings and unbacked rows are refuse
   refused(fx.gate('review', { ...passReview('rx-1', fx.candidate()), adversarial_rows: all('NOT_APPLICABLE') }), 'adversarial_rows_missing');
   refused(fx.gate('review', { ...passReview('rx-1', fx.candidate()), adversarial_rows: all('PASS').map((r) => (r.subject === 'test-effectiveness' ? { ...r, outcome: 'FAIL' } : r)) }), 'adversarial_rows_unbacked');
   refused(fx.gate('review', examine(fx, [row(undefined)])), 'adversarial_rows_missing');
+  const extra = all('NOT_APPLICABLE').map((r) => (['behaviour', 'test-effectiveness'].includes(r.subject) ? { ...r, outcome: 'PASS' } : r));
+  refused(fx.gate('review', { ...passReview('rx-1', fx.candidate()), adversarial_rows: extra }), 'adversarial_rows_missing');
   const right = head + `test('${NAME}', () => { assert.equal(apply({ total: 0 }, { id: 'a', amount: 5 }).total, 5); });\n`;
   const r = refused(fx.gate('review', examine(fx, [row({ ...PROBE, source: right })])), 'adversarial_probe_unsupported');
   assert.deepEqual(r.out.subjects, ['repeat-concurrency']);
