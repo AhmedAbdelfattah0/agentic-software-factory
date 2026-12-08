@@ -2324,6 +2324,7 @@ test('ASTF-144: an approved run with no engine state is initialized by the tick,
   await sup.tick(o, deps); // settles the init op, then proceeds to BUILD (a real drive), not another init
   await waitOps();
   await sup.tick(o, deps);
+  await waitOps(); // that tick launches the drive: teardown must not remove the repository while its runner still writes into it
   assert.equal(initOps(J).filter((x) => x.result?.outcome === 'ran').length, 1, 'exactly one init ran');
   assert.ok(Object.values(J().ops).some((x) => x.op === 'drive'), 'the initialized run proceeds to its BUILD drive');
   assert.equal(initOps(J).filter((x) => x.result?.outcome === 'ran').length, 1, 'still one init');

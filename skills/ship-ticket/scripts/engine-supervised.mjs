@@ -30,7 +30,7 @@ export const markerPath = (dir, ticket) => join(dir, `${ticket}.supervised.json`
 function manages(m, ticket) {
   let J = null;
   try { J = JSON.parse(readFileSync(m.journal, 'utf8')); } catch { J = null; }
-  return Boolean(J) && J.wave_id === m.wave_id && !J.blocked?.[ticket] && !J.ship_ready?.[ticket];
+  return Boolean(J) && J.wave_id === m.wave_id && !J.blocked?.[ticket] && !J.ship_ready?.[ticket] && !J.handed_off?.[ticket]; // ASTF-135: a recorded hand-off ends it too
 }
 
 /**

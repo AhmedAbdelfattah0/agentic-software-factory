@@ -93,3 +93,53 @@ test('ASTF-129: a legacy config.memoryBudgetMb keeps its old shape check but is 
   for (const v of [1, 'auto']) assert.doesNotThrow(() => validateEngineDag({ ...base, config: { ...base.config, memoryBudgetMb: v } }), String(v));
   for (const v of ['x', -5, 0, 1.5]) assert.throws(() => validateEngineDag({ ...base, config: { ...base.config, memoryBudgetMb: v } }), { code: 'dag_invalid' }, String(v));
 });
+
+// ---------------------------------------------------------------------------------------------- ASTF-135: factoryDefaults (pure)
+
+const BASE_CFG = { provider: 'claude', base: 'main', testCommands: { proof: { cmd: 'node', args: ['-e', ''] } } };
+const NODE = { id: 'a', promptFile: 'p', writes: ['src/a.txt'] };
+const ON = { placement: 'durable', remote: 'origin', local: null };
+
+test('ASTF-135 factoryDefaults: an eligible run gets pinnedBase { remote } and succession { version: 1 }, nothing else; the input is never mutated', async () => {
+  const { factoryDefaults, validateEngineDag } = await import('./engine-dag.mjs');
+  const cfg = structuredClone(BASE_CFG);
+  const r = factoryDefaults(cfg, [NODE], ON);
+  assert.deepEqual(r, { config: { ...BASE_CFG, pinnedBase: { remote: 'origin' }, succession: { version: 1 } }, applied: ['pinnedBase', 'succession'], skipped: null });
+  assert.deepEqual(cfg, BASE_CFG, 'the approved config object is not changed');
+  assert.ok(validateEngineDag({ schema: 'ship-ticket-engine-dag-v1', config: r.config, nodes: [NODE] }), 'the effective config validates');
+});
+
+test('ASTF-135 factoryDefaults: declared values win (a declared remote, a declared RED environment); a declared succession is used as approved', async () => {
+  const { factoryDefaults } = await import('./engine-dag.mjs');
+  const declared = { ...BASE_CFG, pinnedBase: { remote: 'upstream' }, redEnvironment: { setup: [{ cmd: 'npm', args: ['ci'] }] } };
+  const r = factoryDefaults(declared, [{ ...NODE, redSpecs: [{ file: 's.mjs', name: 'n' }] }], { placement: 'durable', remote: 'upstream', local: null });
+  assert.deepEqual([r.applied, r.config.pinnedBase, r.config.redEnvironment, r.config.succession], [['succession'], { remote: 'upstream' }, declared.redEnvironment, { version: 1 }]);
+  assert.equal(factoryDefaults({ ...BASE_CFG, pinnedBase: { remote: 'origin' }, succession: { version: 1 } }, [NODE], ON).skipped.code, 'declared');
+});
+
+test('ASTF-135 factoryDefaults: every skip reason leaves the config exactly as approved; only a run where RED can never run needs no declared RED environment', async () => {
+  const { factoryDefaults } = await import('./engine-dag.mjs');
+  const red = [{ ...NODE, redSpecs: [{ file: 's.mjs', name: 'n' }] }];
+  const policy2Runner = { ...BASE_CFG, securityPolicy: 2, testCommands: { unit: { cmd: 'node', args: ['--test'], format: 'tap' } } };
+  const cases = [
+    ['legacy_placement', BASE_CFG, [NODE], { ...ON, placement: 'legacy' }],
+    ['repo_identity', { ...BASE_CFG, pinnedBase: { remote: 'origin' }, repoIdentity: true }, [NODE], ON],
+    ['base_unnamed', { ...BASE_CFG, base: undefined }, [NODE], ON],
+    ['base_unnamed', { ...BASE_CFG, base: 'HEAD' }, [NODE], ON],
+    ['red_environment_undeclared', BASE_CFG, red, ON], // a node pins RED specs
+    ['red_environment_undeclared', policy2Runner, [NODE], ON], // policy 2: an addendum may add RED pairs run on the DAG's RED runner
+    ['remote_unresolved', BASE_CFG, [NODE], { ...ON, local: { code: 'remote_unresolved', reason: 'no configured URL' } }], // the pin's own local checks refused
+    ['base_not_a_branch', { ...BASE_CFG, base: 'HEAD~1' }, [NODE], ON], // a base the pinned validation never admits: never a dag_invalid at init
+  ];
+  for (const [code, config, nodes, at] of cases) {
+    const r = factoryDefaults(config, nodes, at);
+    assert.equal(r.skipped?.code, code, JSON.stringify(config));
+    assert.ok(r.config === config && r.applied.length === 0 && typeof r.skipped.reason === 'string' && r.skipped.reason.length > 0, code);
+  }
+  const eligible = (config, nodes = [NODE]) => factoryDefaults(config, nodes, ON).skipped;
+  // RED can never run: policy 2 with no formatted runner, or only an evidence runner (redGate refuses one), and no redSpecs
+  assert.equal(eligible({ ...BASE_CFG, securityPolicy: 2 }), null);
+  assert.equal(eligible({ ...BASE_CFG, securityPolicy: 2, testCommands: { k: { cmd: 'node', args: [], format: 'tap', evidence: { report: 'fd', covers: ['x'], files: false, config_paths: [] } } } }), null);
+  // a declared RED environment makes a RED-bearing run eligible
+  assert.equal(eligible({ ...BASE_CFG, redEnvironment: { setup: [] } }, red), null);
+});

@@ -53,6 +53,7 @@ import { BEGIN, END, parseRunState } from './run-state.mjs';
 import { planDigest, startCheckInRepo } from './brief.mjs';
 import { checkShipReady } from './ship-ready-check.mjs';
 import { enginePaths } from './lib/run-placement.mjs';
+import { redEnvironmentMissing, REDENV_ADVICE } from './lib/red-environment.mjs'; // ASTF-135: pure (no engine internals)
 import { resolvePinned, isSelf, waveRuntimeChoice, readRegular } from './engine-runtime.mjs'; // ASTF-131; readRegular: the one safe read (ASTF-147)
 
 export const WAVE_SCHEMA = 'ship-ticket-wave-v2';
@@ -851,14 +852,16 @@ export function main(argv) {
     const problem = (code, detail) => { process.stdout.write(JSON.stringify({ ok: false, problems: [{ code, detail }] }, null, 2) + '\n'); return 2; };
     if (parts.length && !parts.every((x) => /^[^:\s,]+:[^\s,]+$/.test(x))) return problem('wave_review_routes_invalid', 'a review or planning route list is provider:model[,provider:model...]');
     const routes = named.map(({ role, x }) => { const i = x.indexOf(':'); return { role, provider: x.slice(0, i), model: x.slice(i + 1) }; });
+    let dag = null;
+    if (typeof flags.dag === 'string') try { dag = JSON.parse(readFileSync(join(resolve(flags.repo), flags.dag), 'utf8')); } catch { /* reported below */ }
     // publication needs a base to publish against (BRD 21.6): refused now, while the plan can still name one, not after BUILD
     if ((flags.publication ?? 'pull_request') === 'pull_request') {
-      let dag = null;
-      try { dag = JSON.parse(readFileSync(join(resolve(flags.repo), flags.dag ?? ''), 'utf8')); } catch { /* reported below */ }
       const c = dag?.config;
       if (!(isObjLike(c) && ((typeof c.base === 'string' && c.base !== 'HEAD') || (isObjLike(c.pinnedBase) && c.repoIdentity))))
         return problem('publish_base_unnamed', 'publication needs a named base: pass --dag <the run\'s DAG, readable in --repo> whose config names `base` (not HEAD), or `pinnedBase` with `repoIdentity`, or --publication none');
     }
+    // ASTF-135 (BRD 6.6): the RED-environment rule of preflight and init (one predicate, declared or defaulted succession), before approval
+    if (isObjLike(dag?.config) && redEnvironmentMissing(dag.config, Array.isArray(dag.nodes) ? dag.nodes : [])) return problem('red_environment_required', REDENV_ADVICE);
     const out = singleManifest({ ticket: flags.ticket, runId: flags['run-id'], worktree: resolve(flags.repo), branch: flags.branch, dag: flags.dag, routes, mergeStrategy: flags.merge, publication: flags.publication });
     process.stdout.write(JSON.stringify(out, null, 2) + '\n');
     return out.ok ? 0 : 2;

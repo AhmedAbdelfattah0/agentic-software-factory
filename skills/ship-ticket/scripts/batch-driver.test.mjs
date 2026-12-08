@@ -199,5 +199,6 @@ test('ASTF-153: the supervisor and the publication ops write no queue and no sec
   for (const bad of ['--amend', "'--hard'", "'stash'", "'rebase'", "'checkout'", "'--no-verify'"]) assert.ok(!pub.includes(bad), `publish-ops never uses ${bad}`);
   assert.equal((pub.match(/'commit-tree'/g) ?? []).length, 1, 'exactly one commit is made, with plumbing');
   assert.ok(!/\['commit', '-/.test(pub), 'no `git commit` (no hook can run or change the content)');
-  assert.ok(/'update-ref'[^\n]*oid, s\.merge_base/.test(pub), 'the branch moves only by a compare-and-swap against the merge base');
+  assert.ok(/'update-ref'[^\n]*oid, shipParent\(s\)/.test(pub), 'the branch moves only by a compare-and-swap against the SHIP parent');
+  assert.ok(/const shipParent = \(s\) => s\.parent \?\? s\.merge_base;/.test(pub), 'ASTF-135: the SHIP parent is the merge base, or the checked generation head');
 });

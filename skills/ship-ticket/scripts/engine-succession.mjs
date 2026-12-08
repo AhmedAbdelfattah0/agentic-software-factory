@@ -1,7 +1,8 @@
 /**
  * PR-4b (STAB S3-min, P4): in-run base and candidate succession, opt-in (`config.succession: { version: 1 }`; it needs
  * config.pinnedBase and the durable placement, and records the succession policy twin, engine-policy.mjs SUCCESSION_OFFSET).
- * Node built-ins only. UNQUALIFIED: behind the flag, not activated for any real run by this change (activation is an owner item).
+ * Node built-ins only. Behind the flag; supervised DAGs declare it (ASTF-135: the supervisor's routine base move, supervisor.mjs
+ * baseSyncStep, records its { kind: base } generations through `run-engine succeed`; exercised by supervisor-base-drift.test.mjs).
  *
  * Old path replaced, for opted-in runs only (every other run is unchanged, byte for byte):
  * - "archive the run and start a new one" when the base moves (engine-base-read.mjs pinnedBaseRefusal, engine-identity.mjs

@@ -10,6 +10,7 @@ import { exactExclusions } from './gate.mjs';
 import { BEGIN, END } from './run-state.mjs';
 import { successionEligible } from './engine-policy.mjs';
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
+import { redEnvironmentMissing } from './lib/red-environment.mjs';
 export { BEGIN, END, runStateEvents } from './run-state.mjs';
 /** Digest in the skill's canonical `sha256:<hex>` form (the form real START events carry). */
 export const sha = (data) => 'sha256:' + createHash('sha256').update(data).digest('hex');
@@ -54,7 +55,8 @@ const CONFIG_FIELDS = ['provider', 'modelMap', 'permissionMode', 'billing', 'wid
 CONFIG_FIELDS.push('succession', 'redEnvironment'); // PR-4b (S3-min, P4): opt-in in-run succession and its declared RED environment
 
 /**
- * S-12 (ASTF-6): `config.pinnedBase` ({ remote: <remote name> }, opt-in, never defaulted, bound by the DAG digest) pins the
+ * S-12 (ASTF-6): `config.pinnedBase` ({ remote: <remote name> }, bound by the DAG digest when declared; supplied by init with
+ * config.succession where the run is eligible, ASTF-135 factoryDefaults, recorded in S.config, never in the DAG bytes) pins the
  * run's base at init to the commit the REMOTE names for the base branch (run-engine.mjs init; S.base { remote, identity, ref,
  * sha, merge_base, pinned_at_seq }). Every engine base read goes through baseRef(S): the pinned merge base when the run has
  * one, else config.base (default HEAD), today's read byte for byte. One accessor, so no site reads a local ref while another
@@ -105,6 +107,12 @@ export function legacyApproval(start) {
   const at = start?.approved_at ?? start?.timestamp;
   const t = typeof at === 'string' ? Date.parse(at) : NaN;
   return Number.isFinite(t) && t < Date.parse(SECURITY_POLICY_CUTOFF);
+}
+/** ASTF-135: the same reading for RECOVERY_DEFAULTS_CUTOFF (approved strictly before it; missing or unparseable fails closed). */
+export function recoveryDefaultsLegacy(start) {
+  const at = start?.approved_at ?? start?.timestamp;
+  const t = typeof at === 'string' ? Date.parse(at) : NaN;
+  return Number.isFinite(t) && t < Date.parse(RECOVERY_DEFAULTS_CUTOFF);
 }
 /** Every new branch, event, state key and view field of Wave B is gated on this. */
 export const securityOn = (S) => S?.config?.securityPolicy === 2;
@@ -261,23 +269,27 @@ function validateHostClaimRequired(c, nodeCount, bad) {
   if (!Number.isInteger(c.width)) bad('config.hostClaimRequired needs an explicit config.width (the drive claim weight is min(width, nodes))');
 }
 /**
- * PR-4b (S3-min, P4): `config.succession` (exactly { version: 1 }, opt-in, never defaulted, bound by the DAG digest) records
- * in-run successor generations (engine-succession.mjs) instead of the archive/new-run route. It is allowed exactly where the
- * policy table has a succession twin (engine-policy.mjs successionEligible, the ONE predicate): config.pinnedBase, the durable
- * placement (never config.durableRun false), no config.repoIdentity. `config.redEnvironment` ({ setup: [{ cmd, args? }] },
- * only with succession) declares how the base worktree is prepared before RED renews there (D-RED); an empty setup is an
- * explicit "nothing to install". A node's `redBaseline` [{ path, harness }] (only with succession, on a RED-bearing node) names a
- * designed baseline harness for a file the candidate adds.
+ * PR-4b (S3-min, P4): `config.succession` (exactly { version: 1 }, bound by the DAG digest when declared) records in-run
+ * successor generations (engine-succession.mjs) instead of the archive/new-run route. It is allowed exactly where the policy
+ * table has a succession twin (engine-policy.mjs successionEligible, the ONE predicate): config.pinnedBase, the durable placement
+ * (never config.durableRun false), no config.repoIdentity. ASTF-135: init supplies it (and config.pinnedBase) BY DEFAULT where
+ * the run is eligible (factoryDefaults below). `config.redEnvironment` ({ setup: [{ cmd, args? }] }) declares how the base
+ * worktree is prepared before RED renews there (D-RED); an empty setup is an explicit "nothing to install". It is read only on a
+ * succession run; it may be declared without config.succession where init can supply succession (a durable run without
+ * repoIdentity). A node's `redBaseline` [{ path, harness }] (on a RED-bearing node, same rule) names a designed baseline harness
+ * for a file the candidate adds.
  */
 export const successionOn = (S) => S?.config?.succession !== undefined;
 const successionAllowed = (c) => successionEligible({ pinnedBase: c.pinnedBase !== undefined, durableRun: c.durableRun !== false, repoIdentity: c.repoIdentity !== undefined });
+/** Whether init may supply config.succession to this config (factoryDefaults): a durable run without repoIdentity. */
+const successionSuppliable = (c) => c.durableRun !== false && c.repoIdentity === undefined;
 function validateSuccession(nodes, c, bad) {
   if (c.succession !== undefined) {
     if (!(isObj(c.succession) && Object.keys(c.succession).join() === 'version' && c.succession.version === 1)) bad('config.succession must be exactly { version: 1 }');
     if (!successionAllowed(c)) bad('config.succession needs config.pinnedBase, a durable run (not config.durableRun false) and no config.repoIdentity: a supervised run never reads the HEAD fallback');
   }
   if (c.redEnvironment !== undefined) {
-    if (c.succession === undefined) bad('config.redEnvironment needs config.succession');
+    if (c.succession === undefined && !successionSuppliable(c)) bad('config.redEnvironment needs config.succession (a durable run without config.repoIdentity, where init supplies it)');
     const step = (x) => isObj(x) && Object.keys(x).every(k => ['cmd', 'args'].includes(k)) && typeof x.cmd === 'string' && x.cmd.length > 0
       && (x.args === undefined || strings(x.args));
     if (!(isObj(c.redEnvironment) && Object.keys(c.redEnvironment).join() === 'setup' && Array.isArray(c.redEnvironment.setup) && c.redEnvironment.setup.every(step)))
@@ -285,12 +297,63 @@ function validateSuccession(nodes, c, bad) {
   }
   for (const n of nodes) {
     if (n.redBaseline === undefined) continue;
-    if (c.succession === undefined) bad(`node ${n.id}: redBaseline needs config.succession`);
+    if (c.succession === undefined && !successionSuppliable(c)) bad(`node ${n.id}: redBaseline needs config.succession (a durable run without config.repoIdentity, where init supplies it)`);
     if (!Array.isArray(n.redBaseline) || !n.redBaseline.every(b => isObj(b) && Object.keys(b).sort().join() === 'harness,path' && normalRel(b.path) && normalRel(b.harness) && b.path !== b.harness)
       || new Set(n.redBaseline.map(b => b.path)).size !== n.redBaseline.length)
       bad(`node ${n.id}: redBaseline must be [{ path, harness }] of distinct normalized repository paths`);
     if (!(n.redSpecs ?? []).length) bad(`node ${n.id}: redBaseline belongs to a RED-bearing node (redSpecs)`);
   }
+}
+/**
+ * THE DAG binding of a run (init, and the supervisor before it reads anything the DAG names): the digest of the DAG bytes listed in
+ * the approved narrative (the plan outside its RUN-STATE block), else in exactly one DAG_BOUND event of this run.
+ * -> 'plan' | 'dag_bound' | null (unbound).
+ */
+export function dagBinding(text, events, runId, dagDigest) {
+  const narrative = text.slice(0, text.indexOf(BEGIN)) + text.slice(text.indexOf(END));
+  const listed = narrative.includes(dagDigest) || narrative.includes(dagDigest.replace(/^sha256:/, 'sha256-'));
+  const bound = events.filter(e => e.event === 'DAG_BOUND' && e.run_id === runId);
+  return listed ? 'plan' : bound.length === 1 && normDigest(bound[0].dag_digest) === dagDigest ? 'dag_bound' : null;
+}
+/** ASTF-135: THE predicate of a run that follows its base and owes a declared RED environment (lib/red-environment.mjs, pure). */
+export { REDENV_ADVICE, redEnvironmentMissing } from './lib/red-environment.mjs';
+/**
+ * ASTF-135: runs whose trusted START was approved before this instant were approved before recovery became the default. init keeps
+ * them as approved, never asking for a re-approval: a RED-capable run without a RED environment runs as before (a declared succession
+ * as written; a defaulted one is a recorded skip), and a supplied pin that would change what init admits (a check that reads the base)
+ * is a recorded skip. Later ones are refused at init like at preflight (red_environment_required) and keep every check on the pinned
+ * base. Finalized by the owner at merge, as SECURITY_POLICY_CUTOFF.
+ */
+export const RECOVERY_DEFAULTS_CUTOFF = '2026-12-09T00:00:00.000Z';
+/** The remote a defaulted pin names when the DAG names none (the remote the Factory's workspaces fetch their base from). */
+export const DEFAULT_PIN_REMOTE = 'origin';
+/** The config.base a pinned run may name (validateEngineDag): a branch name; factoryDefaults supplies a pin only to such a base. */
+export const pinnableBase = (b) => typeof b === 'string' && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/.test(b) && !b.includes('..');
+/** ASTF-135: the base branch a config NAMES for its pin's checks (never a candidate's base read: that is baseRef), or null (absent, HEAD). */
+export const namedBase = (c) => { const b = c?.base; return typeof b === 'string' && b !== 'HEAD' ? b : null; };
+/**
+ * ASTF-135 (BRD 6.6, 15.4, 15.5, 18.7): routine base-drift recovery by DEFAULT. Pure: the config init runs `config` with, given its
+ * validated `nodes`, the run's actual `placement` ('durable'|'legacy') and `local` (null, or the { code, reason } refusal of the local
+ * checks the pin itself makes: engine-base-read.mjs pinLocalRefusal). Eligible: no config.succession yet, the durable placement, no
+ * config.repoIdentity, config.base naming a branch, either a declared config.redEnvironment or no RED that can ever run (D-RED runs
+ * every RED of a succession run in an export of the base prepared by that declaration; it is never guessed), and no local refusal.
+ * Then config.pinnedBase { remote } (when absent) and config.succession { version: 1 } are supplied; a declared value always wins and
+ * nothing else changes. -> { config, applied: [field...], skipped: null } | { config (unchanged), applied: [], skipped: { code, reason } }.
+ * The approved DAG bytes, the plan and START are never touched: the effective config is the run's S.config.
+ */
+export function factoryDefaults(config, nodes, { placement, local = null, remote = DEFAULT_PIN_REMOTE }) {
+  const skip = (code, reason) => ({ config, applied: [], skipped: { code, reason } });
+  if (config.succession !== undefined) return skip('declared', 'the approved DAG declares config.succession itself');
+  if (placement !== 'durable') return skip('legacy_placement', 'a legacy (per-worktree) run has no succession twin');
+  if (config.repoIdentity !== undefined) return skip('repo_identity', 'a config.repoIdentity run has no succession twin');
+  if (!(typeof config.base === 'string' && config.base !== 'HEAD')) return skip('base_unnamed', 'config.base names no base branch: there is no remote base to follow');
+  const base = namedBase(config);
+  if (!pinnableBase(base)) return skip('base_not_a_branch', `config.base ${JSON.stringify(base)} is not a branch name a pinned base can follow`);
+  if (redEnvironmentMissing(config, nodes, { placement }))
+    return skip('red_environment_undeclared', 'RED can run in this run and the DAG declares no config.redEnvironment: RED on a moved base would have no prepared base tree');
+  if (local) return skip(local.code, local.reason);
+  const applied = [...(config.pinnedBase === undefined ? ['pinnedBase'] : []), 'succession'];
+  return { config: { ...config, ...(config.pinnedBase === undefined ? { pinnedBase: { remote } } : {}), succession: { version: 1 } }, applied, skipped: null };
 }
 function validateEarlyChecks(c, bad) {
   if (c.earlyChecks === undefined) return;
@@ -419,7 +482,7 @@ export function validateEngineDag(doc, { ticket } = {}) {
   if (c.auditRecord !== undefined && typeof c.auditRecord !== 'boolean') bad('config.auditRecord must be a boolean');
   if (c.pinnedBase !== undefined && !(isObj(c.pinnedBase) && Object.keys(c.pinnedBase).join() === 'remote' && typeof c.pinnedBase.remote === 'string'
     && SAFE_REMOTE.test(c.pinnedBase.remote))) bad('config.pinnedBase must be exactly { remote: <remote name> }');
-  if (c.pinnedBase !== undefined && c.base !== undefined && !(typeof c.base === 'string' && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/.test(c.base) && !c.base.includes('..')))
+  if (c.pinnedBase !== undefined && c.base !== undefined && !pinnableBase(c.base))
     bad('config.pinnedBase needs config.base to be absent, HEAD or a branch name');
   if (c.repoIdentity !== undefined && !(c.repoIdentity === true && c.pinnedBase !== undefined)) bad('config.repoIdentity must be exactly true and needs config.pinnedBase');
   return { schema: DAG_SCHEMA, nodes,
