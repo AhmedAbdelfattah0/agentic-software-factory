@@ -4,13 +4,14 @@
  * recorded (each run's engine state, its supervision marker and that wave's journal). Only ids, codes and paths are printed:
  * never a reason text, a finding or a command's output. Resuming is the user's explicit instruction (SKILL.md "Resume").
  */
-import { readFileSync, readdirSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { durablePaths, legacyPaths, exists } from './lib/run-placement.mjs';
 import { markerPath } from './engine-supervised.mjs';
-import { deliveryOf } from './supervisor.mjs';
+import { deliveryOf, DEFAULT_STATE_DIR } from './supervisor.mjs';
+import { readRegular } from './engine-runtime.mjs';
 
 export const LIST_SCHEMA = 'ship-ticket-run-list-v1';
 const SUPERVISOR = join(dirname(fileURLToPath(import.meta.url)), 'supervisor.mjs');
@@ -20,7 +21,7 @@ const quote = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
 
 /** The parsed JSON of `file`; null when absent; `false` when present and unreadable. */
 function read(file) {
-  try { if (!exists(file)) return null; const v = JSON.parse(readFileSync(file, 'utf8')); return v && typeof v === 'object' ? v : false; } catch { return false; }
+  try { if (!exists(file)) return null; const v = JSON.parse(readRegular(file)); // never blocks on a pipe, never follows a link return v && typeof v === 'object' ? v : false; } catch { return false; }
 }
 const entries = (dir) => { try { return readdirSync(dir); } catch (e) { if (e.code === 'ENOENT') return []; throw e; } };
 
@@ -40,6 +41,27 @@ function recorded(repoRoot) {
   return out;
 }
 
+/** The `run` that resumes a wave, on the journal that records it. */
+function resumeCommand(manifest, journal) {
+  const stateDir = dirname(dirname(journal));
+  return `node ${quote(SUPERVISOR)} run --wave ${quote(manifest)}${stateDir === DEFAULT_STATE_DIR() ? '' : ` --state-dir ${quote(stateDir)}`}`;
+}
+
+/** The tickets of a listed wave that nothing was dispatched for yet (a dependent waiting its turn): in its manifest, with no record. */
+function waiting(rows) {
+  const out = [], seen = new Set(rows.map((r) => r.ticket));
+  for (const r of rows.filter((x) => x.resume)) {
+    const m = read(r.manifest);
+    for (const t of Array.isArray(m?.tickets) ? m.tickets : []) {
+      const key = word(t?.key), runId = word(t?.run_id);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push({ ticket: key, run_id: runId, wave_id: r.wave_id, status: 'not_started', summary: `${key}: approved, waiting for its turn in the wave`, resume: r.resume });
+    }
+  }
+  return out;
+}
+
 /** Where the engine's own state stands, in plain words. */
 function engineStage(S) {
   const nodes = Object.values(S.nodes ?? {});
@@ -51,7 +73,8 @@ function engineStage(S) {
 
 /** One run -> its row, or null when nothing is left of it. */
 function row({ ticket, state, marker }) {
-  const S = read(state), m = read(marker);
+  const S = read(state), recordedMarker = read(marker);
+  const m = S && recordedMarker && recordedMarker.run_id !== S.run_id ? null : recordedMarker; // an earlier run's marker says nothing about this one
   if (S === null && m === null) return null;
   const runId = word(S?.run_id) ?? word(m?.run_id);
   const J = m && typeof m.journal === 'string' ? read(m.journal) : null;
@@ -69,12 +92,15 @@ function row({ ticket, state, marker }) {
       : !S ? ['not_started', 'approved, the engine has not started it']
         : [live ? 'interrupted_or_running' : 'unfinished', `${engineStage(S)}${live ? `; an operation (${word(live.op) ?? 'unknown'}) was started and its result is not collected yet` : ''}`];
   const manifest = typeof mine?.manifest_path === 'string' ? mine.manifest_path : null;
-  return { ...base, status, summary: `${ticket}: ${text}`, resume: manifest ? `node ${quote(SUPERVISOR)} run --wave ${quote(manifest)}` : null };
+  return { ...base, status, summary: `${ticket}: ${text}`, resume: manifest ? resumeCommand(manifest, m.journal) : null, ...(manifest ? { manifest } : {}) };
 }
 
 /** `run-engine.mjs list --repo <dir>`. */
 export function listRuns({ repoRoot }) {
-  const runs = recorded(repoRoot).map(row).filter(Boolean).sort((a, b) => a.ticket.localeCompare(b.ticket));
+  const all = recorded(repoRoot);
+  const found = all.map(row).filter(Boolean);
+  const known = new Set(all.map((x) => x.ticket));
+  const runs = [...found, ...waiting(found).filter((x) => !known.has(x.ticket))].map(({ manifest, ...r }) => r).sort((a, b) => a.ticket.localeCompare(b.ticket));
   return { schema: LIST_SCHEMA, runs, message: runs.length
     ? `${runs.length} unfinished run(s). Nothing is running because of this listing; resume only when the user says so.`
     : 'No unfinished run is recorded for this repository.' };

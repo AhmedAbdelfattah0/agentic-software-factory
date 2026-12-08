@@ -564,7 +564,12 @@ export async function settlePublish(J, ctx, o, sup) {
   const { env } = (deps.opResult ?? opResult)(o); // D10 (RCA-D10-ROUND2): the one owner of a launch op's result
   if (env) {
     for (const until = performance.now() + QUIESCE_WAIT_MS; o.pgid && deps.isAlive(o.pgid) !== false && performance.now() < until;) await delay(50);
-    if (o.pgid && deps.isAlive(o.pgid) !== false) return probeOnce(J, o, 'envelope written but its process group is still alive'); // re-probed next tick
+    // ASTF-168: the command's own conclusive success is not held by a process it left behind (D10: noted, never signalled)
+    if (o.pgid && deps.isAlive(o.pgid) !== false) {
+      const left = o.probe_of ? null : readOut(o.files.out);
+      if (!['done', 'adopted'].includes(left?.outcome)) return probeOnce(J, o, 'envelope written but its process group is still alive'); // re-probed next tick
+      return J.move(o.op_id, 'recorded', { result: { outcome: 'published', how: left.outcome, ...(left.facts ?? {}), leftover_process: { pgid: o.pgid } } }, o.op === 'commit' ? 'after-commit-record' : undefined);
+    }
   } else {
     const id = groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive);
     if (id === 'verified') return o; // still running; the sweep enforces its bound

@@ -14,13 +14,13 @@ import { fixture } from './engine-test-fixture.mjs';
 
 const SKIP = process.platform === 'win32' ? 'process groups and the durable launcher are POSIX here' : false;
 
-function world(t, tickets) {
+function world(t, tickets, o) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sup168-')));
   t.after(() => {
     for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ }
     rmSync(dir, { recursive: true, force: true });
   });
-  return makeWorld(dir, tickets).dir;
+  return makeWorld(dir, tickets, o).dir;
 }
 /** `run` with a virtual clock that moves one minute per pause; ends the test instead of hanging when `run` never returns. */
 function bounded(dir, over = {}, max = 40, each = () => {}) {
@@ -36,7 +36,7 @@ function bounded(dir, over = {}, max = 40, each = () => {}) {
 const done = (o) => { try { process.kill(o.pid, 0); return false; } catch { return true; } };
 
 test('ASTF-168: a finished operation nothing can settle (a leftover process, no valid result, no progress) ends `run` stalled and names it, without signalling or replaying it; independent tickets ship', { skip: SKIP, timeout: 180000 }, async (t) => {
-  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger_lock' } }, { key: 'T2' }]);
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'linger_lock' } }, { key: 'T2' }], { slots: 1 });
   let turn = 0; // as an orphaned `until grep …; do sleep …; done` loop looks: a new process at every look, nothing written
   const r = await bounded(dir, { stallQuietMs: 3 * 60_000, groupCpu: () => String(++turn) }, 14);
   assert.deepEqual([r.code, r.out.outcome], [2, 'stalled'], JSON.stringify(r.out));
@@ -44,7 +44,8 @@ test('ASTF-168: a finished operation nothing can settle (a leftover process, no 
   assert.deepEqual(r.out.reasons.T1.unsettled.map((u) => [u.op, u.pgid]), [[d.op_id, d.pgid]]);
   assert.doesNotThrow(() => process.kill(-d.pgid, 0), 'the leftover group is not signalled');
   assert.equal(effects(dir).filter((e) => e.kind === 'drive' && e.ticket === 'T1').length, 1, 'never replayed');
-  assert.ok(journal(dir).ship_ready.T2, 'the independent ticket continued');
+  for (let i = 0; i < 3 && !journal(dir).ship_ready.T2; i++) await bounded(dir, { stallQuietMs: 3 * 60_000, groupCpu: () => String(++turn) }, 14);
+  assert.ok(journal(dir).ship_ready.T2, 'the independent ticket got the only slot and continued');
 });
 
 test('ASTF-168: a leftover process that is still working is waited for, however long (never cancelled or reported for elapsed time)', { skip: SKIP, timeout: 180000 }, async (t) => {

@@ -877,7 +877,7 @@ const workerAttempt = (a) => a.kind === 'node' || a.kind === 'repair';
  * window. The observation is persisted on the op (`progress`) so the window spans ticks and restarts; any change restarts it.
  */
 async function stalledOp(J, ctx, o, leftover = false) {
-  if (o.spec_kind !== 'agent' && o.spec_kind !== 'engine') return false; // publication and merge ops keep their own settle
+  if (!leftover && o.spec_kind !== 'agent' && o.spec_kind !== 'engine') return false; // publication and merge ops keep their own settle
   const { rec, stalled } = observeProgress(o.progress, opSignature(ctx, o, leftover), ctx.deps.now(), ctx.deps.stallQuietMs ?? STALL_QUIET_MS);
   if (JSON.stringify(rec) !== JSON.stringify(o.progress)) await J.update(o.op_id, { progress: rec });
   return stalled;
@@ -942,6 +942,18 @@ async function cancelStalled(J, ctx, o, reprobe) {
   return J.move(o.op_id, 'recorded', { result: { ...result, cause: 'no_progress', ...evidence } });
 }
 
+/**
+ * ASTF-168 (BRD 17.4, 21.5): an op that is not verifiably running and that this settle could only probe again (any kind) is
+ * still waited for while anything it writes moves (its output, the run's files and records, a live engine worker); after the
+ * quiet window of no such change it is `silent`: no longer running work for `run`, which reports it, or for the slots.
+ * Nothing is signalled, replayed or Blocked; a later settle that does not need to probe clears it.
+ */
+async function noteSilence(J, ctx, o, probesBefore) {
+  if (!o || o.state !== 'acted') return;
+  const silent = (o.probes ?? 0) > probesBefore && await stalledOp(J, ctx, o, true);
+  if (silent !== Boolean(o.silent)) await J.update(o.op_id, { silent });
+}
+
 /** Settle one unsettled op (every tick, before any new effect). */
 async function settle(J, ctx, o, { gateChecked = false } = {}) {
   const { deps } = ctx;
@@ -990,15 +1002,6 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
   // whose group is proven GONE, which no later probe can resolve, keeps the evidence-carrying Block at MAX_PROBES (the owner's
   // hand-off, like a succession call).
   const reprobe = async (note) => { await J.probe(o.op_id, note); return J.op(o.op_id); };
-  // ASTF-168 (BRD 17.4, 21.5): an op that is not verifiably running and cannot be settled is still waited for while anything of it
-  // moves; once nothing it writes (its output, the run's files and records, a live engine worker) changed for the quiet window it is `silent`: no longer counted as running work by
-  // `run`, which then reports it. Nothing is signalled, replayed or Blocked, and any later movement or result counts again.
-  const unsettled = async (note) => {
-    await J.probe(o.op_id, note);
-    const silent = await stalledOp(J, ctx, J.op(o.op_id), true);
-    if (silent !== Boolean(J.op(o.op_id).silent)) await J.update(o.op_id, { silent });
-    return J.op(o.op_id);
-  };
   const bounded = async (code, note) => {
     if (J.doc.blocked[o.ticket]) return o; // Blocked (the actual Block, not the count: probes counted while `unknown` must still Block once gone)
     if (await J.probe(o.op_id, note)) await J.block(o.ticket, code, `op ${o.op_id}: ${note} after ${MAX_PROBES} probes`, { op_id: o.op_id });
@@ -1012,7 +1015,7 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
     if (o.pgid && deps.isAlive(o.pgid) !== false) {
       // D10: a completed op with a valid result is never stalled on cleanup: recorded with a leftover_process note
       // (telemetry, not a Block or a warning); nothing is signalled. Without a valid result the bounded probes stay.
-      if (!VALID_OUTCOMES.has(result.outcome)) return unsettled('envelope written but its process group is still alive');
+      if (!VALID_OUTCOMES.has(result.outcome)) return reprobe('envelope written but its process group is still alive');
       return J.move(o.op_id, 'recorded', { result: { ...result, leftover_process: { pgid: o.pgid } } });
     }
     return J.move(o.op_id, 'recorded', { result });
@@ -1021,7 +1024,7 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
     if (!(await stalledOp(J, ctx, o))) return J.op(o.op_id);
     return cancelStalled(J, ctx, o, reprobe);
   }
-  if (id === 'gone' && o.cancel_survivors?.some((g) => deps.isAlive(g) !== false && !(deps.zombieOnly ?? zombieOnly)(g))) return unsettled('a group a cancel could not end is still alive'); // the root going first does not settle what outlived the cancel
+  if (id === 'gone' && o.cancel_survivors?.some((g) => deps.isAlive(g) !== false && !(deps.zombieOnly ?? zombieOnly)(g))) return reprobe('a group a cancel could not end is still alive'); // the root going first does not settle what outlived the cancel
   if ((o.state === 'acted' || o.op === 'init') && id === 'gone') { // init is idempotent (state_exists), so it is decided from the engine's record even before its release
     // the launcher died without its envelope: the engine's own record decides whether anything took effect
     const result = classify(ctx, o, { exit_code: null, signal: 'no_envelope' });
@@ -1030,7 +1033,7 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
     if (o.collect) return J.move(o.op_id, 'recorded', { result });
     return J.move(o.op_id, 'recorded', { result: { outcome: o.timed_out ? 'timed_out' : 'lost', ...(o.timed_out ? { charged_ms: o.timed_out.charged_ms } : {}) } });
   }
-  if (o.state === 'acted') return unsettled(`group identity ${id}: neither verified running nor proven gone`);
+  if (o.state === 'acted') return reprobe(`group identity ${id}: neither verified running nor proven gone`);
   return id === 'gone' ? bounded('ambiguous_unresolved', `no envelope; group ${id}`) : reprobe(`no envelope; group ${id}`);
 }
 
@@ -1851,7 +1854,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         const held = await environmentHold(J, ctx, o.op_id); // ASTF-172: a settle that failed on the environment is held the same way
         if (held) { out.tickets[o.ticket] = held; continue; } // named even when the ticket is not stepped (its slot went to a peer)
         try {
+          const probes = o.probes ?? 0;
           const s = await settle(J, ctx, o); out.settled.push({ op_id: o.op_id, state: s?.state ?? null });
+          await noteSilence(J, ctx, J.op(o.op_id), probes);
           await environmentRecovered(J, o.op_id, s);
         }
         catch (e) { const r = await caught(J, o.ticket, e, 'settle', 'settle_failed', { op_id: o.op_id }, ctx); if (r?.parked?.startsWith('environment_')) out.tickets[o.ticket] = r; }

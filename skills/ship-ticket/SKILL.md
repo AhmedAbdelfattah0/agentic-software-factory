@@ -983,8 +983,9 @@ message look like completion.
 ## Resume
 
 - **Reopened session** (BRD 18.3): the earlier session ended and the user has not
-  said to resume. First run `run-engine.mjs list --repo <repo>` (read-only) and,
-  for a listed wave, `supervisor.mjs status`. Tell the user in plain language what
+  said to resume. First run `run-engine.mjs list --repo <repo>` (read-only; it
+  lists dispatched work, so for a plan approved but never started, read its
+  RUN-STATE). Tell the user in plain language what
   is unfinished, then **WAIT_FOR_USER** for an explicit resume. Start no `run`, edit
   nothing and change nothing outside until then. A request that itself says to
   resume or continue that work is the resume. Never ask them to repeat the task or
