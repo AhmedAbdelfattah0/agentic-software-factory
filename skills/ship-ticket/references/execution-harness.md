@@ -601,10 +601,11 @@ implementation node's write set and records an ASTF-133 deviation
 the DAG bytes and both digests stay as approved; the review rules on the deviation like
 any other. A path a deviation may never name (a candidate exclusion, a plan root, a git
 directory, another owner's path, a directory) still refuses. Two more are recorded the
-same way: a RED-capable DAG without `config.redEnvironment` starts without following its
-base (no succession), and a control catalog updated after approval is replaced by the
-approved bytes, kept by digest from a pinned runtime or the library's git history; when
-they exist nowhere, `catalog_unavailable` holds that ticket alone. Never edit the DAG or the
+same way: a RED-capable DAG without `config.redEnvironment`
+gets one (the lockfile's frozen install, else no step), and for a control catalog updated
+after approval the approved bytes are kept for that ticket, found by digest in a pinned
+runtime or the library's git history (`security-plan.mjs obligations` takes them with
+`--catalog`); when they exist nowhere, `catalog_unavailable` holds that ticket alone. Never edit the DAG or the
 plan to answer an `init` refusal. `preflight` still refuses before approval.
 
 **Authority classes (ASTF-133, B-08).** `init` records `authority_model: 2`. `authorized_by` is then a

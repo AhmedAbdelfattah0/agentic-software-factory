@@ -192,7 +192,12 @@ test('ASTF-197: a catalog changed after approval runs on the approved one, found
   const earlier = join(fx.repo, '.git', 'ai-skills', 'ship-ticket', 'runtime', 'a'.repeat(64), 'vapt');
   mkdirSync(earlier, { recursive: true });
   cpSync(fx.approved.file, join(earlier, 'controls.json'));
+  await assert.rejects((await fx.engine()).preflight({ repoRoot: fx.repo, ticket: 'T-1', dagFile: fx.dagFile }), (e) => e.code === 'catalog_unavailable', 'preflight reads the installed catalog');
   ok(initOf(fx), 'init');
+  const { storedCatalog } = await import('./engine-runtime.mjs');
+  assert.ok(storedCatalog(fx.repo, 'T-1', fx.approved.loaded.digest));
+  assert.equal(storedCatalog(fx.repo, 'T-2', fx.approved.loaded.digest), null, 'another ticket never reads it');
+  await assert.rejects((await fx.engine()).preflight({ repoRoot: fx.repo, ticket: 'T-1', dagFile: fx.dagFile }), (e) => e.code === 'catalog_unavailable', 'even after it was retained');
   const S = fx.readState();
   assert.equal(S.config.catalogDigest, fx.approved.loaded.digest);
   assert.deepEqual(S.deviations.map((d) => [d.id, d.authorized_by]), [['init-approved-catalog', 'factory:init']]);

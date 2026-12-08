@@ -443,7 +443,7 @@ async function bindSecurity(ctx, config, nodes, start, text, narrative, { correc
     return;
   }
   const sp = await securityPlan();
-  const cat = sp.loadCatalog(catalogOptions(ctx, config));
+  const cat = sp.loadCatalog(catalogOptions(ctx, start ? config : undefined)); // preflight (no START): the installed catalog only
   if (!cat.ok) throw coded('catalog_unavailable', `${cat.code}: ${(cat.reasons ?? []).join('; ')}`);
   if (cat.digest !== config.catalogDigest) throw coded('catalog_unavailable', `config.catalogDigest ${config.catalogDigest} is not the installed catalog ${cat.digest}; re-select and re-approve`);
   const known = new Set(cat.catalog.controls.map(c => c.id));
@@ -513,6 +513,13 @@ function recordCorrections(E, corrections, objective) {
 const surfaceDeviation = ({ node, paths, boundaries }) => ({ id: `init-${node}`.slice(0, 51) + '-' + sha(paths.join('\n')).slice(-12), node, paths,
   reason: `${paths.join(', ')}: approved §3a surface(s) of ${boundaries.join(', ')} that no node of the approved DAG writes; added to node ${node} at init so the approved plan can run` });
 
+const LOCKFILES = [['package-lock.json', 'npm', ['ci']], ['npm-shrinkwrap.json', 'npm', ['ci']], ['pnpm-lock.yaml', 'pnpm', ['install', '--frozen-lockfile']], ['yarn.lock', 'yarn', ['install', '--frozen-lockfile']]];
+/** ASTF-197: the setup steps of a fresh checkout, from the repository's lockfile. */
+function lockfileSetup(repoRoot) {
+  const found = LOCKFILES.find(([file]) => existsSync(join(repoRoot, file)));
+  return found ? [{ cmd: found[1], args: found[2] }] : [];
+}
+
 /** ASTF-165: every mandatory check has a source, or a formatted runner an added verification can use (preflight and init). */
 function requireCheckSources(config) {
   if (config.securityPolicy === 2 && !['sca', 'secrets', 'sast'].every(c => config.securityChecks?.[c])
@@ -580,7 +587,7 @@ export async function preflight(ctx) {
   await bindSecurity(ctx, dag.config, dag.nodes, null, text, narrative);
   const sp = await securityPlan();
   const block = sp.parsePlanSecurityBlock(text);
-  const m = sp.obligationMatrix(sp.loadCatalog(catalogOptions(ctx, dag.config)), block);
+  const m = sp.obligationMatrix(sp.loadCatalog(catalogOptions(ctx)), block);
   if (!m.ok) throw coded(m.code, `the §3a obligation matrix does not verify: ${(m.reasons ?? []).join('; ')}`);
   const stage = await bindStage(ctx, dag.config, dag.nodes, narrative, text);
   requireCheckSources(dag.config); // after the stage rules, as init orders them
@@ -703,10 +710,11 @@ async function initLocked(ctx, placement) {
     try { doc = JSON.parse(raw); } catch { throw coded('dag_invalid', 'DAG is not JSON'); }
     validateEngineDag(doc, { ticket: ctx.ticket }); // the approved DAG as written
     // ASTF-135 (D2) / ASTF-197: preflight refuses a RED-capable plan that follows its base with no declared RED environment. Once such a
-    // plan is approved, the run does not follow its base (a declared succession is left out of the effective config, a default one is
-    // not supplied), so nothing needs the environment; RED and every other check are unchanged. Recorded as a deviation below.
-    const unprepared = redEnvironmentMissing(doc.config, doc.nodes, { placement: E.P.placement }) && !recoveryDefaultsLegacy(start);
-    if (unprepared && doc.config.succession !== undefined) { const { succession: _unused, ...config } = doc.config; doc = { ...doc, config }; }
+    // plan is approved, init supplies the environment in the effective config (the lockfile's frozen install, else none), so base
+    // following, RCA, RED and every other check stay. A setup that does not suffice makes RED refuse, never pass. Recorded below.
+    const unprepared = redEnvironmentMissing(doc.config, doc.nodes, { placement: E.P.placement }) && !recoveryDefaultsLegacy(start)
+      ? { setup: lockfileSetup(ctx.repoRoot) } : null;
+    if (unprepared) doc = { ...doc, config: { ...doc.config, redEnvironment: unprepared } };
     // ASTF-135: routine base-drift recovery by default. The effective config (the approved one plus what factoryDefaults supplies) is
     // what every later step and S.config read, so the policy version and the state agree; the DAG bytes, the plan and START are untouched.
     let defaults = defaultRecovery(ctx.repoRoot, doc, E.P.placement);
@@ -729,8 +737,8 @@ async function initLocked(ctx, placement) {
     const corrections = (await bindSecurity(ctx, dag.config, dag.nodes, start, text, narrative, { correct: true }) ?? []).map(surfaceDeviation);
     const anchor = (dag.nodes.find(n => n.redSpecs?.length) ?? dag.nodes[0]).id;
     if (unprepared) corrections.push({ id: 'init-red-environment', node: anchor, paths: [],
-      reason: 'the approved DAG declares no config.redEnvironment, so this run does not follow its base in-run (no base-drift recovery by succession); RED and every other check are unchanged' });
-    const kept = dag.config.securityPolicy === 2 ? storedCatalog(ctx.repoRoot, dag.config.catalogDigest) : null;
+      reason: `the approved DAG declares no config.redEnvironment: init prepares RED's base checkout with ${unprepared.setup.length ? unprepared.setup.map(s => [s.cmd, ...s.args].join(' ')).join('; ') : 'no setup step (no lockfile)'}` });
+    const kept = dag.config.securityPolicy === 2 ? storedCatalog(ctx.repoRoot, ctx.ticket, dag.config.catalogDigest) : null;
     if (kept && (await securityPlan()).loadCatalog(catalogOptions(ctx)).digest !== dag.config.catalogDigest) corrections.push({ id: 'init-approved-catalog', node: anchor, paths: [],
       reason: `the installed control catalog changed after approval: this run reads the approved catalog ${dag.config.catalogDigest}, so its security obligations are exactly the approved ones` });
     const stage = await bindStage(ctx, dag.config, dag.nodes, narrative, text);

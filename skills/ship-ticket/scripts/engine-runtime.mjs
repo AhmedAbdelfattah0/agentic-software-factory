@@ -204,15 +204,16 @@ export function pinRuntime(repoRoot, skillDir, skillCommit, expected = null) {
 }
 
 const catalogOf = (bytes) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-const catalogPathOf = (repoRoot, digest) => join(dirname(runtimeRoot(repoRoot)), 'catalogs', `${digest.slice(7)}.json`);
+const catalogPathOf = (repoRoot, ticket, digest) => join(dirname(runtimeRoot(repoRoot)), 'catalogs', ticket, `${digest.slice(7)}.json`);
+const isTicket = (t) => typeof t === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(t);
 const isDigest = (d) => typeof d === 'string' && /^sha256:[0-9a-f]{64}$/.test(d);
 const holds = (file, digest) => { try { return lstatSync(file).isFile() && catalogOf(readFileSync(file)) === digest; } catch { return false; } };
 
-/** The retained bytes of the control catalog `digest` in this repository, or null (ASTF-197). */
-export function storedCatalog(repoRoot, digest) {
-  if (!isDigest(digest)) return null;
+/** The bytes of the control catalog `digest` retained for `ticket` (never another ticket's), or null (ASTF-197). */
+export function storedCatalog(repoRoot, ticket, digest) {
+  if (!isDigest(digest) || !isTicket(ticket)) return null;
   let file;
-  try { file = catalogPathOf(repoRoot, digest); } catch { return null; }
+  try { file = catalogPathOf(repoRoot, ticket, digest); } catch { return null; }
   return holds(file, digest) ? file : null;
 }
 
@@ -222,10 +223,10 @@ export function storedCatalog(repoRoot, digest) {
  * digest alone in a pinned runtime of this repository or in the git history of the installed library. Nothing else can be chosen,
  * and `init` still binds the digest to the approved narrative. Bytes that exist nowhere: init refuses as before.
  */
-export function retainCatalog(repoRoot, skillDir, dagFile) {
+export function retainCatalog(repoRoot, ticket, skillDir, dagFile) {
   let want;
   try { want = JSON.parse(readRegular(dagFile, { follow: true }))?.config?.catalogDigest; } catch { return; }
-  if (!isDigest(want) || storedCatalog(repoRoot, want)) return;
+  if (!isDigest(want) || !isTicket(ticket) || storedCatalog(repoRoot, ticket, want)) return;
   const vapt = join(dirname(skillDir), 'vapt');
   if (holds(join(vapt, 'controls.json'), want)) return;
   const root = runtimeRoot(repoRoot);
@@ -243,7 +244,7 @@ export function retainCatalog(repoRoot, skillDir, dagFile) {
     }
   }
   if (!bytes) return;
-  const file = catalogPathOf(repoRoot, want);
+  const file = catalogPathOf(repoRoot, ticket, want);
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(`${file}.${process.pid}`, bytes);
   renameSync(`${file}.${process.pid}`, file);
@@ -432,7 +433,7 @@ export function pinnedEngine(argv, selfUrl, { warn = (m) => process.stderr.write
     let pin;
     try {
       const self = skillDirOf(selfUrl);
-      if (typeof dagFile === 'string') try { retainCatalog(resolve(repo), self, resolve(dagFile)); } catch { /* init refuses catalog_unavailable */ }
+      if (typeof dagFile === 'string') try { retainCatalog(resolve(repo), ticket, self, resolve(dagFile)); } catch { /* init refuses catalog_unavailable */ }
       pin = pinRuntime(resolve(repo), self, pinnedCommit(self) ?? skillCommit(join(self, 'scripts')), ownDigest(selfUrl));
     } catch (e) {
       if (e?.code === 'runtime_source_changed') throw e;

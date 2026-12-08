@@ -553,7 +553,7 @@ async function readSecurity(repoRoot, S) {
   let addenda = [];
   try { addenda = securityEvents(S).addenda.map(a => ({ addendum_id: a.addendum_id, pairs: a.pairs.map(({ node, specs }) => ({ node, specs })) })); } catch { /* read below */ }
   try {
-    const cat = (await securityPlan()).loadCatalog(catalogOptions({ repoRoot }, S?.config));
+    const cat = (await securityPlan()).loadCatalog(catalogOptions({ repoRoot, ticket: S?.ticket }, S?.config));
     if (!cat.ok) return { error: `catalog ${cat.code}`, addenda };
     return { catalog_digest: cat.digest, addendum_set: addenda.map(a => a.addendum_id).sort(), addenda };
   } catch (e) { return { error: e.message, addenda }; }

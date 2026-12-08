@@ -1140,7 +1140,7 @@ test('ASTF-135 C3 (ship-ready path): a challenge owed after an accepted one-revi
   assert.ok(!w.S().challenges[0].source.startsWith(`${old.op_id} `), `the answer given on the old base is never recorded: ${w.S().challenges[0].source}`);
 });
 
-test('ASTF-135 D2: ONE RED-environment rule for a declared and a defaulted succession: preflight and wave.mjs one refuse both; init (durable placement) starts a plan approved after the cutoff without following its base, recorded as a deviation (ASTF-197), and runs an earlier one as approved', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-135 D2: ONE RED-environment rule for a declared and a defaulted succession: preflight and wave.mjs one refuse both; init (durable placement) starts a plan approved after the cutoff with the environment supplied, recorded as a deviation (ASTF-197), and runs an earlier one as approved', { skip: SKIP, timeout: 900000 }, async (t) => {
   const WAVE = join(dirname(fileURLToPath(import.meta.url)), 'wave.mjs');
   const one = (w) => spawnSync(process.execPath, [WAVE, 'one', '--ticket', 'T-1', '--run-id', 'run-1', '--repo', w.wt, '--branch', BRANCH, '--dag', '.specs/plans/T-1.dag.json', '--publication', 'none'], { encoding: 'utf8' });
   for (const declared of [false, true]) {
@@ -1150,7 +1150,7 @@ test('ASTF-135 D2: ONE RED-environment rule for a declared and a defaulted succe
     const o = one(late);
     assert.deepEqual([o.status, JSON.parse(o.stdout).problems?.[0]?.code], [2, 'red_environment_required'], `declared ${declared}: wave.mjs one: ${o.stdout}`);
     await late.run((J) => initOp(J)?.result?.outcome === 'ran' || Boolean(J.blocked['T-1']), 4);
-    assert.deepEqual([late.S().config.succession, late.S().deviations.map((d) => d.id)], [undefined, ['init-red-environment']], `declared ${declared}: init after the cutoff`);
+    assert.deepEqual([late.S().config.succession, late.S().config.redEnvironment, late.S().deviations.map((d) => d.id)], [{ version: 1 }, { setup: [] }, ['init-red-environment']], `declared ${declared}: init after the cutoff`);
     assert.equal(Object.values(late.J().ops).filter((x) => x.op === 'init').length, 1);
     const early = await p2Wave(t, { ...RED_RUN, startAt: '2026-12-01T00:00:00Z', config });
     await early.run((J) => initOp(J)?.result?.outcome === 'ran' || Boolean(J.blocked['T-1']), 4);

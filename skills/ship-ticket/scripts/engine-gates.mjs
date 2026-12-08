@@ -799,7 +799,7 @@ export const securityPlan = async () => (securityPlanModule ??= await import('./
 /** loadCatalog options: the installed catalog, or ctx.catalogFile (an in-process test seam; no CLI flag). */
 export function catalogOptions(ctx, config) {
   // ASTF-197: a run approved against an earlier catalog reads the retained bytes of exactly that digest
-  const file = ctx.catalogFile ?? storedCatalog(ctx.repoRoot, config?.catalogDigest);
+  const file = ctx.catalogFile ?? storedCatalog(ctx.repoRoot, ctx.ticket, config?.catalogDigest);
   return file ? { catalogPath: file } : {};
 }
 
