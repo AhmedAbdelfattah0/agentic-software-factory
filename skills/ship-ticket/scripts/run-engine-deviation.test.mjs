@@ -1535,12 +1535,13 @@ test('Codex-4: a resolved deviation refusal never masks a newer refusal of the s
   assert.deepEqual([n.action, n.facts?.key?.code], ['stop', newer.out.code], `the newer refusal is the one named: ${J(n)}`);
 });
 
-test('D2: a deviation path equal to another node\'s declared write is refused', { skip: WIN_SKIP }, (t) => {
+test('D2 (ASTF-196): a deviation naming another node\'s declared write is accepted as an exact file; that node keeps its directory', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true, config: { testCommands: PROOF }, nodes: [{ id: 'a', writes: ['src/a.txt'] }, { id: 'b', writes: ['src/gen'] }],
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, b: { write: { 'src/gen/x.txt': 'b' } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const r = refused(deviate(fx, { id: 'dev-gen', node: 'a', paths: ['src/gen'] }), 'deviation_invalid');
-  assert.match(r.out.reasons.join(' '), /node b/);
+  ok(deviate(fx, { id: 'dev-gen', node: 'a', paths: ['src/gen'] }));
+  refused(deviate(fx, { id: 'dev-case', node: 'a', paths: ['SRC/Gen'] }), 'deviation_invalid');
+  ok(fx.cli('drive'), 'b still owns what lies under its directory');
 });
 
 test('D3: "already owned" uses the runtime predicate and the paths a deviation actually added', { skip: WIN_SKIP }, (t) => {

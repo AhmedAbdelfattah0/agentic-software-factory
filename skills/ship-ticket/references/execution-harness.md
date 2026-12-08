@@ -1189,6 +1189,10 @@ and the scope record lists its paths as class `deviation`. The supervisor record
 a builder's structured request (`deviation_request` on a failed node: its ownership violation or `needs_outside_ownership`
 paths) and reserves deviation paths like `owns`. In a classed run a RETRY never cancels an owed repair (`repair_owed`) and
 `mark pending->cancelled` never drops a node's owed RED, unit or security evidence (`mark_obligation_owed`).
+A path another node writes (the same file, or inside its directory) is not refused: `node` and its corrective work start only
+after that node is done (a node already ordered after `node` is not waited for), other ready work continues, and the shared
+write is no drift of the other writer. The order is derived from engine state, so a restarted drive keeps it. A second
+spelling of a declared path (case) is `deviation_invalid`.
 
 **`mark`** accepts only `failed->pending` (counted in the node's `retries`: telemetry, never refused by a count, D11) and
 `pending->cancelled`, with a reason. It cannot mark nodes done, create gate
