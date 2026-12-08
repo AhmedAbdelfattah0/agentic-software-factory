@@ -160,7 +160,7 @@ export function childEnv(provider, billing, base = process.env) {
   delete env[SUPERVISOR_ENV]; // ASTF-152: no model (a reviewer, a worker) inherits the supervisor's authority over the run's engine commands
   if (provider === 'claude') {
     env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
-    const own = userSettings(base).env ?? {};
+    const own = scrubbedGitEnv({}, { from: userSettings(base).env ?? {} }); // ASTF-192: settings choose no repository either
     const wanted = (k) => NETWORK_ENV.includes(k.toUpperCase()) || (billing === 'api' && !NOT_AUTH_ENV.test(k));
     const named = process.platform === 'win32' ? (k) => k.toUpperCase() : (k) => k; // Windows names ignore case
     const taken = new Set([...Object.keys(env), SUPERVISOR_ENV].map(named)); // never over the process's own, never the supervisor's authority
