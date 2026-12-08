@@ -3,7 +3,7 @@
  * Not a test file: it builds a temp git repo with an approved plan, a bound DAG, prompts and a
  * fake `claude` CLI on PATH, and helpers that drive the REAL engine CLI (`node run-engine.mjs`).
  */
-import { examSubjects } from './engine-adversarial.mjs';
+import { examSubjects, ALL_SUBJECTS } from './engine-adversarial.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, realpathSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -211,7 +211,7 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
     let S = null;
     try { S = fx.readState(); } catch { return input; }
     // ASTF-166: an original review owes the adversarial examination: a test that names no rows gets a PASS row per subject
-    if (input.kind === 'original' && input.adversarial_rows === undefined && examSubjects(S) && !fx.noExamRows) input = { ...input, adversarial_rows: examRows(S) };
+    if (input.kind === 'original' && input.adversarial_rows === undefined && examSubjects(S) && !fx.noExamRows) input = { ...input, adversarial_rows: examRows() };
     if (!(S?.authority_model === 2 && S.config?.securityPolicy === 2)) return input;
     const given = input.security_rows;
     if (given !== undefined && !Array.isArray(given)) return input;
@@ -460,7 +460,7 @@ export const primaryReview = (candidate, over = {}) => ({ reviewer_identity: 'op
   acceptance_criteria: [{ criterion: 'AC1', outcome: 'PASS', evidence: 'run-engine.test.mjs' }],
   rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/a.txt:1' }],
   parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED', security_outcome: 'PASS',
-  findings: [], overflow: false, outcome: 'PASS', ...over });
+  findings: [], overflow: false, outcome: 'PASS', adversarial_rows: examRows(), ...over }); // a supervised primary carries its own rows (ASTF-166)
 
 export const secondOpinion = (candidate, over = {}) => ({ route: 'codex', reviewer_identity: 'codex:gpt', candidate_id: candidate,
   findings: [], overflow: false, outcome: 'PASS', ...over });
@@ -482,5 +482,5 @@ export const failReview = (rx, candidate, path, promptFile, row = { distinct: tr
 export const confirmReview = (rx, candidate) => ({ review_execution: rx, kind: 'confirmation',
   primary: { reviewer_identity: 'opus:review', candidate_id: candidate, checked_findings: ['F1'], outcome: 'PASS', evidence: 'F1 fixed' } });
 
-/** ASTF-166: a PASS adversarial row for each subject the run's review owes. */
-export const examRows = (S) => examSubjects(S).map((subject) => ({ subject, outcome: 'PASS', evidence: 'fixture: the reviewer examined the built behaviour' }));
+/** ASTF-166: a PASS adversarial row for every subject (a row of the other classification tier is accepted). */
+export function examRows() { return ALL_SUBJECTS.map((subject) => ({ subject, outcome: 'PASS', evidence: 'fixture: the reviewer examined the built behaviour' })); }

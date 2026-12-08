@@ -1408,7 +1408,8 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const input = r.result?.outcome === 'ran' ? agentJson(r) : null;
   if (R.failed.length && isObj(input)) await J.unblocked(t.key, { code: 'review_leg_failed', op_id: r.op_id, attempts_failed: R.failed.length });
   // the reconciler may add dispositions, never replace what the reviewers wrote: whatever it echoes is compared as CONTENT (key order is not content)
-  const echoed = (k, v) => input?.[k] === undefined || sameContent(input[k], v);
+  // ASTF-166: the adversarial rows are the primary's own (taken above, never from the reconciler), so an echo may still carry them
+  const echoed = (k, v) => input?.[k] === undefined || sameContent(isObj(input[k]) ? (({ adversarial_rows: _own, ...r }) => r)(input[k]) : input[k], v);
   const said = isObj(input) ? (input.reconciliation?.dispositions ?? input.dispositions) : null;
   if (!isObj(input) || (input.kind !== undefined && input.kind !== kind) || (input.review_execution !== undefined && input.review_execution !== rx)
     || !echoed('primary', artifacts.primary) || !echoed('second_opinion', artifacts.second_opinion) || !Array.isArray(said))

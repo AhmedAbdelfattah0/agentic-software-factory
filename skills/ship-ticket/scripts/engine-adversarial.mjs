@@ -12,11 +12,11 @@
  * later original drops a probe only by naming its file in a row's `withdraws`, with that row's evidence.
  *
  * LIMITS: without a formatted, non-evidence testCommands runner no probe can run and a FAIL row rests on its finding; a PASS
- * row is the reviewer's judgment. A probe runs in the repository without credential variables and with a temporary HOME;
- * there is no filesystem or network sandbox (the same residual as every test command). A probe that changes the tree does
+ * row, and a withdrawal, are the reviewer's judgment. A probe runs in the repository with an allow-listed environment and a
+ * temporary HOME; there is no filesystem or network sandbox (the same residual as every test command). A probe that changes the tree does
  * not count.
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, statSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, statSync, lstatSync, realpathSync } from 'node:fs';
 import { join, dirname, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { baseCandidate } from './engine-base-read.mjs';
@@ -30,16 +30,17 @@ import { exactRel } from './engine-security-decl.mjs';
 
 const EFFECTIVENESS = 'test-effectiveness';
 const OUTCOMES = ['PASS', 'FAIL', 'NOT_APPLICABLE'];
+export const ALL_SUBJECTS = Object.freeze(['behaviour', 'inputs-boundaries', 'repeat-concurrency', 'partial-failure', 'authority-integrity', EFFECTIVENESS]);
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const filled = (v) => typeof v === 'string' && v.trim().length > 0;
 const no = (code, reasons) => ({ ok: false, code, judgment_point: false, reasons });
 const SHAPE = '[{ subject, outcome: "PASS" | "FAIL" | "NOT_APPLICABLE", evidence, probe?: { file, name, source }, withdraws?: [file] }]';
 /** The gateRed verdicts that say the probe itself shows nothing; any other refusal is the runner's, not the probe's. */
 const NOT_SHOWN = new Set(['spec_not_failing', 'spec_missing', 'non_assertion_failure', 'spec_rewritten', 'spec_skipped']);
-const SECRET = /TOKEN|SECRET|PASSW|API_?KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|COOKIE|^GIT_|^SSH_|^AWS_|^NPM_CONFIG_/i;
+const KEPT = /^(PATH|LANG|LC_[A-Z_]+|TZ|TERM|CI|NODE_ENV|TMPDIR|TEMP|TMP|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT)$/i;
 
-/** A probe is reviewer-written code: it gets no credential variable and a throwaway HOME. */
-const probeEnv = (env, home) => ({ ...Object.fromEntries(Object.entries(proofEnv(env)).filter(([k]) => !SECRET.test(k))), HOME: home, USERPROFILE: home });
+/** A probe is reviewer-written code: it gets only the variables a test runner needs and a throwaway HOME. */
+const probeEnv = (env, home) => ({ ...Object.fromEntries(Object.entries(proofEnv(env)).filter(([k]) => KEPT.test(k))), HOME: home, USERPROFILE: home });
 async function sealed(E, fn) {
   const home = mkdtempSync(join(tmpdir(), 'ship-probe-home-'));
   try { return await fn(probeEnv(E.ctx.env ?? process.env, home)); } finally { rmSync(home, { recursive: true, force: true }); }
@@ -53,6 +54,8 @@ function inRepo(root, file) {
   const real = realpathSync(d), top = realpathSync(root);
   return real === top || (real.startsWith(top + sep) && !real.slice(top.length).split(sep).some((x) => x.toLowerCase() === '.git'));
 }
+const present = (p) => { try { return Boolean(lstatSync(p)); } catch { return false; } };
+const regular = (p) => { try { return lstatSync(p).isFile(); } catch { return false; } };
 const treeMoved = (E, candidate) => baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions).candidate_id !== candidate;
 
 export const adversarialOn = (S) => S?.adversarial === 1;
@@ -73,10 +76,11 @@ export function examRefusal(S, root, input, rows) {
   const want = input?.kind === 'original' ? examSubjects(S) : null;
   if (!want) return null;
   const missing = (why) => no('adversarial_rows_missing', [`the original review must carry adversarial_rows ${SHAPE}, one per subject ${want.join(', ')}: ${why}`]);
-  if (!Array.isArray(rows) || rows.some((r) => !isObj(r) || !OUTCOMES.includes(r.outcome) || !filled(r.evidence)
-    || (r.withdraws !== undefined && !(Array.isArray(r.withdraws) && r.withdraws.every(filled))))) return missing('a row is absent or malformed');
+  const malformed = (r) => !isObj(r) || !OUTCOMES.includes(r.outcome) || !filled(r.evidence) || (r.withdraws !== undefined && !(Array.isArray(r.withdraws) && r.withdraws.every(filled)));
+  if (!Array.isArray(rows)) return missing('no rows');
+  if (rows.some(malformed)) return { ...missing('a row is malformed'), subjects: rows.filter(malformed).map((r) => r?.subject).filter(filled) };
   const got = rows.map((r) => r.subject);
-  const absent = want.filter((s) => !got.includes(s)), odd = got.filter((s, i) => !want.includes(s) || got.indexOf(s) !== i);
+  const absent = want.filter((s) => !got.includes(s)), odd = got.filter((s, i) => !ALL_SUBJECTS.includes(s) || got.indexOf(s) !== i);
   if (absent.length || odd.length) return missing(`missing ${absent.join(', ') || 'none'}, unknown or repeated ${odd.join(', ') || 'none'}`);
   const scenarios = rows.filter((r) => r.subject !== EFFECTIVENESS);
   if (rows.some((r) => r.subject === EFFECTIVENESS && r.outcome === 'NOT_APPLICABLE') || scenarios.every((r) => r.outcome === 'NOT_APPLICABLE'))
@@ -91,7 +95,7 @@ export function examRefusal(S, root, input, rows) {
     const p = r.probe;
     if (!isObj(p) || !filled(p.name) || !filled(p.source) || !inRepo(root, p.file))
       return { ...missing(`the FAIL row ${r.subject} needs probe { file, name, source }: a new test file in the repository that fails on this candidate`), subjects: [r.subject] };
-    if (existsSync(join(root, p.file))) return { ...missing(`probe file ${p.file} already exists: a probe is a new test file`), subjects: [r.subject] };
+    if (present(join(root, p.file))) return { ...missing(`probe file ${p.file} already exists: a probe is a new test file`), subjects: [r.subject] };
   }
   return null;
 }
@@ -168,7 +172,10 @@ export async function probeDefects(E, input, rows, candidate) {
       if (!NOT_SHOWN.has(v.code)) { const { state: _state, ...out } = v; return out; } // the runner's refusal, not the probe's
       return unsupported(`does not show the defect on this candidate (${v.code}): ${v.reasons.join('; ')}`);
     }
-    if (treeMoved(E, candidate)) return unsupported('changed the work tree: a probe only reads it');
+    if (treeMoved(E, candidate)) {
+      delete E.S.gates.red_adversarial[`${input.review_execution}/${r.subject}`];
+      return unsupported('changed the work tree: a probe only reads it');
+    }
     r.first_failure = { candidate_id: candidate, attempt_id: v.evidence.attempt_id, spec_digest: v.evidence.spec_digests[spec.file] };
   }
   return null;
@@ -192,7 +199,7 @@ async function openProbes(E, candidate) {
   for (const r of owedProbes(E.S)) {
     const spec = { file: r.probe.file, name: r.probe.name };
     const [committed, recorded] = await sealed(E, async (env) => {
-      const c = existsSync(join(E.ctx.repoRoot, spec.file)) ? await runSpec(E, runner, spec, env) : 'missing';
+      const c = regular(join(E.ctx.repoRoot, spec.file)) ? await runSpec(E, runner, spec, env) : 'missing';
       return [c, c === 'pass' ? await withProbe(E, r.probe, () => runSpec(E, runner, spec, env)) : 'unrun'];
     });
     if (committed !== 'pass' || recorded !== 'pass') open.push(`${r.subject}: ${spec.file} "${spec.name}" is ${committed !== 'pass' ? `${committed} as committed` : `${recorded} as first recorded`}`);

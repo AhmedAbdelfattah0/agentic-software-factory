@@ -542,6 +542,7 @@ test('P4-10 guards: a run without the flag keeps the frozen route, refusals and 
   ok(legacy348.cli('init', { dag: legacy348.dagFile }));
   assert.equal(stateOf(legacy348).policy_version, 17, 'a pinned durable run without the flag keeps its version');
   ok(legacy348.cli('drive'));
+  legacy348.noExamRows = true; // the byte-pinned refusal names only the field under test
   refused(legacy348.gate('red', { node: 'r', command: 'unit' }), 'non_assertion_failure'); // the frozen parser refuses the 348 shape
   // `generation` on a run without the flag: the frozen unknown-field refusal, byte for byte
   const gen = legacy348.gate('review', { ...passReview('rx1', 'sha256:x'), generation: 1 });

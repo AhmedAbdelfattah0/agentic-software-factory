@@ -455,7 +455,7 @@ candidate with the first formatted `testCommands` runner and it must fail by ass
 commits the probe and fixes the cause; the confirmation (the engine turns a reviewer PASS into FAIL) and `gate ship-ready`
 require both the committed file and the recorded source to pass. The obligation survives RETRY, succession and
 deviations: a later original drops a probe only by naming its file in a row's `withdraws`, with evidence. A probe runs
-without credential variables and with a temporary HOME (there is no filesystem or network sandbox), and one that changes
+with an allow-listed environment and a temporary HOME (there is no filesystem or network sandbox), and one that changes
 the work tree does not count. A refused row that the engine could not accept is not carried into the fresh review; its
 finding is. Refusals: `adversarial_rows_missing`,
 `adversarial_rows_unbacked`, and at ship-ready `adversarial_unexamined`, `adversarial_unfixed`. The supervisor collects a

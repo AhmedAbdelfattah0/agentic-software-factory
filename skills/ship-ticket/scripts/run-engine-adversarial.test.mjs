@@ -34,8 +34,7 @@ function built(t, repair = { 'src/ledger.mjs': FIXED, [PROBE.file]: PROBE.source
   return fx;
 }
 const examine = (fx, rows) => {
-  const S = fx.readState();
-  return { ...failReview('rx-1', fx.candidate(), 'src/ledger.mjs', fx.prompt('fix')), adversarial_rows: examRows(S).map((r) => rows.find((x) => x.subject === r.subject) ?? r) };
+  return { ...failReview('rx-1', fx.candidate(), 'src/ledger.mjs', fx.prompt('fix')), adversarial_rows: examRows().map((r) => rows.find((x) => x.subject === r.subject) ?? r) };
 };
 
 test('A1 a defect the ordinary test misses fails the post-BUILD probe, is fixed and shipped; the first failure is kept unchanged', { skip: SKIP }, (t) => {
@@ -76,7 +75,7 @@ test('A3 fail closed: no rows, unsupported findings and unbacked rows are refuse
   const fx = built(t);
   fx.noExamRows = true;
   refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'adversarial_rows_missing');
-  const all = (outcome) => examRows(fx.readState()).map((r) => ({ ...r, outcome }));
+  const all = (outcome) => examRows().map((r) => ({ ...r, outcome }));
   refused(fx.gate('review', { ...passReview('rx-1', fx.candidate()), adversarial_rows: all('NOT_APPLICABLE') }), 'adversarial_rows_missing');
   refused(fx.gate('review', { ...passReview('rx-1', fx.candidate()), adversarial_rows: all('PASS').map((r) => (r.subject === 'test-effectiveness' ? { ...r, outcome: 'FAIL' } : r)) }), 'adversarial_rows_unbacked');
   refused(fx.gate('review', examine(fx, [row(undefined)])), 'adversarial_rows_missing');
@@ -90,12 +89,16 @@ test('A3 fail closed: no rows, unsupported findings and unbacked rows are refuse
 
 test('A8 a probe cannot leave the repository, keep a changed tree, or see a credential', { skip: SKIP }, (t) => {
   const fx = built(t);
-  fx.env.DEPLOY_API_TOKEN = 'secret';
+  fx.env.DATABASE_URL = 'secret';
   for (const file of ['.Git/hooks/pre-push', '../out.test.mjs']) refused(fx.gate('review', examine(fx, [row({ ...PROBE, file })])), 'adversarial_rows_missing');
   symlinkSync(fx.root, join(fx.repo, 'link'));
   refused(fx.gate('review', examine(fx, [row({ ...PROBE, file: 'link/out.test.mjs' })])), 'adversarial_rows_missing');
   rmSync(join(fx.repo, 'link'));
-  const leak = PROBE.source + "test('env', () => assert.notEqual(process.env.DEPLOY_API_TOKEN, 'secret'));\n";
+  symlinkSync(join(fx.root, 'nowhere.mjs'), join(fx.repo, 'test/dangling.test.mjs'));
+  refused(fx.gate('review', examine(fx, [row({ ...PROBE, file: 'test/dangling.test.mjs' })])), 'adversarial_rows_missing');
+  rmSync(join(fx.repo, 'test/dangling.test.mjs'));
+  assert.ok(!existsSync(join(fx.root, 'nowhere.mjs')));
+  const leak = PROBE.source + "test('env', () => assert.notEqual(process.env.DATABASE_URL, 'secret'));\n";
   refused(fx.gate('review', examine(fx, [row({ ...PROBE, name: 'env', source: leak })]) ), 'adversarial_probe_unsupported') ;
   const writes = PROBE.source.replace("test('", "(await import('node:fs')).writeFileSync('src/extra.txt', 'x');\ntest('");
   refused(fx.gate('review', examine(fx, [row({ ...PROBE, source: writes })])), 'adversarial_probe_unsupported');
