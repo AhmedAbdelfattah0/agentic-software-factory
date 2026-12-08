@@ -219,3 +219,16 @@ test('plan.md, understand.md and cross-model.md additions', () => {
   has(understand, 'A sprint, board or iteration link, or an explicit ticket list for an extended run, is read through [sprint.md](sprint.md) (intake), not as one ticket.');
   has(cross, 'Before an extended run, check this availability for the whole run; if neither route can run, do not start');
 });
+
+test('ASTF-161: the five task sources, the #N rule, safe ids and local failures', () => {
+  for (const row of ['| **Jira** |', '| **Azure DevOps** |', '| **GitHub Issues** |', '| **Markdown** |', '| **Direct request** |']) has(understand, row);
+  has(understand, 'its acceptance-criteria section is the criteria');
+  has(understand, '**A bare `N` or `#N` names no source by itself.**');
+  has(understand, 'Anything else, or evidence that disagrees, is ambiguous: ask.');
+  assert.ok(!understand.includes('a bare number `1234`, `#1234`'), 'a number is never mapped to Azure DevOps by its shape');
+  has(understand, '`gh-<N>` for a GitHub issue; `md-<slug>` for a Markdown document');
+  has(understand, 'A transient remote failure (timeout, 5xx, rate limit) is retried and stays local to that item');
+  has(sprint, '**GitHub Issues:** a milestone or issue list');
+  has(sprint, '**Markdown and direct requests:**');
+  has(plan, 'No tracker item is closed for <KEY>: its source has none (tracker_sync false).');
+});

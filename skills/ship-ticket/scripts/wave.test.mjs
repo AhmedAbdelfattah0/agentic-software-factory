@@ -1080,3 +1080,19 @@ test('ASTF-147: a FIFO at the manifest path never blocks runtime selection, veri
     assert.deepEqual([JSON.parse(e.stdout).error, JSON.parse(e.stdout).code], [true, 'not_a_repo'], 'the code the supervisor classifies a no-effect refusal by');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('ASTF-161: tracker_sync false is digest-bound, only for a source with no item, and absent by default', () => {
+  const base = { runId: 'run-1', worktree: '/w/t1', branch: 'feat/a', routes: [] };
+  const plain = real.singleManifest({ ...base, ticket: 'md-export' });
+  assert.ok(plain.ok && !plain.text.includes('tracker_sync') && plain.tracker_note === undefined, 'a default manifest keeps its bytes');
+  const off = real.singleManifest({ ...base, ticket: 'md-export', trackerSync: false });
+  assert.ok(off.ok, JSON.stringify(off.problems));
+  assert.equal(JSON.parse(off.text).tickets[0].tracker_sync, false);
+  assert.notEqual(off.digest, plain.digest, 'the approval binds the choice');
+  assert.match(off.tracker_note, /^No tracker item is closed for md-export/);
+  assert.ok(real.singleManifest({ ...base, ticket: 'req-0a1b2c3d4e', trackerSync: false }).ok);
+  for (const ticket of ['ABC-12', '1234', 'gh-7']) {
+    const r = real.singleManifest({ ...base, ticket, trackerSync: false });
+    assert.deepEqual([r.ok, r.problems?.map((p) => p.code)], [false, ['wave_tracker_sync_invalid']], `${ticket} has an item that must be closed`);
+  }
+});

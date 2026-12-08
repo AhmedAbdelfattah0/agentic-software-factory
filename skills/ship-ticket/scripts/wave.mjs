@@ -12,7 +12,8 @@
  *   { schema, wave_id, endpoint:'SHIP_READY', release_mode?:'manual', heavy_slots:1..32 (agreed slots), merge_strategy?, width_reason?,
  *     tickets:[{ key, plan, run_id, worktree, branch, deps[], dep_mode:'merged', resources[],
  *                priority?:uint (higher first, default 0), owns?:[repo-relative path], owner_required?:boolean, wave?:label,
- *                dag?:path (ASTF-144: the bound DAG file the supervisor passes to the engine's own `init`, which refuses an unapproved or unbound one) }] }
+ *                dag?:path (ASTF-144: the bound DAG file the supervisor passes to the engine's own `init`, which refuses an unapproved or unbound one),
+ *                tracker_sync?:boolean (ASTF-161: false = the task's source has no item to close; `md-`/`req-` keys only; absent = true) }] }
  * `release_mode` is RESERVED (addendum 2026-11-23e): absent means `manual`; only `manual` is accepted in v1.
  * PR-5 adds two optional keys: `merge_strategy` ('owner' | 'automatic', absent = owner) and `width_reason` (one line).
  * PR-5b (S7 Option A) adds the optional `review_routes`: an ORDERED, owner-configured list of generic review routes
@@ -120,7 +121,9 @@ const WAVE_LINE = /^wave: (\S+) (sha256:[0-9a-f]{64})$/;
 const TICKET_SCHEMA = { object: {
   key: 'string', plan: 'string', run_id: 'string', worktree: 'string', branch: 'string', deps: { arrayOf: 'string' },
   dep_mode: { enum: [...DEP_MODES, ...RETIRED_DEP_MODES] }, resources: { arrayOf: 'string' },
-  priority: '?uint', owns: { arrayOf: 'string', optional: true }, owner_required: '?boolean', merge_class: MERGE_CLASS_SCHEMA, wave: '?string', dag: '?string' } };
+  priority: '?uint', owns: { arrayOf: 'string', optional: true }, owner_required: '?boolean', merge_class: MERGE_CLASS_SCHEMA, wave: '?string', dag: '?string', tracker_sync: '?boolean' } };
+/** ASTF-161: only these ids (understand.md "Task sources": a Markdown document, a direct request) have no external item to close. */
+export const NO_ITEM_KEY = /^(md|req)-/;
 // ASTF-158: the owner-authorized, project-native way to run a deployment that needs an explicit trigger: per environment, one of the
 // project's own workflow files (dispatched on the base branch) or one argv command (run at the base tip). Part of the digest-bound
 // approved manifest, so it is exactly what the owner authorized; an environment without an entry is only adopted, never triggered.
@@ -246,6 +249,8 @@ export function validateManifest(m) {
     const tk = t.key;
     if (!SAFE_ID.test(tk)) add('wave_key_invalid', 'ticket key must be a safe id', String(tk));
     if (!SAFE_ID.test(t.run_id)) add('wave_run_id_invalid', 'run_id must be a safe id', tk);
+    // ASTF-161: a tracker item (Jira, Azure DevOps, GitHub) can never be left unclosed by this field
+    if (t.tracker_sync === false && !NO_ITEM_KEY.test(tk)) add('wave_tracker_sync_invalid', 'tracker_sync false is only for a task with no external item: a md- (Markdown document) or req- (direct request) key', tk);
     if (RETIRED_DEP_MODES.includes(t.dep_mode)) add('wave_dep_mode_retired', `dep_mode ${t.dep_mode} is retired: a code dependency needs its prerequisite MERGED into the required base, never SHIP_READY or an unmerged SHIPPED (PO 2026-12-03); declare dep_mode merged`, tk);
     if (t.wave !== undefined && !SAFE_WAVE_ID.test(t.wave)) add('wave_label_invalid', 'wave (a presentation label) must be a safe id', tk);
     if (t.dag !== undefined && t.dag !== null && (!safeRelPath(t.dag) || !t.dag.endsWith('.json'))) add('wave_path_unsafe', `dag ${JSON.stringify(t.dag)} must be a safe repo-relative .json path (inside the worktree, like the plan)`, tk); // ASTF-144: the bound DAG init is given
@@ -906,14 +911,15 @@ export function waveLabels(manifest) {
  * the `wave:` line in the plan narrative BEFORE the one plan approval, so the approval binds it exactly as for any wave.
  * `routes` = the owner's ordered second-opinion routes [{ provider, model }]. -> { ok, wave_id, file, text, digest, wave_line } | { ok: false, problems }
  */
-export function singleManifest({ ticket, runId, worktree, branch, dag, routes, mergeStrategy = DEFAULT_MERGE_STRATEGY, publication = 'pull_request', resources = [] }) {
+export function singleManifest({ ticket, runId, worktree, branch, dag, routes, mergeStrategy = DEFAULT_MERGE_STRATEGY, publication = 'pull_request', resources = [], trackerSync = true }) {
   const wave_id = `${ticket}-${runId}`.slice(0, 64);
   const manifest = { schema: WAVE_SCHEMA, wave_id, endpoint: ENDPOINT, heavy_slots: 1, ...(mergeStrategy !== DEFAULT_MERGE_STRATEGY ? { merge_strategy: mergeStrategy } : {}),
     review_routes: (routes ?? []).map((r) => ({ role: r.role ?? 'second_opinion', provider: r.provider, model: r.model })), publication,
-    tickets: [{ key: ticket, plan: `.specs/plans/${ticket}.md`, run_id: runId, worktree, branch, deps: [], dep_mode: 'merged', resources, ...(dag ? { dag } : {}) }] };
+    tickets: [{ key: ticket, plan: `.specs/plans/${ticket}.md`, run_id: runId, worktree, branch, deps: [], dep_mode: 'merged', resources, ...(dag ? { dag } : {}), ...(trackerSync === false ? { tracker_sync: false } : {}) }] };
   const text = JSON.stringify(manifest, null, 2) + '\n';
   const parsed = parseManifest(text);
-  return parsed.ok ? { ok: true, wave_id, file: `${wave_id}.wave.json`, text, digest: parsed.digest, wave_line: `wave: ${wave_id} ${parsed.digest}` } : { ok: false, problems: parsed.problems };
+  return parsed.ok ? { ok: true, wave_id, file: `${wave_id}.wave.json`, text, digest: parsed.digest, wave_line: `wave: ${wave_id} ${parsed.digest}`,
+    ...(trackerSync === false ? { tracker_note: `No tracker item is closed for ${ticket}: its source has none (tracker_sync false).` } : {}) } : { ok: false, problems: parsed.problems };
 }
 
 const isObjLike = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -929,8 +935,9 @@ export function main(argv) {
   }
   if (cmd === 'one') { // ASTF-152: prints the one-ticket manifest and its plan line (writes nothing; the planner saves them before approval)
     const need = ['ticket', 'run-id', 'repo', 'branch'];
-    const extra = Object.keys(flags).filter((k) => ![...need, 'second-opinion', 'planner', 'plan-challenger', 'dag', 'merge', 'publication'].includes(k));
-    if (need.some((k) => typeof flags[k] !== 'string') || extra.length) throw Object.assign(new Error('Usage: wave.mjs one --ticket <KEY> --run-id <id> --repo <worktree> --branch <branch> [--second-opinion <provider:model>[,<provider:model>...]] [--planner <routes>] [--plan-challenger <routes>] [--dag <repo-relative .json>] [--merge owner|automatic] [--publication pull_request|none]'), { usage: true });
+    const extra = Object.keys(flags).filter((k) => ![...need, 'second-opinion', 'planner', 'plan-challenger', 'dag', 'merge', 'publication', 'tracker-sync'].includes(k));
+    if (need.some((k) => typeof flags[k] !== 'string') || extra.length) throw Object.assign(new Error('Usage: wave.mjs one --ticket <KEY> --run-id <id> --repo <worktree> --branch <branch> [--second-opinion <provider:model>[,<provider:model>...]] [--planner <routes>] [--plan-challenger <routes>] [--dag <repo-relative .json>] [--merge owner|automatic] [--publication pull_request|none] [--tracker-sync true|false]'), { usage: true });
+    if (flags['tracker-sync'] !== undefined && !['true', 'false'].includes(flags['tracker-sync'])) throw Object.assign(new Error('--tracker-sync is true or false'), { usage: true });
     const named = [['second-opinion', 'second_opinion'], ['planner', 'planner'], ['plan-challenger', 'plan_challenger']].flatMap(([flag, role]) => (typeof flags[flag] === 'string' ? flags[flag].split(',') : []).map((x) => ({ role, x }))); // all optional (ASTF-139)
     const parts = named.map((n) => n.x);
     const problem = (code, detail) => { process.stdout.write(JSON.stringify({ ok: false, problems: [{ code, detail }] }, null, 2) + '\n'); return 2; };
@@ -946,7 +953,7 @@ export function main(argv) {
     }
     // ASTF-135 (BRD 6.6): the RED-environment rule of preflight and init (one predicate, declared or defaulted succession), before approval
     if (isObjLike(dag?.config) && redEnvironmentMissing(dag.config, Array.isArray(dag.nodes) ? dag.nodes : [])) return problem('red_environment_required', REDENV_ADVICE);
-    const out = singleManifest({ ticket: flags.ticket, runId: flags['run-id'], worktree: resolve(flags.repo), branch: flags.branch, dag: flags.dag, routes, mergeStrategy: flags.merge, publication: flags.publication,
+    const out = singleManifest({ ticket: flags.ticket, runId: flags['run-id'], worktree: resolve(flags.repo), branch: flags.branch, dag: flags.dag, routes, mergeStrategy: flags.merge, publication: flags.publication, trackerSync: flags['tracker-sync'] !== 'false',
       // ASTF-185: what the plan's DAG nodes declare exclusive is the ticket's claim too, bound by the one approval
       resources: [...new Set((Array.isArray(dag?.nodes) ? dag.nodes : []).flatMap((n) => (Array.isArray(n?.resources) ? n.resources : [])).map(claimName))].sort() });
     process.stdout.write(JSON.stringify(out, null, 2) + '\n');

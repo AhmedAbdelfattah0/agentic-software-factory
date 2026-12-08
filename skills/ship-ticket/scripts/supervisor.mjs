@@ -3072,7 +3072,7 @@ export function deliveryOf(r, obs) {
     return { wait: 'deployment', moving, why: { deployment: d?.state ?? 'pending', environments: Object.fromEntries(entries.map(([k, e]) => [k, e.reason ?? e.state])) } };
   }
   if (r.tracker === 'due') return { end: 'tracker_due', why: { tracker: 'due' } };
-  if (r.tracker !== 'closed') return { wait: 'tracker' };
+  if (r.tracker !== 'closed' && r.tracker !== 'not_applicable') return { wait: 'tracker' };
   return r.cleanup?.outcome === 'cleaned' ? { end: 'shipped' } : { wait: 'cleanup', why: { cleanup: r.cleanup?.reason ?? null } };
 }
 
@@ -3538,7 +3538,7 @@ export async function trackerDone({ manifestPath, stateDir = DEFAULT_STATE_DIR()
   const paths = journalPaths(stateDir, w.manifest.wave_id);
   return withJournal(paths, w.manifest.wave_id, async (J) => {
     const rec = J.doc.ship_ready[ticket];
-    if (!rec?.tracker) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', reason: 'no tracker closure is due for this ticket' } };
+    if (!rec?.tracker || rec.tracker === 'not_applicable') return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', reason: 'no tracker closure is due for this ticket' } };
     if (rec.tracker !== 'closed') { rec.tracker = 'closed'; await J.commit(); }
     return { code: 0, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_closed', ticket } };
   }, { hooks: deps.hooks });
