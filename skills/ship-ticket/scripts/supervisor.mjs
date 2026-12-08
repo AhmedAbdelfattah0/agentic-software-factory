@@ -586,21 +586,24 @@ const live = (o) => o.state !== 'recorded';
 const opsOf = (J, key) => Object.values(J.doc.ops).filter((o) => o.ticket === key);
 /** ASTF-198: every ticket with work under way and no delivery record yet, observed for meaningful progress (wait-report.mjs). */
 function reportWaits(J, ctx, manifest, out) {
-  const waits = (J.doc.waits ??= {});
+  const waits = (J.doc.waits ??= {}), now = ctx.deps.now(), quietMs = ctx.deps.waitQuietMs ?? STALL_QUIET_MS; // report only: never the cancel window
   for (const t of manifest.tickets) {
-    const key = t.key, ops = opsOf(J, key);
-    if (J.doc.blocked[key] || J.doc.ship_ready[key] || J.doc.handed_off?.[key] || !ops.length || !ctx.ticket(key)) { delete waits[key]; continue; }
+    const key = t.key, ops = opsOf(J, key), rec = J.doc.ship_ready[key];
+    const delivery = rec ? deliveryOf(rec, out.deployment?.[key]) : null; // a delivery still waited for after SHIPPED is a wait too
+    if (J.doc.blocked[key] || (rec ? !delivery?.wait : J.doc.handed_off?.[key]) || !ops.length || !ctx.ticket(key)) { delete waits[key]; continue; }
+    // the results are read at most about once a minute: each read is several git calls under the journal lock
+    if (waits[key] && now - waits[key].at < Math.min(60_000, quietMs / 10)) { if (waits[key].report) (out.persistent_waits ??= {})[key] = waits[key].report; continue; }
     let results = null;
     try {
-      const T = ctx.ticket(key), S = ctx.deps.readState(T), fp = stallFp(ctx, T, S);
+      const T = ctx.ticket(key), S = rec ? null : ctx.deps.readState(T), fp = rec ? '' : stallFp(ctx, T, S);
       if (fp != null) results = digest([fp, Object.entries(S?.nodes ?? {}).map(([k, n]) => [k, n.state]), reviewRecordsOf(S ?? {}).length, (S?.deviations ?? []).length, Boolean(S?.ship_ready),
-        J.doc.ci_recovery?.[key]?.head ?? null, J.doc.ci_recovery?.[key]?.reason ?? null, ops.filter((o) => ['publish', 'merge'].includes(o.spec_kind) && o.state === 'recorded' && o.result?.outcome === 'published').length]);
+        J.doc.ci_recovery?.[key]?.head ?? null, J.doc.ci_recovery?.[key]?.reason ?? null, delivery?.why ?? delivery?.wait ?? null, ops.filter((o) => o.result?.outcome === 'published').length]);
     } catch { /* unreadable: nothing is concluded from it */ }
     const live = ops.filter((o) => o.state === 'acted' || (o.state === 'intent' && o.pid));
     // a CI re-read in flight is still that CI wait: its record names it (the tick result of this pass says only that it is validating)
     const ci = J.doc.ci_recovery?.[key], reading = ci && live.length && live.every((o) => o.op === 'merge.validate');
-    const cause = causeOf(out.tickets[key]) ?? (reading ? { code: ci.code === 'ci_running' ? 'ci_running' : 'ci_pending', detail: ci.reason } : null);
-    const report = observeWait(waits, key, { results, live, cause, now: ctx.deps.now(), quietMs: ctx.deps.stallQuietMs ?? STALL_QUIET_MS });
+    const cause = delivery ? { code: 'delivery', detail: delivery.why ?? delivery.wait } : causeOf(out.tickets[key]) ?? (reading ? { code: ci.code, detail: ci.reason } : null);
+    const report = observeWait(waits, key, { results, live, cause, now, quietMs });
     if (report) (out.persistent_waits ??= {})[key] = report;
   }
 }
@@ -696,7 +699,9 @@ async function act(J, ctx, o) {
   writeFileSync(f.receipt, String(o.attempt), { flag: 'wx', mode: 0o600 });
   await boundary(deps.hooks, 'after-receipt', { op_id: o.op_id });
   const attemptId = `${o.op_id.replace(/[^A-Za-z0-9._-]/g, '_')}.a${o.attempt}`.slice(0, 120);
-  const child = deps.startLauncher({ spec: { ...spec, sweep: true }, cwd: o.cwd, env, platform: process.platform,
+  // ASTF-198: only an agent or engine operation's leftovers are ended (the ASTF-135 waiters); a deploy, publication or merge child
+  // may leave a process the project or git still needs: it stays and is named
+  const child = deps.startLauncher({ spec: { ...spec, sweep: o.spec_kind === 'agent' || o.spec_kind === 'engine' }, cwd: o.cwd, env, platform: process.platform,
     files: { promptFile: f.prompt, outFile: f.out, envelopeFile: f.envelope, attemptId } });
   child.on('error', () => {});
   child.stdin?.on('error', () => {});
@@ -2742,11 +2747,11 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     // with that ticket, or moves with it (its running ops keep `liveOps` true)
     // ASTF-147: a failed provider paced by the same back-off (`parked: provider_failed`, with its retry_after_ms) is the other self-ending wait
     const parkedOf = (k) => r.out.tickets?.[k]?.parked;
-    const selfEnding = (p) => ['provider_failed', 'route_unavailable', 'ci_pending', 'environment_fault', 'ci_correction_transient'].includes(p); // ASTF-141: a cooling writer route ends by itself too; ASTF-156: so does a corrected head's paced CI re-read; ASTF-172: and a paced environmental retry (bounded by ENVIRONMENT_RETRIES)
+    const selfEnding = (p) => ['provider_failed', 'route_unavailable', 'ci_pending', 'ci_external', 'environment_fault', 'ci_correction_transient'].includes(p); // ASTF-141: a cooling writer route ends by itself too; ASTF-156: so does a corrected head's paced CI re-read; ASTF-172: and a paced environmental retry (bounded by ENVIRONMENT_RETRIES)
     // ASTF-135: a base move in flight waiting on the remote (a retried read) or on its own engine call is a self-ending wait too
     // ASTF-198 (owner decision, replaces ASTF-156's bound): an external wait never ends `run` for being long, so no owner restart is
     // part of recovery; unchanged results are reported as `persistent_wait` while the paced retries go on
-    const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || selfEnding(parkedOf(k)) || SYNC_RETRY_WAITS.has(r.out.tickets?.[k]?.waiting);
+    const waits = (k) => (r.out.tickets?.[k]?.held === 'admission' && !parkedOf(k)) || selfEnding(parkedOf(k)) || SYNC_RETRY_WAITS.has(r.out.tickets?.[k]?.waiting) || r.out.tickets?.[k]?.waiting === 'ci_runs_in_progress';
     const slotHold = (k) => (r.out.tickets?.[k]?.held !== undefined && r.out.tickets[k].held !== 'admission' ? r.out.tickets[k].held : r.out.held?.[k]);
     const decided = (k) => (['blocked_dep', 'waiting_owner', 'failed', 'corrupt'].includes(r.out.decisions?.[k]) ? r.out.decisions[k] : null); // not stepped: its readiness decision names why
     const per = Object.fromEntries(keys.map((k) => [k, end(k) ?? (dl(k)?.wait ? `delivering:${dl(k).wait}` : silent(k).length ? 'unsettled' : waits(k) ? 'held' : parkedOf(k) ? `parked:${parkedOf(k)}` : slotHold(k) ? `held:${slotHold(k)}` : unsure(k).length ? 'ambiguous' : decided(k) ? `waiting:${decided(k)}` : 'running')]));
@@ -2754,7 +2759,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
       : dl(k) ? dl(k).why ?? null
       : silent(k).length ? { unsettled: silent(k).map((o) => ({ op: o.op_id, pgid: o.pgid, note: o.last_probe })) }
       : rec(k) && rec(k).shipped !== true ? { merge: rec(k).merge ?? null, validation: rec(k).validation ?? null, reasons: rec(k).reasons ?? null, failures: rec(k).failures ?? null }
-        : waits(k) ? { held: parkedOf(k) === 'ci_pending' ? 'ci_pending' : parkedOf(k) === 'environment_fault' ? 'environment' : parkedOf(k) === 'ci_correction_transient' ? 'ci_correction' : selfEnding(parkedOf(k)) ? 'provider' : 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
+        : waits(k) ? { held: parkedOf(k) === 'ci_pending' || r.out.tickets?.[k]?.waiting === 'ci_runs_in_progress' ? 'ci_pending' : parkedOf(k) === 'ci_external' ? 'ci_external' : parkedOf(k) === 'environment_fault' ? 'environment' : parkedOf(k) === 'ci_correction_transient' ? 'ci_correction' : selfEnding(parkedOf(k)) ? 'provider' : 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
         : decided(k) && !parkedOf(k) && !slotHold(k) ? { decision: decided(k) }
         : slotHold(k) && !parkedOf(k) ? { held: slotHold(k) }
         : parkedOf(k) ? { parked: r.out.tickets[k].parked, reason: r.out.tickets[k].reason ?? null, cause: r.out.tickets[k].cause ?? null, ...(r.out.tickets[k].retry_after_ms ? { retry_after_ms: r.out.tickets[k].retry_after_ms } : {}),

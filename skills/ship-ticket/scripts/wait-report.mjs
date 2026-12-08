@@ -1,13 +1,12 @@
 /**
  * ASTF-198 (BRD 17.4, 17.8, 17.10): a ticket that shows no meaningful progress for the quiet window is DIAGNOSED AND REPORTED,
  * never ended for it. Meaningful progress is a result: the work tree, the engine's node, review and deviation records, the set of
- * unfinished CI runs, a publication or delivery record, or new output of an operation already running. A live process, a retry, a
- * new probe or a CI run still "in progress" is not progress. Recovery stays with the existing mechanisms the report names (paced
+ * unfinished CI runs, or a publication or delivery record. A live process, a retry, a
+ * new probe or a CI run still "in progress" is not progress (a launcher writes an operation's output only when it ends). Recovery stays with the existing mechanisms the report names (paced
  * retries and route fallback, dead-holder lock recovery, the sweep and settle of finished operations, the confirmed-stall cancel);
  * this adds no timer, process or signal. The record is `waits[ticket]` of the wave journal.
  */
 import { createHash } from 'node:crypto';
-import { statSync } from 'node:fs';
 
 const HOSTING = 'the checks are re-read with back-off and the ticket continues when they conclude';
 const PROVIDER = 'retried with back-off over every configured route; the run continues when one answers';
@@ -21,7 +20,9 @@ const GUIDE = Object.freeze({
   environment_fault: ['retried while the evidence changes', 'clear the named environment cause'],
   admission: ['admission is asked again with back-off', 'see what holds the resource claim'],
   base_sync: ['the base move is retried every tick; a lock whose holder died is taken over', 'check the remote and any process still holding the engine lock'],
-  quiet_operation: ['it is left running: a live operation is cancelled only on a confirmed stall (no CPU, output or record moving), then retried', 'inspect the process group of the named operation; if it only polls, stop it and the run settles it'],
+  quiet_operation: ['it is left running: a live operation is cancelled only on a confirmed stall (no CPU, output or record moving), then retried', 'it may be legitimately slow; only if its process group does nothing but poll, stop it and the run settles it'],
+  ci_external: ['the same head is re-read with back-off and diagnosed again on new evidence', 'clear the external cause on the CI host and re-run the checks'],
+  delivery: ['the deployment, tracker closure and cleanup are read every tick', 'check the named deployment or cleanup on its host'],
   parked: ['the step is re-evaluated every tick', 'fix the named cause'],
 });
 
@@ -33,11 +34,11 @@ export function causeOf(t) {
     const code = t.parked === 'ci_pending' && t.cause === 'ci_running' ? 'ci_running' : t.parked;
     return { code, detail: t.reason ?? t.leg ?? t.cause ?? null };
   }
+  if (t.waiting === 'ci_runs_in_progress') return { code: t.cause ?? 'ci_pending', detail: t.reason ?? null };
   if (typeof t.waiting === 'string') return /^(base_|challenge_base)/.test(t.waiting) ? { code: 'base_sync', detail: t.code ?? t.waiting } : { code: 'parked', detail: t.waiting };
   return null;
 }
 
-const size = (f) => { try { return statSync(f).size; } catch { return -1; } };
 export const digest = (parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 16);
 
 /**
@@ -47,11 +48,8 @@ export const digest = (parts) => createHash('sha256').update(JSON.stringify(part
 export function observeWait(waits, key, { results, live, cause, now, quietMs }) {
   const prev = waits[key];
   if (results == null) return null;
-  const out = Object.fromEntries(live.map((o) => [o.op_id, size(o.files?.out)]));
-  // new output of an operation already seen running; a new operation (a retry, a probe) is not progress
-  const grew = live.some((o) => prev?.out?.[o.op_id] !== undefined && out[o.op_id] > prev.out[o.op_id]);
-  const moved = !prev || prev.results !== results || grew;
-  const rec = moved ? { results, out, since: now, cause: cause ?? null } : { ...prev, out, cause: cause ?? prev.cause };
+  const rec = !prev || prev.results !== results ? { results, since: now, cause: cause ?? null } : { ...prev, cause: cause ?? prev.cause };
+  rec.at = now;
   waits[key] = rec;
   if (now - rec.since < quietMs) return null;
   const c = rec.cause ?? (live.length ? { code: 'quiet_operation', detail: live[0].op_id } : null);

@@ -1297,9 +1297,13 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     if (v.state === 'recorded' && !hardRed(failures, true) && (failures ?? []).some((f) => f?.kind === 'hard' && f.code !== 'ci_failed' && !OWNER_MERGE_PRECONDITIONS.has(f.code))) return handoff();
     if (v.state === 'recorded' && failures?.some((f) => f?.code === 'ci_runs_in_progress'))
       // ASTF-198: re-read with back-off (never a new validation every tick), short-capped so a green run is seen within minutes
-      return pacedRecheck(J, ctx, key, pub.head_sha, { code: v.result.ci_active === true ? 'ci_running' : 'ci_pending', parked: 'ci_pending', maxStep: CI_RECHECK_STEPS,
-        reason: `CI of ${pub.head_sha} has not concluded (runs ${failures.find((f) => f?.code === 'ci_runs_in_progress').detail})` },
-      async () => ({ validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate'), waiting: 'ci_runs_in_progress' }));
+      // Not `parked`: CI verification runs inside the task slot until SHIPPED (PO 2026-12-03)
+      {
+        const code = v.result.ci_active === true ? 'ci_running' : 'ci_pending', reason = `CI of ${pub.head_sha} has not concluded (runs ${failures.find((f) => f?.code === 'ci_runs_in_progress').detail})`;
+        const { parked, ...w } = await pacedRecheck(J, ctx, key, pub.head_sha, { code, reason, parked: 'ci_pending', maxStep: CI_RECHECK_STEPS },
+          async () => ({ validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate') }));
+        return { ...w, waiting: 'ci_runs_in_progress', cause: code, reason };
+      }
     if (v.state !== 'recorded') return { validating: v.op_id };
     // ASTF-157: the owner already merged this exact head: record the merge (and its commit), never a hand-off awaiting it
     if (v.result?.outcome === 'merged_externally') return write(mergedRecord(J.doc.ship_ready[key], v.result.merge_commit_sha, v.op_id));

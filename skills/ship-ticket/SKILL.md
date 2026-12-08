@@ -208,6 +208,14 @@ the turn still ends only in the states of the continuation table.
   A hold that has lasted a day does not end `run`: it writes one `long_hold` line
   per ticket to stderr and keeps retrying. Report that hold; the operation it names
   (`op_id`) has the recorded output that says why.
+  An external wait (CI queued or in progress, a provider, a lock, the remote)
+  never ends `run`. After 30 minutes in which a ticket's results did not change (a
+  live process or a retry is not a result) it writes one `persistent_wait` line:
+  the cause, what is already being retried and the next action. Report it and let
+  `run` continue; act only on an external cause the user can clear. `status` shows
+  it too. Check a background `run` for these lines: nothing wakes you for them.
+  An agent or engine operation that ends has its own leftover processes ended; a
+  deploy, publication or merge child's are only named.
   Its answer names what is left: `stalled` with each ticket's blocker, or
   `unsettled` (a leftover process group that stopped moving and left no usable
   result; it is not signalled and the operation is not replayed). Report any

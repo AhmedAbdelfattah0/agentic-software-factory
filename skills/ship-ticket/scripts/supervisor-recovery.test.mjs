@@ -146,3 +146,16 @@ for (const [what, leader, ended] of [['the launcher leads its group', true, true
     else { assert.equal(done({ pid: loop }), false); assert.equal(envelope.swept_processes, undefined); }
     assert.equal(done({ pid: own }), false, 'a process in its own group is not this operation\'s leftover to end');
   });
+
+test('ASTF-198: a live operation that records nothing is reported once with what is running and what to do, is not cancelled for it, and independent tickets ship', { skip: SKIP, timeout: 180000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }, { key: 'T2' }]);
+  const notices = [];
+  let turn = 0; // CPU moves at every look: alive, and no confirmed stall
+  await assert.rejects(bounded(dir, { waitQuietMs: 3 * 60_000, groupCpu: () => String(++turn), warn: (l) => notices.push(JSON.parse(l)) }, 14), /RUN_NEVER_ENDED/);
+  const mine = notices.filter((n) => n.ticket === 'T1');
+  assert.deepEqual(mine.map((n) => [n.notice, n.cause]), [['persistent_wait', 'quiet_operation']]);
+  const drive = journal(dir).ops['rtest:T1:drive:s1'];
+  assert.doesNotThrow(() => process.kill(-drive.pgid, 0), 'it was not ended');
+  assert.ok(journal(dir).ship_ready.T2);
+  assert.equal(SUP.operatorView(JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')), journal(dir)).tickets.T1.persistent_wait.cause, 'quiet_operation');
+});

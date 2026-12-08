@@ -78,7 +78,7 @@ process.stdin.once('data', (chunk) => {
 ${SAMPLER}  // ASTF-198: the command has ended, and this launcher is the LEADER of its own group, so every other member is a process that
   // command left behind (an orphaned waiter): ownership holds by construction, at the one moment it can be proven. Only for a
   // caller that asks (spec.sweep). A process in a group of its own (a daemon, an engine worker) is never touched.
-  const sweep = () => {
+  const sweep = (ours) => {
     if (!spec.sweep || process.platform === 'win32') return 0;
     const members = () => {
       try {
@@ -86,7 +86,7 @@ ${SAMPLER}  // ASTF-198: the command has ended, and this launcher is the LEADER 
         if (r.status !== 0) return [];
         const rows = r.stdout.split('\\n').map((l) => l.trim().split(/\\s+/));
         if (!rows.some((c) => Number(c[0]) === process.pid && Number(c[1]) === process.pid)) return []; // not the leader: nothing is provably ours
-        return rows.filter((c) => Number(c[1]) === process.pid && Number(c[0]) !== process.pid && Number(c[0]) !== r.pid && !/^Z/.test(c[2])).map((c) => Number(c[0]));
+        return rows.filter((c) => Number(c[1]) === process.pid && Number(c[0]) !== process.pid && Number(c[0]) !== r.pid && Number(c[0]) !== ours && !/^Z/.test(c[2])).map((c) => Number(c[0]));
       } catch { return []; }
     };
     const seen = new Set();
@@ -98,8 +98,9 @@ ${SAMPLER}  // ASTF-198: the command has ended, and this launcher is the LEADER 
     return seen.size;
   };
   const envelope = (code, signal, error) => {
+    const sampling_ps = sm.ps && sm.ps.pid;
     stopSampler();
-    const swept = sweep();
+    const swept = sweep(sampling_ps);
     fs.writeFileSync(spec.outFile, Buffer.concat(out), { mode: 0o600 });
     const tmp = spec.envelopeFile + '.tmp';
     const fd = fs.openSync(tmp, 'w', 0o600);
