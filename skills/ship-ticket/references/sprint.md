@@ -84,7 +84,7 @@ Before the first ticket starts, verify that a second reviewer can run (Codex; el
 
 ## Cold resume
 
-A fresh session with no conversation context runs `supervisor.mjs run --wave <manifest>` again. The journal and the engine state are the record: approvals and the plan digests are reused, a completed ticket and every effect already made (a push, a PR) are adopted and never redone, a ticket the Engine could not recover is Blocked alone with its state kept, and independent tickets continue. Before acting on anything outside the run it RE-CHECKS the live tracker status, the PR states and the freshly fetched base; the artifacts win when they disagree.
+A fresh session with no conversation context first lists what is unfinished (`run-engine.mjs list --repo <repo>`, read-only) and waits for the user's explicit resume (`SKILL.md` "Resume"; recovery inside a session that is already executing needs none). It then runs `supervisor.mjs run --wave <manifest>` again. The journal and the engine state are the record: approvals and the plan digests are reused, a completed ticket and every effect already made (a push, a PR) are adopted and never redone, a ticket the Engine could not recover is Blocked alone with its state kept, and independent tickets continue. Before acting on anything outside the run it RE-CHECKS the live tracker status, the PR states and the freshly fetched base; the artifacts win when they disagree.
 
 ## Final report
 

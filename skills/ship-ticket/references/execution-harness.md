@@ -292,7 +292,7 @@ that file for its token telemetry.
 
 ## Run engine
 
-These are the Engine's own commands, issued by the supervisor (`supervisor.mjs run --wave <manifest>`) for every task, one or N. On a run a supervisor manages the Engine refuses every state-changing one issued by hand (`supervised_run`, naming the holder; `engine-supervised.mjs`); `status`, `runtime`, `preflight` and `reconcile` stay available. A hand-run form below is for diagnosis of a run no supervisor manages, never a route around the supervisor.
+These are the Engine's own commands, issued by the supervisor (`supervisor.mjs run --wave <manifest>`) for every task, one or N. On a run a supervisor manages the Engine refuses every state-changing one issued by hand (`supervised_run`, naming the holder; `engine-supervised.mjs`); `list` (every unfinished run of the repository, read-only: `list --repo <R>`), `status`, `runtime`, `preflight` and `reconcile` stay available. A hand-run form below is for diagnosis of a run no supervisor manages, never a route around the supervisor.
 
 ```bash
 node <SHIP_TICKET_SKILL>/scripts/run-engine.mjs init   --repo <R> --ticket <T> --run-id <ID> --dag /abs/dag.json
