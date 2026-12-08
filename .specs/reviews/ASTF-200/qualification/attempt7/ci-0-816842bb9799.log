@@ -1,0 +1,35 @@
+$ node --test spec/smoke.test.mjs test/total.test.mjs
+✔ totals a single item (0.293416ms)
+✖ multiplies price by quantity (0.625416ms)
+✔ is zero for no items (0.068333ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 2
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 36.695708
+
+✖ failing tests:
+
+test at test/total.test.mjs:4:1
+✖ multiplies price by quantity (0.625416ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  7 !== 19
+  
+      at TestContext.<anonymous> (file:///home/runner/work/widget/widget/test/total.test.mjs:4:53)
+      at Test.runInAsyncScope (node:async_hooks:214:14)
+      at Test.run (node:internal/test_runner/test:1047:25)
+      at Test.start (node:internal/test_runner/test:944:17)
+      at startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 7,
+    expected: 19,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+##[error]Process completed with exit code 1.

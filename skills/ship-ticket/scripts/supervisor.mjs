@@ -722,6 +722,9 @@ const waitOf = (file) => {
 };
 function readText(file) { try { const b = readFileSync(file); return b.length > OUTPUT_CAP ? null : b.toString('utf8'); } catch { return null; } }
 
+/** ASTF-200: a finished agent's whole output (a Codex transcript passes OUTPUT_CAP long before its final message). */
+function readReply(file) { try { const b = readFileSync(file); return b.length > 64 * OUTPUT_CAP ? null : b.toString('utf8'); } catch { return null; } }
+
 /** The op's files in its ticket's run directory (deterministic from the op id). */
 export function opFiles(dir, id) {
   const flat = id.replace(/:/g, '__');
@@ -942,7 +945,7 @@ async function caught(J, ticket, e, stage, fallback, extra = {}, ctx = null) {
 function classifyOutcome(ctx, o, env) {
   if (env.launch_error) return o.spec_kind === 'agent' ? { outcome: 'refused', at: ctx.deps.now(), code: env.launch_error.code, reason: env.launch_error.reason }
     : { outcome: 'nothing_ran', cause: env.launch_error.code, reason: env.launch_error.reason }; // the launch never started (a fork or admission failure): retried
-  if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', at: ctx.deps.now(), exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), out: o.files.out };
+  if (o.spec_kind === 'agent') return { outcome: env.exit_code === 0 ? 'ran' : 'failed', at: ctx.deps.now(), exit_code: env.exit_code, ...(env.spawn_error ? { spawn_error: String(env.spawn_error) } : {}), truncated: env.truncated === true, out: o.files.out };
   const t = ctx.ticket(o.ticket);
   const S = t ? ctx.deps.readState(t) : null;
   const out = readJsonFile(o.files.out);
@@ -1235,6 +1238,11 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
 const RETRYABLE_REFUSALS = new Set(['spawn_failed', 'subscription_unverified']);
 const legRetryable = (o) => o?.state === 'recorded' && (o.result?.outcome === 'failed' || (o.result?.outcome === 'refused' && RETRYABLE_REFUSALS.has(o.result.code))
   || (o.result?.outcome === 'ran' && !isObj(agentJson(o))));
+/**
+ * ASTF-200 (BRD 17.4): the provider ran and answered, but not with an artifact. Unlike a provider failure (paced, never a Block),
+ * asking the same model the same thing again is bounded: ENVIRONMENT_RETRIES such replies, each retry told why.
+ */
+const unreadableReply = (o) => o?.state === 'recorded' && o.result?.outcome === 'ran' && !agentFailed(o) && !isObj(agentJson(o));
 /** ASTF-141: the agent route of one configured candidate, on the run's billing. */
 const routeOf = (S, c) => ({ provider: c.provider, modelMap: { strong: c.model }, billing: S?.config?.billing });
 /**
@@ -1355,9 +1363,15 @@ async function challengeStep(J, ctx, t, S, facts) {
   // one asked before a base move (or any later generation) is never recorded for the successor candidate: it is asked again
   const asked = { base: S.base?.merge_base ?? null, g: S.succession?.g ?? 0 };
   const stale = (x) => isObj(x?.asked) && (x.asked.base !== asked.base || x.asked.g !== asked.g);
-  let k = 0, o = null;
+  let k = 0, o = null, unread = [];
   // a failed or unusable attempt stays as evidence and the next generation asks again, paced
-  for (;; k++) { o = J.op(opId(repo, t.key, 'challenge', `v${round}.r${k}`)); if (o?.state === 'recorded' && (stale(o) || !(answerOf(o) && readAnswer(S, answerOf(o)).ok))) continue; break; }
+  for (;; k++) {
+    o = J.op(opId(repo, t.key, 'challenge', `v${round}.r${k}`));
+    if (o?.state !== 'recorded') break;
+    if (stale(o)) continue;
+    if (answerOf(o) && readAnswer(S, answerOf(o)).ok) break;
+    if (o.result?.outcome === 'ran' && !agentFailed(o)) unread.push(o);
+  }
   const prior = J.op(opId(repo, t.key, 'challenge', `v${round}.r${k - 1}`));
   // ...and routine drift is recovered BEFORE a challenge is asked or its answer recorded (its generation then makes that answer stale)
   if (!o || !live(o)) {
@@ -1371,6 +1385,7 @@ async function challengeStep(J, ctx, t, S, facts) {
     }
   }
   if (!o) {
+    if (unread.length >= ENVIRONMENT_RETRIES) return { blocked: await J.block(t.key, 'planning_challenge_unreadable', `${unread.length} challenge replies did not answer the contract`, { op_id: unread.at(-1).op_id }) }; // ASTF-200
     const w = prior && !stale(prior) ? providerWait(ctx, k, prior.result.at, 'challenge') : null; // a superseded answer is no failure: asked again at once
     if (w) return w;
     const c = pool[(at + k) % pool.length];
@@ -1378,13 +1393,14 @@ async function challengeStep(J, ctx, t, S, facts) {
     return { dispatched: [await launch(J, ctx, t, { op: 'challenge', gen: `v${round}.r${k}`, bound: AGENT_BOUND_MS, route: routeOf(S, c), requested: { provider: c.provider, model: c.model }, nodeId: 'planning-challenge', record: { asked },
       prompt: `You are the independent planning challenger (BRD 5.7). The run's risk rose after it started. Challenge the approved plan ${t.plan} against the requirements and the changes now in the worktree: correctness, security, completeness. Do not edit anything.\n`
         + `Reply with ONLY one compact JSON object, keys in this order: ${JSON.stringify({ ...request, verdict: 'AGREE | CHANGES_REQUESTED', findings: [{ id: 'C1', status: 'new | maintained | conceded | confirmed', severity: 'blocker | major | minor', note: '...' }] })}\n`
-        + `AGREE only when no blocker or major stands. Name the affected files in each note. Earlier findings (concede or confirm each once corrected, else maintain): ${JSON.stringify(last?.findings ?? [])}` })] };
+        + `AGREE only when no blocker or major stands. Name the affected files in each note. Earlier findings (concede or confirm each once corrected, else maintain): ${JSON.stringify(last?.findings ?? [])}`
+        + (unread.length ? `\n${answerOf(unread.at(-1)) ? `Your previous reply did not answer the contract: ${((r) => r.why ?? r.code)(readAnswer(S, answerOf(unread.at(-1))))}.` : FORMAT_NOTE}` : '') })] };
   }
   if (live(o)) return { waiting: 'planning challenge live' };
   const stamp = launchStamp(o);
   if (stamp.mismatch) return { blocked: await J.block(t.key, PROVENANCE_MISMATCH, `${o.op_id}: ${stamp.mismatch}`, { op_id: o.op_id }) };
   try {
-    const r = await ctx.deps.challenge(t, { objective: S.plan_digest, authorized_by: 'factory:supervisor', challenger: stamp.identity, response: answerOf(o), source: `${o.op_id} sha256:${createHash('sha256').update(readText(o.files.out) ?? '').digest('hex')}` }, { wave: ctx.manifest?.wave_id });
+    const r = await ctx.deps.challenge(t, { objective: S.plan_digest, authorized_by: 'factory:supervisor', challenger: stamp.identity, response: answerOf(o), source: `${o.op_id} sha256:${createHash('sha256').update(readReply(o.files.out) ?? '').digest('hex')}` }, { wave: ctx.manifest?.wave_id });
     return { challenged: r.verdict ?? r.code };
   } catch (e) {
     if (e.fault) throw e; // ASTF-171: a crash is not a refusal
@@ -1410,7 +1426,8 @@ function strongRoute(S, failed, now) {
  */
 function agentFailed(o) {
   if (o?.result?.outcome !== 'ran') return true;
-  const text = readText(o.files.out);
+  if (cutOff(o)) return false; // ASTF-200: it answered at length; what was cut off is unreadable, not a provider fault
+  const text = readReply(o.files.out);
   if (text === null) return true;
   const msg = finalMessage(o.route.provider, text);
   return msg.is_error === true || typeof msg.text !== 'string';
@@ -1426,13 +1443,53 @@ export function owedRemedies(S, { unit = null, kind, rca = null }) {
   const remedies = [rca, devRca].filter(Boolean).map(note);
   return remedies.length > 1 ? remedies : remedies[0] ?? null;
 }
+/** Whether the prose before a reply's object starts no JSON object of its own and leaves no bracket unclosed or unopened. */
+function plainProse(p) {
+  if (/\{\s*["}]/.test(p)) return false;
+  let depth = 0;
+  for (const c of p) { if (c === '{' || c === '[') depth++; else if ((c === '}' || c === ']') && depth-- === 0) return false; }
+  return depth === 0;
+}
+/** Whether valid JSON text names one key twice in one object (JSON.parse would silently keep the last verdict). */
+function repeatsKey(json) {
+  const seen = [];
+  for (const m of json.matchAll(/("(?:\\.|[^"\\])*")(\s*:)?|[{}]/g)) {
+    if (m[0] === '{') seen.push(new Set());
+    else if (m[0] === '}') seen.pop();
+    else if (m[2]) { const k = JSON.parse(m[1]), keys = seen.at(-1); if (keys?.has(k)) return true; keys?.add(k); }
+  }
+  return false;
+}
+/**
+ * ASTF-200: the one JSON value a reply gives, or null. The whole message (fences stripped), or the one object the message ENDS with
+ * after prose. Anything that leaves a choice is null: a second object, text after the object, a broken or truncated enclosing one,
+ * a repeated key.
+ */
+export function replyJson(text) {
+  const s = text.trim().replace(/^```(?:json)?\s*|\s*```$/g, '');
+  const read = (json) => { const v = JSON.parse(json); return repeatsKey(json) ? null : v; };
+  try { return read(s); } catch { /* prose around it */ }
+  if (!s.endsWith('}')) return null;
+  for (let i = s.indexOf('{'); i >= 0; i = s.indexOf('{', i + 1)) {
+    let v;
+    try { v = read(s.slice(i)); } catch { continue; }
+    return plainProse(s.slice(0, i)) ? v : null;
+  }
+  return null;
+}
+/** ASTF-200: told to a reviewer or challenger asked again after a reply that could not be read. */
+const FORMAT_NOTE = 'Your previous reply could not be read. Reply with exactly ONE JSON object of the form asked above and nothing else: no prose before or after it.';
+/** Whether the launcher cut this op's output at its capture cap, as recorded. One recorded before the flag keeps the old read limit. */
+const cutOff = (o) => o.result?.truncated ?? (o.result?.outcome === 'ran' && sizeOf(o.files.out) > OUTPUT_CAP);
+function sizeOf(file) { try { return statSync(file).size; } catch { return 0; } }
 /** The final message of a finished agent op as JSON, or null. */
-function agentJson(o) {
-  const text = readText(o.files.out);
+export function agentJson(o) {
+  if (cutOff(o)) return null; // ASTF-200: an earlier message of a cut-off transcript is never the verdict
+  const text = readReply(o.files.out);
   if (text === null) return null;
   const msg = finalMessage(o.route.provider, text);
   if (msg.is_error || typeof msg.text !== 'string') return null;
-  try { return JSON.parse(msg.text.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')); } catch { return null; }
+  return replyJson(msg.text);
 }
 
 /**
@@ -1441,7 +1498,7 @@ function agentJson(o) {
  * would drop (empty, whitespace, over-length) stays in the list, so it fails the every-model equality (round 2).
  */
 function reportedModels(o) {
-  const text = readText(o.files.out);
+  const text = readReply(o.files.out);
   if (text === null) return null;
   try { const names = reportedModelNames(o.route.provider, text); return Array.isArray(names) && names.length ? names : null; } catch { return null; }
 }
@@ -1574,7 +1631,10 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const pickPrimary = (name, pool) => {
     const { o, k, failed } = attemptsOf(name);
     if (o) return { o, k, failed, route: { provider: o.route.provider, model: o.route.modelMap.strong } };
-    const c = chooseRoute(pool, failuresOf(failed), ctx.deps.now(), ROUTE_PACING);
+    const unread = failed.filter(unreadableReply);
+    const answers = pool.filter((p) => unread.filter((x) => x.route.provider === p.provider && x.route.modelMap.strong === p.model).length < ENVIRONMENT_RETRIES);
+    if (unread.length && !answers.length) return { o: null, k, failed, unread };
+    const c = chooseRoute(answers, failuresOf(failed), ctx.deps.now(), ROUTE_PACING);
     return { o: null, k, failed, route: c.route, wait: c.route ? null : { parked: 'provider_failed', leg: name, attempts: failed.length, retry_after_ms: c.retry_after_ms } };
   };
   const secondEligible = (p) => soRoutes.map((r, i) => i).filter((i) => !built(soRoutes[i]) && (!p || pairs(p, soRoutes[i])));
@@ -1592,18 +1652,26 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // ASTF-173 (BRD 15.2): a diff from the merge base cannot show a hand edit a later correction dropped, so the reviewers get the head that holds them
   const taken0 = J.doc.adopted?.[t.key];
   if (taken0?.kept?.length) facts = { ...facts, hand_head: taken0.head };
+  const unreadable = async (R) => ({ blocked: await J.block(t.key, 'review_leg_unreadable', `no eligible route gave a readable JSON artifact in ${ENVIRONMENT_RETRIES} replies (${R.unread.length} unreadable in all)`, { op_id: R.unread.at(-1).op_id }) });
   const P = pickPrimary('primary', pool);
+  if (P.unread) return unreadable(P);
   const primaryRoute = P.route ? routeOf(S, P.route) : null;
   if (!P.o) {
     if (P.wait) return P.wait;
     started.push(await launch(J, ctx, t, { op: `${prefix}.primary`, gen: legGen(P.k), bound: AGENT_BOUND_MS, route: primaryRoute, requested: requestedOf(P.route), nodeId: `${prefix}-primary`,
-      prompt: reviewPrompt(t, 'primary', kind, rx, facts, null, [], rcaNote, null, kind === 'confirmation' ? rejectionsRested(J, repo, t, S, rx, unit) : []) }));
+      prompt: reviewPrompt(t, 'primary', kind, rx, facts, null, [], rcaNote, null, kind === 'confirmation' ? rejectionsRested(J, repo, t, S, rx, unit) : []) + (P.failed.some(unreadableReply) ? FORMAT_NOTE : '') }));
   }
   // the second opinion: ONE attempt per approved route, in order; the next only once the previous is recorded unusable. When every approved
   // route's attempt of a round is spent (unusable), the next round starts under a derived generation after the paced wait (ASTF-147), never a Block.
   // A route a builder's default model makes ineligible never gets an attempt: it is spent from the start. A route the carrier refuses for a
   // permanent reason is never spent: the round stays, and the ticket is Blocked below.
-  const eligible = secondEligible(P.route);
+  // ASTF-200: a route that answered unreadably ENVIRONMENT_RETRIES times is not asked again; with none left the ticket is Blocked below
+  const unreadOf = (i) => { const found = []; for (let k = 0; ; k++) { const o = leg(soName(i), k); if (!o) return found; if (unreadableReply(o)) found.push(o); } };
+  const open = secondEligible(P.route);
+  const mute = open.filter((i) => unreadOf(i).length >= ENVIRONMENT_RETRIES);
+  const taking = (i) => { for (let k = 0; ; k++) { const o = leg(soName(i), k); if (!o) return false; if (o.state !== 'recorded' || secondVerdict(o).usable || secondVerdict(o).mismatch) return true; } };
+  const eligible = open.filter((i) => !mute.includes(i) || taking(i));
+  if (open.length && !eligible.length) return { blocked: await J.block(t.key, 'second_opinion_unavailable', `no approved second-opinion route gave a readable review in ${ENVIRONMENT_RETRIES} replies (${mute.map((i) => `${routeId(soRoutes[i])}: ${unreadOf(i).at(-1).op_id}`).join('; ')})`) };
   let soRound = 0;
   for (; eligible.length; soRound++) if (!eligible.every((i) => spent(leg(soName(i), soRound)))) break;
   if (soRound > 0 && eligible.every((i) => !leg(soName(i), soRound))) {
@@ -1617,12 +1685,13 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     const o = leg(soName(i), soRound);
     // an ineligible route (it built, or it is the primary reviewer itself) is never launched, and an artifact it already left never counts
     if (!eligible.includes(i) && !(o && !live(o) && secondVerdict(o).mismatch)) {
+      if (mute.includes(i)) continue;
       attempts.push({ op_id: o?.op_id ?? null, outcome: 'ineligible', why: built(soRoutes[i]) ? `${blockedBy([soRoutes[i]])}: ${exhausted([soRoutes[i]])}` : `not independent of the primary ${P.route ? routeId(P.route) : '(none)'}` });
       continue;
     }
     if (!o) {
       started.push(await launch(J, ctx, t, { op: `${prefix}.${soName(i)}`, gen: legGen(soRound), bound: null, route: soRoute(soRoutes[i]), requested: requestedOf(soRoutes[i]),
-        nodeId: `${prefix}-${soName(i)}`, prompt: reviewPrompt(t, 'second', kind, rx, facts, null, [], rcaNote) }));
+        nodeId: `${prefix}-${soName(i)}`, prompt: reviewPrompt(t, 'second', kind, rx, facts, null, [], rcaNote) + (unreadOf(i).length ? FORMAT_NOTE : '') }));
       so = 'started';
     } else if (live(o)) so = 'live';
     else {
@@ -1675,9 +1744,10 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   }
   const R = pickPrimary('reconcile', [P.route, ...primaries.filter((c) => routeId(c) !== routeId(P.route))]), r = R.o;
   if (!r) {
+    if (R.unread) return unreadable(R);
     if (R.wait) return R.wait;
     return { dispatched: [await launch(J, ctx, t, { op: `${prefix}.reconcile`, gen: legGen(R.k), bound: AGENT_BOUND_MS, route: routeOf(S, R.route), nodeId: `${prefix}-reconcile`,
-      prompt: reviewPrompt(t, 'reconcile', kind, rx, facts, artifacts, earlierFixFindings(reviewRecordsOf(S)), null, asm) })] };
+      prompt: reviewPrompt(t, 'reconcile', kind, rx, facts, artifacts, earlierFixFindings(reviewRecordsOf(S)), null, asm) + (R.failed.some(unreadableReply) ? FORMAT_NOTE : '') })] };
   }
   if (live(r)) return { waiting: 'reconcile leg live' };
   const input = r.result?.outcome === 'ran' ? agentJson(r) : null;
@@ -1891,10 +1961,13 @@ async function recover(J, ctx, t, S) {
       if (r || !legRetryable(o)) break;
       failed_.push(o);
     }
+    const unread = failed_.filter(unreadableReply); // ASTF-200
     if (!o) {
       let strong;
       try { strong = routeCandidates('strong', S?.config ?? {}); } catch (e) { return { blocked: await J.block(t.key, 'review_route_refused', `rca: ${e.message}`) }; }
-      const pick = strong.length ? chooseRoute(strong, failuresOf(failed_), ctx.deps.now(), ROUTE_PACING) : { route: null };
+      const answers = strong.filter((p) => unread.filter((x) => x.route.provider === p.provider && x.route.modelMap.strong === p.model).length < ENVIRONMENT_RETRIES);
+      if (unread.length && (strong.length ? !answers.length : unread.length >= ENVIRONMENT_RETRIES)) return { blocked: await J.block(t.key, 'rca_unreadable', `${unread.length} RCA replies held no readable record`, { op_id: unread.at(-1).op_id }) };
+      const pick = strong.length ? chooseRoute(answers, failuresOf(failed_), ctx.deps.now(), ROUTE_PACING) : { route: null };
       if (strong.length && !pick.route) return { parked: 'provider_failed', leg: 'rca', attempts: failed_.length, retry_after_ms: pick.retry_after_ms };
       const failed = reviewRecordsOf(S).filter((x) => x.outcome === 'FAIL').map((x) => ({ kind: x.kind, review_execution: x.review_execution, fix_findings: x.fix_findings ?? [], findings: (x.findings ?? []).filter((f) => f.disposition === 'fix').map((f) => ({ id: f.id, paths: f.paths, approach: f.approach ?? null })) }));
       const findings = work.map(({ key, occurrences, since_rca, approaches, record_ids }) => ({ key, occurrences, since_rca, approaches, record_ids }));
@@ -1904,6 +1977,7 @@ async function recover(J, ctx, t, S) {
           ...(remedy.edited ? [`It had already changed ${JSON.stringify(remedy.changed ?? 'the work (the paths are unknown)')}: those edits are in the work tree now. Diagnose why it failed, keep what is valid of them and say what must change; never revert the tree wholesale.`] : [])] : []),
         ...(refusal ? [`Your previous RCA was refused by the engine: ${refusal}. Fix exactly that.`] : []),
         'Find why the earlier attempts failed (symptom or cause, misunderstood requirement, wrong approach, insufficient verification, model capability) and name a CHANGED approach: restating the earlier repair in other words is not a change.',
+        ...(unread.length ? [FORMAT_NOTE] : []),
         'Reply with ONLY JSON { "cause": string (why the earlier attempts failed), "evidence": [string] (cite EACH finding you answer by its key above, e.g. "rx-1:F1 failed twice because ..."; a record id or a path alone is no evidence), "remedy": string (what now changes, concretely), "verification": string (how the change is verified), "paths": [string] (the files the remedy may change), "finding_keys": [string] (optional: when given, exactly the keys above; one RCA answers them all), "path": "succession" | "blocked" }.', ''].join('\n\n');
       return { rca: await launch(J, ctx, t, { op: 'rca', gen: k ? `${rx}.r${k}` : rx, bound: AGENT_BOUND_MS, nodeId: 'rca', prompt,
         // BRD 12.12, 17.3: the diagnosis of a repeat runs on the strong tier (a reviewer-class role: it builds nothing, so no builder identity is created)

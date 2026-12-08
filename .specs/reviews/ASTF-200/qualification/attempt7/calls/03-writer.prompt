@@ -1,0 +1,19 @@
+# CI correction ci-816842bb9799 for T-1 (run run-1)
+
+The required CI of the published head 816842bb9799b89173ce17f5261fa21b10a00801 failed: test, workflow:ci. Diagnosis r9146b112719d:T-1:ci.diagnose:h816842bb9799b89173ce17f5261fa21b10a00801.edb49c67369: implementation.
+
+Cause: src/total.mjs adds up item.price and ignores item.quantity. For [{price:5,quantity:3},{price:2,quantity:2}] it returns 5+2=7. The test expects 5*3+2*2=19, and that expectation is correct.
+
+Evidence:
+- ✖ multiplies price by quantity (0.625416ms)
+- 7 !== 19
+- test at test/total.test.mjs:4:1
+- actual: 7,
+- expected: 19,
+
+Files (the only files you may write): src/total.mjs
+
+Correction:
+In src/total.mjs, change the reducer to add price times quantity for each item: `items.reduce((sum, item) => sum + item.price * item.quantity, 0)`. Leave the tests alone. To verify, run `node --test spec/smoke.test.mjs test/total.test.mjs`. All 3 tests should pass, including 'multiplies price by quantity' (expects 19), 'is zero for no items' (expects 0) and the smoke test 'totals a single item'.
+
+Keep every check and test meaningful: never weaken, skip or delete one to make CI pass.

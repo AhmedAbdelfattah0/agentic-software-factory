@@ -5,8 +5,8 @@
  * routing and adapter code; it is not a writer and `dispatch` still refuses REVIEW.
  *
  * Provider adapters use only flags verified against the installed CLIs
- * (Claude Code 2.1.318, Codex CLI 0.166.0, 2026-11-04):
- *   claude -p --output-format json --no-session-persistence --permission-mode <m> [--model <id>]
+ * (Claude Code 2.1.339, Codex CLI 0.166.0):
+ *   claude -p --output-format json --no-session-persistence --permission-mode <m> --setting-sources project --strict-mcp-config --settings <exclusions> [--model <id>]
  *   codex exec --json --ephemeral -s <sandbox> [-m <id>] -        (prompt on stdin)
  * Gemini and Antigravity were not installed to verify; they run only from an
  * explicit trusted executable + argument template, with no model injection and
@@ -35,7 +35,7 @@ import { routeModel, isEntrypoint } from './harness.mjs';
 import { extractUsage, COUNTERS } from './usage.mjs';
 import { RELEASE_BYTE, launcherArgs } from './launcher.mjs';
 import { parseRunState, malformedReason, workerRunStateAppend } from './run-state.mjs';
-import { BILLING_ENV, childEnv, verifySubscription, resolveWindowsCommand, spawnSpec } from './provider-env.mjs';
+import { BILLING_ENV, childEnv, claudeSettingsArgs, verifySubscription, resolveWindowsCommand, spawnSpec } from './provider-env.mjs';
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 import { runPolicy, skillCommit } from './engine-policy.mjs';
 import { commitOf, checkRuntime, readRunState } from './engine-runtime.mjs';
@@ -268,7 +268,7 @@ function resolveRoute(phase, config) {
 }
 
 /** The verified adapters' exact argument lists (or an unverified provider's trusted template), extracted unchanged from prepareDispatch. */
-function adapterArgs(config, model, billing, { permissionMode, sandbox, readOnlyTools = false }) {
+function adapterArgs(config, model, billing, { permissionMode, sandbox, readOnlyTools = false, env = process.env }) {
   let executable, args;
   if (config.provider === 'claude') {
     if (config.args !== undefined || config.executable !== undefined) fail('claude adapter builds its own verified arguments');
@@ -276,9 +276,12 @@ function adapterArgs(config, model, billing, { permissionMode, sandbox, readOnly
     if (!CLAUDE_MODES.has(mode)) fail('unsupported claude permissionMode');
     executable = 'claude';
     args = ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', mode,
+      // ASTF-200: a routed agent takes nothing of the person's own configuration (user and local settings carry advisorModel, hooks,
+      // plugins, permissions and CLAUDE.md; MCP servers are configured outside them). Verified on Claude Code 2.1.339.
+      '--setting-sources', 'project', '--strict-mcp-config', ...claudeSettingsArgs(billing, env, process.platform, typeof config.workdir === 'string' && existsSync(config.workdir) ? realpathSync(resolve(config.workdir)) : null), // the folders Claude walks up from
       // PR-5 read-only agent tasks: only the built-in read tools and no MCP server (verified on Claude Code 2.1.331 --help:
       // `--tools <tools...>` "Built-in tools to make available", `--strict-mcp-config` with no --mcp-config: none)
-      ...(readOnlyTools ? ['--tools', 'Read,Grep,Glob', '--strict-mcp-config'] : []),
+      ...(readOnlyTools ? ['--tools', 'Read,Grep,Glob'] : []),
       ...(model ? ['--model', model] : [])];
   } else if (config.provider === 'codex') {
     if (config.args !== undefined || config.executable !== undefined) fail('codex adapter builds its own verified arguments');

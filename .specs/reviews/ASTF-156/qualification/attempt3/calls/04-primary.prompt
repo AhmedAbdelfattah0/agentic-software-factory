@@ -1,0 +1,10 @@
+# ship-ticket original review, leg primary
+
+ticket T-1, run run-1, review_execution rx-dev-ci-47169e0a61e6, candidate acd87a52eb55e731f4c8b69a4e50429635ca663be34e2c7accf3a77381937bb3. The candidate is measured from the run's verified merge base e407e7a18f5d6fe1c0a329cd94abcf370c0adaa4: review exactly the changes since it (git diff e407e7a18f5d6fe1c0a329cd94abcf370c0adaa4, plus untracked files), never a range computed from a local base branch.
+
+Excluded reviewer identities (builders): ["claude:claude-sonnet-5-5"].
+
+Review per references/review.md. Reply with ONLY the JSON primary artifact of gate review for candidate acd87a52eb55e731f4c8b69a4e50429635ca663be34e2c7accf3a77381937bb3. When parity is triggered add "graded_artifacts": { "parity": "<digest of the graded parity artifact>" } to it (and "repair_ownership" when the run has a repair ownership); the engine reads them from your artifact.
+
+Recorded technical deviations (add deviation_rows [{ id, outcome: PASS | FAIL, evidence }] to your artifact, one row each): ["ci-47169e0a61e6"]
+
