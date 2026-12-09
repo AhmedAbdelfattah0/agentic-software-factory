@@ -140,7 +140,7 @@ function finalRun(t, mode, soConfirm = 'PASS') {
   ok(fx.cli('drive'));
   const c2 = fx.candidate();
   const confirm = { ...confirmReview('rx-1', c2), second_opinion: { route: 'codex', reviewer_identity: 'codex:gpt', candidate_id: c2,
-    checked_findings: ['F1'], outcome: soConfirm, evidence: 'F1 checked' } };
+    checked_findings: ['F1'], outcome: soConfirm, evidence: 'F1 checked' }, ...(soConfirm === 'FAIL' ? { repair_prompt_file: fx.prompt('repair-rx-1-2') } : {}) }; // ASTF-215: a FAIL may open the next repair
   const confirmation = fx.gate('review', confirm);
   const shipReady = fx.gate('ship-ready', {});
   const norm = normalizer(fx.root);
@@ -482,7 +482,7 @@ test('[R3] engine: a final and a unit confirmation with primary PASS and second-
   assert.equal(f.confirmation.out.code, 'review_accepted');
   const fc = f.chain[2];
   assert.deepEqual([fc.kind, fc.outcome, fc.primary_outcome, fc.second_opinion_outcome], ['confirmation', 'FAIL', 'PASS', 'FAIL']);
-  assert.equal(J(without(fc, ['primary_outcome'])), J({ ...BASE_FINAL_CHAIN[2], outcome: 'FAIL', second_opinion_outcome: 'FAIL' }));
+  assert.equal(J(without(fc, ['primary_outcome'])), J({ ...BASE_FINAL_CHAIN[2], outcome: 'FAIL', second_opinion_outcome: 'FAIL', repair_opened: true })); // ASTF-215: the failed final confirmation opens the next repair
   assert.equal(f.shipReady.status, 2, 'ship-ready still refuses a FAIL confirmation');
   assert.equal(f.shipReady.out.code, 'review_not_accepted');
 

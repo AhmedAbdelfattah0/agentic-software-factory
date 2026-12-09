@@ -455,9 +455,13 @@ keeps correcting while each round makes progress. Progress means strictly FEWER
   stop (D11: counters are telemetry). No signature
   bookkeeping, no notes file and no per-class caps apply; these are instructions,
   not engine checks.
-- REVIEW may apply at most one consolidated candidate repair batch followed by
-  one targeted confirmation per review execution (engine-enforced). A
-  confirmation finding never opens another repair cycle inside that execution. A
+- REVIEW applies one consolidated candidate repair batch, then one targeted
+  confirmation of it by an independent reviewer that built nothing (engine-enforced:
+  one confirmation per repair, on the candidate that repair produced). A failed
+  confirmation opens the next finding-bound repair over the original write set
+  inside the same review execution while no finding has failed one approach three
+  times; at the third occurrence no repair opens and the RCA with a changed
+  approach comes first (ASTF-215, BRD 12.8-12.10). No count of repairs stops it. A
   new original review after a review FAIL that stays inside the approved scope is
   a Factory `RETRY` under the corrective-iteration rule, with the root-cause
   assessment written first ([references/review.md](references/review.md)); its `authorized_by` is `factory:<detail>`
@@ -746,17 +750,19 @@ only one reviewer reported then get one bounded challenge exchange before repair
 The orchestrator runs the independent reviewers itself: it opens a shell, calls
 the Codex CLI (else Fable) and a separate subagent with the standard brief, triages findings
 by evidence, fixes, then runs the targeted confirmation. If the confirmation
-fails: STOP automatic repair and write the root-cause assessment. An in-scope,
-non-security confirmation FAIL gets a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule; the round total is telemetry)
+fails, the engine opens the next finding-bound repair while no finding has failed
+three times; at the third occurrence STOP automatic repair of that approach and
+write the root-cause assessment (the RCA). A confirmation FAIL that opens no
+further repair (a failure outside the repaired findings' write set) gets a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule; the round total is telemetry)
 under the corrective-iteration rule, and so does in-scope post-freeze drift (probe P4; ASTF-133). An overflow FAIL is routine recovery too (change the work, then a
 factory RETRY). An in-scope security finding is the Factory's as well (ASTF-134); a moved base is recovered by the Factory (ASTF-135); the engine never accepts a factory RETRY of work that
-already FAILed. There is
-no third repair cycle inside one review execution (see
-[references/review.md](references/review.md) "Two-cycle limit").
+already FAILed. A finding's third occurrence opens no further repair inside one
+review execution (see [references/review.md](references/review.md) "Two-cycle limit").
 
 Reconcile once, after the challenge exchange on one-reviewer findings. A clean primary PASS with every finding settled continues directly to SHIP. Accepted
 findings receive one consolidated repair batch and one targeted confirmation by
-the primary reviewer. A material elevated-review disagreement gets the same
+the primary reviewer; a failed confirmation opens the next batch while no finding
+has failed three times. A material elevated-review disagreement gets the same
 targeted confirmation without inventing a repair. Confirmation PASS continues;
 any required further candidate change is **FAIL**.
 

@@ -161,15 +161,16 @@ test('rule parity-probe fires only for review/build above 1.2 on a UI ticket', (
   assert.ok(!rules(m({ build: 100, review: 110, ui: true })).includes('parity_probe_first'));
 });
 
-test('rule weak-brief fires only for more than one REVIEW repair', () => {
+test('rule weak-brief fires only for more than two REVIEW repairs (ASTF-215: two repair rounds are within BRD 12.8)', () => {
   const m = (repairs) => evaluateRun(build('T1', 'run-1', { repairs }), {});
-  assert.ok(rules(m(2)).includes('brief_too_weak'));
+  assert.ok(rules(m(3)).includes('brief_too_weak'));
+  assert.ok(!rules(m(2)).includes('brief_too_weak'), 'two repairs are within policy');
   assert.ok(!rules(m(1)).includes('brief_too_weak'), 'one repair is within policy');
   assert.ok(!rules(m(0)).includes('brief_too_weak'));
 });
 
 test('suggestions are text only and name their evidence', () => {
-  const [s] = suggest(evaluateRun(build('T1', 'run-1', { repairs: 2 }), {}));
+  const [s] = suggest(evaluateRun(build('T1', 'run-1', { repairs: 3 }), {}));
   assert.equal(typeof s.message, 'string');
   assert.ok(s.evidence && typeof s.evidence === 'object');
   assert.equal(rules(evaluateRun(build('T1', 'run-1'), {})).length, 0, 'no rule fires on a healthy run');
@@ -189,7 +190,7 @@ test('evaluate joins runs, usage and per-ticket state across tickets', () => {
 });
 
 test('CLI report --ticket prints metrics and suggestions and modifies nothing', (t) => {
-  const f = fixture(t, { rows: { T1: runRows('T1', 'run-1', { repairs: 2 }) },
+  const f = fixture(t, { rows: { T1: runRows('T1', 'run-1', { repairs: 3 }) },
     states: { T1: { run_id: 'run-1', events: events('ADMISSION_REFUSED') } },
     usage: [rec('run-1', 'orchestrator', 90, 0), rec('run-1', 'builder', 10, 0)] });
   const before = f.snapshot();
@@ -552,6 +553,22 @@ test('T-C1 legacy golden: eval, run-summary and run-log summary output for old l
   // stays a recorded figure. Every captured split_session suggestion and its fired count drop out; nothing else changes.
   const { withoutSplitSession } = await import('./legacy-golden.capture.test-helper.mjs');
   assert.ok(withoutSplitSession(expected) > 0, 'the base capture fired split_session (the transform is not vacuous)');
+  // ASTF-215 (BRD 12.8): the third intended difference. brief_too_weak fires above two REVIEW repairs, not one: a capture that fired on
+  // two or fewer drops that suggestion (and its fired count); one above two keeps it with the new message. Nothing else changes.
+  let reworded = 0, dropped215 = 0;
+  const walk215 = (x) => {
+    if (Array.isArray(x)) return x.forEach(walk215);
+    if (!x || typeof x !== 'object') return;
+    if (Array.isArray(x.suggestions)) x.suggestions = x.suggestions.flatMap((sg) => (sg.rule !== 'brief_too_weak' ? [sg] : sg.evidence.review_repairs > 2
+      ? [(reworded++, { ...sg, message: 'More than two REVIEW repairs were needed (BRD 12.8 allows two per finding and approach): the brief was too weak.' })] : (dropped215++, [])));
+    Object.values(x).forEach(walk215);
+  };
+  walk215(expected);
+  for (const doc of [expected.library, expected]) {
+    const fired = doc?.cross_run?.suggestions_fired;
+    if (fired && Array.isArray(doc.runs)) { const n = doc.runs.flatMap((r) => r.suggestions ?? []).filter((sg) => sg.rule === 'brief_too_weak').length; if (n) fired.brief_too_weak = n; else delete fired.brief_too_weak; }
+  }
+  assert.ok(reworded + dropped215 > 0, 'the base capture fired brief_too_weak (the transform is not vacuous)');
   assert.equal(JSON.stringify(got, null, 1), JSON.stringify(expected, null, 1));
   // The fixtures really exercise the figures (a golden of unknowns would pass vacuously).
   const t1 = got.library.runs.find((r) => r.ticket === 'T1');

@@ -58,11 +58,11 @@
  *   codes: 'red_accepted' | 'spec_not_failing' | 'non_assertion_failure' |
  *          'spec_missing' | 'unsupported_output' | 'dispatched_before_red' |
  *          'runner_alive' | 'quiescence_unknown' | 'resource_locked' |
- *          'runner_timeout' | 'no_baseline'
+ *          'no_baseline'
  *   Acceptance needs EVERY named spec to fail with failure_kind 'assertion'.
  *   evidence: { node, attempt_id, seq (> every prior event seq), format,
  *               baseline_candidate, spec_digests:{[file]:digest}, specs }
- *   A timeout is never re-run automatically.
+ *   No runner is ended by elapsed time (D10), so there is no timeout verdict; a runner is never re-run automatically.
  *
  * gateReview(input, policy?) -> { ok, code, reasons, record?, repair? }
  *   policy (engine-set, never from an input; default the final review's): { secondOpinion:
@@ -94,9 +94,11 @@
  *   codes: 'review_accepted' | 'incomplete_contract' | 'reviewer_is_builder' |
  *     'stale_candidate' | 'missing_second_opinion' | 'second_opinion_unusable' |
  *     'missing_reconciliation' | 'outcome_inconsistent' | 'chain_broken' |
- *     'confirmation_spent' | 'review_terminal'
+ *     'review_terminal'
  *   An accepted FAIL with 'fix' dispositions returns repair:{review_execution,
  *   write_set} = sorted union of the fixed findings' paths and repair_ownership.
+ *   ASTF-215: a confirmation confirms the latest repair once ('chain_broken' otherwise); with
+ *   policy.rcaFirst a FAIL returns repair (the original write set) or rca_required.
  *   Overflow on either reviewer: PASS is 'outcome_inconsistent'; a FAIL is recorded
  *   (overflow: true, write_set []) as 'review_terminal' { ok, judgment_point: true,
  *   terminal: true } and opens no repair (only an authorized retry continues).
@@ -477,11 +479,13 @@ test('a resource held by another live attempt blocks the gate run', async () => 
   assert.equal(spawns(log).length, 0);
 });
 
-test('a runner timeout refuses RED and is never re-run automatically', async () => {
-  const { deps, log } = fakeDeps({ timedOut: true, exitCode: null });
+test('D10 (ASTF-215, G03): RED has no elapsed-time verdict: a result is judged by its output alone, and the runner is never re-run', async () => {
+  // no runner is ended by elapsed time (engine-io spawnRunner reports timedOut false), so the retired runner_timeout refusal is gone:
+  // even a result that claims a timeout is read like any other (here its TAP output shows the assertion failures RED needs)
+  const { deps, log } = fakeDeps({ timedOut: true, exitCode: 1 });
   const r = await gateRed(redInput(), deps);
-  assert.equal(r.ok, false);
-  assert.equal(r.code, 'runner_timeout');
+  assert.notEqual(r.code, 'runner_timeout');
+  assert.equal(r.code, 'red_accepted', JSON.stringify(r.reasons));
   assert.equal(spawns(log).length, 1);
 });
 
@@ -905,10 +909,18 @@ test('chain: confirmation must check every fixed finding on the repaired candida
   assert.equal(gateReview(repairBuilder).code, 'reviewer_is_builder');
 });
 
-test('chain: a second confirmation in one review_execution is refused', () => {
+test('chain (ASTF-215): a confirmed repair is never confirmed again; a later repair of the same execution gets its own confirmation, bound to ITS candidate', () => {
   const input = confirmInput();
   input.state.review_chain.push({ review_execution: 'rx-1', kind: 'confirmation', outcome: 'FAIL', candidate_id: 'sha256:c2', reviewer_identity: 'claude-opus:review-1' });
-  assert.equal(gateReview(input).code, 'confirmation_spent');
+  const again = gateReview(input);
+  assert.equal(again.code, 'chain_broken');
+  assert.match(again.reasons.join(' '), /latest repair already has its confirmation/);
+  input.state.review_chain.push({ ...repairRecord, old_candidate: 'sha256:c2', new_candidate: 'sha256:c3' });
+  input.state.frozen_candidate = 'sha256:c3';
+  assert.equal(gateReview(input).code, 'stale_candidate', 'the confirmation must name the latest repair\'s candidate');
+  const next = gateReview({ ...input, primary: { ...input.primary, candidate_id: 'sha256:c3' } });
+  assert.equal(next.ok, true, JSON.stringify(next));
+  assert.equal(next.record.outcome, 'PASS');
 });
 
 // ---------------------------------------------------------------------------

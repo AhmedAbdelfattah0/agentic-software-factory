@@ -77,7 +77,8 @@ const BINDING = new Set(['run_mismatch', 'approval_mismatch', 'dag_mismatch', 'r
 /** Gate codes that record the gate's own acceptance (review_terminal is ok:true but never one). */
 const ACCEPT_CODES = new Set(['red_accepted', 'review_accepted', 'ship_ready', 'reassessed', 'unit_review_accepted', 'proved']); // ASTF-133 D1: a passing prove clears its window
 /** ASTF-126: the codes of a proof that failed. A ship-ready one on an earlyChecks run (its own re-proof) is, like a prove
- * refusal, scoped to the candidate it rejected. */
+ * refusal, scoped to the candidate it rejected. `proof_entry_timeout` is no longer produced (D10, ASTF-215); it stays here
+ * because a run recorded before D10 may still carry it in its GATE events. */
 export const PROOF_RED = new Set(['early_check_failed', 'proof_entry_timeout', 'proof_failed', 'missing_local_proof', 'control_unproven', 'proof_failure_unresolved', 'proof_remediation_required']);
 /** Event types that are progress between two refusals; every other type (RESUME, LOCAL_PROOF, ok:false GATE, ...) is not. */
 const PROGRESS = new Set(['DISPATCH', 'REPAIR_RECORDED', 'RED_ACCEPTED', 'RED_RESTORED', 'UNIT_CHECKED', 'UNIT_REVIEWED',
@@ -298,6 +299,9 @@ function review({ S, X, at }) {
     return P('REVIEW', 'not_accepted', 'an accepted FAIL original: its finding-bound repair is owed', ev, { code: 'repair_owed' });
   }
   if (last.kind === 'repair') return proveFirst ?? P('REVIEW', 'not_accepted', 'the repair is recorded: a targeted confirmation is owed', ev, { code: 'confirmation_owed', review_execution: last.review_execution });
+  // ASTF-215 (BRD 12.8-12.10): a failed confirmation opened the next finding-bound repair, or (a finding's third occurrence) requires the RCA
+  if (last.kind === 'confirmation' && Array.isArray(last.rca_required) && last.rca_required.length) return P('REVIEW', 'not_accepted', `finding ${last.rca_required.join(', ')} failed review a third time: no repair opens, the RCA and a changed approach (a succession generation) come first`, ev, { code: 'rca_required' });
+  if (last.kind === 'confirmation' && last.repair_opened) return P('REVIEW', 'not_accepted', 'the confirmation FAILed with findings not yet failed three times: the next finding-bound repair is owed', ev, { code: 'repair_owed' });
   if (last.kind === 'confirmation') return P('REVIEW', 'not_accepted', 'the confirmation FAILed: only an owner RETRY continues', ev, { code: 'confirmation_fail' });
   return P('REVIEW', 'not_accepted', `unrecognized last chain record ${last.kind}`, ev, { code: 'chain_unrecognized' });
 }

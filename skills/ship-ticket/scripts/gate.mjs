@@ -372,10 +372,10 @@ export async function gateRed(input, deps) {
   let verdict;
   const rewritten = [];
   for (const f of Object.keys(spec_digests)) if ((await deps.digestFile(f)) !== spec_digests[f]) rewritten.push(f);
-  const parsed = run.timedOut ? null : parseRunnerOutput(format, run.stdout ?? '', { parser: input.parser ?? 1 });
+  // D10 (ASTF-215, G03): no runner is ended by elapsed time, so there is no timeout verdict: the output is read like any other
+  const parsed = parseRunnerOutput(format, run.stdout ?? '', { parser: input.parser ?? 1 });
   if (rewritten.length) verdict = refuse(state, 'spec_rewritten', [`the RED runner changed spec file(s) ${rewritten.join(', ')}: a spec that never failed is not RED`]);
   else if (run.truncated === true && (input.parser ?? 1) !== 1) verdict = refuse(state, 'output_truncated', ['the RED runner output was truncated: parser v2 does not read a cut-off stream (a missing tail could hide a failure)'], { judgment_point: true });
-  else if (run.timedOut) verdict = refuse(state, 'runner_timeout', [`runner exceeded ${timeoutMs} ms; a timeout is never re-run automatically`], { judgment_point: true });
   else if (!parsed.supported) verdict = refuse(state, 'unsupported_output', [parsed.reason, 'RED cannot be established from this output: bind a native runner whose output format the engine reads in the approved DAG (config.testCommands); until then this node and its dependents stay blocked'], { judgment_point: true });
   else {
     const failures = specs.map((s) => specVerdict(s, parsed.results)).filter(Boolean);
@@ -417,6 +417,8 @@ const pathsOf = (f) => (Array.isArray(f?.paths) ? f.paths : nonEmpty(f?.path) ? 
  */
 const APPROACH_MAX = 200;
 const UNATTRIBUTED = 'unattributed';
+/** ASTF-215: the id of a review record in recurrence counts: `<rx>:<kind>`, and a later repair's confirmation `<rx>:confirmation-<n>` (the n-th repair of rx; legacy records keep their id). */
+export const recordIdOf = (r) => (r?.kind === 'confirmation' && Number.isInteger(r.round) && r.round > 1 ? `${r.review_execution}:confirmation-${r.round}` : `${r?.review_execution}:${r?.kind}`);
 const idOf = (rx, f) => (!f.source || f.source === 'primary' ? `${rx}:${f.id}` : `${rx}:${f.id}@${f.source}`);
 /** The identity of a recorded fix finding of review execution `rx` (the one it repeats, or its own). */
 const identityOf = (rx, f) => f.identity ?? idOf(rx, f);
@@ -445,8 +447,8 @@ export function findingRecurrence(chain = [], generations = []) {
     const changed = new Set((r.kind === 'original' ? r.findings ?? [] : []).filter((f) => f?.disposition === 'fix' && f.same_approach === false).map((f) => identityOf(r.review_execution, f)));
     for (const id of new Set(failedIdentities(r, chain))) {
       const g = groups.get(id) ?? { key: id, records: new Set(), approaches: [], steps: [] };
-      g.steps.push({ pair: `${id}@${r.review_execution}:${r.kind}`, fresh: changed.has(id) });
-      g.records.add(`${r.review_execution}:${r.kind}`);
+      g.steps.push({ pair: `${id}@${recordIdOf(r)}`, fresh: changed.has(id) });
+      g.records.add(recordIdOf(r));
       if (approaches.has(id)) g.approaches.push(approaches.get(id));
       groups.set(id, g);
     }
@@ -542,8 +544,9 @@ export const earlierFixFindings = (records) => [...records.filter((r) => r?.kind
   ...records.filter((r) => r?.kind === 'confirmation').flatMap((r) => (r.reopened_rejections ?? []).map((o) => ({ identity: o.identity, own: o.identity, paths: o.paths ?? [], approach: null })))];
 /**
  * The findings an RCA can be recorded for: those at their third occurrence (`due`: the RCA is REQUIRED) and those whose confirmation just
- * failed a second time (`stalled`: the engine would otherwise wait for a RETRY; the RCA path, a changed remedy and a generation that
- * authorizes its own review, continues without one). `keys` is every finding with its count.
+ * failed a second time and opened no further repair (`stalled`: a unit review's terminal confirmation, or a final one recorded before
+ * ASTF-215, which would otherwise wait for a RETRY; the RCA path, a changed remedy and a generation that authorizes its own review,
+ * continues without one). A final confirmation since ASTF-215 opens the next repair itself, or records rca_required (`due`). `keys` is every finding with its count.
  */
 /** The RCA generations of a run plus the remedies consumed without one (a remedy done before any review froze): what they answer is no longer counted. */
 export const answeredGenerations = (S) => [...(S?.succession?.generations ?? []),
@@ -552,13 +555,20 @@ export const answeredGenerations = (S) => [...(S?.succession?.generations ?? [])
 export function unansweredFailedRecords(S, { generation, finalOnly = false } = {}) {
   const chain = finalOnly ? (S?.review_chain ?? []) : reviewRecordsOf(S), answered = new Set(answeredGenerations(S).flatMap((g) => g.rca_answered ?? []));
   return chain.filter((r) => r?.outcome === 'FAIL' && ['original', 'confirmation'].includes(r.kind) && (generation === undefined || (r.generation ?? 0) === generation)
-    && failedIdentities(r, chain).some((id) => !answered.has(`${id}@${r.review_execution}:${r.kind}`))).map((r) => `${r.review_execution}:${r.kind}`);
+    && failedIdentities(r, chain).some((id) => !answered.has(`${id}@${recordIdOf(r)}`))).map(recordIdOf);
 }
 export function rcaCandidates(S) {
   const chains = [S?.review_chain ?? [], ...Object.values(S?.unit_reviews ?? {}).map((u) => (Array.isArray(u?.chain) ? u.chain : []))];
   const rec = findingRecurrence(reviewRecordsOf(S), answeredGenerations(S));
-  const lastFailed = new Set(chains.flatMap((c) => { const last = c.at(-1); return last?.kind === 'confirmation' && last.outcome === 'FAIL' ? failedIdentities(last, c) : []; }));
-  return { due: rec.needs_rca, stalled: rec.keys.filter((k) => !rec.needs_rca.includes(k) && lastFailed.has(k.key) && k.run >= 2), keys: rec.keys };
+  // a failed confirmation that opened no further repair (a unit review's, or one recorded before ASTF-215) is the RCA path's, not a RETRY's
+  const lastFailed = new Set(chains.flatMap((c) => { const last = c.at(-1); return last?.kind === 'confirmation' && last.outcome === 'FAIL' && !last.repair_opened && !last.rca_required ? failedIdentities(last, c) : []; }));
+  // ASTF-215 (BRD 12.10): a chain whose latest record requires the RCA (a negative rca_verdict, or a third occurrence) makes its findings due
+  // until an RCA answers that record, whatever their count
+  const forced = new Set(chains.flatMap((c) => { const last = c.filter((r) => ['original', 'confirmation'].includes(r?.kind)).at(-1); return Array.isArray(last?.rca_required) ? last.rca_required.map((k) => `${k}@${recordIdOf(last)}`) : []; }));
+  const answered = new Set(answeredGenerations(S).flatMap((g) => g.rca_answered ?? []));
+  const isForced = (k) => [...forced].some((pair) => pair.startsWith(`${k.key}@`) && !answered.has(pair));
+  const due = rec.keys.filter((k) => rec.needs_rca.includes(k) || isForced(k));
+  return { due, stalled: rec.keys.filter((k) => !due.includes(k) && lastFailed.has(k.key) && k.run >= 2), keys: rec.keys };
 }
 /** Every review chain of a run: the final review's and each unit review's (a unit's repair loop is a review loop too). */
 export const reviewRecordsOf = (S) => {
@@ -697,7 +707,7 @@ export function gateReview(input, policy = {}) {
   if (!nonEmpty(rx)) return no('incomplete_contract', ['missing review_execution']);
   if (input.kind === 'confirmation') {
     if (passesOver(input.primary) || passesOver(input.second_opinion)) return no('incomplete_contract', [OMITTED]);
-    return confirm(input, state, rx, chain, policy.confirmationSecondOpinion ?? 'none', { recordVerdicts: policy.recordVerdicts === true });
+    return confirm(input, state, rx, chain, policy.confirmationSecondOpinion ?? 'none', { recordVerdicts: policy.recordVerdicts === true }, policy.confirmationRepairs === true ? policy.rcaFirst : null);
   }
   if (input.kind !== 'original') return no('incomplete_contract', [`unknown review kind: ${String(input.kind)}`]);
 
@@ -792,6 +802,10 @@ export function gateReview(input, policy = {}) {
   // ASTF-136 (BRD 12.8, 12.9): a finding's third occurrence opens no ordinary repair: the RCA and a changed approach come first
   // policy.rcaFirst = { records, generations }: every review chain of the run (the final review's and each unit's) and its RCA generations
   const rcaFirst = repairable && policy.rcaFirst ? findingRecurrence([...policy.rcaFirst.records, { review_execution: rx, kind: 'original', outcome: 'FAIL', findings }], policy.rcaFirst.generations).needs_rca : [];
+  // ASTF-215 (BRD 12.10): a review that judged the RCA's remedy not carried out, or its approach unchanged, opens no ordinary repair: the
+  // finding goes back to the RCA route (a changed approach first), never to a repair of the approach the reviewer just rejected
+  const deniedRca = repairable && policy.rcaVerdict === true && !(verdict.remedy_carried_out && verdict.approach_changed);
+  if (deniedRca && !rcaFirst.length) rcaFirst.push(...[...new Set(findings.filter((x) => x.disposition === 'fix').map((x) => identityOf(rx, x)))].map((key) => ({ key, denied: true })));
   const repairs = repairable && !rcaFirst.length;
   const write_set = repairs ? [...new Set([...fixes.flatMap(pathsOf), ...(input.repair_ownership ?? [])])].sort() : [];
   const record = { review_execution: rx, kind: 'original', outcome: p.outcome, candidate_id: p.candidate_id, reviewer_identity: p.reviewer_identity,
@@ -809,7 +823,8 @@ export function gateReview(input, policy = {}) {
     return { ok: true, code: 'review_terminal', judgment_point: true, terminal: true, record,
       reasons: ['overflow FAIL is terminal: no repair opens; continuing needs an explicitly authorized retry (RUN-STATE RETRY linked to this execution)'] };
   }
-  const out = { ok: true, code: 'review_accepted', reasons: rcaFirst.map((k) => `finding ${k.key} failed review ${k.since_rca} times: no repair opens, an RCA recording a changed approach comes first (BRD 12.8, 12.10)`), record };
+  const out = { ok: true, code: 'review_accepted', reasons: rcaFirst.map((k) => (k.denied ? `finding ${k.key}: the reviewer judged the RCA remedy not carried out or its approach unchanged: no repair opens, a new RCA recording a changed approach comes first (BRD 12.10)`
+    : `finding ${k.key} failed review ${k.since_rca} times: no repair opens, an RCA recording a changed approach comes first (BRD 12.8, 12.10)`)), record };
   if (rcaFirst.length) out.rca_required = rcaFirst.map((k) => k.key);
   if (repairs) out.repair = { review_execution: rx, write_set: [...write_set] };
   return out;
@@ -824,22 +839,30 @@ const confirmationOk = (c) => isObj(c) && nonEmpty(c.reviewer_identity) && nonEm
   && OUTCOMES.has(c.outcome) && nonEmpty(c.evidence);
 
 /**
- * Targeted confirmation of a repair within the same review_execution. With `secondOpinion`
+ * Targeted confirmation of the latest repair within the same review_execution (ASTF-215, BRD 12.7, 12.8): one confirmation per
+ * repaired candidate, by the same independence rules every round (a reviewer that built nothing, the candidate the repair produced,
+ * every fixed finding checked, the second-opinion policy). With `rcaFirst` (the final review: every chain of the run and its RCA
+ * generations), a FAIL decides the next step from the existing recurrence count alone, never a round counter: while no finding has
+ * failed the same approach three times (findingRecurrence run < 3) the next finding-bound repair opens over the ORIGINAL write set
+ * (`repair`, never wider); at the third occurrence no repair opens and the RCA comes first (`rca_required`, BRD 12.9, 12.10).
+ * Only the final review sets policy.confirmationRepairs; without it (a unit review, whose failed confirmation is terminal and goes to
+ * the RCA path as `stalled`) a FAIL opens nothing, as before. With `secondOpinion`
  * 'required' (or 'optional' and present) a second confirmation of the same shape plus `route`, by a
  * different non-builder reviewer on the same candidate, is validated too; the record's outcome is
  * PASS only when both are. `recording.recordVerdicts` (a recording policy, separate from the
  * second-opinion policy) appends the primary's own outcome as primary_outcome.
  */
-function confirm(input, state, rx, chain, secondOpinion = 'none', recording = {}) {
+function confirm(input, state, rx, chain, secondOpinion = 'none', recording = {}, rcaFirst = null) {
   const p = input.primary;
   if (!confirmationOk(p)) {
     return no('incomplete_contract', ['confirmation needs reviewer_identity, candidate_id, checked_findings, outcome and evidence']);
   }
   const mine = chain.filter((r) => r.review_execution === rx);
   const original = mine.find((r) => r.kind === 'original' && r.outcome === 'FAIL');
-  const repair = original && mine.find((r) => r.kind === 'repair' && chain.indexOf(r) > chain.indexOf(original));
+  const repair = original && mine.findLast((r) => r.kind === 'repair' && chain.indexOf(r) > chain.indexOf(original));
   if (!original || !repair) return no('chain_broken', [`review_execution ${rx} has no original FAIL followed by a repair`]);
-  if (mine.some((r) => r.kind === 'confirmation')) return no('confirmation_spent', [`review_execution ${rx} already has its confirmation`]);
+  // ASTF-215: a confirmation confirms the LATEST repair, once (a confirmed repair needs a new repair before another confirmation)
+  if (mine.at(-1) !== repair) return no('chain_broken', [`review_execution ${rx}: its latest repair already has its confirmation; another confirmation follows another repair`]);
   // ASTF-140: a rejection whose place the repair changed is re-assessed by the confirming reviewer (rows { finding_id, source, holds, evidence })
   const owed = rejectionsToRevalidate(chain, rx);
   const rows = Array.isArray(p.revalidated_rejections) ? p.revalidated_rejections.filter(isObj) : [];
@@ -870,6 +893,8 @@ function confirm(input, state, rx, chain, secondOpinion = 'none', recording = {}
   }
   const record = { review_execution: rx, kind: 'confirmation', outcome: p.outcome, candidate_id: p.candidate_id,
     reviewer_identity: p.reviewer_identity, checked_findings: [...p.checked_findings] };
+  const round = mine.filter((r) => r.kind === 'repair').length; // ASTF-215: the confirmation of the n-th repair is its own occurrence record
+  if (round > 1) record.round = round;
   if (owed.length) record.revalidated_rejections = owed.map((o) => ({ key: o.key, holds: rowOf(o).holds }));
   if (reopened.length) { record.outcome = 'FAIL'; record.reopened_rejections = reopened.map((o) => ({ key: o.key, identity: idOf(rx, { id: o.id, source: o.source }), paths: o.paths, evidence: boundedSummary(rowOf(o).evidence) })); } // a rejection that no longer holds is a finding that stands: the confirmation fails
   if (hasSo) Object.assign(record, { outcome: record.outcome === 'PASS' && p.outcome === 'PASS' && so.outcome === 'PASS' ? 'PASS' : 'FAIL',
@@ -892,6 +917,25 @@ function confirm(input, state, rx, chain, secondOpinion = 'none', recording = {}
     else if (allKeys.length && keys.join() !== allKeys.join()) record.finding_keys = keys;
   }
   if (recording.recordVerdicts === true) record.primary_outcome = p.outcome;
+  // ASTF-215 (BRD 12.8-12.10, 17.4): the next step of a failed confirmation, from the recorded recurrence only
+  if (record.outcome === 'FAIL' && rcaFirst) {
+    const due = findingRecurrence([...rcaFirst.records, record], rcaFirst.generations).needs_rca;
+    if (due.length) {
+      record.rca_required = due.map((k) => k.key);
+      return { ok: true, code: 'review_accepted', reasons: due.map((k) => `finding ${k.key} failed review ${k.run} times with one approach: no repair opens, an RCA recording a changed approach comes first (BRD 12.8, 12.10)`), record, rca_required: [...record.rca_required] };
+    }
+    // the next repair is bounded by the original write set: it opens only when every finding that failed is a fix (or reopened rejection) of
+    // this execution whose paths lie inside that set. A failure that names nothing repairable there (a stray regression, a rejection elsewhere)
+    // opens no repair: it stays on the existing route (the RCA path, or a new original review), never a wider write set
+    const ws = (original.write_set ?? []).map(normPath);
+    const inside = (ps) => ps.length > 0 && ps.every((q) => ws.some((w) => normPath(q) === w || normPath(q).startsWith(w + '/')));
+    const fixRows = (original.findings ?? []).filter((f) => f.disposition === 'fix');
+    const pathsOfKey = (key) => { const f = fixRows.find((x) => identityOf(rx, x) === key); if (f) return f.paths ?? [];
+      const o = (record.reopened_rejections ?? []).find((x) => x.identity === key); return o ? o.paths ?? [] : []; };
+    if (!failedIdentities(record, chain).every((key) => key !== UNATTRIBUTED && inside(pathsOfKey(key)))) return { ok: true, code: 'review_accepted', reasons: ['a finding that failed this confirmation is outside the repaired findings\' write set: no further repair opens inside this execution'], record };
+    record.repair_opened = true;
+    return { ok: true, code: 'review_accepted', reasons: [], record, repair: { review_execution: rx, write_set: [...(original.write_set ?? [])] } };
+  }
   return { ok: true, code: 'review_accepted', reasons: [], record };
 }
 

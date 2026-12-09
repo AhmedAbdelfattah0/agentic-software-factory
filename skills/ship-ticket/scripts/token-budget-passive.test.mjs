@@ -309,11 +309,12 @@ test('D9 (b) guard: policy docs say tokens never gate anything, and no judgment 
   const harness = readFileSync(join(SKILL, 'references', 'execution-harness.md'), 'utf8');
   const rows = judgmentTable(harness);
   const all = rows.flatMap(([c]) => c);
-  for (const c of ['round_limit', 'run_mismatch', 'ownership_violation', 'quiescence_unknown']) assert.ok(all.includes(c), c);
+  for (const c of ['confirmation_fail', 'run_mismatch', 'ownership_violation', 'quiescence_unknown']) assert.ok(all.includes(c), c); // (round_limit retired by ASTF-215)
   assert.deepEqual(all.filter(c => /budget|token/.test(c)), []);
   assert.ok(harness.indexOf('**Judgment points**') >= 0 && harness.indexOf('**Token telemetry.**') > harness.indexOf('**Judgment points**'));
   const list = harness.slice(harness.indexOf('**Judgment points**'), harness.indexOf('**Token telemetry.**'));
-  assert.match(list, /`round_limit`/);
+  assert.match(list, /`repair_unauthorized`/);
+  assert.doesNotMatch(list, /`round_limit`/, 'ASTF-215: round_limit is no longer a judgment');
   assert.doesNotMatch(list, /budget/);
   const NEVER = /Token usage never gates anything/;
   const OLD = /budget_stop|stop_dispatch|budget_unenforceable|config\.budget[^.\n]{0,80}mandatory|budget is spent|spent[- ]budget|budget headroom|`config\.budget` headroom|token (?:budget )?ceiling|ticket budget only/i;

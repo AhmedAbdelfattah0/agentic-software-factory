@@ -935,7 +935,9 @@ export const failedRounds = (S) => (S?.review_chain ?? []).filter((r) => ['origi
 /** ASTF-136 (BRD 12.8, 12.11): the findings on their third occurrence since their last RCA, from the engine's own review chain and generations. */
 /** ASTF-137: the findings an RCA is owed for (third occurrence, or a confirmation that just failed a second time), and the remedy in flight. */
 const rcaWork = (S) => { const c = rcaCandidates(S); return { work: [...c.due, ...c.stalled], remedy: openRemedy(S) }; };
-const inChain = (S, c) => (c.unit ? (S?.unit_reviews?.[c.unit]?.chain ?? []) : (S?.review_chain ?? [])).some((r) => r.review_execution === c.rx && r.kind === c.kind);
+// ASTF-215: a final review's confirmation is collected once per repair (the latest record of the execution is a confirmation), never once per execution
+const inChain = (S, c) => { const mine = (c.unit ? (S?.unit_reviews?.[c.unit]?.chain ?? []) : (S?.review_chain ?? [])).filter((r) => r.review_execution === c.rx);
+  return !c.unit && c.kind === 'confirmation' ? mine.at(-1)?.kind === 'confirmation' : mine.some((r) => r.kind === c.kind); };
 
 // ---------------------------------------------------------------------------------------------------- launch ops
 
@@ -1937,7 +1939,10 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // the op generation binds the evidence the reviewers were shown: a unit (or a final review on unit evidence) whose evidence moved before collection gets fresh legs, never the old ones
   // (hashed: a long unit name must stay within the journal's id bound)
   const bound_to = unit || facts.units_consumed ? [facts.candidate_id, facts.units_consumed ?? null] : null;
-  const opx0 = bound_to ? `${rx}.e-${createHash('sha256').update(JSON.stringify(bound_to)).digest('hex').slice(0, 10)}` : rx;
+  // ASTF-215: the confirmation of a later repair of the same execution is its own op (the first keeps the plain execution id)
+  const round = !unit && kind === 'confirmation' ? (S?.review_chain ?? []).filter((r) => r.review_execution === rx && r.kind === 'repair').length : 0;
+  const rxr = round > 1 ? `${rx}.repair${round}` : rx;
+  const opx0 = bound_to ? `${rxr}.e-${createHash('sha256').update(JSON.stringify(bound_to)).digest('hex').slice(0, 10)}` : rxr;
   // ASTF-156 (BRD 11.7): on an unpinned run the legs are keyed by the merge base their reviewers are launched on, and the collection names
   // that one to the gate (which records no other): a base that moved before collection gets fresh legs; an unreadable base waits
   const mb = !unit && kind === 'original' && S?.base == null ? reviewMergeBase(t.worktree, S?.config?.base) : null;
@@ -2254,8 +2259,8 @@ function fixFindings(input) {
  * repair needs `repair_prompt_file`). Written once in the run directory from the collected findings; deterministic bytes.
  * The NODE line names the repair (the repair writer's prompt id). UNQUALIFIED: the brief text for a real repair writer.
  */
-function repairBrief(t, rx, findings, probes = []) {
-  return [`NODE=repair-${rx}`, `# ship-ticket repair brief: ${t.key} ${t.run_id}, review_execution ${rx}`,
+function repairBrief(t, rx, findings, probes = [], node = `repair-${rx}`) {
+  return [`NODE=${node}`, `# ship-ticket repair brief: ${t.key} ${t.run_id}, review_execution ${rx}`,
     'Fix exactly these review findings, inside the paths they name; change nothing else.',
     ...findings.map((f) => `- ${f.source} ${f.id}: ${JSON.stringify(f)}`),
     // ASTF-166: the probes that showed a defect on the reviewed candidate; the repair commits them and makes them pass
@@ -2295,6 +2300,17 @@ async function collect(J, ctx, t, { prefix, kind, rx, opx = rx, input, provenanc
       if (!existsSync(brief)) writeFileSync(brief, repairBrief(t, rx, findings, list(input.adversarial_rows).filter((r) => r?.outcome === 'FAIL' && r.probe).map((r) => r.probe)), { mode: 0o600 });
       full = { ...input, repair_prompt_file: brief };
     }
+  } else if (kind === 'confirmation' && !unit) {
+    // ASTF-215: a failed confirmation may open the next finding-bound repair (the engine decides from the recurrence, and may turn a
+    // reviewer PASS into a FAIL: a still-shown probe, a reopened rejection), so every final confirmation carries the brief, unused when no
+    // repair opens. Written like an original's: the original's fix findings and what the confirming reviewers said, one JSON line each
+    const S = ctx.deps.readState(t), mine = (S?.review_chain ?? []).filter((r) => r.review_execution === rx);
+    const findings = [...(mine.find((r) => r.kind === 'original')?.findings ?? []).filter((f) => f.disposition === 'fix'),
+      ...[input.primary, input.second_opinion].filter(Boolean).map((c) => ({ source: 'confirmation', id: c.reviewer_identity, outcome: c.outcome, evidence: c.evidence, failed_findings: c.failed_findings, revalidated_rejections: c.revalidated_rejections }))];
+    const brief = opFiles(ctx.deps.runDir(t), opId(repo, t.key, prefix, opx)).brief;
+    mkdirSync(dirname(brief), { recursive: true });
+    if (!existsSync(brief)) writeFileSync(brief, repairBrief(t, rx, findings, [], `repair-${rx}-${mine.filter((r) => r.kind === 'repair').length + 1}`), { mode: 0o600 });
+    full = { ...input, repair_prompt_file: brief };
   }
   return { collecting: await launch(J, ctx, t, { op: prefix, gen: g.gen, argv: engineArgv(unit ? 'gate unit-review' : 'gate review', t, dagArgs(t, ctx.deps.readState(t))), bound: GATE_BOUND_MS, input: full, collect: { rx, kind, ...(unit ? { unit } : {}) }, record: provenance }),
     ...(g.nothing ? { nothing_ran: { count: g.nothing, last_cause: g.last?.result?.cause ?? null } } : {}) };

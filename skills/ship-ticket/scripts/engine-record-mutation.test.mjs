@@ -56,9 +56,9 @@ export const RECORD_MUTANTS = [
   { id: 'R3a', tag: 'R3', name: 'confirmation: primary_outcome is the reconciled outcome', file: 'gate.mjs',
     from: 'if (recording.recordVerdicts === true) record.primary_outcome = p.outcome;', to: 'if (recording.recordVerdicts === true) record.primary_outcome = record.outcome;' },
   { id: 'R3b', tag: 'R3', name: 'confirmation: gateReview does not forward the recording policy to confirm()', file: 'gate.mjs',
-    from: ", { recordVerdicts: policy.recordVerdicts === true });", to: ', {});' },
+    from: ", { recordVerdicts: policy.recordVerdicts === true }, policy.confirmationRepairs", to: ', {}, policy.confirmationRepairs' }, // (ASTF-215: confirm() also takes rcaFirst)
   { id: 'R3c', tag: 'R3', name: 'confirmation: the final review gate drops the recording policy beside the confirmation policy', file: 'engine-gates.mjs',
-    from: 'confirmationPolicy(S, input.review_execution), ...recording }', to: 'confirmationPolicy(S, input.review_execution) }' },
+    from: 'confirmationPolicy(S, input.review_execution), ...recording, rcaFirst', to: 'confirmationPolicy(S, input.review_execution), rcaFirst' }, // (ASTF-215: beside rcaFirst)
   { id: 'R6a', tag: 'R6', name: 'a primary PASS with findings to fix is accepted', file: 'gate.mjs',
     from: "if (p.outcome === 'PASS' && (failed.length || overflow || fixes.length)) {", to: "if (p.outcome === 'PASS' && (failed.length || overflow)) {" },
   // ---- GATE lines and timestamps (builder B: A4-A5)

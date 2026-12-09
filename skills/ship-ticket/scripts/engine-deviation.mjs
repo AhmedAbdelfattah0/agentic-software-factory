@@ -26,7 +26,7 @@
 import { omits } from './gate.mjs'; // ASTF-164
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute, posix, join } from 'node:path';
-import { findingRecurrence, reviewRecordsOf, answeredGenerations } from './gate.mjs';
+import { rcaCandidates } from './gate.mjs';
 import { createHash } from 'node:crypto';
 import { note, judgment, under, overlap, isObj, normDigest } from './engine-dag.mjs';
 import { actorClass, classedAuthority, securityEvents } from './engine-authority.mjs';
@@ -307,7 +307,7 @@ export function deviationAuthorization(S, candidate) {
   if (standing) return no('deviation_outside_objective', [`review ${standing.review_execution} judged deviation(s) ${standing.deviation_failed.join(', ')} outside the approved objective: only the owner's RETRY opens the next original`], { judgment_point: true });
   const owed = (S.repairs ?? []).filter(r => ['pending', 'running', 'failed'].includes(r.state));
   if (owed.length) return no('repair_owed', [`repair(s) ${owed.map(r => `${r.id} (${r.state})`).join(', ')} are owed before the fresh original review of deviation(s) ${open.map(d => d.id).join(', ')}`]);
-  const rca = findingRecurrence(reviewRecordsOf(S), answeredGenerations(S)).needs_rca;
+  const rca = rcaCandidates(S).due; // ASTF-215: the third occurrence, and a finding whose RCA remedy a review rejected
   if (rca.length) return no('rca_required', [`finding ${rca.map(k => k.key).join(', ')} failed review ${rca[0].since_rca} times: the RCA (a succession generation) comes first; a deviation never opens a review past it`]);
   const bound = open.filter(d => d.bound).sort((a, b) => a.bound.seq - b.bound.seq).at(-1)?.bound?.candidate ?? null;
   if (!bound || candidate !== bound) return no('deviation_candidate_mismatch', [`the work tree is ${candidate}, the deviations ${open.map(d => d.id).join(', ')} are bound to ${bound ?? '(no completed candidate)'}: a change after the deviation is recorded by a deviation of its own`]);
