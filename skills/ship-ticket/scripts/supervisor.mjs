@@ -2146,8 +2146,8 @@ function fixFindings(input) {
  * repair needs `repair_prompt_file`). Written once in the run directory from the collected findings; deterministic bytes.
  * The NODE line names the repair (the repair writer's prompt id). UNQUALIFIED: the brief text for a real repair writer.
  */
-function repairBrief(t, rx, findings, probes = []) {
-  return [`NODE=repair-${rx}`, `# ship-ticket repair brief: ${t.key} ${t.run_id}, review_execution ${rx}`,
+function repairBrief(t, rx, findings, probes = [], node = `repair-${rx}`) {
+  return [`NODE=${node}`, `# ship-ticket repair brief: ${t.key} ${t.run_id}, review_execution ${rx}`,
     'Fix exactly these review findings, inside the paths they name; change nothing else.',
     ...findings.map((f) => `- ${f.source} ${f.id}: ${JSON.stringify(f)}`),
     // ASTF-166: the probes that showed a defect on the reviewed candidate; the repair commits them and makes them pass
@@ -2187,6 +2187,16 @@ async function collect(J, ctx, t, { prefix, kind, rx, opx = rx, input, provenanc
       if (!existsSync(brief)) writeFileSync(brief, repairBrief(t, rx, findings, list(input.adversarial_rows).filter((r) => r?.outcome === 'FAIL' && r.probe).map((r) => r.probe)), { mode: 0o600 });
       full = { ...input, repair_prompt_file: brief };
     }
+  } else if (kind === 'confirmation' && !unit && [input.primary, input.second_opinion].some((c) => c?.outcome === 'FAIL')) {
+    // ASTF-215: a failed confirmation may open the next finding-bound repair (the engine decides from the recurrence); its brief is
+    // written here like an original's: the original's fix findings and what the confirming reviewers found, one JSON line each
+    const S = ctx.deps.readState(t), mine = (S?.review_chain ?? []).filter((r) => r.review_execution === rx);
+    const findings = [...(mine.find((r) => r.kind === 'original')?.findings ?? []).filter((f) => f.disposition === 'fix'),
+      ...[input.primary, input.second_opinion].filter((c) => c?.outcome === 'FAIL').map((c) => ({ source: 'confirmation', id: c.reviewer_identity, evidence: c.evidence, failed_findings: c.failed_findings }))];
+    const brief = opFiles(ctx.deps.runDir(t), opId(repo, t.key, prefix, opx)).brief;
+    mkdirSync(dirname(brief), { recursive: true });
+    if (!existsSync(brief)) writeFileSync(brief, repairBrief(t, rx, findings, [], `repair-${rx}-${mine.filter((r) => r.kind === 'repair').length + 1}`), { mode: 0o600 });
+    full = { ...input, repair_prompt_file: brief };
   }
   return { collecting: await launch(J, ctx, t, { op: prefix, gen: g.gen, argv: engineArgv(unit ? 'gate unit-review' : 'gate review', t, dagArgs(t, ctx.deps.readState(t))), bound: GATE_BOUND_MS, input: full, collect: { rx, kind, ...(unit ? { unit } : {}) }, record: provenance }),
     ...(g.nothing ? { nothing_ran: { count: g.nothing, last_cause: g.last?.result?.cause ?? null } } : {}) };

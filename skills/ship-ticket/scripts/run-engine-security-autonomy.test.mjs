@@ -214,7 +214,7 @@ test('(e) after a FAILed confirmation of a security finding, a FACTORY RETRY on 
   ok(fx.gate('review', fail));
   ok(fx.cli('drive'));
   ok(fx.gate('reassess', {}));
-  const conf = { review_execution: 'rx-1', kind: 'confirmation', primary: { reviewer_identity: 'opus:review', candidate_id: fx.candidate(), checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 still open' } };
+  const conf = { review_execution: 'rx-1', kind: 'confirmation', primary: { reviewer_identity: 'opus:review', candidate_id: fx.candidate(), checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 still open' }, repair_prompt_file: fx.prompt('repair-rx-1-2') }; // ASTF-215: the brief of the repair it opens
   const c = fx.gate('review', conf);
   assert.ok([0, 2].includes(c.status), c.stdout);
   assert.equal(fx.readState().review_chain.at(-1).outcome, 'FAIL');
@@ -314,7 +314,7 @@ test('(e) supervised: a FAILed confirmation of an in-scope security finding cont
   ok(fx.gate('review', fail));
   ok(fx.cli('drive'));
   ok(fx.gate('reassess', {}));
-  fx.gate('review', { review_execution: 'rx-1', kind: 'confirmation', primary: { reviewer_identity: 'opus:review', candidate_id: fx.candidate(), checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 still open' } });
+  fx.gate('review', { review_execution: 'rx-1', kind: 'confirmation', primary: { reviewer_identity: 'opus:review', candidate_id: fx.candidate(), checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 still open' }, repair_prompt_file: fx.prompt('repair-rx-1-2') });
   assert.equal(fx.readState().review_chain.at(-1).outcome, 'FAIL');
   const { tick, Jd } = await supervise(t, fx);
   const out = await tick();

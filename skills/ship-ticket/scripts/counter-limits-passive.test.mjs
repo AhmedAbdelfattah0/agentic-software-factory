@@ -121,7 +121,7 @@ test('C4 (ASTF-215): no per-execution round limit: a failed confirmation opens t
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
   ok(fx.cli('drive'), 'the one repair');
-  const failed = confirmReview('rx-1', fx.candidate());
+  const failed = { ...confirmReview('rx-1', fx.candidate()), repair_prompt_file: fx.prompt('repair-rx-1-2') }; // ASTF-215: the next repair's brief, as for an original
   failed.primary.outcome = 'FAIL';
   fx.gate('review', failed);
   assert.equal(fx.readState().review_chain.filter(r => r.outcome === 'FAIL').length, 2, 'two failed rounds recorded');

@@ -43,9 +43,11 @@ test('two cycles: original FAIL, one repair batch, confirmation PASS', () => {
   assert.equal(a.flag, undefined);
 });
 
-test('a third cycle is flagged cycle_limit_exceeded', () => {
-  const c = cyclesOf([original('rx-1', 'FAIL', [f('a', 'major', 'x.js')]), repair('rx-1'), confirmation('rx-1', 'FAIL'), repair('rx-1'), confirmation('rx-1', 'PASS')]);
-  assert.equal(c.attempts[0].cycle_count, 3);
+test('ASTF-215: a third cycle (two repair rounds) is within policy; a fourth is flagged cycle_limit_exceeded', () => {
+  const three = cyclesOf([original('rx-1', 'FAIL', [f('a', 'major', 'x.js')]), repair('rx-1'), confirmation('rx-1', 'FAIL'), repair('rx-1'), confirmation('rx-1', 'PASS')]);
+  assert.deepEqual([three.attempts[0].cycle_count, three.attempts[0].flag, three.attempts[0].repair_batches, three.attempts[0].terminal], [3, undefined, 2, 'pass']);
+  const c = cyclesOf([original('rx-1', 'FAIL', [f('a', 'major', 'x.js')]), repair('rx-1'), confirmation('rx-1', 'FAIL'), repair('rx-1'), confirmation('rx-1', 'FAIL'), repair('rx-1'), confirmation('rx-1', 'PASS')]);
+  assert.equal(c.attempts[0].cycle_count, 4);
   assert.equal(c.attempts[0].flag, 'cycle_limit_exceeded');
   assert.deepEqual(c.flagged_attempts, [1]);
 });
@@ -73,6 +75,12 @@ test('terminal reasons: overflow, repair_failed, round_limit, fail_no_repair', (
   assert.equal(cyclesOf([original('rx-1', 'FAIL', [f('a', 'major', 'x')])], { state: { judgments: [{ code: 'round_limit', node: 'repair-rx-1' }] } }).attempts[0].terminal, 'round_limit');
   assert.equal(cyclesOf([original('rx-1', 'FAIL', [])]).attempts[0].terminal, 'fail_no_repair');
   assert.equal(cyclesOf([original('rx-1', 'FAIL', [f('a', 'major', 'x')]), repair('rx-1')]).attempts[0].terminal, 'awaiting_confirmation');
+  // ASTF-215: a failed confirmation that opened the next repair (repair-<rx>-<n>), or that requires the RCA
+  const opened = [original('rx-1', 'FAIL', [f('a', 'major', 'x')]), repair('rx-1'), { ...confirmation('rx-1', 'FAIL'), repair_opened: true }];
+  assert.equal(cyclesOf(opened, { state: { repairs: [{ kind: 'review', review_execution: 'rx-1', state: 'done' }, { kind: 'review', review_execution: 'rx-1', state: 'pending' }] } }).attempts[0].terminal, 'repair_open');
+  assert.equal(cyclesOf(opened, { state: { judgments: [{ code: 'repair_failed', node: 'repair-rx-1-2' }] } }).attempts[0].terminal, 'repair_failed');
+  assert.equal(cyclesOf(opened, { state: { judgments: [{ code: 'repair_failed', node: 'repair-rx-10' }] } }).attempts[0].terminal, 'unknown', 'repair-rx-10 is not a repair of rx-1');
+  assert.equal(cyclesOf([original('rx-1', 'FAIL', [f('a', 'major', 'x')]), repair('rx-1'), { ...confirmation('rx-1', 'FAIL'), rca_required: ['rx-1:a'] }]).attempts[0].terminal, 'rca_required');
 });
 
 test('torn or missing records print unknown, never zero, and are counted', () => {

@@ -753,8 +753,8 @@ the Codex CLI (else Fable) and a separate subagent with the standard brief, tria
 by evidence, fixes, then runs the targeted confirmation. If the confirmation
 fails, the engine opens the next finding-bound repair while no finding has failed
 three times; at the third occurrence STOP automatic repair of that approach and
-write the root-cause assessment (the RCA). An in-scope,
-non-security confirmation FAIL gets a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule; the round total is telemetry)
+write the root-cause assessment (the RCA). A confirmation FAIL that opens no
+further repair (a failure outside the repaired findings' write set) gets a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule; the round total is telemetry)
 under the corrective-iteration rule, and so does in-scope post-freeze drift (probe P4; ASTF-133). An overflow FAIL is routine recovery too (change the work, then a
 factory RETRY). An in-scope security finding is the Factory's as well (ASTF-134); a moved base or an ownership conflict still stops for the owner until ASTF-135; the engine never accepts a factory RETRY of work that
 already FAILed. A finding's third occurrence opens no further repair inside one

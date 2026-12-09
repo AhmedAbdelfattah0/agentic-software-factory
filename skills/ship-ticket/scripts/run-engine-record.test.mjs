@@ -140,7 +140,7 @@ function finalRun(t, mode, soConfirm = 'PASS') {
   ok(fx.cli('drive'));
   const c2 = fx.candidate();
   const confirm = { ...confirmReview('rx-1', c2), second_opinion: { route: 'codex', reviewer_identity: 'codex:gpt', candidate_id: c2,
-    checked_findings: ['F1'], outcome: soConfirm, evidence: 'F1 checked' } };
+    checked_findings: ['F1'], outcome: soConfirm, evidence: 'F1 checked' }, ...(soConfirm === 'FAIL' ? { repair_prompt_file: fx.prompt('repair-rx-1-2') } : {}) }; // ASTF-215: a FAIL may open the next repair
   const confirmation = fx.gate('review', confirm);
   const shipReady = fx.gate('ship-ready', {});
   const norm = normalizer(fx.root);

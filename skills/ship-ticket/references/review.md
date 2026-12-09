@@ -679,8 +679,9 @@ the cap. A new attempt starts through a RUN-STATE `RETRY` for ticket runs (see b
 Factory-dev PRs, a recorded owner-approved revised plan or strategy.
 
 A failed confirmation is not terminal while its findings have failed fewer than three times: the engine opens the next
-repair itself (`repair_owed`). A finding the confirmation reports that is none of the fixes counts against the shared
-`unattributed` identity and is repaired like any other. A confirmation that fails on the same defect class as a primary finding, whatever its severity (including a Minor) and
+repair itself (`repair_owed`), over the original write set only. A failure the confirmation reports that is none of the
+fixes (it counts against the shared `unattributed` identity), or a reopened rejection outside that write set, opens no
+further repair: it takes the route of a FAIL with nothing to repair (the RCA path, or a new original review). A confirmation that fails on the same defect class as a primary finding, whatever its severity (including a Minor) and
 including a failed check, is that finding's second occurrence, and the next review that fails it again is its third:
 only the third requires the structured Root-Cause / Architecture Assessment (the RCA below), never another patch of the same approach. At the third occurrence STOP automatic repair of that approach: the
 confirmation record carries `rca_required` and no further repair opens until the RCA records a changed approach. For

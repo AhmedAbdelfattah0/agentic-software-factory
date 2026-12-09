@@ -10,7 +10,6 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { POSIX, fixture, failReview, confirmReview } from './engine-test-fixture.mjs';
 import { rcaCandidates } from './gate.mjs';
 import { spawnSync } from 'node:child_process';
@@ -22,7 +21,8 @@ const ACCEPTED = fileURLToPath(new URL('./engine-accepted.mjs', import.meta.url)
 /** The REVIEW phase of the engine's own read-only view (what the supervisor's next step follows). */
 const reviewPhase = (fx) => { const r = spawnSync(process.execPath, [ACCEPTED, 'view', '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1'], { encoding: 'utf8', env: fx.env, timeout: 60000 });
   return JSON.parse(r.stdout).phases.find(x => x.phase === 'REVIEW'); };
-const failConfirm = (rx, c, evidence = 'F1 still reproduces: the value is still stale') => { const x = confirmReview(rx, c); x.primary = { ...x.primary, outcome: 'FAIL', evidence }; return x; };
+/** A failed confirmation; it carries the brief of the repair it may open (repair_prompt_file, as an original FAIL does: the supervisor writes it). */
+const failConfirm = (fx, rx, c, evidence = 'F1 still reproduces: the value is still stale') => { const x = confirmReview(rx, c); x.primary = { ...x.primary, outcome: 'FAIL', evidence }; x.repair_prompt_file = fx.prompt('repair-rx-1-2'); return x; };
 
 function start(t) {
   const fx = fixture(t, { commit: true, nodes: [{ id: 'a', writes: ['src/a.txt'] }],
@@ -35,16 +35,17 @@ function start(t) {
 
 test('ASTF-215: a confirmation FAIL opens a second repair inside the same review execution; its own confirmation PASSes', { skip: SKIP }, (t) => {
   const fx = start(t);
-  const first = fx.gate('review', failConfirm('rx-1', fx.candidate()));
+  const noBrief = failConfirm(fx, 'rx-1', fx.candidate());
+  delete noBrief.repair_prompt_file;
+  assert.equal(fx.gate('review', noBrief).out?.code, 'repair_prompt_missing', 'a FAIL that opens a repair carries its brief, as an original does');
+  assert.equal(fx.readState().review_chain.at(-1).kind, 'repair', 'nothing recorded');
+  const first = fx.gate('review', failConfirm(fx, 'rx-1', fx.candidate()));
   ok(first, 'the first confirmation FAILs');
   const S1 = fx.readState();
   assert.equal(S1.review_chain.at(-1).repair_opened, true);
   const next = S1.repairs.find(r => r.id === 'repair-rx-1-2');
   assert.ok(next, JSON.stringify(S1.repairs.map(r => r.id)));
   assert.deepEqual([next.state, next.writes], ['pending', ['src/a.txt']], 'the next repair opens over the original write set, never wider');
-  const brief = readFileSync(next.promptFile, 'utf8');
-  assert.match(brief, /^NODE=repair-rx-1-2\n/);
-  assert.match(brief, /F1 still reproduces/, 'the brief carries what the confirming reviewer found');
   assert.equal(rcaCandidates(S1).due.length + rcaCandidates(S1).stalled.length, 0, 'a finding failed twice is no RCA yet (BRD 12.8)');
   assert.equal(reviewPhase(fx).code, 'repair_owed', 'the next step is the repair (drive), not an owner RETRY');
   ok(fx.cli('drive'), 'the second repair');
@@ -68,9 +69,9 @@ test('ASTF-215: a confirmation FAIL opens a second repair inside the same review
 
 test('ASTF-215: two consecutive confirmation FAILs of one finding stop the repairs and name it: the RCA comes first (third occurrence)', { skip: SKIP }, (t) => {
   const fx = start(t);
-  ok(fx.gate('review', failConfirm('rx-1', fx.candidate())), 'second occurrence');
+  ok(fx.gate('review', failConfirm(fx, 'rx-1', fx.candidate())), 'second occurrence');
   ok(fx.cli('drive'), 'the second repair');
-  const r = fx.gate('review', failConfirm('rx-1', fx.candidate(), 'F1 still reproduces after the second repair'));
+  const r = fx.gate('review', failConfirm(fx, 'rx-1', fx.candidate(), 'F1 still reproduces after the second repair'));
   ok(r, 'third occurrence');
   assert.deepEqual(r.out.rca_required, ['rx-1:F1'], r.stdout);
   const S = fx.readState();
@@ -82,3 +83,4 @@ test('ASTF-215: two consecutive confirmation FAILs of one finding stop the repai
   fx.cli('drive');
   assert.equal(fx.runs().filter(n => n.startsWith('repair-') || n === 'fix').length, 2, 'drive runs no further repair');
 });
+

@@ -867,7 +867,9 @@ test('defensive: a legacy record and a removed PROVE-kind repair are refused bef
   assert.ok(codes(legacy.r).includes('repair_unauthorized'), JSON.stringify(legacy.r.judgments));
   const canonical = [{ review_execution: 'review-1', kind: 'original', outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', paths: ['src/a.txt'] }], write_set: ['src/a.txt'] }];
   const spent = await seeded(canonical, { prove_repair_batches: 0, review_repairs: { 'review-1': 1 } }, review);
-  assert.ok(!codes(spent.r).includes('round_limit'), JSON.stringify(spent.r.judgments)); // ASTF-215: no count refuses a repair the canonical FAIL record authorizes
+  // ASTF-215: no count refuses a repair the canonical FAIL record authorizes: it passes authorization and waits only on the freeze binding
+  // (this seeded run froze no candidate), the check every review repair keeps
+  assert.deepEqual(codes(spent.r), ['post_freeze_drift'], JSON.stringify(spent.r.judgments)); // ASTF-215: no count refuses a repair the canonical FAIL record authorizes
   assert.ok(spent.r.rounds.review_repairs['review-1'] >= 1, 'counters are never reset (telemetry)');
   const prove = await seeded([], { prove_repair_batches: 2, review_repairs: {} },
     (pf) => [{ id: 'repair-1', kind: 'prove', writes: ['src/a.txt'], promptFile: pf, state: 'pending' }]);

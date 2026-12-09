@@ -632,7 +632,7 @@ async function e2eRecovery(t, { third }) {
   failed.reconciliation.dispositions[0].approach = 'patch the formatter';
   ok(fx.gate('review', failed), 'original 1');
   ok(fx.cli('drive'), 'repair');
-  const conf = confirmReview('rx-1', fx.candidate()); conf.primary.outcome = 'FAIL';
+  const conf = { ...confirmReview('rx-1', fx.candidate()), repair_prompt_file: fx.prompt('repair-rx-1-2') }; conf.primary.outcome = 'FAIL';
   ok(fx.gate('review', conf), 'confirmation FAIL');
   ok(fx.cli('drive'), 'the second repair (a RETRY never cancels an owed repair)');
   if (!third) {
@@ -2010,7 +2010,10 @@ test('real gate: FAIL -> supervisor repair brief -> repair_owed -> repair -> con
   assert.deepEqual(rec.keys.map((k) => [k.key, k.occurrences]), [['rx-1:F1', 2]], 'the one finding failed twice');
   assert.deepEqual(rec.needs_rca, []);
   assert.equal(Object.values(w.J().ops).filter((x) => x.op === 'rca').length, 0, 'no RCA and no RETRY request at the second occurrence');
-  assert.equal(readFileSync(join(w.fx.repo, 'src', 'a.txt'), 'utf8'), 'fixed at the cause', 'the second repair ran from the engine-written brief');
+  assert.equal(readFileSync(join(w.fx.repo, 'src', 'a.txt'), 'utf8'), 'fixed at the cause', 'the second repair ran from the supervisor brief');
+  const brief2 = readFileSync(w.S().repairs.find((r) => r.id === 'repair-rx-1-2').promptFile, 'utf8');
+  assert.deepEqual(brief2.split('\n').filter((l) => l.startsWith('NODE=')), ['NODE=repair-rx-1-2'], 'one NODE line: the repair it names');
+  assert.ok(brief2.split('\n').some((l) => l.includes('"evidence":"F1 still reproduces"') && l.includes('"source":"confirmation"')), 'what the confirming reviewer found, one JSON line');
   // the second repair's own confirmation: dispatched and collected under its own op ids, by independent reviewers, on the candidate it produced
   const c3 = w.fx.candidate();
   w.art('primary-confirmation', { reviewer_identity: 'opus:review', candidate_id: c3, checked_findings: ['F1'], outcome: 'PASS', evidence: 'F1 fixed at its cause' });
