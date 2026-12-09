@@ -219,6 +219,9 @@ const S = {
     assert.deepEqual(d({ status: st({ judgments: [{ code: 'node_failed' }] }) }), { state: 'pending', reason: 'node_failed' });
     for (const owner of ['ownership_violation', 'ownership_unavailable', 'quiescence_unknown', 'repair_outside_findings'])
       assert.deepEqual(d({ status: st({ judgments: [{ code: owner, node: 'a' }, { code: 'node_failed', node: 'a' }] }) }), { state: 'failed', reason: 'node_failed' }, owner);
+    // E5: an owner stop the status names beside the failure is never stepped past
+    assert.deepEqual(d({ status: st({ judgments: [{ code: 'node_failed', node: 'a' }], authority_untrusted: [{}] }) }), { state: 'failed', reason: 'node_failed' });
+    assert.deepEqual(d({ status: st({ judgments: [{ code: 'node_failed', node: 'a' }], next_action: { owner: 'human', code: 'approve' } }) }), { state: 'failed', reason: 'node_failed' });
     assert.deepEqual(d({ status: st({ judgments: [{ code: 'repair_failed' }, { code: 'x' }] }) }), { state: 'failed', reason: 'repair_failed' });
     assert.deepEqual(d({ status: st({ judgments: [{ code: 'retry_unauthorized' }] }) }), { state: 'waiting_owner', reason: 'retry_unauthorized' });
     assert.deepEqual(d({ status: st({ authority_untrusted: [{}] }) }), { state: 'waiting_owner', reason: 'authority_untrusted' });

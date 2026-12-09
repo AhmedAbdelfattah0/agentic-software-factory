@@ -135,7 +135,8 @@ import { engineCommand, heavyCommand } from './engine-host-claim.mjs'; // ASTF-1
 import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS, approvedPlan, planObjective } from './publish-ops.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
-import { opResult } from './engine-attempts.mjs';
+import { opResult, boundedDiagnosis } from './engine-attempts.mjs';
+import { failureSignature } from './engine-prove.mjs'; // ASTF-210: the proof correction's own normalisation of a failure
 import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mjs'; // ASTF-171
 import { observeWait, causeOf, digest } from './wait-report.mjs'; // ASTF-198
 import { factsOf, reportOf, renderOutcome, renderStatus, renderSummary, eventsOf } from './status-report.mjs'; // ASTF-169
@@ -376,10 +377,12 @@ export function markViaEngine(t, { node, reason }, { run = spawnSync, timeout = 
   try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
   if ((r.status === 0 || r.status === 2) && out && !out.error) return out;
   if (out?.code === 'factory_fault') throw Object.assign(coded('factory_fault', 'run-engine mark crashed'), { fault: out.fault });
-  throw coded(out?.code ?? (r.error?.code === 'ETIMEDOUT' ? 'mark_timeout' : 'mark_failed'), out?.message ?? (String(r.stderr ?? '').trim() || `run-engine mark exited ${r.status}`));
+  // a signal, a timeout or no typed answer: the call was interrupted (it may or may not have committed), never a refusal
+  if (typeof out?.code !== 'string') throw coded('mark_interrupted', `run-engine mark gave no typed answer (exit ${r.status}, signal ${r.signal ?? r.error?.code ?? 'none'})`);
+  throw coded(out.code, out.message ?? `run-engine mark exited ${r.status}`);
 }
 const REARM_OP = 'rearm';
-const REARM_TRANSIENT = new Set(['lock_held', 'lock_timeout', 'mark_timeout']);
+const REARM_TRANSIENT = new Set(['lock_held', 'lock_timeout', 'mark_interrupted']);
 /** ASTF-210: a re-arm whose MARK the engine committed (the node left `failed`, or was marked since: its retries moved) is recorded, never made again. */
 function rearmTookEffect(S, o) {
   const n = S?.nodes?.[o.node];
@@ -395,30 +398,40 @@ function rearmTookEffect(S, o) {
  * `run`. Null when no such node is failed.
  */
 async function rearmStep(J, ctx, t, S) {
+  if ((S.authority?.untrusted ?? []).length) return null; // E5: an untrusted authority line is the owner's stop, never re-armed past
   const judged = new Set((S.judgments ?? []).map((j) => j?.node));
   const failed = Object.entries(S.nodes ?? {}).filter(([id, n]) => n?.state === 'failed' && !judged.has(id) && !n.unit_check_failed && !n.deviation_request).map(([id]) => id).sort();
-  if (!failed.length) return null;
+  // an operator `run` allows one more re-arm of this ticket's parked nodes (J.doc.rearm_allow, kept until this step uses it)
+  const allow = J.doc.rearm_allow?.[t.key] === true;
+  if (!failed.length) { if (allow) { delete J.doc.rearm_allow[t.key]; await J.commit(); } return null; }
   const repo = ctx.repo(t), rearmed = [], parked = [];
+  const sig = (r) => failureSignature(r, t.worktree) ?? ''; // the proof correction's normalisation: times, ids, temp paths and positions do not count as new
   for (const node of failed) {
     const n = S.nodes[node], reason = String(n.reason ?? 'terminal failure'), retries = n.retries ?? 0;
-    const sid = opId(repo, t.key, REARM_OP, `${node}.${retries}`);
-    const reasons = [...opsOf(J, t.key).filter((o) => o.kind === 'call' && o.op === REARM_OP && o.node === node && o.op_id !== sid).sort((a, b) => a.retries - b.retries).map((o) => o.reason), reason];
+    const gen = `${createHash('sha256').update(node).digest('hex').slice(0, 16)}.${retries}`; // bounded: a node id may be long; the record keeps it
+    const sid = opId(repo, t.key, REARM_OP, gen), o = J.op(sid);
+    const seen = opsOf(J, t.key).filter((x) => x.kind === 'call' && x.op === REARM_OP && x.node === node && x.op_id !== sid).sort((a, b) => a.retries - b.retries).map((x) => x.sig);
+    const reasons = [...seen, sig(reason)];
     let stalled = 0;
     reasons.forEach((r, i) => { stalled = reasons.slice(0, i).includes(r) ? stalled + 1 : 0; });
-    if (!J.op(sid) && stalled >= 2 && !ctx.deps.newRun) { parked.push(`${node}: ${reason}`); continue; }
-    if (J.op(sid)?.state === 'recorded') continue;
-    if (!J.op(sid)) await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: REARM_OP, gen: `${node}.${retries}`, node, retries, reason });
+    if (!o && stalled >= 2 && !allow) { parked.push(`${node}: ${boundedDiagnosis(reason, t.worktree, 300)}`); continue; }
+    if (o?.state === 'recorded') { if (o.result?.outcome === 'refused') return { parked: 'rearm_refused', code: o.result.code, reason: `the engine refused the re-arm of ${node}: ${o.result.code}` }; continue; }
+    if (!o) {
+      if (allow) delete J.doc.rearm_allow[t.key];
+      await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: REARM_OP, gen, node, retries, sig: sig(reason), reason: boundedDiagnosis(reason, t.worktree, 300) });
+    }
     try {
-      await ctx.deps.mark(t, { node, reason: `supervisor re-arm (ASTF-210) of a failed node: ${reason}` }, { wave: ctx.manifest?.wave_id });
+      await ctx.deps.mark(t, { node, reason: `supervisor re-arm (ASTF-210) of failed node ${node}: ${boundedDiagnosis(reason, t.worktree, 200)}` }, { wave: ctx.manifest?.wave_id });
       await boundary(ctx.deps.hooks, 'after-mark', { op_id: sid });
     } catch (e) {
       if (e.fault) throw e; // ASTF-171: the engine crashed, it refused nothing
       let now = null;
       try { now = ctx.deps.readState(t); } catch { now = null; }
       if (!rearmTookEffect(now, J.op(sid))) {
-        if (REARM_TRANSIENT.has(e.code)) return { parked: 'rearm_transient', code: e.code, retry_after_ms: ROUTE_WAIT_MS }; // the op stays at intent: the next tick makes the call again
+        // interrupted or a held lock: the MARK did not happen; the op stays at intent and the next tick makes the call again
+        if (REARM_TRANSIENT.has(e.code)) return { parked: 'rearm_transient', code: e.code, retry_after_ms: ROUTE_WAIT_MS };
         await J.move(sid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'mark_failed' } });
-        return { blocked: await J.block(t.key, e.code ?? 'mark_failed', e.message, { op_id: sid }) };
+        return { parked: 'rearm_refused', code: e.code ?? 'mark_failed', reason: e.message }; // the engine's typed refusal: parked with it, never a journal Block
       }
     }
     await J.move(sid, 'recorded', { result: { outcome: 'marked' } });
@@ -2931,6 +2944,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_plan_changed', reason: 'the manifest (its merge strategy, review routes or publication) changed since this wave started: a plan change is the owner\'s' } };
       }
       J.doc.manifest_path = resolve(manifestPath); // ASTF-168: `list` names the command that resumes this wave (never part of the binding)
+      if (deps.newRun) J.doc.rearm_allow = Object.fromEntries(w.manifest.tickets.map((x) => [x.key, true])); // ASTF-210: kept until each ticket's re-arm step uses it
       await J.commit('after-tick-start');
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, publication: w.publication, settled: [], tickets: {} };
       for (const o of Object.values(J.doc.ops).filter(live).filter((x) => !orphans.has(x.ticket))) {
@@ -3360,9 +3374,9 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     const { schema, outcome, ...rest } = out;
     return { code, out: { schema, outcome, final_outcomes: Object.fromEntries(reports.items.map((x) => [x.key, renderOutcome(x)])), new_outcomes: Object.keys(out.tickets ?? {}).filter((k) => newOutcomes.has(k)), ...(reports.items.length > 1 ? { summary: reports.summary, summary_new: newSummary } : {}), ...rest } };
   };
-  let last = null, same = 0, ticks = 0, busy = 0;
+  let last = null, same = 0, ticks = 0, busy = 0, fresh = true; // ASTF-210: `newRun` until a tick holds the journal (a busy one did nothing)
   for (;;) {
-    const r = await tick({ manifestPath, stateDir }, ticks ? callDeps : { ...callDeps, newRun: true });
+    const r = await tick({ manifestPath, stateDir }, fresh ? { ...callDeps, newRun: true } : callDeps);
     ticks += 1;
     if (r.out.outcome === 'refused') return r;
     if (r.out.outcome === 'busy') {
@@ -3370,7 +3384,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
       await sleep(pace);
       continue;
     }
-    busy = 0;
+    busy = 0; fresh = false;
     for (const [k, v] of Object.entries(r.out.tickets ?? {})) {
       if (!v?.long_hold || told.has(k)) continue;
       told.add(k);

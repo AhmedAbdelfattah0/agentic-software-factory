@@ -133,7 +133,7 @@ process.stdout.write(JSON.stringify(r.out));
   const failedAt = (n) => () => fx.runs('a').length === n && S().nodes.a.state === 'failed';
   const launches = () => readFileSync(join(fx.root, 'launches.log'), 'utf8').split('\n').filter((l) => l.startsWith('a '));
   const prompts = () => readFileSync(join(fx.root, 'prompts.log'), 'utf8').split(/(?=^NODE=)/m).filter((p) => p.startsWith('NODE=a'));
-  return { fx, other, deps, opts, J, S, S2, run, killTick, marks, rearms, failedAt, launches, prompts, passingReview, predicted };
+  return { fx, other, deps, opts, J, S, S2, run, quiet, killTick, marks, rearms, failedAt, launches, prompts, passingReview, predicted };
 }
 
 test('ASTF-210: a failed node is re-armed by the supervisor (one MARK each), retried on a stronger tier with the last failure in its brief; a new failure is progress; the ticket reaches SHIP_READY with no operator; a hand mark stays refused', { skip: SKIP, timeout: 900000 }, async (t) => {
@@ -170,7 +170,8 @@ test('ASTF-210: a failed node is re-armed by the supervisor (one MARK each), ret
   const p = w.prompts();
   assert.equal(p.length, 3);
   assert.doesNotMatch(p[0], /Your previous attempt/);
-  assert.match(p[1], /Your previous attempt[\s\S]*node_modules is missing/);
+  assert.match(p[1], /Your previous attempt[\s\S]*untrusted diagnostic data[\s\S]*node_modules is missing/);
+  assert.ok(!p[1].includes(w.fx.repo), 'no local work-tree path reaches the brief');
   assert.match(p[2], /Your previous attempt[\s\S]*database stack is not running/);
 });
 
@@ -187,8 +188,13 @@ test('ASTF-210: the same blocker with nothing new for two consecutive retries pa
   await w.run(() => true, 1);
   assert.equal(w.marks().length, 2);
   // an operator `run` (its first tick) re-arms it once more
-  await w.run(() => true, 1, { newRun: true });
-  assert.equal(w.marks().length, 3, 'the operator\'s run is one more re-arm');
+  // an operator `run` (the real entry) re-arms it once more, then it parks again and `run` ends
+  let pauses = 0;
+  const sleep = async () => { if (++pauses > 40) throw new Error('RUN_NEVER_ENDED'); await w.quiet(); };
+  const res = await (await w.fx.runModule('supervisor.mjs')).run(w.opts, { ...w.deps, sleep, runPaceMs: 0 });
+  assert.equal(w.marks().length, 3, `the operator's run is exactly one more re-arm: ${JSON.stringify(res.out)}`);
+  assert.equal(w.fx.runs('a').length, 4);
+  assert.equal(w.J().rearm_allow?.['T-1'], undefined, 'the allowance was used');
 });
 
 test('ASTF-210: a supervisor killed between the re-arm intent and its record gives exactly one MARK, on either side of the call', { skip: SKIP, timeout: 900000 }, async (t) => {
@@ -257,4 +263,68 @@ test('ASTF-210: progress is a failure not reported before; an oscillation (A, B,
   assert.match(outs[3].reason, /a: B/);
   assert.equal(outs[4].parked, 'node_failed_no_progress', 'still parked: nothing changed');
   assert.equal(journal(dir).blocked.T1, undefined);
+});
+
+test('ASTF-210 (E2): a FAILED attempt that wrote outside its ownership is the owner-class ownership_violation, never an auto re-armed node_failed', { skip: SKIP, timeout: 120000 }, (t) => {
+  const fx = fixture(t, { commit: true, nodes: [{ id: 'a', writes: ['src/a.txt'] }], behaviour: { a: { write: { 'src/a.txt': 'a1', 'src/other.txt': 'stray' }, exit: 1 } } });
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  const d = fx.cli('drive');
+  const codes = d.out.judgments.map((j) => j.code).sort();
+  assert.ok(codes.includes('ownership_violation'), d.stdout);
+  assert.match(fx.readState().nodes.a.reason, /wrote outside its write set: src\/other\.txt/);
+});
+
+test('ASTF-210: reasons that differ only by an id or a temp path are the same failure (the proof correction\'s normalisation): parks after two rounds', async (t) => {
+  const r = (u) => `dispatch refused: EACCES: permission denied, open '/private/tmp/run-x/attempts/a-${u}.brief'`;
+  const dir = fakeWorld(t, [{ key: 'T1', reason: r('6f1c2a90-1111-4abc-8def-0123456789ab') }]);
+  const ids = ['0a1b2c3d-2222-4abc-8def-0123456789ab', '9e8d7c6b-3333-4abc-8def-0123456789ab'];
+  let calls = 0;
+  const mark = async (tk) => { calls += 1; const S = readState(dir, tk.key); S.nodes.a = { state: 'failed', retries: S.nodes.a.retries + 1, reason: r(ids.shift() ?? 'x') }; writeState(dir, tk.key, S); return {}; };
+  const outs = [];
+  for (let i = 0; i < 4; i++) outs.push((await tick(worldOpts(dir), worldDeps(dir, { mark }))).out.tickets.T1);
+  assert.equal(calls, 2, JSON.stringify(outs));
+  assert.equal(outs[2].parked, 'node_failed_no_progress');
+});
+
+test('ASTF-210: a MARK child killed while the supervisor survives is an interrupted call (re-made next tick, one MARK); a typed refusal parks, never a journal Block', async (t) => {
+  const { markViaEngine } = await import('./supervisor.mjs');
+  const dir = fakeWorld(t, [{ key: 'T1', reason: 'provider error (exit 1)' }, { key: 'T2', reason: 'provider error (exit 1)' }]);
+  const applied = [];
+  const apply = (tk) => { applied.push(tk.key); const S = readState(dir, tk.key); S.nodes.a = { ...S.nodes.a, state: 'pending', retries: 1 }; S.phase = 'build'; writeState(dir, tk.key, S); return {}; };
+  let killed = false;
+  const mark = async (tk, input, o) => {
+    if (tk.key === 'T1' && !killed) { killed = true; return markViaEngine(tk, input, { ...o, run: () => ({ status: null, signal: 'SIGKILL', stdout: '', stderr: '' }) }); }
+    if (tk.key === 'T2') return markViaEngine(tk, input, { ...o, run: () => ({ status: 1, stdout: JSON.stringify({ error: true, code: 'dag_unbound', message: 'refused' }), stderr: '' }) });
+    return apply(tk);
+  };
+  const r1 = (await tick(worldOpts(dir), worldDeps(dir, { mark }))).out.tickets;
+  assert.deepEqual([r1.T1.parked, r1.T1.code], ['rearm_transient', 'mark_interrupted'], JSON.stringify(r1));
+  assert.deepEqual([r1.T2.parked, r1.T2.code], ['rearm_refused', 'dag_unbound']);
+  assert.deepEqual(Object.values(journal(dir).ops).filter((o) => o.op === 'rearm').map((o) => [o.ticket, o.state]).sort(), [['T1', 'intent'], ['T2', 'recorded']]);
+  const r2 = (await tick(worldOpts(dir), worldDeps(dir, { mark }))).out.tickets;
+  assert.deepEqual(r2.T1, { rearmed: ['a'] }, 'the interrupted intent is made again under the same op');
+  assert.deepEqual(applied, ['T1'], 'exactly one MARK');
+  assert.equal(r2.T2.parked, 'rearm_refused', 'the refusal stays parked with its code');
+  assert.deepEqual(journal(dir).blocked, {}, 'nothing journal-Blocked');
+});
+
+test('ASTF-210: an operator run\'s extra re-arm is kept in the journal until the ticket is stepped; a 127-character node id stays a valid op id', async (t) => {
+  const long = 'n'.repeat(127);
+  const dir = fakeWorld(t, [{ key: 'T1', reason: 'A' }]);
+  writeState(dir, 'T1', { ...readState(dir, 'T1'), nodes: { [long]: { state: 'failed', reason: 'A', retries: 0 } } });
+  let calls = 0;
+  const mark = async (tk, input) => { calls += 1; const S = readState(dir, tk.key); S.nodes[input.node] = { state: 'failed', retries: S.nodes[input.node].retries + 1, reason: 'A' }; writeState(dir, tk.key, S); return {}; };
+  for (let i = 0; i < 4; i++) await tick(worldOpts(dir), worldDeps(dir, { mark }));
+  assert.equal(calls, 2, 'A, A (1 round), A (2 rounds): parked');
+  assert.ok(Object.values(journal(dir).ops).some((o) => o.op === 'rearm' && o.node === long), 'the record keeps the full node id');
+  // the operator's run starts while the ticket is not stepped (it waits): the allowance is kept, then used once
+  writeFileSync(join(dir, 'ticket-state-T1.json'), JSON.stringify({ state: 'running', reason: 'work_live' }));
+  await tick(worldOpts(dir), worldDeps(dir, { mark, newRun: true }));
+  assert.equal(calls, 2);
+  rmSync(join(dir, 'ticket-state-T1.json'));
+  await tick(worldOpts(dir), worldDeps(dir, { mark }));
+  assert.equal(calls, 3, 'the kept allowance re-arms once');
+  const again = (await tick(worldOpts(dir), worldDeps(dir, { mark }))).out.tickets.T1;
+  assert.equal(calls, 3);
+  assert.equal(again.parked, 'node_failed_no_progress');
 });

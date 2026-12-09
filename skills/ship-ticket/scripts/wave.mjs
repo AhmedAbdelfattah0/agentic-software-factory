@@ -432,7 +432,9 @@ export function deriveTicketState({ status = null, statusError = null, shipReady
     return withLive({ state: 'pending', reason: 'unit_check_failed' });
   // ASTF-210 (BRD 17.3, 17.4, 21.6): a run stopped only by failed nodes (no owner-class judgment beside them) is resumable: the supervisor
   // re-arms each failed node while its retries make progress (stepTicket rearmStep) instead of parking the ticket as failed
-  if (status.judgments.length && status.judgments.every((j) => j?.code === 'node_failed')) return withLive({ state: 'pending', reason: 'node_failed' });
+  // (E5: never past an owner stop the status also names: an untrusted authority line or a human next action)
+  if (status.judgments.length && status.judgments.every((j) => j?.code === 'node_failed') && !(Array.isArray(status.authority_untrusted) && status.authority_untrusted.length)
+    && status.next_action?.owner !== 'human') return withLive({ state: 'pending', reason: 'node_failed' });
   const failed = codes.find((c) => FAILED_CODES.has(c));
   if (failed) return withLive({ state: 'failed', reason: failed });
   if (codes.length) return withLive({ state: 'waiting_owner', reason: codes[0] });
