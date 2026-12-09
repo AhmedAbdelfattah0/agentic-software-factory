@@ -39,8 +39,7 @@ In this order: Task (the node's row from the plan's DAG table), Approved plan an
 (the node's `writes`), Forbidden paths (`othersOwned`, plus the rule that other workers are active and
 nothing outside ownership may be edited), Dependencies and reads, Exclusive resources, Required tests
 (`redSpecs`, `checks`, and the evidence kinds the node's risk labels require), Reuse inventory, Acceptance
-ids, Notes, Worker rules (no commit, no branch switch, no install, no whole-repository formatter, no
-contract change) and Report block.
+ids, Notes, Worker rules (no commit, no branch switch, no contract change, no stopping a service another ticket uses, never production) and Report block.
 
 The Report block is a fenced `ship-ticket-report` example with exactly the keys `tests`, `red_seen`,
 `blockers` and `needs_outside_ownership`; with `--t0` there is a fifth key `t0` (`{result, checks:[{name, result}]}`),
@@ -55,18 +54,17 @@ Put these in every brief's Notes, or point the worker here. They are first-pass 
   production files or 500 lines, 6 acceptance criteria, 1 new semantic mechanism, a contract and its
   calculation kept apart, output that stands alone. If your node is well past them, say so in the report
   (`blockers`); the DAG file is plan-bound; the engine's recorded deviations change what a run writes, never a worker.
-- **Reuse before implementation.** Before building generic infrastructure, evaluate the native API, an
+- **Prefer reuse before implementation.** Before building generic infrastructure, evaluate the native API, an
   in-repo module and a mature library, in that order. Custom code needs a one-line justification in the
   report and the Reuse inventory.
-- **Verify the invariant, not the instance.** When a defect class could recur (an escape, a path check, an
+- **Prefer verifying the invariant, not the instance.** When a defect class could recur (an escape, a path check, an
   ordering rule), write one generic test over all surfaces plus a mutation check that makes it fail, not a
   patch for the case a reviewer cited.
-- **Decode strictly.** Never decode on-disk names or git output lossily (no replacement characters); fail
-  on invalid bytes.
-- **Tests do not time.** No wall-clock assertions, no sleeps as synchronisation, no shared temp names, no
+- **Prefer strict decoding:** fail on invalid bytes rather than decoding lossily (no replacement characters) on-disk names or git output.
+- **Tests should not time (see `references/prove.md`).** Avoid wall-clock assertions, no sleeps as synchronisation, no shared temp names, no
   dependence on scheduler order: use injected clocks, barriers, readiness files written after the guarded
   state exists, and a unique temp directory per test. See `references/prove.md` (Test reliability and evidence).
-- **Run targeted checks while building** and leave the ticket's task-specific proof to final verification; the project's full suite is its CI's job, not the builder's.
+- **Run the checks you need while building**; the ticket's task-specific proof is final verification.
 - **Stay inside the plan, with judgment.** Do not add assertions, tests or files the plan does not call for,
   and do not widen scope speculatively. A test the work genuinely needs (acceptance, quality, security or
   VAPT) is added and reported with its reason; this never forbids necessary engineering initiative.

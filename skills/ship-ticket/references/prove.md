@@ -295,8 +295,9 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   that. On a taken-over run that kept hand edits the correction is targeted: the brief requires keeping them. A mandatory security check left unverified is
   refused `security_check_unproven` and routed to its verification instead.
 - **A command that never started.** It verified nothing and never passes (ASTF-205). A command the repository holds (a relative
-  path git does not ignore) that cannot be executed is corrected the same way, running the real tool, never a stub. Any other
-  start failure is outside the code: the supervisor reruns the gate twice, then the ticket is parked `proof_command_unavailable`,
+  path git does not ignore) that cannot be executed is corrected the same way, running the real tool, never a stub. A command that
+  STARTED and failed because a dependency or the environment was missing is a verification failure: the correction worker prepares it with the
+  project's own commands. A command that cannot START (a host tool, or an ignored or local path not yet installed) is outside the code: the supervisor reruns the gate twice, then the ticket is parked `proof_command_unavailable`,
   naming the command and the error, until an operator `run` (which tries once more). Delivery stays blocked until it passes.
 - **After the commands.** A proof that itself re-points the repository identity, moves the local base or rewrites an
   accepted leaf RED spec is refused and bound to nothing. Ship-ready reuses the proof; when only its merge base or
@@ -545,5 +546,5 @@ Passing alone is diagnostic, not proof. Record the incident in the PROVE record.
 remove the dependency (injected clock, barrier, readiness file published after the guarded state is
 installed, unique temp directory).
 
-Run targeted checks during development and the ticket's task-specific proof once for final verification (the project's full suite is its CI's job). Bind the evidence
+Run the in-scope development checks as needed; the ticket's task-specific proof is final verification, and the project's CI stays required. Bind the evidence
 to the exact `candidate_id`; evidence for another candidate ID is stale. Unavailable hosted CI is never a pass.

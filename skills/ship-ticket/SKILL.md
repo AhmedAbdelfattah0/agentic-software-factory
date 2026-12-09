@@ -195,8 +195,9 @@ Every writing subagent receives an ownership packet: approved plan and contract
 IDs, owned paths, forbidden shared paths, dependencies, required tests, exclusive
 resources and completion schema. Tell it that other workers are active, that it
 must not revert their work, and that it must stop and report rather than edit
-outside ownership. Workers do not commit, switch branches, install dependencies,
-run whole-repo formatters/generators, or change an approved integration contract.
+outside ownership. Workers do not commit or switch branches (one shared worktree
+and index), change an approved integration contract, or stop or drop a service
+another ticket uses. They install dependencies and run the tests they need.
 The orchestrator owns shared seams, barriers, reconciliation and Git operations.
 
 ### Never wait on a notification alone
@@ -311,11 +312,10 @@ the turn still ends only in the states of the continuation table.
 - Runtime attacks target only a local disposable instance. Never production or
   shared staging.
 - Provision, test and clean up through the repository's own commands (its
-  database-slot, test and teardown scripts), not a replacement script of your
-  own. When a temporary directory is needed, create it with `mktemp -d` and
+  database-slot, test and teardown scripts). When a temporary directory is needed, create it with `mktemp -d` and
   remove only what you created; never `rm -rf` a path built from variables.
-- One ticket produces one branch, one final commit and one PR, with no
-  exception: a batch of N tickets is N branches, N commits and N PRs.
+- One ticket produces one branch and one PR, with no
+  exception: a batch of N tickets is N branches and N PRs.
 - Preserve user work. Never reset, stash, overwrite or delete unrelated changes.
 - After REVIEW passes, candidate bytes do not change. The execution record and
   predeclared session-log entry may be appended before the commit because they are
