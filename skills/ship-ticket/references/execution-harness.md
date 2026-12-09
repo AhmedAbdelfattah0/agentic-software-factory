@@ -402,7 +402,7 @@ reads its caller's plan. This is a shape check under the same-user bound, not au
 project, not taken from the line: `preflight`, `init` and every SHIP_READY read `.github/workflows` of the base commit and
 of the work tree. A deferral of the `local` stage, of a stage or environment that a `pull_request`,
 `pull_request_target` or `merge_group` job names as its `environment`, or of a check that is such a job's id or name is
-refused (`stage_deferral_invalid`); a job whose `if:` is false under every pre-merge event of its workflow (the event, the
+refused (`stage_deferral_invalid`); an environment those jobs run that the plan's `stages` leave out blocks sign-off even with no deferral (`stage_omitted`: declare it, CI verifies it before the merge; a computed, aliased or remote-workflow environment is not shown and so not detected); a job whose `if:` is false under every pre-merge event of its workflow (the event, the
 ref and the merged flag are known; any other value is not) is a later stage. A remote reusable workflow, a computed or aliased environment or unreadable jobs in
 those workflows is `stage_availability_unknown` (only a plan with deferrals is affected; there is no override, so such a
 project cannot defer). A workflow read that fails (`stage_availability_unreadable`) is an error, not a plan verdict. While an obligation is open the ticket's tracker closure is not announced due. Limits: only GitHub workflow files are read, and a plan name that matches no

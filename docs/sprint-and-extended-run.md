@@ -1,8 +1,9 @@
 # Sprint and extended run
 
 Source of truth: [skills/ship-ticket/references/sprint.md](../skills/ship-ticket/references/sprint.md).
-This is an experimental, supervised procedure above the single-ticket workflow. It adds no engine, scheduler or detached
-driver; every ticket still runs the normal phases, plan, review and gates.
+This is a procedure above the single-ticket workflow. It adds no engine, scheduler or queue of its own: the batch runs
+through the same supervisor as one ticket (`supervisor.mjs run --wave <manifest>`, which launches each step as its own
+detached process under one wave journal); every ticket still runs the normal phases, plan, review and gates.
 
 ## Flow
 
@@ -21,7 +22,7 @@ flowchart TB
   J --> H
   K --> L{"Merge opt-in?"}
   L -- "default no" --> M["Owner merges"]
-  L -- yes --> N["Orchestrator merges after exact-head review PASS,<br/>second-opinion PASS, local gates, green CI"]
+  L -- yes --> N["Orchestrator merges after exact-head review PASS,<br/>second-opinion PASS where two reviews are owed, local gates, green CI"]
 ```
 
 ## Key rules
@@ -42,8 +43,8 @@ flowchart TB
   ticket whose deploy coupling cannot be determined is parked `needs-owner-authority`.
 - **Owner stops and capability blockers** (security, approval, ownership, a drift, security or base `RETRY`, no reviewer or credentials) park the ticket and its genuine
   dependents. Routine failures are corrected by the Factory inside the approved scope; routine rebasing is Factory work. Independent work continues.
-- **Preflight.** Before the first ticket starts a second reviewer must be able to run and permissions must be
-  pre-granted, or the run does not start.
+- **Preflight.** Before the first ticket starts, permissions must be pre-granted and, for a wave with any task that owes two reviews
+  (everything except an explicit low-complexity STANDARD task, ASTF-139), a second reviewer must be able to run, or the run does not start.
 - **Cold resume.** A fresh session runs `supervisor.mjs run --wave <manifest>` again: approvals and completed work are reused, nothing already done is repeated. It re-checks the live tracker, pull
   requests and base before acting outside the run; artifacts win when they disagree.
 
