@@ -238,11 +238,11 @@ const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 /**
  * PR-2 adapter: the command that runs `argv` inside a host claim. The ONE place heavy commands are claimed. ASTF-185: each of
- * `resources` (the ticket's declared exclusive resources, `claimedResources`) is claimed for writing, so two tickets in separate
+ * `resources` (the ticket's declared exclusive resources, `claimedResources`) is claimed for writing (a name ending `:R`, for reading: compatible tickets share it, ASTF-179), so two tickets in separate
  * worktrees never run heavy work against one non-duplicable resource at once: the second is held (exit 75, held_resource).
  */
 export const admittedCommand = (argv, resources = []) => ({ file: process.execPath,
-  args: [HOST_ADMIT, 'run', ...resources.flatMap((r) => ['--resource', `${r}:W`]), '--', ...argv], shell: false });
+  args: [HOST_ADMIT, 'run', ...resources.flatMap((r) => ['--resource', r.endsWith(':R') ? r : `${r}:W`]), '--', ...argv], shell: false }); // ASTF-179: `<name>:R` is claimed shared (readers share), anything else for writing
 /**
  * ASTF-185: the resources a launch op claims: the manifest ticket's declared `resources` (wave.mjs, approval-bound), for a heavy
  * engine command only (engine-host-claim.mjs heavyCommand: the commands that run the ticket's checks); a light command (init, a

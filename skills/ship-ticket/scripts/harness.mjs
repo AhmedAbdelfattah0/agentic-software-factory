@@ -68,8 +68,11 @@ function pathCollision(a, b) {
   return x === y || x.startsWith(y + '/') || y.startsWith(x + '/');
 }
 
+/** ASTF-179: a resource named `<prefix>:<name>:R` is a shared read of `<prefix>:<name>`; two readers do not conflict, a reader and a writer do. */
+const resourceBase = (r) => r.replace(/:R$/, '');
+const resourcesConflict = (a, b) => a.some(r => b.some(q => resourceBase(r) === resourceBase(q) && !(r.endsWith(':R') && q.endsWith(':R'))));
 function conflicts(a, b) {
-  if (a.resources.some(r => b.resources.includes(r))) return true;
+  if (resourcesConflict(a.resources, b.resources)) return true;
   if (a.writes.some(p => b.writes.some(q => pathCollision(p, q)))) return true;
   if (a.writes.some(p => b.reads.some(q => pathCollision(p, q)))) return true;
   if (b.writes.some(p => a.reads.some(q => pathCollision(p, q)))) return true;

@@ -19,6 +19,8 @@ import { fileURLToPath } from 'node:url';
 import { claim, releaseClaim, cleanupSharedService } from './host-claims.mjs';
 import { cleanupOwned } from './docker-lifecycle.mjs';
 import { run as hostAdmit, ADMISSION_HELD_EXIT } from './host-admit.mjs';
+import { schedule } from './harness.mjs';
+import { admittedCommand } from './supervisor.mjs';
 
 const SKIP = process.platform === 'win32' ? 'host claims are POSIX-only (known limit D4)' : false;
 const HELPER = fileURLToPath(new URL('./host-claims.test-helper.mjs', import.meta.url));
@@ -132,4 +134,29 @@ test('host-admit service-cleanup: dry run lists, a held service exits 75 with th
   assert.deepEqual([dry.code, dry.line.dry_run, dry.line.containers, dry.line.removed], [0, true, [SVC.id], 0]);
   const done = await hostAdmit(['service-cleanup', OWNER, KEY, '--apply'], { dir, docker: fake.spawn });
   assert.deepEqual([done.code, done.line.removed], [0, 1]);
+});
+
+test('the launch path claims a declared `:R` resource shared and every other one exclusive; the scheduler lets readers run together', () => {
+  const args = admittedCommand(['node', 'x'], [`docker:${KEY}:R`, 'db:mig']).args;
+  assert.deepEqual(args.filter((a, i) => args[i - 1] === '--resource'), [`docker:${KEY}:R`, 'db:mig:W']);
+  const node = (id, resources) => ({ id, resources });
+  const waves = (nodes) => schedule({ phase: 'PROVE', nodes, maxConcurrency: 4 }).waves.map(w => w.nodes.map(n => n.id));
+  assert.deepEqual(waves([node('a', [`docker:${KEY}:R`]), node('b', [`docker:${KEY}:R`])]), [['a', 'b']], 'two readers of one service run together');
+  assert.deepEqual(waves([node('a', [`docker:${KEY}:R`]), node('b', [`docker:${KEY}`])]), [['a'], ['b']], 'a reader and the writer that starts or migrates it do not');
+});
+
+test('through the real launch command: two tickets run against one service together, a migration waits, an unrelated ticket is unaffected', { skip: SKIP }, async (t) => {
+  const dir = tmp(t), gate = join(dir, 'go');
+  const sleeper = `const f=require('fs');const t=Date.now();const w=()=>f.existsSync(${JSON.stringify(gate)})||Date.now()-t>20000?0:setTimeout(w,10);w()`;
+  const launch = (resources) => hostAdmit(['run', '--class', 'light', ...resources.flatMap(r => ['--resource', r]), '--', process.execPath, '-e', sleeper], { dir, log: () => {}, stdio: ['pipe', 'ignore', 'ignore'] });
+  const a = launch([`docker:${KEY}:R`]), b = launch([`docker:${KEY}:R`, `db:${KEY}/b:W`]);
+  for (const end = Date.now() + 15000; (existsSync(join(dir, 'claims')) ? readdirSync(join(dir, 'claims')).length : 0) < 2 && Date.now() < end;) await new Promise(r => setTimeout(r, 20));
+  const mig = await hostAdmit(['run', '--class', 'light', '--resource', `docker:${KEY}:W`, '--', process.execPath, '-e', ''], { dir, log: () => {}, stdio: ['pipe', 'ignore', 'ignore'] });
+  assert.equal(mig.code, ADMISSION_HELD_EXIT, 'the starter/migrator (W) is held while two readers run');
+  assert.deepEqual(mig.line.conflicts.length, 2);
+  const other = await hostAdmit(['run', '--class', 'light', '--resource', 'docker:other:W', '--', process.execPath, '-e', ''], { dir, log: () => {}, stdio: ['pipe', 'ignore', 'ignore'] });
+  assert.equal(other.code, 0, 'a ticket on another service is unaffected');
+  writeFileSync(gate, '');
+  const [ra, rb] = await Promise.all([a, b]);
+  assert.deepEqual([ra.code, rb.code], [0, 0], 'both readers were admitted and ran');
 });

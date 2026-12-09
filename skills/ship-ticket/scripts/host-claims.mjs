@@ -48,7 +48,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { acquireLock, writeStateAtomic } from './lib/durable-io.mjs';
 import { groupIdentity, processInfo, startRecord, recordDiffers, sameStart, LIVE } from './engine-quiesce.mjs';
-import { ownedContainers, reusableContainers, cleanupOwned } from './docker-lifecycle.mjs';
+import { ownedContainers, reusableContainers, cleanupOwned, dockerArgs } from './docker-lifecycle.mjs';
 import { randomUUID } from 'node:crypto';
 import { createHash } from 'node:crypto';
 import { checkRuntime } from './engine-runtime.mjs'; // ASTF-131
@@ -434,9 +434,12 @@ const SERVICE_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
  */
 export async function cleanupSharedService({ dir, owner, key, dryRun = true, spawn = spawnSync, ...deps }) {
   if (!SERVICE_KEY.test(key ?? '')) throw coded('host_claim_invalid', `shared service key ${JSON.stringify(key)} must be a safe id`);
+  dockerArgs('list', owner, `svc-${key}`); // a bad owner or key is refused before anything is claimed, not once the service happens to be free
   const opId = boundedOpId(['svc-cleanup', key, randomUUID().slice(0, 8)]);
-  const c = await claim({ dir, opId, cls: 'light', weight: 0, resources: [{ resource: `docker:${key}`, mode: 'W' }], docker: spawn, ...deps });
-  if (!c.admit) return { kept: true, removed: 0, reason: c.reason, held_by: [...new Set([...c.conflicts, ...c.unknown])] };
+  let c;
+  try { c = await claim({ dir, opId, cls: 'light', weight: 0, resources: [{ resource: `docker:${key}`, mode: 'W' }], docker: spawn, ...deps }); }
+  catch (e) { await releaseClaim({ dir, opId, docker: spawn, ...deps }).catch(() => {}); throw e; } // a claim published before the failure is not left charged
+  if (!c.admit) return { kept: true, removed: 0, reason: c.reason, held_by: c.conflicts }; // conflicts: the holders of THIS resource (an unreadable record conflicts with every claim)
   try { return { kept: false, ...cleanupOwned(owner, `svc-${key}`, { dryRun, spawn, shared: true }) }; }
   finally { await releaseClaim({ dir, opId, docker: spawn, ...deps }); }
 }
