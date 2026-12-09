@@ -347,7 +347,7 @@ test('ASTF-178 BRD 23.5: a failing re-install into a --dest directory leaves the
   assert.deepEqual(treeOf(join(dest, 'ship-ticket')), treeOf(join(w.lib, 'skills', 'ship-ticket')));
 });
 
-test('ASTF-178 BRD 23.5 DEFECT CANDIDATE: install exits non-zero when a requested skill could not be installed (today it prints a green summary and exits 0)', { skip: unreadable }, (t) => {
+test('ASTF-178 BRD 23.5: install exits non-zero when a requested skill could not be installed (it used to print a green summary and exit 0)', { skip: unreadable }, (t) => {
   const w = world(t);
   const dest = join(w.root, 'custom-skills');
   const victim = join(w.lib, 'skills', 'ship-ticket', 'scripts', 'run-engine.mjs');
