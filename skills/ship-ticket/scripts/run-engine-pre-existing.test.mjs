@@ -67,6 +67,8 @@ test('P2 both reviewer briefs of an original (primary and second opinion) put af
     assert.match(text, /blocker or major finding is never shipped around/, `${leg} ${kind}`);
   }
   assert.doesNotMatch(reviewPrompt(t, 'reconcile', 'original', 'rx-1', { candidate_id: 'c1' }), /call paths it reaches/, 'the reconciler decides disputes only');
+  assert.match(reviewPrompt(t, 'reconcile', 'original', 'rx-1', { candidate_id: 'c1' }), /PRE-EXISTING problem: "fix" when it affects the approved objective[^]*"reject — out of scope"[^]*never put out of scope/,
+    'the reconciler puts an unrelated, non-blocking pre-existing finding out of scope, recorded separately');
   assert.doesNotMatch(reviewPrompt(t, 'primary', 'confirmation', 'rx-1', { candidate_id: 'c1' }), /call paths it reaches/, 'a confirmation stays targeted');
 });
 
