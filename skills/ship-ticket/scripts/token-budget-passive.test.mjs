@@ -167,7 +167,7 @@ test('D9 round 2: each obsolete token code, through EVERY reader entry point, ch
     const mixed = [J(code), REAL];
     const ma = ENTRY_POINTS.status_wave_next(t, mixed);
     assert.deepEqual(codes(ma.status), ['ownership_violation'], code);
-    assert.deepEqual(ma.wave, { state: 'waiting_owner', reason: 'ownership_violation' }, code);
+    assert.deepEqual(ma.wave, { state: 'pending', reason: 'ownership_violation' }, code); // ASTF-216: a Factory-class judgment is stepped (the engine's next still stops on it)
     assert.deepEqual([ma.next.action, ma.next.code], ['stop', 'ownership_violation'], code);
     const mb = ENTRY_POINTS.drive_and_retained_output(t, mixed);
     assert.equal(mb.viaLast.action, 'stop', code);

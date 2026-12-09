@@ -395,6 +395,20 @@ export function checkBinding(manifest, digest, plans, { unlisted = {}, now, fact
 
 // ---- per-ticket state from the engine status (read-only) ----------------------------------------------------------------
 const FAILED_CODES = new Set(['node_failed', 'repair_failed']);
+/**
+ * ASTF-216 (BRD 7.3, 7.4, 21.5, 21.6): the judgment codes the judgment-code table (execution-harness.md "Who takes a judgment point")
+ * sends to the OWNER, plus the binding check's codes (engine-accepted.mjs BINDING, verifyBinding: an approval or security change of
+ * the approved plan) and `retry_unauthorized` (an untrusted RETRY line, like `authority_untrusted`). A security refusal the table does
+ * not list as the Factory's is the owner's too (`ownerJudgment`). Every other judgment code is the Factory's: its ticket is stepped.
+ */
+export const OWNER_JUDGMENTS = Object.freeze(new Set(['deviation_outside_objective', 'objective_mismatch', 'actor_untrusted', 'deviation_path_protected',
+  'deviation_unsupported', 'stale_candidate', 'repair_unauthorized', 'retry_unauthorized', 'run_mismatch', 'approval_mismatch', 'dag_mismatch',
+  'authority_untrusted', 'run_state_malformed', 'security_policy_required', 'security_reapproval', 'stage_policy_mismatch', 'security_no_progress',
+  'host_claims_state_missing', 'addendum_conflict', 'plan_block_missing', 'plan_block_invalid']));
+/** The security codes the table gives the Factory (ASTF-134, ASTF-165); any other `security_*` code is a security refusal: the owner's. */
+const FACTORY_SECURITY = new Set(['security_rows_missing', 'security_rows_unbacked', 'security_omission_open', 'security_unjudged', 'security_check_missing', 'security_check_unproven']);
+/** Whether a judgment code is the owner's (a code that is not a string is never taken for the Factory's). */
+export const ownerJudgment = (code) => typeof code !== 'string' || OWNER_JUDGMENTS.has(code) || (code.startsWith('security_') && !FACTORY_SECURITY.has(code));
 const RUNNING_NODE = new Set(['running', 'launching', 'launched']);
 
 /**
@@ -430,14 +444,15 @@ export function deriveTicketState({ status = null, statusError = null, shipReady
   const members = new Set([...checked].flatMap((u) => (Array.isArray(status.units[u].nodes) ? status.units[u].nodes : [])));
   if (status.judgments.some((j) => j?.code === 'node_failed') && status.judgments.every((j) => (j?.code === 'unit_check_failed' && checked.has(j.node)) || (j?.code === 'node_failed' && members.has(j.node))))
     return withLive({ state: 'pending', reason: 'unit_check_failed' });
-  // ASTF-210 (BRD 17.3, 17.4, 21.6): a run stopped only by failed nodes (no owner-class judgment beside them) is resumable: the supervisor
-  // re-arms each failed node while its retries make progress (stepTicket rearmStep) instead of parking the ticket as failed
+  // ASTF-210/216 (BRD 17.3, 17.4, 21.5, 21.6): a run stopped only by Factory-class judgments (no owner-class code among them) is
+  // resumable: the supervisor steps it (re-arms a failed node while its retries make progress, stepTicket rearmStep; a code no step
+  // consumes is parked, recomputed every tick) instead of parking the ticket for the owner
   // (E5: never past an owner stop the status also names: an untrusted authority line or a human next action)
-  if (status.judgments.length && status.judgments.every((j) => j?.code === 'node_failed') && !(Array.isArray(status.authority_untrusted) && status.authority_untrusted.length)
-    && status.next_action?.owner !== 'human') return withLive({ state: 'pending', reason: 'node_failed' });
+  if (codes.length && !codes.some(ownerJudgment) && !(Array.isArray(status.authority_untrusted) && status.authority_untrusted.length)
+    && status.next_action?.owner !== 'human') return withLive({ state: 'pending', reason: codes[0] });
   const failed = codes.find((c) => FAILED_CODES.has(c));
   if (failed) return withLive({ state: 'failed', reason: failed });
-  if (codes.length) return withLive({ state: 'waiting_owner', reason: codes[0] });
+  if (codes.length) return withLive({ state: 'waiting_owner', reason: codes.find(ownerJudgment) ?? codes[0] });
   if (status.next_action?.owner === 'human') return withLive({ state: 'waiting_owner', reason: String(status.next_action.code ?? 'owner_action') });
   if (Array.isArray(status.authority_untrusted) && status.authority_untrusted.length) return withLive({ state: 'waiting_owner', reason: 'authority_untrusted' });
   if (shipReady === 'unverified') return withLive({ state: 'corrupt', reason: 'ship_ready_unverified' });

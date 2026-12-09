@@ -1159,7 +1159,11 @@ it inside the approved scope under the corrective-iteration rule in `SKILL.md` "
 means the ticket parks (only it and its genuine dependents) and the owner decides. The table governs: several
 engine messages and `status` stop kinds (`candidate_moved`, `confirmation_fail`, `review_fail_no_repair`,
 `review_terminal`, `rebind_*`) still say "owner RETRY" because they predate this change. A code the table does
-not list goes to the OWNER (fail closed).
+not list is a Factory defect, reported (BRD 21.5, 21.6); the ticket is stepped (ASTF-216: `wave.mjs` `OWNER_JUDGMENTS`
+holds the Owner rows; a supervised ticket whose judgments are all Factory-class is stepped, and one no step consumes is
+parked, recomputed every tick). The supervisor re-arms a failed node itself (`mark failed->pending`, under the progress rule)
+when its only judgment is its failure or a `crash_with_writes` inside its write set; a crash that wrote outside it,
+`ownership_violation`, `ownership_unavailable` and `quiescence_unknown` are never re-armed, because the mark clears them.
 
 | Judgment code | Goes to | Why |
 |---|---|---|

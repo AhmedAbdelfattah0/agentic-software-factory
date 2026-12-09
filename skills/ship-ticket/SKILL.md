@@ -912,7 +912,7 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
 - **engine and gate safety refusals:** a nonzero `ship-ready-check` (a gate
   failure and forgery detection, never a bounded-repair case), a REPAIR the ledger does not
   authorize, an engine judgment point the judgment-code table sends to the owner (the
-  table governs; a code it does not list goes to the owner; the listed Factory
+  table governs; a code it does not list is a Factory defect, reported (BRD 21.5, 21.6), and the ticket is stepped; the listed Factory
   codes are resolved in scope), or an unresolved
   `strong` model ([references/execution-harness.md](references/execution-harness.md));
 - **a reopened session:** unfinished work from an ended session waits for the user's explicit
