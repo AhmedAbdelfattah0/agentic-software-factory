@@ -517,9 +517,7 @@ export async function proveGate(E, input, candidate, hooks) {
   note(S, 'LOCAL_PROOF', { candidate_id: candidate, passed, phase: 'prove', ran: [...run].sort(), reused: [...reused].sort() });
   const ec = early.record, reasons = [];
   if (!EARLY_OK.includes(ec.result)) reasons.push(...earlyReasons(ec));
-  const timedOut = commands.filter(c => c.timed_out === true);
-  for (const c of timedOut) reasons.push(`proof entry ${c.name} timed out at its ${c.timeout_ms} ms deadline: a failure like any other (B59): remediate the code, or diagnose it transient_infrastructure to re-run it with its dependency closure`);
-  for (const c of commands.filter(x => x.result !== 'pass' && x.timed_out !== true)) reasons.push(`proof entry ${c.name} failed (exit ${c.exit_code})`);
+  for (const c of commands.filter(x => x.result !== 'pass')) reasons.push(`proof entry ${c.name} failed (exit ${c.exit_code})`); // D10 (ASTF-215, G03): no entry is ended by elapsed time
   if (!commands.length) reasons.push('the DAG declares no testCommands entry: nothing proves the candidate');
   // Security policy 2: the same predicate ship-ready applies (control_unproven): every effective pair spec must be
   // 'pass' in this proof with its RED still binding; a skipped, missing or truncated spec result is not a pass.
@@ -529,8 +527,7 @@ export async function proveGate(E, input, candidate, hooks) {
   const summary = { generation: gen.id, early_checks: { result: ec.result, code: ec.code, scope: ec.scope, checks: ec.checks.map(c => ({ name: c.name, result: c.result })) },
     proof: { ran: [...run].sort(), reused: [...reused].sort(), commands: commands.map(c => ({ name: c.name, result: c.result, ...(c.timed_out ? { timed_out: true } : {}) })) } };
   if (!reasons.length) return { ok: true, code: 'proved', judgment_point: false, reasons: [], ...summary };
-  const code = !EARLY_OK.includes(ec.result) ? 'early_check_failed' : timedOut.length ? 'proof_entry_timeout'
-    : passed && unproven.length ? 'control_unproven' : 'proof_failed';
+  const code = !EARLY_OK.includes(ec.result) ? 'early_check_failed' : passed && unproven.length ? 'control_unproven' : 'proof_failed';
   return { ...gateNo(code, reasons), ...summary };
 }
 

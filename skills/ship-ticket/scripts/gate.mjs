@@ -372,10 +372,10 @@ export async function gateRed(input, deps) {
   let verdict;
   const rewritten = [];
   for (const f of Object.keys(spec_digests)) if ((await deps.digestFile(f)) !== spec_digests[f]) rewritten.push(f);
-  const parsed = run.timedOut ? null : parseRunnerOutput(format, run.stdout ?? '', { parser: input.parser ?? 1 });
+  // D10 (ASTF-215, G03): no runner is ended by elapsed time, so there is no timeout verdict: the output is read like any other
+  const parsed = parseRunnerOutput(format, run.stdout ?? '', { parser: input.parser ?? 1 });
   if (rewritten.length) verdict = refuse(state, 'spec_rewritten', [`the RED runner changed spec file(s) ${rewritten.join(', ')}: a spec that never failed is not RED`]);
   else if (run.truncated === true && (input.parser ?? 1) !== 1) verdict = refuse(state, 'output_truncated', ['the RED runner output was truncated: parser v2 does not read a cut-off stream (a missing tail could hide a failure)'], { judgment_point: true });
-  else if (run.timedOut) verdict = refuse(state, 'runner_timeout', [`runner exceeded ${timeoutMs} ms; a timeout is never re-run automatically`], { judgment_point: true });
   else if (!parsed.supported) verdict = refuse(state, 'unsupported_output', [parsed.reason, 'RED cannot be established from this output: bind a native runner whose output format the engine reads in the approved DAG (config.testCommands); until then this node and its dependents stay blocked'], { judgment_point: true });
   else {
     const failures = specs.map((s) => specVerdict(s, parsed.results)).filter(Boolean);

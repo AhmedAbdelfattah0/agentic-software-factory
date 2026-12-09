@@ -58,11 +58,11 @@
  *   codes: 'red_accepted' | 'spec_not_failing' | 'non_assertion_failure' |
  *          'spec_missing' | 'unsupported_output' | 'dispatched_before_red' |
  *          'runner_alive' | 'quiescence_unknown' | 'resource_locked' |
- *          'runner_timeout' | 'no_baseline'
+ *          'no_baseline'
  *   Acceptance needs EVERY named spec to fail with failure_kind 'assertion'.
  *   evidence: { node, attempt_id, seq (> every prior event seq), format,
  *               baseline_candidate, spec_digests:{[file]:digest}, specs }
- *   A timeout is never re-run automatically.
+ *   No runner is ended by elapsed time (D10), so there is no timeout verdict; a runner is never re-run automatically.
  *
  * gateReview(input, policy?) -> { ok, code, reasons, record?, repair? }
  *   policy (engine-set, never from an input; default the final review's): { secondOpinion:
@@ -477,11 +477,13 @@ test('a resource held by another live attempt blocks the gate run', async () => 
   assert.equal(spawns(log).length, 0);
 });
 
-test('a runner timeout refuses RED and is never re-run automatically', async () => {
-  const { deps, log } = fakeDeps({ timedOut: true, exitCode: null });
+test('D10 (ASTF-215, G03): RED has no elapsed-time verdict: a result is judged by its output alone, and the runner is never re-run', async () => {
+  // no runner is ended by elapsed time (engine-io spawnRunner reports timedOut false), so the retired runner_timeout refusal is gone:
+  // even a result that claims a timeout is read like any other (here its TAP output shows the assertion failures RED needs)
+  const { deps, log } = fakeDeps({ timedOut: true, exitCode: 1 });
   const r = await gateRed(redInput(), deps);
-  assert.equal(r.ok, false);
-  assert.equal(r.code, 'runner_timeout');
+  assert.notEqual(r.code, 'runner_timeout');
+  assert.equal(r.code, 'red_accepted', JSON.stringify(r.reasons));
   assert.equal(spawns(log).length, 1);
 });
 

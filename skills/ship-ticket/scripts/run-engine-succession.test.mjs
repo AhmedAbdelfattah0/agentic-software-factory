@@ -401,11 +401,9 @@ test('ASTF-137 (engine): a failed confirmation -> gate rca (substance checked) -
   refusedRca({ cause: '' }, 'incomplete_contract');
   refusedRca({ evidence: ['it was bad'] }, 'rca_not_substantive');
   refusedRca({ evidence: ['see src/impl.mjs'] }, 'rca_not_substantive'); // a path alone is no evidence
-  refusedRca({ remedy: 'The formatter: patch it' }, 'rca_not_substantive'); // adds no word of its own to the recorded approach (a reordered or shortened restatement)
   assert.equal(gateRca(fx, RCA({ finding_keys: ['rx1:F1', 'rx9:nope'] })).out.code, 'bad_input'); // one RCA answers exactly the findings owed one (no partial RCA)
   refusedRca({ paths: ['src'] }, 'rca_out_of_scope'); // a parent directory of an approved write is not inside it
-  refusedRca({ remedy: 'Patch the formatter!' }, 'rca_not_substantive'); // a restatement of the recorded approach, whatever its case or punctuation
-  refusedRca({ verification: RCA().remedy }, 'rca_not_substantive');
+  // ASTF-215 (G16): no word comparison refuses an RCA; whether its approach changed is the generation reviewer's verdict below (engine-rca-verdict.test.mjs)
   refusedRca({ paths: ['docs/elsewhere.md'] }, 'rca_out_of_scope');
   const rec = gateRca(fx, RCA());
   ok(rec, rec.stdout);
@@ -430,7 +428,7 @@ test('ASTF-137 (engine): a failed confirmation -> gate rca (substance checked) -
   assert.equal(gen.review_required, true);
   // the generation's own review: no RETRY, exactly one
   const c = candidate(fx, stateOf(fx));
-  // the generation's review records the independent reviewer's verdict on the remedy: required, and a denial cannot PASS (a padded restatement that passed the word floor is caught HERE, by judgment)
+  // the generation's review records the independent reviewer's verdict on the remedy: required, and a denial cannot PASS (a restatement is caught HERE, by judgment; ASTF-215 removed the word floor)
   refused(fx.gate('review', { ...passReview('rx-g1', c), generation: 1 }), 'rca_verdict_missing');
   // nor does an owner RETRY skip the verdict: the first original after the RCA generation owes it however it is authorized
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-r', predecessor: stateOf(fx).review_chain.filter(r => r.kind === 'original').at(-1).review_execution, authorized_by: 'owner' });
@@ -458,7 +456,7 @@ test('ASTF-137 (engine): a remedy that changes nothing fails; a new RCA supersed
   assert.match(failedRemedy.reason, /changed nothing/);
   refused(succeed(fx, { kind: 'correction', reason: 'x', paths: ['src/impl.mjs'] }), 'rca_remedy_failed'); // no generation on a failed remedy
   // a refused replacement leaves the failed remedy exactly as it was (the guard and the escalation context survive)
-  assert.equal(gateRca(fx, RCA({ remedy: RCA().remedy })).out.code, 'rca_not_substantive');
+  assert.equal(gateRca(fx, RCA({ evidence: ['it was bad'] })).out.code, 'rca_not_substantive'); // (an uncited finding: ASTF-215 removed the word floor this used)
   assert.deepEqual([stateOf(fx).repairs.find(r => r.id === id1).state, stateOf(fx).repairs.find(r => r.id === id1).reason.includes('changed nothing')], ['failed', true], 'the refused replacement did not cancel it');
   const second = gateRca(fx, RCA({ remedy: 'invalidate the cache at the producer and add a regression spec for the stale read', verification: 'the new regression spec fails before and passes after' }));
   ok(second, second.stdout);
