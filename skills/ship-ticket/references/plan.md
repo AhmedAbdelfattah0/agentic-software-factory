@@ -501,6 +501,8 @@ all nodes whose dependencies are complete form the ready set. Dispatch every
 material ready node concurrently when its file ownership and exclusive resources
 do not conflict. Do not hold a ready node for another node it does not depend on.
 
+Use the project's own isolation (database slots, per-ticket stacks) and declare an exclusive resource only for something genuinely shared. Proof commands carry project-native defaults rather than requiring an environment variable with no fallback.
+
 Every file has one owner. Shared schema/generator outputs, lockfiles, route
 registries and integration seams belong to the orchestrator unless the DAG names
 one dedicated owner. A worker that discovers an unlisted dependency reports it;

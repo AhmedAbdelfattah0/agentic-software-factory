@@ -45,6 +45,8 @@ The commands below are what the ENGINE runs for each phase under `supervisor.mjs
 | REVIEW | `schedule` advice only; dispatch stays on the read-only relay (the engine never dispatches REVIEW); record its artifacts with `gate` |
 | SHIP | `gate` ship-ready, then `usage.mjs summary` and `eval.mjs report`; `docker-lifecycle.mjs cleanup` dry run, then `--apply` for this run's containers, then `host-admit.mjs service-cleanup` for each shared service it used |
 
+When the orchestrator creates a ticket worktree it prepares it natively, with the project's own commands (install project dependencies, start the project's local services or stack, apply migrations), so sibling workers do not race it.
+
 Write every helper input and output outside the candidate (a scratch directory
 or the repository's Git metadata); never add them to the reviewed candidate.
 
@@ -1222,8 +1224,8 @@ from the attempt's own snapshot; G3 nothing executes for a terminal or Blocked t
 automatic re-attempt is bounded within one command (one infra retry) and paced across commands (one launch per tick,
 holds 60 s doubling to 30 min); G5 a finding's third failed review, or its confirmation failing a second time, leads to the RCA (`gate rca`: a recorded, digest-bound remedy the carrier carries out, then a generation that owes its one fresh review), then a Block only if the RCA is refused; a finding's identity is the reconciler's recorded `repeats`/`distinct`, so an unrelated finding never shares its count, and its `same_approach` judgment (with the successor review's `rca_verdict`) decides whether an approach changed (ASTF-137); a remedy that failed, even after editing, is recovered by a new RCA that keeps the partial work (no owner decision); every unit review is dispatched and collected by the same supervisor path (`gate unit-review`); G6 every
 stop is visible with its cause. An engine stop is PARKED in the supervisor and recomputed every tick: the supervising
-agent reads `status` (judgments, node `reason`, counters), decides, and continues with `mark --node <id> --transition
-failed->pending --reason <why>` (a failed node) or `resume` (spent judgments), or hands the decision to the owner. A
+agent reads `status` (judgments, node `reason`, counters) and decides; the supervisor re-arms a failed node itself, and an agent never runs
+`mark` by hand on a supervised run. It continues with `resume` (spent judgments) or hands the decision to the owner. A
 journal Block is the owner's (a new wave journal).
 
 **Factory defects** (BRD 22). The supervisor tells three failures apart:

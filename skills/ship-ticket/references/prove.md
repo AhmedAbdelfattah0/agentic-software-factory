@@ -295,8 +295,9 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   that. On a taken-over run that kept hand edits the correction is targeted: the brief requires keeping them. A mandatory security check left unverified is
   refused `security_check_unproven` and routed to its verification instead.
 - **A command that never started.** It verified nothing and never passes (ASTF-205). A command the repository holds (a relative
-  path git does not ignore) that cannot be executed is corrected the same way, running the real tool, never a stub. Any other
-  start failure is outside the code: the supervisor reruns the gate twice, then the ticket is parked `proof_command_unavailable`,
+  path git does not ignore) that cannot be executed is corrected the same way, running the real tool, never a stub. A missing
+  dependency or environment is corrected the same way: the correction worker prepares it with the project's own commands. Only a host tool
+  that is truly absent is outside the code: the supervisor reruns the gate twice, then the ticket is parked `proof_command_unavailable`,
   naming the command and the error, until an operator `run` (which tries once more). Delivery stays blocked until it passes.
 - **After the commands.** A proof that itself re-points the repository identity, moves the local base or rewrites an
   accepted leaf RED spec is refused and bound to nothing. Ship-ready reuses the proof; when only its merge base or
