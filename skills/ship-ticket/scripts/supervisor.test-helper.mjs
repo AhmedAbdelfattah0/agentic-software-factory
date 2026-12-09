@@ -49,6 +49,8 @@ if (beh === 'held') process.exit(75);
 // an engine-side gate refusal that writes no engine event (worktree_mismatch, no_state, lock_foreign_host, binding drift ...)
 if (beh === 'refuse_noevent') { process.stdout.write(JSON.stringify({ gate: a[2], ok: false, code: 'worktree_mismatch' })); process.exit(2); }
 if (beh === 'lock') { process.stderr.write('run-engine: lock_held'); process.exit(1); } // the engine refused before doing anything
+// ASTF-218: a drive that prints its status (every route unavailable) and ends, recording nothing
+if (beh === 'route_wait') { process.stdout.write(JSON.stringify({ schema: 'ship-ticket-engine-status-v1', ticket: key, outcome: 'judgment', judgments: [{ code: 'route_unavailable', reason: 'retry_after_ms=600000' }] })); process.exit(2); }
 if (beh === 'lock_once') { const f = path.join(W, 'lock_once-' + key); if (!fs.existsSync(f)) { fs.writeFileSync(f, '1'); process.stderr.write('run-engine: lock_held'); process.exit(1); } }
 // D9: an older engine's drive that stopped on a judgment list (behaviour { drive: { judgments_once: [...] } }) printed it and
 // moved nothing (no dispatch, no seq): only the first drive does it, later drives run normally

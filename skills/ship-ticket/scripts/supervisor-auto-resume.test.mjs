@@ -16,7 +16,7 @@ import { join, dirname } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as SUP from './supervisor.mjs';
-import { makeWorld, worldDeps, opts, effects, journal, readState } from './supervisor.test-helper.mjs';
+import { makeWorld, worldDeps, opts, effects, journal, journalFile, readState } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
 import { fixture } from './engine-test-fixture.mjs';
 
@@ -54,6 +54,20 @@ test('ASTF-218 (4): a drive that crashed with no envelope, settled while the eng
   const r = await SUP.tick(opts(dir), worldDeps(dir));
   assert.notEqual(r.out.tickets.T1?.parked, 'no_progress', JSON.stringify(r.out.tickets.T1));
   assert.deepEqual(drives(dir).map((o) => o.op_id).sort(), ['rtest:T1:drive:s1', 'rtest:T1:drive:s1.r1'], 'relaunched once, under a fixed new id');
+});
+
+test('ASTF-218: a drive that printed its status and crashed before its envelope is recorded with its output, so its route wait is paced, never parked no_progress', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'route_wait' } }]);
+  await SUP.tick(opts(dir), worldDeps(dir));
+  const [d] = drives(dir);
+  await waitFor(() => existsSync(journal(dir).ops[d.op_id].files.envelope) && ended(dir, d), 'the drive ended', { ms: 20000 });
+  // the launcher writes the output, then the envelope: a crash between the two leaves exactly this
+  assert.match(readFileSync(journal(dir).ops[d.op_id].files.out, 'utf8'), /route_unavailable/);
+  rmSync(journal(dir).ops[d.op_id].files.envelope);
+  const r = await SUP.tick(opts(dir), worldDeps(dir));
+  assert.deepEqual([journal(dir).ops[d.op_id].result?.outcome, Boolean(journal(dir).ops[d.op_id].result?.out)], ['ran', true], JSON.stringify(journal(dir).ops[d.op_id].result));
+  assert.equal(r.out.tickets.T1?.parked, 'route_unavailable', JSON.stringify(r.out.tickets.T1));
+  assert.ok(r.out.tickets.T1.retry_after_ms > 0);
 });
 
 // ---------------------------------------------------------------------------------------------------- the owner stop
@@ -120,6 +134,30 @@ test('ASTF-218: `stop` kills nothing already running; the stopped wave\'s ticks 
   assert.deepEqual([r.code, r.out.outcome], [2, 'owner_stopped'], JSON.stringify(r.out));
   assert.ok(Number.isFinite(journal(dir).wave_stop?.at), 'the stop stays recorded');
   assert.ok(alive(pgid), 'still not signalled');
+});
+
+test('ASTF-218: `run` clears only the stop it was started over: a stop recorded after it started (here while it registers its jobs) stays, and that `run` ends', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }]);
+  await SUP.tick(opts(dir), worldDeps(dir)); // the journal exists, with no stop
+  const recordStopNow = () => { const J = journal(dir); J.wave_stop = { at: 42 }; writeFileSync(journalFile(dir), JSON.stringify(J)); return { auto_resume: 'registered' }; };
+  const r = await SUP.run({ ...opts(dir), jobs: { register: recordStopNow, remove: () => ({ auto_resume: 'removed' }) } }, bounded(dir).deps);
+  assert.deepEqual([r.code, r.out.outcome], [2, 'owner_stopped'], JSON.stringify(r.out));
+  assert.deepEqual(journal(dir).wave_stop, { at: 42 }, 'the later stop was not erased');
+});
+
+test('ASTF-218: under a stop a publication op waiting at intent is left as it is (its settle could act on it); it is settled after the resume', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }]);
+  await SUP.tick(opts(dir), worldDeps(dir));
+  const [d] = drives(dir);
+  await waitFor(() => ended(dir, d), 'the drive finished', { ms: 20000 });
+  assert.equal((await stopCmd(dir)).code, 0);
+  const J = journal(dir), id = 'rtest:T1:push:x';
+  J.ops[id] = { op_id: id, ticket: 'T1', op: 'push', gen: 'x', kind: 'launch', spec_kind: 'publish', state: 'intent', probes: 0, attempt: 1 };
+  writeFileSync(journalFile(dir), JSON.stringify(J));
+  const before = launches(dir);
+  assert.equal((await SUP.tick(opts(dir), worldDeps(dir))).out.outcome, 'owner_stopped');
+  assert.deepEqual(journal(dir).ops[id], J.ops[id], 'untouched');
+  assert.deepEqual([journal(dir).blocked, launches(dir)], [{}, before]);
 });
 
 /** A `run` in a child process (as the CLI runs it) over world `dir`, paced in real time, whose work hangs. */
@@ -226,13 +264,15 @@ const verbs = (calls, verb) => calls.filter((c) => c[0] === verb);
 test('ASTF-218: resumeJobs writes and bootstraps the wave\'s two jobs (idempotent), reports a launchctl failure without throwing, removes them with its own job last, and is a declared degradation off macOS', { skip: SKIP }, (t) => {
   const dir = world(t, [{ key: 'T1' }]), home = tempHome(t);
   const f = fakeLaunchctl();
-  const jobs = SUP.resumeJobs({ ...opts(dir), home, launchctl: f.launchctl, platform: 'darwin', uid: 501 }, worldDeps(dir));
+  const jobs = SUP.resumeJobs({ ...opts(dir), home, launchctl: f.launchctl, platform: 'darwin', uid: 501, envPath: '/the-run/bin:not-absolute' }, worldDeps(dir));
   const a = jobs.register();
   assert.equal(a.auto_resume, 'registered', JSON.stringify(a));
   const labels = ['tick', 'sweep'].map((j) => SUP.label('W-S', j));
   assert.deepEqual(listAgents(home), labels.map((l) => `${l}.plist`).sort());
   assert.match(readFileSync(join(agentsDir(home), `${labels[0]}.plist`), 'utf8'), /<string>tick<\/string>/, 'the job runs `tick`, never `run`');
   assert.doesNotMatch(readFileSync(join(agentsDir(home), `${labels[0]}.plist`), 'utf8'), /<string>run<\/string>/);
+  assert.match(readFileSync(join(agentsDir(home), `${labels[0]}.plist`), 'utf8'), new RegExp(`<key>PATH</key><string>${dirname(process.execPath)}:/the-run/bin:`), 'the PATH of the run that registered it, before the fixed list');
+  assert.doesNotMatch(readFileSync(join(agentsDir(home), `${labels[0]}.plist`), 'utf8'), /not-absolute/);
   assert.deepEqual(verbs(f.calls, 'bootstrap').map((c) => c.slice(0, 2)), [['bootstrap', 'gui/501'], ['bootstrap', 'gui/501']]);
   assert.equal(jobs.register().auto_resume, 'already_registered', 'a second registration bootstraps nothing');
   assert.equal(verbs(f.calls, 'bootstrap').length, 2);
@@ -255,6 +295,15 @@ test('ASTF-218: resumeJobs writes and bootstraps the wave\'s two jobs (idempoten
   assert.equal(unsure.auto_resume, 'failed');
   assert.match(unsure.reason, /could not be checked.*print unknown: print: Input\/output error/);
   assert.deepEqual([verbs(pf.calls, 'bootout'), listAgents(home)], [[], []]);
+  // a changed job whose reload fails keeps the bytes launchd loaded, so it never reads as already registered
+  const bo = fakeLaunchctl({ fail: 'bootout' });
+  const jb = SUP.resumeJobs({ ...opts(dir), home, launchctl: bo.launchctl, platform: 'darwin', uid: 501 }, worldDeps(dir));
+  assert.equal(jb.register().auto_resume, 'registered');
+  writeFileSync(join(agentsDir(home), `${labels[0]}.plist`), '<!-- loaded -->');
+  assert.equal(jb.register().auto_resume, 'failed');
+  assert.equal(readFileSync(join(agentsDir(home), `${labels[0]}.plist`), 'utf8'), '<!-- loaded -->', 'the loaded bytes were put back');
+  assert.equal(jb.register().auto_resume, 'failed', 'still seen as changed');
+  rmSync(agentsDir(home), { recursive: true, force: true });
   // a launchctl failure is returned, never thrown
   const bad = fakeLaunchctl({ fail: 'bootstrap' });
   const failed = SUP.resumeJobs({ ...opts(dir), home, launchctl: bad.launchctl, platform: 'darwin', uid: 501 }, worldDeps(dir)).register();
@@ -299,8 +348,9 @@ test('ASTF-218: `run` registers the jobs once, before its first tick, and remove
   assert.equal(listAgents(home).length, 2, 'nothing removed');
 });
 
-test('ASTF-218: Ctrl-C to the installed CLI\'s `run` that handed over to a pinned copy is forwarded as an interruption: the pinned child ends, no stop is recorded', { skip: SKIP, timeout: 120000 }, async (t) => {
-  // as supervisor-run-handover.test.mjs builds a pinned wave (a CLI `init` pins the run to a copy)
+/** A wave pinned to a copy (as supervisor-run-handover.test.mjs builds it) and a preload that stands in for an OLDER pinned copy: its
+ *  `run` stays alive (recording a SIGINT it receives), its `stop` fails as a copy before ASTF-218 does (a usage error, no result). */
+function pinnedOlderCopy(t) {
   const fx = fixture(t, { commit: true, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } } });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
   for (const args of [['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'T-1 base']]) assert.equal(spawnSync('git', args, { cwd: fx.repo }).status, 0);
@@ -309,14 +359,22 @@ test('ASTF-218: Ctrl-C to the installed CLI\'s `run` that handed over to a pinne
   writeFileSync(manifestPath, JSON.stringify({ schema: 'ship-ticket-wave-v2', wave_id: 'W-H', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [{ id: 'codex-primary', provider: 'codex', model: 'gpt-5', role: 'primary' }],
     tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch, deps: [], dep_mode: 'merged', resources: [] }] }));
   const o = { manifestPath, stateDir: join(fx.root, 'journal') };
-  const pidFile = join(fx.root, 'pinned.pid'), preload = join(fx.root, 'preload.mjs');
-  // only the pinned supervisor.mjs stays alive (and ignores SIGINT until the forward, which it records)
+  const pidFile = join(fx.root, 'pinned.pid'), preload = join(fx.root, 'preload.mjs'), driverFile = join(fx.root, 'driver.mjs');
   writeFileSync(preload, `import { writeFileSync, appendFileSync } from 'node:fs';
+if (/runtime.*supervisor\\.mjs$/.test(process.argv[1] ?? '') && process.argv[2] === 'stop') { process.stderr.write('supervisor: usage\\n'); process.exit(1); }
 if (/runtime.*supervisor\\.mjs$/.test(process.argv[1] ?? '')) { writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000); process.stdout.on('error', () => {});
   process.on('SIGINT', () => { appendFileSync(${JSON.stringify(pidFile + '.sig')}, 'INT\\n'); process.exit(130); }); }\n`);
-  const driver = `const { run } = await import(${JSON.stringify(new URL('./supervisor.mjs', import.meta.url).href)});
-    const r = await run(${JSON.stringify(o)}); process.stdout.write(JSON.stringify(r)); process.exit(0);`;
-  const parent = spawn(process.execPath, ['--input-type=module', '-e', driver], { env: { ...process.env, NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` }, stdio: ['ignore', 'pipe', 'pipe'] });
+  writeFileSync(driverFile, `const { run } = await import(${JSON.stringify(new URL('./supervisor.mjs', import.meta.url).href)});
+    const r = await run(${JSON.stringify(o)}); process.stdout.write(JSON.stringify(r)); process.exit(0);\n`);
+  return { o, pidFile, driverFile, env: { ...process.env, NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` } };
+}
+const SCRIPT_SKIP = spawnSync('script', ['-q', '/dev/null', 'true']).error ? 'no script(1) for a pseudo-terminal' : false;
+for (const tty of [false, true]) test(`ASTF-218: Ctrl-C to the installed CLI's \`run\` that handed over to a pinned copy ${tty ? 'at a terminal is the owner\'s stop: the parent records it first (an older pinned copy cannot: the owner is told the wave was NOT stopped), then forwards' : 'with no terminal is only forwarded: no stop is recorded'}; the pinned child ends`, { skip: SKIP || (tty && SCRIPT_SKIP), timeout: 120000 }, async (t) => {
+  const { o, pidFile, driverFile, env } = pinnedOlderCopy(t);
+  const viaPty = process.platform === 'darwin' ? ['script', ['-q', '/dev/null', process.execPath, driverFile]] : ['script', ['-qec', `${process.execPath} ${driverFile}`, '/dev/null']];
+  const parent = tty ? spawn(viaPty[0], viaPty[1], { env, stdio: ['ignore', 'pipe', 'pipe'] }) : spawn(process.execPath, [driverFile], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  parent.stdout.on('data', (c) => { out += c; });
   let stderr = '';
   parent.stderr.on('data', (c) => { stderr += c; });
   const exited = new Promise((res) => parent.once('close', (c, sg) => res([c, sg])));
@@ -324,13 +382,24 @@ if (/runtime.*supervisor\\.mjs$/.test(process.argv[1] ?? '')) { writeFileSync(${
   t.after(() => { try { parent.kill('SIGKILL'); } catch { /* gone */ } if (child) try { process.kill(child, 'SIGKILL'); } catch { /* gone */ } });
   await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8') !== '', 'the pinned child started', { ms: 30000 });
   child = Number(readFileSync(pidFile, 'utf8'));
-  process.kill(parent.pid, 'SIGINT'); // the parent ONLY
+  // the parent ONLY (under script(1) the parent is script's child: the node process whose child is the pinned copy)
+  const parentPid = tty ? Number(spawnSync('ps', ['-o', 'ppid=', '-p', String(child)], { encoding: 'utf8' }).stdout.trim()) : parent.pid;
+  process.kill(parentPid, 'SIGINT');
   await waitFor(() => { try { process.kill(child, 0); return false; } catch { return true; } }, 'the pinned child is gone', { ms: 40000 });
   await exited;
   assert.equal(readFileSync(pidFile + '.sig', 'utf8'), 'INT\n', 'the child received the forwarded SIGINT');
-  assert.doesNotMatch(stderr, /stop/i, 'the parent records no stop');
+  if (tty) assert.match(out + stderr, /cannot honor stop: this wave was NOT stopped/, 'the owner is told');
+  else assert.doesNotMatch(stderr, /stop/i, 'the parent records no stop');
   const jf = join(o.stateDir, 'W-H', 'journal.json');
-  assert.equal(existsSync(jf) ? JSON.parse(readFileSync(jf, 'utf8')).wave_stop : undefined, undefined);
+  assert.equal(existsSync(jf) ? JSON.parse(readFileSync(jf, 'utf8')).wave_stop : undefined, undefined, 'the older copy\'s wave has no stop');
+});
+
+test('ASTF-218: `stop` on a wave pinned to a copy older than ASTF-218 is refused with the reason: the wave was NOT stopped', { skip: SKIP, timeout: 120000 }, (t) => {
+  const { o, env } = pinnedOlderCopy(t);
+  const r = spawnSync(process.execPath, [new URL('./supervisor.mjs', import.meta.url).pathname, 'stop', '--wave', o.manifestPath, '--state-dir', o.stateDir], { encoding: 'utf8', env, timeout: 60000 });
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual([r.status, out.outcome, out.code], [2, 'refused', 'handover_failed'], r.stdout);
+  assert.match(out.reason, /cannot honor stop: this wave was NOT stopped/);
 });
 
 test('ASTF-218: a wave `run` registered jobs for and whose tick then refuses (a changed plan) has them removed: no stale agent', { skip: SKIP, timeout: 120000 }, async (t) => {
