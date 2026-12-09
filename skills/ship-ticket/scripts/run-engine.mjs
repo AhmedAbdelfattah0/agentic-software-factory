@@ -36,7 +36,7 @@ import { isEntrypoint } from './harness.mjs';
 import { truncatedOutputs } from './run-summary.mjs';
 import { eventLine, RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 import * as io from './engine-io.mjs';
-import { planNarrativeDigest, validateEngineDag, closure, coded, judgment, note, normDigest, sha, runStateEvents, gateInput, dagBinding,
+import { overlap, planNarrativeDigest, validateEngineDag, closure, coded, judgment, note, normDigest, sha, runStateEvents, gateInput, dagBinding,
   BEGIN, END, legacyApproval, securityOn, pairKey, auditOn, evidenceEntries, flatEntry, baseRef, pinnedBaseOn, dagReadWriteConflicts } from './engine-dag.mjs';
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
 import { reconcile, dispatchNodes, runRepairs, budgetVerdict, redPending, clearSpent, subscribed } from './engine-attempts.mjs';
@@ -73,7 +73,7 @@ import { recordMetrics } from './run-log.mjs';
 import { observe, resolveSweepClock } from './lib/deadline.mjs';
 import { groupIdentity, retire } from './engine-quiesce.mjs';
 import { settle } from './engine-attempts.mjs';
-import { recordDeviation, deviationGateRefusal, summary as deviationSummary, deviationPaths, deviationWorkFailed, deviationRequests } from './engine-deviation.mjs'; // ASTF-133
+import { recordDeviation, deviationGateRefusal, summary as deviationSummary, deviationPaths, deviationWorkFailed, deviationRequests, inFlightShared } from './engine-deviation.mjs'; // ASTF-133
 import { classedAuthority as classedRun } from './engine-authority.mjs';
 
 export { writeStateAtomic } from './engine-io.mjs';
@@ -367,8 +367,9 @@ function unapplied(input, v, applied) {
 /** Done nodes whose read/write fingerprints changed: stale with their closure, or post_freeze_drift judgments. */
 function drift(E, { mutate = true } = {}) {
   const { S, ctx } = E;
+  const inFlight = inFlightShared(S); // ASTF-196
   const drifted = Object.entries(S.nodes).filter(([, n]) => n.state === 'done' && n.fps
-    && Object.entries(io.fingerprints(ctx.repoRoot, Object.keys(n.fps))).some(([p, f]) => n.fps[p] !== f)).map(([id]) => id);
+    && Object.entries(io.fingerprints(ctx.repoRoot, Object.keys(n.fps))).some(([p, f]) => n.fps[p] !== f && !inFlight.some(q => overlap(p, q)))).map(([id]) => id);
   if (S.freeze) return drifted.map(id => judgment('post_freeze_drift', id, 'input or output changed after the REVIEW freeze'));
   if (mutate) for (const id of closure(S, drifted)) if (S.nodes[id].state === 'done') S.nodes[id].state = 'stale';
   return [];

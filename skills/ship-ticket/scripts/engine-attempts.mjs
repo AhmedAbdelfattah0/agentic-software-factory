@@ -21,7 +21,7 @@ import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair, unitReviewOn, riskOf } from './engine-unit-review.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
 import { recordRepaired, candidateReader, canonPath } from './engine-succession.mjs';
-import { neededPaths, openDeviations, owns } from './engine-deviation.mjs'; // ASTF-133
+import { neededPaths, openDeviations, owns, deviationWaits, deviationReady, workBlockers, sharedRebinds, exactFor } from './engine-deviation.mjs'; // ASTF-133, ASTF-196
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 import { recordDeclaration } from './engine-security-decl.mjs'; // ASTF-134
 
@@ -203,7 +203,7 @@ function recordOutcome(E, a, item, env) {
     return;
   }
   if (env.exit_code === 0 && !env.spawn_error && providerOk(a.provider, out)) {
-    const outside = changed.filter(p => !owns(S, p, a.allowed, a.kind === 'repair' ? a.node : null)); // ASTF-156: a deviation's work owns its named paths exactly
+    const outside = changed.filter(p => !owns(S, p, a.allowed, a.kind === 'repair' ? a.node : null, a.kind === 'node' ? a.node : null)); // ASTF-156: a deviation's work owns its named paths exactly
     if (outside.length) {
       item.state = 'failed'; item.reason = 'wrote outside its write set: ' + outside.join(', ');
       pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason); // a write outside its authority is the owner's, for a remedy too: never recovered or rebound
@@ -216,7 +216,7 @@ function recordOutcome(E, a, item, env) {
       item.unsuccessful = true;
       const report = parseWorkerReport(finalMessage(a.provider, out).text); // ASTF-133: the exact paths it needs, when it named paths
       const asked = report.status === 'structured' ? neededPaths(report.report.needs_outside_ownership) : [];
-      const needs = asked.filter(p => !owns(S, p, item.writes)); // D3: owned by the runtime predicate (an exact deviation path owns no descendant)
+      const needs = asked.filter(p => !owns(S, p, item.writes, null, item.id)); // D3: owned by the runtime predicate (an exact deviation path owns no descendant)
       // N7: every path already owned is a no-progress request only when a deviation of this node already added them (a repeat, the supervisor
       // Blocks it); a first such report is no request (the routine re-run stays)
       const repeat = !needs.length && (S.deviations ?? []).some(d => d.node === a.node && asked.every(p => (d.added ?? []).includes(p))); // D3: paths a deviation ADDED
@@ -225,7 +225,14 @@ function recordOutcome(E, a, item, env) {
     }
     item.state = 'done'; item.reason = null;
     recordDeclaration(S, a, item, out); // ASTF-134: a done builder's security declaration (add-only; nothing without one)
-    if (a.kind === 'node') item.fps = io.fingerprints(E.ctx.repoRoot, [...item.reads, ...item.writes]);
+    if (a.kind === 'node') {
+      item.fps = io.fingerprints(E.ctx.repoRoot, [...item.reads, ...item.writes]);
+      for (const [id, keys, later] of sharedRebinds(S, item.id, changed)) { // ASTF-196
+        const now = io.fingerprints(E.ctx.repoRoot, keys);
+        if (!later) Object.assign(S.nodes[id].fps, now);
+        else if (keys.some(k => S.nodes[id].fps[k] !== now[k])) for (const x of closure(S, [id])) { if (S.nodes[x].state === 'done') S.nodes[x].state = 'stale'; } // overwritten: it, and what needs it, run again in this drive
+      }
+    }
     else {
       if (item.kind === 'deviation') item.changed = [...changed]; // ASTF-156: what the corrective work ACTUALLY changed (ship-ready re-judges the RED specs among them)
       completeRepair(E, item, a, changed.length ? changed : item.writes);
@@ -234,7 +241,7 @@ function recordOutcome(E, a, item, env) {
   }
   // ASTF-141 (BRD 17.5, 17.7): a provider that says "not now" is no failed attempt of the work: the route cools and the node goes to an eligible one. Writes
   // inside its ownership stay in the tree for the next builder; a repair that already wrote keeps its existing failure path.
-  if ((!changed.length || (a.kind === 'node' && changed.every(p => owns(S, p, a.allowed)))) && !env.spawn_error && unavailableSignal(providerError(a.provider, out))) {
+  if ((!changed.length || (a.kind === 'node' && changed.every(p => owns(S, p, a.allowed, null, a.node)))) && !env.spawn_error && unavailableSignal(providerError(a.provider, out))) {
     a.status = 'unavailable'; a.unavailable_at = Date.now(); item.state = 'pending';
     item.reason = `route ${a.provider}:${a.model} unavailable`;
     note(S, 'ROUTE_UNAVAILABLE', { node: a.node, attempt_id: a.attempt_id, route: `${a.provider}:${a.model}` });
@@ -424,7 +431,7 @@ export function completedValid(E, a, env) {
   const now = io.snapshot(E.ctx.repoRoot);
   if (!now || !a.pre_snapshot) return false;
   const changed = io.diffSnapshots(a.pre_snapshot, now).filter(p => !under(p, a.excluded));
-  return changed.every(p => owns(E.S, p, a.allowed, a.kind === 'repair' ? a.node : null) || (p === E.P.planRel && workerRunStateAppend(planBefore(a), io.readIfExists(E.P.plan))));
+  return changed.every(p => owns(E.S, p, a.allowed, a.kind === 'repair' ? a.node : null, a.kind === 'node' ? a.node : null) || (p === E.P.planRel && workerRunStateAppend(planBefore(a), io.readIfExists(E.P.plan))));
 }
 
 /**
@@ -706,18 +713,28 @@ function fits(E, n, running) {
 export async function dispatchNodes(E, transient, { onIdle, hold } = {}) {
   const { S } = E;
   const limit = scope(S, E.ctx.until);
+  // ASTF-196: a scoped drive also runs what a deviation makes its nodes wait for (a Set grows while it is walked)
+  if (limit) {
+    const waits = deviationWaits(S);
+    const work = (id) => S.repairs.filter(r => r.kind === 'deviation' && r.state === 'pending' && S.deviations.find(d => d.id === r.deviation).node === id).flatMap(r => workBlockers(S, r.deviation));
+    const unit = (x, id) => (S.deviations?.length && S.nodes[x].unit && S.nodes[x].unit !== S.nodes[id].unit ? Object.keys(S.nodes).filter(k => S.nodes[k].unit === S.nodes[x].unit) : []); // verified only whole
+    for (const id of limit) for (const x of [...(S.nodes[id].deps ?? []), ...(waits.get(id) ?? []), ...work(id)]) for (const y of [x, ...unit(x, id)]) limit.add(y);
+  }
   const running = new Map();
   const waiting = new Set(); // ASTF-141: a node whose routes are all unavailable waits for a later drive, never spins in this one
   let failure = null;
   try {
     for (;;) {
       if (!failure && !S.judgments.length && !hold?.()) {
-        const states = stateMemo(E);
+        const states = stateMemo(E), waits = deviationWaits(S);
         const ready = Object.values(S.nodes).filter(n => ['pending', 'stale'].includes(n.state) && !running.has(n.id) && !waiting.has(n.id)
-          && (!limit || limit.has(n.id)) && n.deps.every(d => depDone(E, n, d, states)) && redReady(E, n, transient));
+          && (!limit || limit.has(n.id)) && n.deps.every(d => depDone(E, n, d, states))
+          && deviationReady(S, n.id, waits) && redReady(E, n, transient));
         for (const n of ready) {
           if (!fits(E, n, running.keys())) continue;
-          running.set(n.id, runAttempt(E, { kind: 'node', item: n, phase: n.phase, writes: n.writes, othersOwned: n.othersOwned,
+          const granted = [...exactFor(S, n.id)]; // ASTF-196: a path this node was given is no longer "owned by others" for it
+          const othersOwned = n.othersOwned.filter(o => !granted.some(p => overlap(o.toLowerCase(), p.toLowerCase())));
+          running.set(n.id, runAttempt(E, { kind: 'node', item: n, phase: n.phase, writes: n.writes, othersOwned,
             allowed: n.writes, promptFile: n.promptFile, resources: n.resources, transient, onWait: () => waiting.add(n.id) })
             .catch(e => { failure ??= e; }).finally(() => running.delete(n.id)));
         }
@@ -790,6 +807,7 @@ export async function runRepairs(E, transient) {
     const auth = authorize(S, r);
     if (auth.code) { transient.push(judgment(auth.code, r.id, auth.reason)); continue; }
     if (!repairRedReady(E, r, transient)) continue;
+    if (r.kind === 'deviation' && workBlockers(S, r.deviation).length) continue; // ASTF-196: after the other writers
     if (r.kind === 'review' && !startsFromFreeze(E, r, transient)) continue;
     if (r.kind === 'deviation' && r.old_candidate !== undefined && !startsFrom(E, r, transient)) continue; // ASTF-133: after the freeze
     if (r.kind === 'rca') { const c0 = baseCandidate(E.ctx.repoRoot, S, S.pinned_exclusions); r.start_candidate = c0.candidate_id ?? null; } // the remedy must change the work FROM HERE (a failed earlier remedy may have left edits)
