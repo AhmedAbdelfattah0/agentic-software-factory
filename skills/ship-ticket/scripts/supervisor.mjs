@@ -1315,7 +1315,7 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
     if (o.op === 'init') return J.move(o.op_id, 'recorded', { result });
     if (result.outcome === 'nothing_ran' && !o.collect && o.spec_kind === 'engine') return J.move(o.op_id, 'recorded', { result: { ...result, ...(o.timed_out ? { timed_out: o.timed_out } : {}) } });
     if (o.collect) return J.move(o.op_id, 'recorded', { result });
-    return J.move(o.op_id, 'recorded', { result: { outcome: o.timed_out ? 'timed_out' : 'lost', ...(o.timed_out ? { charged_ms: o.timed_out.charged_ms } : {}) } });
+    return J.move(o.op_id, 'recorded', { result: { outcome: o.timed_out ? 'timed_out' : 'lost', ...(o.timed_out ? { charged_ms: o.timed_out.charged_ms } : {}), ...(o.spec_kind === 'agent' ? { at: deps.now() } : {}) } }); // an agent leg's loss is stamped, so its retry is paced like a failed leg's (ASTF-176)
   }
   if (o.state === 'acted') return reprobe(`group identity ${id}: neither verified running nor proven gone`);
   return id === 'gone' ? bounded('ambiguous_unresolved', `no envelope; group ${id}`) : reprobe(`no envelope; group ${id}`);
@@ -1499,20 +1499,30 @@ function checksBrief(J, t, S, names, rounds, start = '') {
 /**
  * ASTF-203 (BRD 7.1, 17.3, 17.10): a unit check that failed before the freeze (its nodes failed by that check alone) is corrected by the
  * Factory through the same technical deviation: corrective work on one of the unit's nodes, least-corrected first, whose changed bound work
- * the drive re-checks (engine-deviation.mjs). A correction already recorded for the same failed evidence changed nothing it could re-check:
- * the ticket Blocks. Null when no unit node is failed by its check.
+ * the drive re-checks (engine-deviation.mjs). A correction already recorded for the same failed evidence changed nothing it could re-check: the
+ * engine's own unit_check_failed stop stands (no second correction). The same failing checks after 2 + (the unit's nodes) corrections Block
+ * unit_correction_no_progress. Null when no unit node is failed by its check.
  */
 async function unitCheckStep(J, ctx, t, S) {
   const failedBy = (u) => Object.entries(S.nodes).filter(([, n]) => n.unit === u && n.state === 'failed' && n.unit_check_failed).map(([id]) => id);
-  const u = Object.keys(S.unit_checks ?? {}).find((x) => S.unit_checks[x]?.evidence?.state === 'failed' && failedBy(x).length);
-  if (u === undefined) return null;
-  const ev = S.unit_checks[u].evidence;
-  const id = `unit-check-${createHash('sha256').update(`${S.run_id}\0${ev.id}`).digest('hex').slice(0, 16)}`;
-  const names = [...new Set(ev.results.filter((r) => r.result !== 'pass').map((r) => r.name))].sort();
-  if ((S.deviations ?? []).some((d) => d.id === id)) return { blocked: await J.block(t.key, 'unit_correction_no_effect', `the correction ${id} of unit ${u} (${names.join(', ')}) did not leave work the unit check could re-check: diagnose it`) };
-  const ours = (S.deviations ?? []).filter((d) => d.id.startsWith('unit-check-') && S.nodes[d.node]?.unit === u);
-  const node = failedBy(u).sort((x, y) => ours.filter((d) => d.node === x).length - ours.filter((d) => d.node === y).length || (x < y ? -1 : 1))[0];
-  return factoryDeviation(J, ctx, t, S, id, node, checksBrief(J, t, S, names, ours.length, `Unit ${u} ${ev.reason}.\n`), `unit ${u} check failed: ${names.join(', ')}`);
+  for (const u of Object.keys(S.unit_checks ?? {})) {
+    const ev = S.unit_checks[u]?.evidence;
+    if (ev?.state !== 'failed') continue;
+    const id = `unit-check-${createHash('sha256').update(`${S.run_id}\0${ev.id}`).digest('hex').slice(0, 16)}`;
+    const names = [...new Set((ev.results ?? []).filter((r) => r.result !== 'pass').map((r) => r.name))].sort();
+    const mine = (S.deviations ?? []).filter((d) => d.id.startsWith('unit-check-') && S.nodes[d.node]?.unit === u);
+    // this very evidence was already corrected: a correction that changed nothing the check could re-run leaves the engine's own named stop
+    // (unit_check_failed, the owner's), and a changed bound work writes NEW evidence and a new correction
+    if (mine.some((d) => d.id === id)) return null;
+    if (!failedBy(u).length) continue;
+    // BRD 12.8-12.12, 17.4: the same failing checks after a correction of every node of the unit, a root-cause round included, is no progress
+    const reason = `unit ${u} check failed: ${names.join(', ')}`;
+    const stalled = mine.filter((d) => d.reason === reason).length;
+    if (stalled >= 2 + Object.values(S.nodes).filter((n) => n.unit === u).length) return { blocked: await J.block(t.key, 'unit_correction_no_progress', `${names.join(', ')}: the last ${stalled} corrections of unit ${u}, a root-cause correction of every node included, left the same checks failing: diagnose it`) };
+    const node = failedBy(u).sort((x, y) => mine.filter((d) => d.node === x).length - mine.filter((d) => d.node === y).length || (x < y ? -1 : 1))[0];
+    return factoryDeviation(J, ctx, t, S, id, node, checksBrief(J, t, S, names, mine.length, `Unit ${u} ${ev.reason}.\n`), reason);
+  }
+  return null;
 }
 /**
  * ASTF-140 (BRD 4.4, 12.2): a task raised AFTER a one-reviewer original review was accepted owes two reviews of it. A recorded deviation

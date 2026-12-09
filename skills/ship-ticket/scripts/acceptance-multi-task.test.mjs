@@ -296,6 +296,71 @@ for (const [what, kill] of [['its whole process group, launcher included (FAILS 
   assert.equal(w.reviews().filter((r) => r.key === 'T-2' && r.leg === 'primary').length, 1);
 });
 
+test('ASTF-176 BRD 24.6 + 18.4 Process failures (paced retry of a lost leg): a review leg whose whole process group is SIGKILLed ends `lost` stamped with `at`; its retry, killed the same way, is NOT relaunched in the tick that settles it nor while the clock stands still, only after the back-off elapses; the ticket is never Blocked and reaches SHIP_READY while an independent ticket ships', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = multiWave(t, [{ key: 'T-1', nodes: [{ id: 'a', writes: ['src/a.txt'] }] }, { key: 'T-2', nodes: [{ id: 'x', writes: ['src/x.txt'] }] }]);
+  const T1 = w.byKey['T-1'];
+  T1.fx.behave({ a: { write: { 'src/a.txt': 'a1' } }, x: { write: { 'src/x.txt': 'x1' } } });
+  const flag = join(w.arts, 'hang-T-1-primary');
+  writeFileSync(flag, '1');
+  let shift = 0;
+  w.deps.now = () => Date.now() + shift; // the retry is paced on deps.now: the test moves that clock, not the wall
+  const pgidOf = (pid) => Number(spawnSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim());
+  const leg = () => { const g = pgidOf(Number(readFileSync(`${flag}.pid`, 'utf8'))); return w.opsNow().find((o) => o.ticket === 'T-1' && o.state !== 'recorded' && o.pgid === g); };
+  const primaries = () => w.opsNow().filter((o) => o.ticket === 'T-1' && o.op.endsWith('.primary'));
+  /** Tick until T-1's primary leg is live and hanging, then SIGKILL its whole process group (the launcher too). -> the killed op. */
+  const hangAndKill = async () => {
+    rmSync(`${flag}.pid`, { force: true });
+    let hung = null;
+    for (let i = 0; i < 30 && !hung; i++) { await w.tick(); await w.waitOps((o) => o.ticket !== 'T-1'); if (existsSync(`${flag}.pid`)) hung = await waitFor(leg, 'the hung primary leg op'); }
+    assert.ok(hung, 'T-1\'s primary review leg is live and hanging');
+    try { process.kill(-hung.pgid, 'SIGKILL'); } catch { /* gone */ }
+    await waitFor(() => !alive(hung.pgid), 'the killed group is gone', { ms: 30000 });
+    return hung;
+  };
+  /** Tick (clock unchanged) until the killed op is recorded; in the very tick that records it no new primary op may appear. -> the record. */
+  const settleLost = async (killed) => {
+    for (let i = 0; i < 10; i++) {
+      const before = primaries().length;
+      await w.tick(); await w.waitOps((o) => o.ticket !== 'T-1');
+      const o = w.J().ops[killed.op_id];
+      if (o.state === 'recorded') { assert.equal(primaries().length, before, `no relaunch in the tick that settles the loss: ${J_(primaries().map((x) => [x.op_id, x.state]))}`); return o; }
+    }
+    assert.fail(`the killed leg ${killed.op_id} was never settled`);
+  };
+  // first loss: stamped with `at`
+  const k1 = await hangAndKill();
+  const lost1 = await settleLost(k1);
+  assert.equal(lost1.result?.outcome, 'lost', J_(lost1.result));
+  assert.ok(Number.isFinite(lost1.result.at), `the lost leg is stamped with a finite numeric at: ${J_(lost1.result)}`);
+  // the retry (after the clock passes the first back-off) is killed the same way
+  shift += 15 * 60 * 1000;
+  const k2 = await hangAndKill();
+  assert.notEqual(k2.op_id, k1.op_id, 'the retry is a new leg op');
+  const lost2 = await settleLost(k2);
+  assert.equal(lost2.result?.outcome, 'lost', J_(lost2.result));
+  assert.ok(Number.isFinite(lost2.result.at) && lost2.result.at >= lost1.result.at, J_(lost2.result));
+  // clock standing still: the next tick reports the wait and relaunches nothing
+  const n = primaries().length;
+  const r = await w.tick(); await w.waitOps((o) => o.ticket !== 'T-1');
+  assert.equal(primaries().length, n, `not relaunched before the back-off elapses: ${J_(primaries().map((x) => [x.op_id, x.state]))}`);
+  const park = r.out?.tickets?.['T-1'];
+  assert.ok(park?.parked === 'provider_failed' && park.retry_after_ms > 0, `the tick reports the paced wait: ${J_(park)}`);
+  assert.equal(w.J().blocked['T-1'], undefined, 'never Blocked while paced');
+  // the clock advances past the back-off: relaunched, and this time it answers
+  unlinkSync(flag);
+  shift += 15 * 60 * 1000;
+  await w.tick(); await w.waitOps((o) => o.ticket !== 'T-1');
+  assert.equal(primaries().length, n + 1, `relaunched once the back-off elapsed: ${J_(primaries().map((x) => [x.op_id, x.state]))}`);
+  await w.go(() => { shift += 15 * 60 * 1000; return !!w.J().blocked['T-1'] || ['T-1', 'T-2'].every((k) => (w.decisions[k] ?? []).includes('ship_ready')); });
+  assert.deepEqual(w.J().blocked, {}, 'never Blocked: no owner step');
+  const S = stateOf(T1), c = candidateOf(T1);
+  assert.deepEqual(S.review_chain.map((x) => [x.kind, x.outcome, x.candidate_id]), [['original', 'PASS', c]], 'one accepted review, of the candidate');
+  assert.equal(S.ship_ready?.candidate_id, c);
+  assert.equal(w.reviews().filter((x) => x.key === 'T-1' && x.leg === 'primary').length, 3, 'two killed primary legs and one answered: three launches, no more');
+  assert.ok(!readFileSync(join(T1.repo, '.specs/plans/T-1.md'), 'utf8').includes('"RETRY"'), 'no owner RETRY');
+  assert.equal(w.reviews().filter((x) => x.key === 'T-2' && x.leg === 'primary').length, 1, 'the untouched peer\'s primary ran exactly once');
+});
+
 // ------------------------------------------------------------------------------------------------- T4a: cleanup with two runs' containers
 
 const DOCKER_IMAGE = 'alpine:3.21';

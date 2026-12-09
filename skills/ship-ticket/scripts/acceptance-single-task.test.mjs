@@ -42,8 +42,9 @@ const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e)
  * The provider `gh` (first on PATH). `pr list|create|edit`: a PR store (gh.json), PR heads read from the bare remote as GitHub does after
  * a push. `pr merge`: refused and logged (the Owner Merge path must never call it). `api`: merge-ops.test-helper.mjs's fakeGh over a world
  * built per call from greenWorld with the LIVE head (refs/heads/<branch>), base tip (refs/heads/main) and their merge base, the recorded PR
- * number and this repository slug. ci.json: { branch, mode: 'green' | 'red', garbage: n } — `garbage` answers the next n check-runs reads
- * with bytes that are not JSON (exit 0: a status command whose output is malformed) while the remote jobs are already terminal.
+ * number and this repository slug. ci.json: { branch, mode: 'green' | 'red', garbage: n, fail: n } — `garbage` answers the next n check-runs reads
+ * with bytes that are not JSON (exit 0: a status command whose output is malformed) while the remote jobs are already terminal; `fail`
+ * makes the next n check-runs calls themselves fail (exit 1, no output).
  * Every invocation is appended to gh-calls.jsonl on entry.
  */
 const GH = (root, bare, git, helperUrl) => `#!${process.execPath}
@@ -69,6 +70,10 @@ if (a[0] === 'pr' && a[1] === 'merge') { process.stderr.write('fake gh: a merge 
 if (a[0] !== 'api') { process.stderr.write('fake gh: not served'); process.exit(2); }
 const cf = path.join(R, 'ci.json'), ci = JSON.parse(fs.readFileSync(cf, 'utf8'));
 const p = a[a.length - 1];
+if (/\\/check-runs(\\?|$)/.test(p) && ci.fail > 0) { // the gh call itself fails: a non-zero exit, nothing on stdout
+  ci.fail -= 1; ci.failed = (ci.failed || 0) + 1; fs.writeFileSync(cf, JSON.stringify(ci));
+  process.stderr.write('fake gh: connection reset by peer\\n'); process.exit(1);
+}
 if (/\\/check-runs(\\?|$)/.test(p) && ci.garbage > 0) { // the status read answers bytes that are not JSON
   ci.garbage -= 1; ci.garbled = (ci.garbled || 0) + 1; fs.writeFileSync(cf, JSON.stringify(ci));
   process.stdout.write('{"total_count": 1, "check_runs": [{"id": 501, "status": "compl'); process.exit(0);
@@ -361,6 +366,46 @@ test('ASTF-175 BRD 24.6 + 24.4 Manual Delivery (ASTF-168 host entry, REQUIRED co
   assert.equal(merges(w), 0);
 });
 
+/** The recorded CI validations of the PUBLISHED head (gen h<head>.v*), and those whose answer arrived but could not be parsed (no exit/timeout). */
+const headValidations = (w, head) => validations(w).filter((x) => x.gen.startsWith(`h${head}.v`));
+const unreadableAnswer = (x) => x.state === 'recorded' && (x.result?.failures ?? []).some((f) => f.code === 'ci_unreadable' && !/\b(exit|timeout)\b/.test(String(f.detail ?? '')));
+
+test('ASTF-175 BRD 24.6 External integration failure (ASTF-168 host entry, bounded re-read): a CI status that stays unreadable on EVERY poll is read exactly 8 times (CI_UNREADABLE_READS), then handed to the owner (awaiting_owner_merge, not SHIPPED, naming ci_unreadable); never merged, never SHIPPED', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = await unreadableCi(t, 1000);
+  await w.run((J) => Boolean(J.ship_ready['T-1']) || Boolean(J.blocked['T-1']), 40);
+  for (let i = 0; i < 3; i++) await w.run(() => true, 1); // later ticks add no read and change no record
+  const J = w.J(), rec = J.ship_ready['T-1'];
+  assert.equal(J.blocked['T-1'], undefined, JSON.stringify(J.blocked));
+  const head = rec?.publication?.pushed?.oid;
+  assert.ok(head, `the hand-off names the published head: ${JSON.stringify(rec)}`);
+  const v = headValidations(w, head), reads = v.map((x) => [x.gen, x.state, (x.result?.failures ?? []).map((f) => `${f.code}:${f.detail}`)]);
+  assert.equal(v.filter(unreadableAnswer).length, 8, `exactly 8 unreadable reads of the head: ${JSON.stringify(reads)}`);
+  assert.equal(v.length, 8, `no read beyond the 8th: ${JSON.stringify(reads)}`);
+  assert.equal(w.ciState().garbled, 8, 'the status command really answered malformed output 8 times');
+  assert.deepEqual([rec.merge, rec.shipped], ['awaiting_owner_merge', false], `the owner's hand-off, never SHIPPED: ${JSON.stringify(rec)}`);
+  assert.ok(rec.validation?.failures?.some((f) => f.code === 'ci_unreadable'), `the hand-off names ci_unreadable: ${JSON.stringify(rec.validation)}`);
+  assert.equal(merges(w), 0, 'never merged');
+});
+
+test('ASTF-175 BRD 24.6 External integration failure (ASTF-168 host entry, failed gh call): a CI status call that itself exits non-zero (no JSON at all) is handed to the owner at once: one validation, awaiting_owner_merge, not SHIPPED, never merged', { skip: SKIP, timeout: 900000 }, async (t) => {
+  let clock = 1_000_000_000;
+  const w = acceptanceWave(t, { ci: { mode: 'green', garbage: 0, fail: 1000 }, now: () => (clock += 10 * 60_000) }); // pacing is virtual: never a real wait
+  w.passingReview('T-1', 'rx-1', w.predicted(RED_DONE));
+  await w.run((J) => Boolean(J.ship_ready['T-1']) || Boolean(J.blocked['T-1']), 60);
+  for (let i = 0; i < 3; i++) await w.run(() => true, 1);
+  const J = w.J(), rec = J.ship_ready['T-1'];
+  assert.equal(J.blocked['T-1'], undefined, JSON.stringify(J.blocked));
+  const head = rec?.publication?.pushed?.oid;
+  assert.ok(head, `the hand-off names the published head: ${JSON.stringify(rec)}`);
+  const v = headValidations(w, head);
+  assert.equal(v.length, 1, `one validation, no re-read of a failed call: ${JSON.stringify(v.map((x) => [x.gen, x.result?.failures]))}`);
+  assert.ok(v[0].result.failures.some((f) => f.code === 'ci_unreadable' && /\bexit 1\b/.test(String(f.detail))), `the failed call is named (exit): ${JSON.stringify(v[0].result.failures)}`);
+  assert.equal(w.ciState().failed, 1, 'the gh call really failed once');
+  assert.deepEqual([rec.merge, rec.shipped], ['awaiting_owner_merge', false], JSON.stringify(rec));
+  assert.ok(rec.validation?.failures?.some((f) => f.code === 'ci_unreadable'), JSON.stringify(rec.validation));
+  assert.equal(merges(w), 0, 'never merged');
+});
+
 // ------------------------------------------------------------------------------------------------- T4: ASTF-168 recovery with an independent task
 
 test('ASTF-175 BRD 24.6 Interrupted execution + 24.4 Parallel Execution (ASTF-168): a drive and its worker SIGKILLed mid-build are recovered and the killed ticket COMPLETES its build to SHIP_READY, while an independent ticket continues to SHIP_READY meanwhile; no owner step', { skip: SKIP, timeout: 900000 }, async (t) => {
@@ -416,6 +461,7 @@ test('ASTF-175 BRD 24.4 Single Task + 24.6 Verification failures (ASTF-203, opt-
   assert.ok((w.S().deviations ?? []).length > 0, `the Factory records a correction: ${why()}`);
   assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
   const dev = w.S().deviations[0].id;
+  assert.match(dev, /^unit-check-/, 'the unit correction (not the proof correction) recorded it');
   w.fx.behave({ unknown: { write: { 'src/a.txt': 'a1 rule\n' } }, a: { write: { 'src/a.txt': 'a1 rule\n' } }, b: { write: { 'src/b.txt': 'b1\n' } } }); // the supervisor's correction brief carries no NODE= line
   const cand = w.predicted({ 'src/a.txt': 'a1 rule\n' });
   w.passingReview('T-1', 'rx-g2', cand, [{ id: dev, outcome: 'PASS', evidence: 'src/a.txt satisfies the rule' }]);
@@ -432,4 +478,81 @@ test('ASTF-175 BRD 24.4 Single Task + 24.6 Verification failures (ASTF-203, opt-
   assert.equal(readFileSync(join(w.fx.repo, 'src', 'a.txt'), 'utf8'), 'a1 rule\n', 'the corrected bytes');
   assert.equal(w.S2()?.nodes?.b?.state, 'done', 'the independent ticket was built meanwhile');
   assert.equal(readFileSync(w.fx.planFile, 'utf8').match(/"event":"RETRY"/g), null, 'no RETRY (no owner step)');
+});
+
+// ------------------------------------------------------------------------------------------------- T3b: ASTF-203 unit corrections that do not progress
+
+/**
+ * The ASTF-203 opt-in units world of the test above, driven to the FIRST unit correction: SHIP_READY on the pinned base, then main gains
+ * docs/rule.txt (the unit check now fails on 'a1\n'), the independent peer T-2 joins, and ticks run until the supervisor records the first
+ * `unit-check-*` deviation. -> { w, step, unitDevs, ownerSteps, last }.
+ */
+async function unitCorrectionWorld(t) {
+  const CHECK = { cmd: process.execPath, args: ['-e', "const fs=require('fs');if(fs.existsSync('docs/rule.txt')&&!fs.readFileSync('src/a.txt','utf8').includes('rule')){console.log('not ok 1 - rule');process.exit(1)}"] };
+  let clock = 1_000_000_000;
+  const w = acceptanceWave(t, { nodes: [{ id: 'a', writes: ['src/a.txt'], unit: 'u1', checks: ['unit'], acceptance: ['AC1'] }], behaviour: { a: { write: { 'src/a.txt': 'a1\n' } } }, base: {},
+    testCommands: { proof: CHECK, unit: CHECK }, config: { unitReview: true, acceptanceIds: ['AC1'] }, github: false, peer: 'late', now: () => (clock += 10 * 60_000) });
+  const evidence = () => { const u = w.fx.cli('status').out?.units?.u1; return u?.state === 'verified' ? u.evidence.id : null; };
+  const unitReviewed = new Set();
+  const placeUnit = () => { const e = evidence(); if (e && !unitReviewed.has(e)) { unitReviewed.add(e); w.artC('T-1', e, 'primary-original', primaryReview(e)); } };
+  w.passingReview('T-1', 'rx-1', w.predicted({ 'src/a.txt': 'a1\n' }));
+  w.passingReview('T-2', 'rx-1', w.predicted({ 'src/b.txt': 'b1\n' }, w.other, '.specs/plans/T-2.md'));
+  let lastOut = null;
+  const step = async (until, max, each = () => {}) => { for (let i = 0; i < max; i++) { placeUnit(); each(); lastOut = await w.run(() => true, 1); placeUnit(); each(); if (until()) return true; } return false; };
+  const unitDevs = () => (w.S().deviations ?? []).filter((d) => d.id.startsWith('unit-check-'));
+  const ownerSteps = () => [...(readFileSync(w.fx.planFile, 'utf8').match(/"event":"(RETRY|MARK)"/g) ?? []), ...w.S().events.filter((e) => e.type === 'MARK').map((e) => e.type)];
+  assert.ok(await step(() => Boolean(w.S().ship_ready), 40), `SHIP_READY on the pinned base: ${JSON.stringify({ blocked: w.J().blocked, units: w.S().units })}`);
+  w.land({ 'docs/rule.txt': 'every a.txt names the rule\n' });
+  w.addPeer();
+  await step(() => unitDevs().length > 0 || Boolean(w.J().blocked['T-1']) || lastOut?.decisions?.['T-1'] === 'failed', 40);
+  // the first, ordinary correction is the Factory's own and never an owner step
+  assert.equal(unitDevs().length, 1, `the first unit correction is recorded: ${JSON.stringify({ devs: w.S().deviations, out: lastOut?.tickets })}`);
+  assert.equal(w.J().blocked['T-1'], undefined, `the first ordinary correction is not Blocked: ${JSON.stringify(w.J().blocked)}`);
+  assert.equal(unitDevs()[0].reason, 'unit u1 check failed: unit');
+  return { w, step, unitDevs, ownerSteps, last: () => lastOut };
+}
+
+test('ASTF-175 BRD 24.6 Verification failures (ASTF-203, opt-in units, no effect): a unit correction whose work leaves the same bytes changes nothing the unit check can re-run: one correction only, no loop, and the ticket stops at the engine\'s own named unit_check_failed while the independent peer ships', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const { w, step, unitDevs, ownerSteps, last } = await unitCorrectionWorld(t);
+  const dev = unitDevs()[0].id;
+  w.fx.behave({ unknown: { write: { 'src/a.txt': 'a1\n' } }, a: { write: { 'src/a.txt': 'a1\n' } }, b: { write: { 'src/b.txt': 'b1\n' } } }); // the correction rewrites the same bytes
+  const open = () => (w.S().repairs ?? []).some((r) => r.kind === 'deviation' && r.deviation === dev && ['pending', 'running'].includes(r.state));
+  await step(() => !open() && last()?.decisions?.['T-1'] === 'waiting_owner', 60);
+  assert.equal(open(), false, 'the correction\'s work was carried out (no longer pending or running)');
+  assert.equal(last()?.decisions?.['T-1'], 'waiting_owner', `the ticket stops at the engine's named stop: ${JSON.stringify(last()?.tickets)}`);
+  assert.ok((w.fx.cli('status').out?.judgments ?? []).some((j) => j.code === 'unit_check_failed'), 'the engine names unit_check_failed');
+  assert.equal(w.J().blocked['T-1'], undefined, 'not a journal Block: the engine\'s own judgment is the stop');
+  await step(() => false, 15); // more ticks: no loop, no second correction of the same evidence
+  assert.equal(unitDevs().length, 1, 'no second correction of the same evidence');
+  assert.equal(readFileSync(join(w.fx.repo, 'src', 'a.txt'), 'utf8'), 'a1\n', 'the bytes are unchanged');
+  assert.ok(await step(() => Boolean(w.S2()?.ship_ready), 40), `the independent peer reaches SHIP_READY: ${JSON.stringify({ blocked: w.J().blocked, out: last()?.tickets })}`);
+  assert.deepEqual(ownerSteps(), [], 'no owner step by the Factory (no MARK, no RETRY)');
+  assert.equal(w.S().ship_ready, undefined, 'T-1 is not SHIP_READY on failing checks');
+});
+
+test('ASTF-175 BRD 24.6 + 12.8-12.12 Verification failures (ASTF-203, opt-in units, no progress): corrections that keep changing bytes but leave the SAME unit check failing are Blocked unit_correction_no_progress after 2 + (nodes of the unit) corrections, never before; no owner step, and the independent peer reaches SHIP_READY', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const { w, step, unitDevs, ownerSteps, last } = await unitCorrectionWorld(t);
+  // each correction writes NEW bytes that still do not name the rule: every round has fresh evidence and the same failing check
+  let seen = 0;
+  const atDev = [];
+  const each = () => {
+    const n = unitDevs().length;
+    if (n === seen) return;
+    seen = n;
+    atDev.push([n, w.J().blocked['T-1']?.code ?? null]);
+    const bytes = `a1 round ${n}\n`;
+    w.fx.behave({ unknown: { write: { 'src/a.txt': bytes } }, a: { write: { 'src/a.txt': bytes } }, b: { write: { 'src/b.txt': 'b1\n' } } });
+  };
+  each();
+  await step(() => Boolean(w.J().blocked['T-1']), 80, each);
+  const b = w.J().blocked['T-1'], devs = unitDevs();
+  assert.equal(b?.code, 'unit_correction_no_progress', `Blocked for no progress: ${JSON.stringify({ blocked: w.J().blocked, devs, atDev, out: last()?.tickets })}`);
+  assert.equal(devs.length, 2 + 1, `the block comes after 2 + 1 (one node) corrections, never before: ${JSON.stringify(devs.map((d) => [d.id, d.reason]))}`);
+  assert.ok(devs.every((d) => d.reason === 'unit u1 check failed: unit'), JSON.stringify(devs.map((d) => d.reason)));
+  assert.equal(new Set(devs.map((d) => d.id)).size, devs.length, 'each correction is of fresh evidence');
+  assert.deepEqual(atDev.map(([, code]) => code), devs.map(() => null), `no correction was recorded on a Blocked ticket: ${JSON.stringify(atDev)}`);
+  assert.match(readFileSync(join(w.fx.repo, 'src', 'a.txt'), 'utf8'), /^a1 round \d+\n$/, 'the corrections did change the bytes');
+  assert.ok(await step(() => Boolean(w.S2()?.ship_ready), 40), `the independent peer reaches SHIP_READY: ${JSON.stringify({ blocked: w.J().blocked, out: last()?.tickets })}`);
+  assert.deepEqual(ownerSteps(), [], 'no owner step (no MARK, no RETRY)');
+  assert.equal(w.S().ship_ready, undefined, 'T-1 is not SHIP_READY on failing checks');
 });
