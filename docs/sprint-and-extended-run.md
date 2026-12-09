@@ -22,7 +22,7 @@ flowchart TB
   J --> H
   K --> L{"Merge opt-in?"}
   L -- "default no" --> M["Owner merges"]
-  L -- yes --> N["Orchestrator merges after exact-head review PASS,<br/>second-opinion PASS, local gates, green CI"]
+  L -- yes --> N["Orchestrator merges after exact-head review PASS,<br/>second-opinion PASS where two reviews are owed, local gates, green CI"]
 ```
 
 ## Key rules
@@ -43,8 +43,8 @@ flowchart TB
   ticket whose deploy coupling cannot be determined is parked `needs-owner-authority`.
 - **Owner stops and capability blockers** (security, approval, ownership, a drift, security or base `RETRY`, no reviewer or credentials) park the ticket and its genuine
   dependents. Routine failures are corrected by the Factory inside the approved scope; routine rebasing is Factory work. Independent work continues.
-- **Preflight.** Before the first ticket starts a second reviewer must be able to run and permissions must be
-  pre-granted, or the run does not start.
+- **Preflight.** Before the first ticket starts, permissions must be pre-granted and, for a wave with any task that owes two reviews
+  (everything except an explicit low-complexity STANDARD task, ASTF-139), a second reviewer must be able to run, or the run does not start.
 - **Cold resume.** A fresh session runs `supervisor.mjs run --wave <manifest>` again: approvals and completed work are reused, nothing already done is repeated. It re-checks the live tracker, pull
   requests and base before acting outside the run; artifacts win when they disagree.
 

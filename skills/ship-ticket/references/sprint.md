@@ -1,6 +1,6 @@
 # Sprint — intake, batch graph and extended run
 
-Load this file when the argument is a sprint, board or iteration link, or when the owner hands over an explicit ticket list or existing waves for an extended run. It adds a procedure above the single-ticket spine; it adds no engine, scheduler or queue of its own: the batch runs through the same supervisor as one ticket (`scripts/supervisor.mjs run --wave <manifest>`), which launches each step as its own detached process under one wave journal. `supervisor.mjs install` only prints optional LaunchAgent files for the owner to bootstrap. Every ticket still runs the normal phases, plan, review and gates.
+Load this file when the argument is a sprint, board or iteration link, or when the owner hands over an explicit ticket list or existing waves for an extended run. It adds a procedure above the single-ticket spine; it adds no engine, scheduler or queue of its own: the batch runs through the same supervisor as one ticket (`scripts/supervisor.mjs run --wave <manifest>`), which launches each step as its own detached process under one wave journal. `supervisor.mjs install` prints optional LaunchAgent files (`--write true` writes them under `~/Library/LaunchAgents`; it never runs `launchctl`, so bootstrapping stays an owner action). Every ticket still runs the normal phases, plan, review and gates.
 
 ## Sprint intake and extended run are separate
 
@@ -83,7 +83,7 @@ Merge is always opt-in. The delivery choice is made once at the start of every r
 
 ## Extended-run preflight
 
-Before the first ticket starts, verify that a second reviewer can run (Codex; else the owner-authorized Fable exception, counted in the cap) and that permissions are pre-granted. Record the result in the unified plan. If either check fails, do not start.
+Before the first ticket starts, verify that permissions are pre-granted and, when any task owes two reviews (everything except an explicit low-complexity STANDARD task, ASTF-139), that a second reviewer can run (Codex; else the owner-authorized Fable exception, counted in the cap). Record the result in the unified plan. If either check fails, do not start.
 
 ## Cold resume
 

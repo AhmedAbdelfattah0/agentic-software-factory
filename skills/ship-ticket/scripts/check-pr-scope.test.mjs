@@ -987,8 +987,9 @@ test('the contract helper prints the block, which check accepts', (t) => {
   assert.equal(m.status, 2);
   assert.equal(m.stdout, '');
   assert.match(m.stderr, /manual_mode_retired/);
-  const bad = spawnSync(process.execPath, [SCRIPT, 'contract', '--mode', 'manual', '--planned', 'src/*.ts'], { encoding: 'utf8' });
-  assert.equal(bad.status, 2);
+  const planned = spawnSync(process.execPath, [SCRIPT, 'contract', '--mode', 'engine', '--dag', d.file, '--planned', 'src/zzz'], { encoding: 'utf8' });
+  assert.equal(planned.status, 2);
+  assert.equal(planned.stdout, '');
   writePlan(r, out.block);
   r.write('src/a/x.ts');
   assert.equal(run(r, ['--dag', d.file]).status, 0);

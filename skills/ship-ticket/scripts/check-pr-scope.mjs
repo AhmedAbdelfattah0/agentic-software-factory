@@ -43,8 +43,8 @@
  *  - every entry is a path with no trailing slash covering itself and everything below (the DAG write syntax): the
  *    engine-dag normalRel rule, printable ASCII only without < > & ` | " (engine globs * ? [ ] { } allowed), no
  *    duplicate;
- *  - planned: manual mode literal paths only (no * or ?; brackets and braces match literally, `app/[id]/page.tsx`)
- *    and at least one; engine mode may carry the DAG's globs; a single-segment entry or a wildcard-only first segment
+ *  - planned: a legacy manual-mode contract (decoded for old runs only) holds literal paths, at least one (no * or ?;
+ *    brackets and braces match literally); engine mode may carry the DAG's globs; a single-segment entry or a wildcard-only first segment
  *    is allowed and flagged `broad_planned` (advisory: the engine DAG is the breadth authority);
  *  - supporting: literal, last segment in the closed set tests, test, __tests__, spec, e2e, fixtures, __fixtures__,
  *    docs; no segment .github, .git, .claude, .ship-ticket, .specs or node_modules; disjoint from planned
@@ -93,8 +93,7 @@
  * (designContract + security-plan.mjs globRe), pinned by the property test. Supporting paths are OUTSIDE the Design
  * Contract: CLEAN alone does not establish that every candidate path is inside it. They are listed in the record and
  * the PR body for the reviewer; on an engine policy-2 run the engine's reassess flags them as out-of-plan-path
- * (REAPPROVAL), so engine-run authors put test directories that will change into the DAG writes. Supporting is most
- * useful in manual mode. The record carries the approved contract line (`contract`) for the reviewer.
+ * (REAPPROVAL), so engine-run authors put test directories that will change into the DAG writes. The record carries the approved contract line (`contract`) for the reviewer.
  *
  * What it proves: the candidate's path set (the set the candidate ID hashes) against the approved contract. What it
  * does not prove: behaviour inside a planned file (a new route inside page.tsx is reassess's new-route signal).
@@ -681,7 +680,7 @@ const printContract = (out) => process.stdout.write(`${out.block}\n`);
 
 function contractCommand(rest) {
   const f = flags(rest, ['mode', 'dag', 'planned', 'supporting'], ['planned', 'supporting']);
-  if (f?.mode === 'manual') refuse('manual_mode_retired', 'a manual-mode scope contract is retired: every run is engine-supervised. Use --mode engine --dag <dag.json>');
+  if (f?.mode === 'manual' || f?.planned) refuse(f.mode === 'manual' ? 'manual_mode_retired' : 'bad_input', f.mode === 'manual' ? 'a manual-mode scope contract is retired: every run is engine-supervised. Use --mode engine --dag <dag.json>' : 'planned is the DAG write set: use --dag <dag.json> without --planned');
   if (!f || f.mode !== 'engine' || (f.mode === 'engine') !== (f.dag !== undefined)) { process.stderr.write(USAGE + '\n'); return 2; }
   const d = f.dag === undefined ? null : readDag(resolve(f.dag));
   printContract(contractFor({ mode: f.mode, dag: d?.digest ?? null, planned: f.planned ?? d?.writes ?? [], supporting: f.supporting ?? [] }));
