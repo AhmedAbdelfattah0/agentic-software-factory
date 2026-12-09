@@ -51,7 +51,7 @@ import { archiveRoot, readArchive, windowRefusal, sourceRefusal, adoptable, appl
 import { redChanges, invalidateRed } from './engine-attempts.mjs';
 import { repoIdentityOn, earlyChecksOn, hostClaimRequiredOn, widthAdvisory } from './engine-dag.mjs';
 import { repoIdentityVersion, earlyChecksVersion, stageVersion, hostClaimVersion, successionVersion } from './engine-policy.mjs';
-import { successionOn, isObj, REDENV_ADVICE, redEnvironmentMissing, recoveryDefaultsLegacy, namedBase } from './engine-dag.mjs';
+import { successionOn, isObj, REDENV_ADVICE, redEnvironmentMissing, recoveryDefaultsLegacy, namedBase, durableHatchLegacy } from './engine-dag.mjs';
 import { defaultRecovery, suppliedPin, sameFileAt, hasFileAt } from './engine-base-read.mjs';
 import { succeed as succeedGeneration, headOid, transitionPhase } from './engine-succession.mjs'; // PR-4b
 import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal, stageBindingRefusal } from './stage-obligations.mjs';
@@ -113,8 +113,8 @@ function locate(ctx, prefer = 'legacy') {
 
 /**
  * S1 (M1): init's placement. Every NEW run is durable (policy versions 13-24, engine-policy.mjs DURABLE_VERSION_OF) unless its
- * DAG sets the documented escape hatch `config.durableRun: false`, the environment sets SHIP_TICKET_PLACEMENT=legacy, or the engine (an injected ctx.policy of a test simulating
- * an engine without S1) has no durable versions. An unreadable DAG is durable too: init refuses it before writing anything.
+ * DAG sets the escape hatch `config.durableRun: false`, the environment sets SHIP_TICKET_PLACEMENT=legacy, or the engine (an injected ctx.policy of a test simulating
+ * an engine without S1) has no durable versions. ASTF-181: init refuses a legacy placement for a START approved at or after DURABLE_HATCH_CUTOFF. An unreadable DAG is durable too: init refuses it before writing anything.
  */
 function initPlacement(ctx) {
   const semantics = (ctx.policy ?? { semantics: POLICY_SEMANTICS }).semantics;
@@ -727,6 +727,9 @@ async function initLocked(ctx, placement) {
     let doc;
     try { doc = JSON.parse(raw); } catch { throw coded('dag_invalid', 'DAG is not JSON'); }
     validateEngineDag(doc, { ticket: ctx.ticket }); // the approved DAG as written
+    // ASTF-181: the durable placement is the default; its off twin is no longer issued for a plan approved after the cutoff
+    if (E.P.placement === 'legacy' && !durableHatchLegacy(start)) // the selected placement decides, so a DAG read twice cannot slip past
+      throw coded('durable_hatch_retired', 'the per-worktree placement (config.durableRun false, SHIP_TICKET_PLACEMENT=legacy) is not issued for a new run: remove it and init the run in the durable placement (an existing legacy run keeps loading)');
     // ASTF-135 (D2) / ASTF-197: preflight refuses a RED-capable plan that follows its base with no declared RED environment. Once such a
     // plan is approved, init supplies the environment in the effective config (the lockfile's frozen install, else none), so base
     // following, RCA, RED and every other check stay. A setup that does not suffice makes RED refuse, never pass. Recorded below.

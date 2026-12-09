@@ -108,6 +108,17 @@ export function legacyApproval(start) {
   const t = typeof at === 'string' ? Date.parse(at) : NaN;
   return Number.isFinite(t) && t < Date.parse(SECURITY_POLICY_CUTOFF);
 }
+/**
+ * ASTF-181 (PO 2026-12-03, BRD 23.4): the durable placement is the default, so its off twin (`config.durableRun: false`, or
+ * SHIP_TICKET_PLACEMENT=legacy) is no longer issued for a NEW run: init refuses it for a START approved at or after this instant.
+ * A run approved before it keeps the hatch, and every existing legacy-placement state keeps loading (the decoder is untouched).
+ */
+export const DURABLE_HATCH_CUTOFF = '2026-12-10T00:00:00.000Z';
+export function durableHatchLegacy(start) {
+  const at = start?.approved_at ?? start?.timestamp;
+  const t = typeof at === 'string' ? Date.parse(at) : NaN;
+  return Number.isFinite(t) && t < Date.parse(DURABLE_HATCH_CUTOFF);
+}
 /** ASTF-135: the same reading for RECOVERY_DEFAULTS_CUTOFF (lib/red-environment.mjs, pure: wave.mjs reads it too, ASTF-173). */
 export { recoveryDefaultsLegacy, RECOVERY_DEFAULTS_CUTOFF } from './lib/red-environment.mjs';
 /** Every new branch, event, state key and view field of Wave B is gated on this. */
