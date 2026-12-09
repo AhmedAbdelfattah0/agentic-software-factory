@@ -1540,11 +1540,12 @@ async function unitCheckStep(J, ctx, t, S) {
     const mine = (S.deviations ?? []).filter((d) => d.id.startsWith('unit-check-') && S.nodes[d.node]?.unit === u);
     // this very evidence was already corrected: a correction that changed nothing the check could re-run leaves the engine's own named stop
     // (unit_check_failed, the owner's), and a changed bound work writes NEW evidence and a new correction
-    if (mine.some((d) => d.id === id)) return null;
+    if (mine.some((d) => d.id === id)) continue; // another unit's failed check may still be owed its own correction
     if (!failedBy(u).length) continue;
     // BRD 12.8-12.12, 17.4: the same failing checks after a correction of every node of the unit, a root-cause round included, is no progress
     const reason = `unit ${u} check failed: ${names.join(', ')}`;
-    const stalled = mine.filter((d) => d.reason === reason).length;
+    let stalled = 0; // the current streak: the latest corrections that left these same checks failing (progress resets it)
+    for (const d of [...mine].reverse()) { if (d.reason !== reason) break; stalled += 1; }
     if (stalled >= 2 + Object.values(S.nodes).filter((n) => n.unit === u).length) return { blocked: await J.block(t.key, 'unit_correction_no_progress', `${names.join(', ')}: the last ${stalled} corrections of unit ${u}, a root-cause correction of every node included, left the same checks failing: diagnose it`) };
     const node = failedBy(u).sort((x, y) => mine.filter((d) => d.node === x).length - mine.filter((d) => d.node === y).length || (x < y ? -1 : 1))[0];
     return factoryDeviation(J, ctx, t, S, id, node, checksBrief(J, t, S, names, mine.length, `Unit ${u} ${ev.reason}.\n`), reason);
