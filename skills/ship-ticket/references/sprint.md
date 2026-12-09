@@ -1,6 +1,6 @@
 # Sprint — intake, batch graph and extended run
 
-Load this file when the argument is a sprint, board or iteration link, or when the owner hands over an explicit ticket list or existing waves for an extended run. It adds a procedure above the single-ticket spine; it adds no engine, scheduler, queue or detached driver: the batch runs through the same supervisor as one ticket. Every ticket still runs the normal phases, plan, review and gates.
+Load this file when the argument is a sprint, board or iteration link, or when the owner hands over an explicit ticket list or existing waves for an extended run. It adds a procedure above the single-ticket spine; it adds no engine, scheduler or queue of its own: the batch runs through the same supervisor as one ticket (`scripts/supervisor.mjs run --wave <manifest>`), which launches each step as its own detached process under one wave journal. `supervisor.mjs install` only prints optional LaunchAgent files for the owner to bootstrap. Every ticket still runs the normal phases, plan, review and gates.
 
 ## Sprint intake and extended run are separate
 

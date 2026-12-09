@@ -54,7 +54,7 @@ the same scripts step by step.
 | File ownership | Engine-enforced, detect-after | The engine snapshots before and after each worker; a write outside the declared set fails the node (`ownership_violation`, `repair_outside_findings`). Plan roots cannot be owned. Workers share one tree, so the write is not sandboxed or reverted. |
 | Durable state and recovery | Engine-enforced (POSIX) | Atomic state, a per-ticket lock, whole-process-group quiescence, an event outbox, and `resume` that reconciles live and dead workers. |
 | Post-review drift | Engine-enforced | A changed tree after the review freeze stops the run (`post_freeze_drift`); `rebind` accepts only covered drift. |
-| Sprint, wave queue, extended run | Agent procedure, person-supervised | See [sprint-and-extended-run.md](sprint-and-extended-run.md). |
+| Sprint, wave queue, extended run | Supervisor code (`supervisor.mjs run`, `tick`, `sweep`, `status`) driven from the approved plan and wave manifest; no scheduler runs unless the owner bootstraps the optional LaunchAgents | See [sprint-and-extended-run.md](sprint-and-extended-run.md). |
 
 ## Assurance, cost and telemetry
 

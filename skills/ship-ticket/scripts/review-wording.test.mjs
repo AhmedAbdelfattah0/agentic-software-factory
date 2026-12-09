@@ -484,3 +484,19 @@ test('ASTF-182: no prose or gate text lets an agent continue without the Engine'
     for (const re of RETIRED) assert.ok(!re.test(text.replace(/\s+/g, ' ')), `${name} still carries ${re}`);
   }
 });
+
+// ASTF-174: the operator docs name the supervisor entry points that the code actually has, and no longer call the sprint run an agent-only procedure
+test('ASTF-174: the sprint docs match the supervisor entry points and defaults', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const repo = (p) => load(fileURLToPath(new URL(`../../../${p}`, import.meta.url)));
+  const usage = spawnSync(process.execPath, [fileURLToPath(new URL('./supervisor.mjs', import.meta.url))], { encoding: 'utf8' });
+  const subs = (/usage: supervisor\.mjs ([a-z|-]+)/.exec(`${usage.stdout}${usage.stderr}`) ?? [])[1]?.split('|') ?? [];
+  assert.ok(subs.includes('run') && subs.includes('tick') && subs.includes('sweep') && subs.includes('status'), `supervisor usage: ${subs}`);
+  const docs = { 'sprint.md': ref('sprint.md'), 'docs/sprint-and-extended-run.md': repo('docs/sprint-and-extended-run.md'), 'docs/adaptive-execution.md': repo('docs/adaptive-execution.md') };
+  for (const [name, text] of Object.entries(docs)) {
+    assert.doesNotMatch(text, /person-supervised|no engine, scheduler,? (?:queue )?or detached\s+driver|an experimental, supervised procedure/, `${name} keeps a superseded description`);
+    for (const m of text.matchAll(/supervisor\.mjs (run|tick|sweep|status|install|uninstall)\b/g)) assert.ok(subs.includes(m[1]), `${name} names supervisor.mjs ${m[1]}`);
+  }
+  assert.match(docs['sprint.md'], /supervisor\.mjs run --wave <manifest>/);
+  assert.match(docs['docs/adaptive-execution.md'], /Supervisor code/);
+});

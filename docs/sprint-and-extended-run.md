@@ -1,8 +1,9 @@
 # Sprint and extended run
 
 Source of truth: [skills/ship-ticket/references/sprint.md](../skills/ship-ticket/references/sprint.md).
-This is an experimental, supervised procedure above the single-ticket workflow. It adds no engine, scheduler or detached
-driver; every ticket still runs the normal phases, plan, review and gates.
+This is a procedure above the single-ticket workflow. It adds no engine, scheduler or queue of its own: the batch runs
+through the same supervisor as one ticket (`supervisor.mjs run --wave <manifest>`, which launches each step as its own
+detached process under one wave journal); every ticket still runs the normal phases, plan, review and gates.
 
 ## Flow
 
