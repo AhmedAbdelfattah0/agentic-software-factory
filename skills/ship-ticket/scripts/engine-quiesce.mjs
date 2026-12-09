@@ -147,13 +147,9 @@ export function zombieOnly(pgid, run = spawnSync) {
 }
 /** Progress evidence of a live group: the CPU time of its tree's work (see groupTree). */
 export const groupCpu = (pgid, run = spawnSync) => groupTree(pgid, run)?.cpu ?? null;
-/** The groups started by members of group `pgid` (children of a verified group, found by parentage), deepest first. */
-/** null when the process table cannot be read (then nothing may be assumed about what the group started). */
-export const descendantGroups = (pgid, run = spawnSync) => { const t = groupTree(pgid, run); return t ? [...t.groups].reverse() : null; };
 /**
- * The quiet window: a live attempt or op whose EVERY progress signal (group CPU, output growth, owned-path state, the engine's own
- * records) is unchanged for this long is a confirmed stall. Not a duration limit: any signal that moves restarts it, and an
- * unreadable signal is never a stall. It is a window of observed silence, so a slow worker that works is never cancelled.
+ * The quiet window: an op whose EVERY progress signal is unchanged for this long is REPORTED as quiet (ASTF-168, ASTF-198). Nothing
+ * is signalled, cancelled or ended because of it (D10, ASTF-215): a slow worker and a hung one both keep running.
  */
 export const STALL_QUIET_MS = 30 * 60 * 1000;
 /**

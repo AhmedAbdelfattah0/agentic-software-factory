@@ -55,9 +55,8 @@
  * permanent engine code (worktree_mismatch, approval_mismatch, dag_unbound ...) is relaunched only when the ticket's input fingerprint
  * (worktree presence, HEAD, branch, status, engine seq) changed, then at once; a held lock or an uncoded failure stays one launch per tick.
  * A missing worktree parks the ticket (`worktree_missing`) with no launch until it is restored.
- * ASTF-148: a live op whose progress signals (the CPU of its process tree, owned paths, the engine's records) stay silent for the quiet window and whose group is
- * POSITIVELY identified is cancelled, reconciled from the engine's record and retried on the existing pacing (`held`, cause `no_progress`);
- * a ticket whose worktree is gone with unsettled ops is parked alone (`version_unknown`), never a refusal of the whole wave.
+ * ASTF-215 (D10): a live op is never signalled or ended for being slow or quiet; a quiet one is only reported (`persistent_waits`, `silent`).
+ * ASTF-148: a ticket whose worktree is gone with unsettled ops is parked alone (`version_unknown`), never a refusal of the whole wave.
  * Never drives or repairs a ticket while any op of it is live (a review in flight included). A third review of the same
  * loop is never dispatched: two FAILs in the engine's review_chain route to recovery.
  *
@@ -124,7 +123,7 @@ import { supervisorEvents } from './measure/derive.mjs';
 import { recordMetrics, recordedIds } from './run-log.mjs';
 import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './engine-io.mjs';
 import { finalMessage } from './worker-report.mjs';
-import { groupIdentity, leaderStart, processInfo, groupCpu, descendantGroups, zombieOnly, observeProgress, STALL_QUIET_MS, LIVE } from './engine-quiesce.mjs';
+import { groupIdentity, leaderStart, processInfo, groupCpu, observeProgress, STALL_QUIET_MS, LIVE } from './engine-quiesce.mjs';
 import { armRecord, observe, resolveSweepClock } from './lib/deadline.mjs';
 import { enginePaths, exists } from './lib/run-placement.mjs';
 import { AUTHORITY_EVENTS, runStateEvents } from './run-state.mjs';
@@ -196,23 +195,8 @@ function inputFingerprint(ctx, t, S, withSeq = true) {
 }
 /** The last attempt ended permanently with no effect and nothing it depends on changed: launching it again would be an equivalent launch. */
 const unchangedRefusal = (ctx, t, S, g) => g.last?.result?.outcome === 'nothing_ran' && PERMANENT_CAUSES.has(g.last.result.cause) && g.last.fp != null && g.last.fp === inputFingerprint(ctx, t, S);
-/**
- * ASTF-148 (BRD 17.4): the second consecutive cancelled stall of an engine command with the same input state (the fingerprint without the
- * seq) is an equivalent unsuccessful retry: parked until that state changes, not relaunched. The first retry is justified (the relaunch
- * reconciles whatever the cancelled run left); no count or time ceiling is involved.
- */
+/** The ticket's input state without the engine seq, plus its owned-path content: what the wait report (ASTF-198) compares. */
 const stallFp = (ctx, t, S) => { const fp = inputFingerprint(ctx, t, S, false), owned = ownedContent(ctx, t); return fp == null || owned == null ? null : `${fp}:${owned}`; };
-const stalledAgain = (J, ctx, t, S, op) => { // over the ticket's recorded ops of this command, whatever engine-state chain each was launched in (a cancelled drive that had dispatched moved the seq)
-  const [pb, pa] = opsOf(J, t.key).filter((o) => o.op === op && o.state === 'recorded').slice(-2), a = pa?.result, b = pb?.result;
-  if (a?.cause !== 'no_progress' || b?.cause !== 'no_progress' || a.no_progress?.fp == null || a.no_progress.fp !== b.no_progress?.fp) return null;
-  // stalls of DIFFERENT nodes are not equivalent; and a stall attributed to a worker node is not parked at all: the next drive (`--after-stall`)
-  // makes the engine count it against that node and route its retry up a tier, and a repeat at the top tier fails the node visibly (BRD 17.4, 17.6)
-  const na = a.no_progress.nodes ?? [], nb = b.no_progress?.nodes ?? [];
-  if (na.length || nb.length) return null;
-  return a.no_progress.fp === stallFp(ctx, t, S) ? pa : null; // an unattributed stall (the engine itself, a runner) repeated on the same input: the last cancelled op, as evidence
-};
-/** The attempts the last cancelled drive's cancel ended (named by the engine's own record at the time): only those are declared to the next drive as stalls. */
-const afterStall = (J, t, op) => { const r = op === 'drive' ? opsOf(J, t.key).filter((o) => o.op === op && o.state === 'recorded').at(-1)?.result : null; return r?.cause === 'no_progress' && r.no_progress?.attempts?.length ? r.no_progress.attempts.join(',') : null; };
 /** PR-5b hold pacing: the wait after the k-th consecutive hold is min(MAX, BASE * 2^(k-1)); LONG flags a long hold (no Block). */
 export const HOLD_RETRY_BASE_MS = 60 * 1000;
 export const HOLD_RETRY_MAX_MS = 30 * 60 * 1000;
@@ -912,7 +896,7 @@ function heldWait(ctx, g) {
   const wait = Math.min(HOLD_RETRY_MAX_MS, HOLD_RETRY_BASE_MS * 2 ** Math.min(Math.max(g.held - 1, 0), 20));
   const since = g.firstHeld?.result?.at;
   if (!Number.isFinite(at) || now >= at + wait) return null;
-  return { held: 'admission', ...(g.last.result.cause === 'no_progress' ? { cause: 'no_progress' } : {}), attempts: g.held, retry_after_ms: at + wait - now, op_id: g.last.op_id, long_hold: Number.isFinite(since) && now - since >= HOLD_LONG_MS };
+  return { held: 'admission', attempts: g.held, retry_after_ms: at + wait - now, op_id: g.last.op_id, long_hold: Number.isFinite(since) && now - since >= HOLD_LONG_MS };
 }
 /**
  * ASTF-147: the same pacing for a failed provider attempt (a review leg or a second-opinion round that ended `failed`): the k-th failure
@@ -1130,17 +1114,14 @@ function classifyOutcome(ctx, o, env) {
 }
 
 /**
- * ASTF-148 (BRD 17.1, 17.3): the progress evidence of a live launch op, specific to what it is. Its own group's CPU time and the growth of
- * its output; for an engine command also the engine's own records (the event seq, the CPU and output of every live worker attempt the
- * run reports, the ticket's owned-path fingerprint). null when any signal cannot be read: unknown is never a stall.
+ * ASTF-168: what an op that is not verifiably running still writes: the growth of its output; for an engine command also the engine's
+ * own records (the event seq, the CPU and output of every live worker attempt the run reports, the ticket's owned-path fingerprint). Its
+ * own group's CPU is no progress (an orphaned polling loop starts a new `sleep` every turn). null when any signal cannot be read.
  */
-function opSignature(ctx, o, leftover = false) {
+function opSignature(ctx, o) {
   const { deps } = ctx, cpuOf = deps.groupCpu ?? groupCpu;
   const size = (f) => { try { return statSync(f).size; } catch { return -1; } };
-  // ASTF-168: a leftover group's own CPU is no progress (an orphaned polling loop starts a new `sleep` every turn): only what it writes
-  const cpu = leftover ? '' : cpuOf(o.pgid);
-  if (cpu == null) return null;
-  const parts = [cpu, size(o.files.out)];
+  const parts = ['', size(o.files.out)];
   const t = ctx.ticket(o.ticket);
   if (o.spec_kind === 'engine' && !t) return null; // a ticket that no longer resolves: unknown, never silence
   if (o.spec_kind === 'engine' && o.op !== 'init') { // init may hang before any state exists: only its own tree's CPU speaks
@@ -1171,81 +1152,14 @@ function ownedContent(ctx, t) {
   }
   return h.digest('hex').slice(0, 16);
 }
-/** The attempts the engine's own record shows live for engine op `o`'s run ([] for any other op or an unreadable state). */
-function liveAttempts(ctx, o) {
-  const t = o.spec_kind === 'engine' ? ctx.ticket(o.ticket) : null, S = t ? ctx.deps.readState(t) : null;
-  return (S?.attempts ?? []).filter((a) => LIVE.includes(a.status) && a.pgid && ctx.deps.isAlive(a.pgid) !== false);
-}
-/** A worker (a node or a repair): the attempts whose stall the engine counts per node and escalates; a runner (RED, proof, check) has no other route. */
-const workerAttempt = (a) => a.kind === 'node' || a.kind === 'repair';
 /**
- * Whether verified-live op `o` is a CONFIRMED stall: an agent task or an engine command whose signature has not moved for the quiet
- * window. The observation is persisted on the op (`progress`) so the window spans ticks and restarts; any change restarts it.
+ * Whether op `o` has written nothing for the quiet window (a REPORT, ASTF-168): the observation is persisted on the op (`progress`) so the
+ * window spans ticks; any change restarts it. D10: nothing is signalled or ended because of it.
  */
-async function stalledOp(J, ctx, o, leftover = false) {
-  if (!leftover && o.spec_kind !== 'agent' && o.spec_kind !== 'engine') return false; // publication and merge ops keep their own settle
-  const { rec, stalled } = observeProgress(o.progress, opSignature(ctx, o, leftover), ctx.deps.now(), ctx.deps.stallQuietMs ?? STALL_QUIET_MS);
+async function quietOp(J, ctx, o) {
+  const { rec, stalled } = observeProgress(o.progress, opSignature(ctx, o), ctx.deps.now(), ctx.deps.stallQuietMs ?? STALL_QUIET_MS);
   if (JSON.stringify(rec) !== JSON.stringify(o.progress)) await J.update(o.op_id, { progress: rec });
   return stalled;
-}
-/**
- * Cancel a confirmed stall: this op's own group, whose identity is verified (groupIdentity 'verified': never an unidentified process,
- * never another task's work), and the groups its members started, attributable by parentage. Then the actual outcome is reconciled before anything can replay: a result the op
- * wrote first is used; else the engine's own record decides (the same classify as a lost launcher). Work that took effect is recorded
- * `ran` and resumes from the engine state; no effect is a `held` retry on the existing exponential pacing (never an immediate
- * equivalent relaunch, no ceiling); an agent leg is `failed` (retried by the review's own paced provider retry).
- */
-async function cancelStalled(J, ctx, o, reprobe) {
-  const { deps } = ctx, ours = () => groupIdentity({ pgid: o.pgid, leader_start: o.leader_start }, deps.isAlive) === 'verified';
-  // identity again, at the moment of the signal (the probes above take time): never a group that is no longer positively ours
-  if (!ours()) return reprobe('the group is no longer positively identified');
-  // what the engine itself recorded as live under this op, read BEFORE any signal: the node(s) a stall is attributed to, and their groups (a
-  // detached worker whose launcher has gone is attributable by the engine's record, not by parentage); each is signalled only while verified
-  const att = liveAttempts(ctx, o), nodes = [...new Set(att.filter(workerAttempt).map((a) => a.node).filter(Boolean))].sort();
-  // the attempts this cancel ends: workers whose group is verified ours and still running (read before any signal); only these are declared to the engine as stalls
-  const named = att.filter((a) => workerAttempt(a) && groupIdentity(a, deps.isAlive) === 'verified' && !(deps.zombieOnly ?? zombieOnly)(a.pgid)).map((a) => a.attempt_id);
-  const known = () => att.filter((a) => groupIdentity(a, deps.isAlive) === 'verified').map((a) => a.pgid);
-  // everything below this verified group is attributable by parentage (the wrapped engine runs in its own detached group, as do workers it
-  // launched). FREEZE before killing, the standard way to take a tree down: stop the root, then scan and stop every group found, and scan again
-  // until a scan adds none (a stopped process cannot fork, so the set only shrinks to what is stopped); only then SIGKILL the stopped tree.
-  // A table that cannot be read is never assumed empty: whatever this cancel stopped is resumed and the op stays as it was (also on any throw).
-  const scan = deps.descendantGroups ?? descendantGroups, sig = (g, s2) => { try { process.kill(-g, s2); } catch { /* gone */ } };
-  const gone = (g) => deps.isAlive(g) === false || (deps.zombieOnly ?? zombieOnly)(g); // a zombie is a dead process awaiting its parent's wait()
-  const stopped = [o.pgid];
-  const resume = () => { for (const g of stopped) sig(g, 'SIGCONT'); };
-  sig(o.pgid, 'SIGSTOP');
-  try {
-    if (!ours()) { resume(); return reprobe('the group is no longer positively identified'); } // a stopped leader cannot exit: its identity is stable from here
-    // ONE rule for every frozen group: each pass first adds the engine-recorded worker groups (stopped, then verified AGAIN as the root is; one that
-    // fails is resumed and nothing below it is ever scanned), then scans from EVERY stopped group and stops what it finds, until a pass stops nothing new
-    for (let grew = true; grew;) {
-      const before = stopped.length;
-      for (const g of known().filter((x) => !stopped.includes(x))) {
-        stopped.push(g); sig(g, 'SIGSTOP');
-        if (!att.some((a) => a.pgid === g && groupIdentity(a, deps.isAlive) === 'verified')) { stopped.splice(stopped.indexOf(g), 1); sig(g, 'SIGCONT'); }
-      }
-      for (const root of [...stopped]) {
-        const found = scan(root);
-        if (found === null && root !== o.pgid && deps.isAlive(root) === false) continue; // a descendant group that exited between the scan that found it and its stop: gone, not an unreadable table
-        if (found === null) { resume(); return reprobe('the process table cannot be read: what the group started is unknown'); }
-        for (const g of found) if (!stopped.includes(g)) { stopped.push(g); sig(g, 'SIGSTOP'); }
-      }
-      grew = stopped.length > before; // until a pass stops nothing new
-    }
-    for (const g of stopped) sig(g, 'SIGKILL');
-    const until = Date.now() + 3000;
-    while (Date.now() < until && stopped.some((g) => !gone(g))) await delay(50);
-    const survivors = stopped.filter((g) => !gone(g));
-    if (survivors.length) { await J.update(o.op_id, { cancel_survivors: survivors }); resume(); return reprobe('a stalled group survived the signal'); } // never recorded cancelled while one lives
-  } catch (e) { resume(); throw e; }
-  const { env } = deps.opResult(o);
-  const result = classify(ctx, o, env ?? { exit_code: null, signal: 'no_progress' });
-  const t = ctx.ticket(o.ticket);
-  const evidence = { no_progress: { since: o.progress?.since ?? null, quiet_ms: deps.stallQuietMs ?? STALL_QUIET_MS, ...(o.spec_kind === 'engine' && t ? { fp: stallFp(ctx, t, deps.readState(t)), nodes, attempts: named } : {}) } };
-  // a result the op itself completed with before the cancel is kept; whatever the cancel provoked (the wrapper exiting on its killed child) is the stall
-  if (env && VALID_OUTCOMES.has(result.outcome)) return J.move(o.op_id, 'recorded', { result }); // a completed result is never restamped as a stall
-  if (result.outcome === 'nothing_ran' || result.outcome === 'held') return J.move(o.op_id, 'recorded', { result: { outcome: 'held', at: deps.now(), cause: 'no_progress', ...evidence } });
-  return J.move(o.op_id, 'recorded', { result: { ...result, cause: 'no_progress', ...evidence } });
 }
 
 /**
@@ -1259,7 +1173,7 @@ async function noteSilence(J, ctx, o, probesBefore) {
   // a leader still running (only its identity unreadable) may yet deliver: never silent. With it gone and no envelope, or its
   // envelope already written, nothing more of this op's result can come from what is left
   const over = () => Boolean(ctx.deps.opResult(o).env) || !processInfo(o.pgid).alive; // only a validated envelope: a foreign one proves nothing
-  const silent = (o.probes ?? 0) > probesBefore && over() && await stalledOp(J, ctx, o, true);
+  const silent = (o.probes ?? 0) > probesBefore && over() && await quietOp(J, ctx, o);
   if (silent !== Boolean(o.silent)) await J.update(o.op_id, { silent });
 }
 
@@ -1331,11 +1245,7 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
     }
     return J.move(o.op_id, 'recorded', { result });
   }
-  if (id === 'verified') { // still running, however long: elapsed time never ends it (D10); only a CONFIRMED stall does (ASTF-148)
-    if (!(await stalledOp(J, ctx, o))) return J.op(o.op_id);
-    return cancelStalled(J, ctx, o, reprobe);
-  }
-  if (id === 'gone' && o.cancel_survivors?.some((g) => deps.isAlive(g) !== false && !(deps.zombieOnly ?? zombieOnly)(g))) return reprobe('a group a cancel could not end is still alive'); // the root going first does not settle what outlived the cancel
+  if (id === 'verified') return J.op(o.op_id); // still running, however long or quiet: nothing ends it (D10); a quiet one is only reported (reportWaits)
   if ((o.state === 'acted' || o.op === 'init') && id === 'gone') { // init is idempotent (state_exists), so it is decided from the engine's record even before its release
     // the launcher died without its envelope: the engine's own record decides whether anything took effect
     const result = classify(ctx, o, { exit_code: null, signal: 'no_envelope' });
@@ -2169,8 +2079,6 @@ async function collect(J, ctx, t, { prefix, kind, rx, opx = rx, input, provenanc
   }
   if (!prior && g.last?.result?.unrecorded && g.prev?.result?.unrecorded) return { parked: 'no_progress', op_id: g.last.op_id, dead_end: true }; // ASTF-172
   if (!prior && unchangedRefusal(ctx, t, ctx.deps.readState(t), g)) return { parked: 'no_effect_unchanged', cause: g.last.result.cause, op_id: g.last.op_id };
-  const again = !prior && stalledAgain(J, ctx, t, ctx.deps.readState(t), prefix);
-  if (again) return { parked: 'no_progress', cause: 'no_progress', op_id: again.op_id };
   const wait = prior ? null : heldWait(ctx, g);
   if (wait) return wait;
   let full = input;
@@ -2640,15 +2548,13 @@ async function stepTicket(J, ctx, t) {
     if (prior?.state === 'recorded') return { parked: 'no_progress', op_id: prior.op_id, outcome: prior.result?.outcome ?? null, ...(prior.result?.outcome === 'ran' && prior.result.exit_code === 0 && n.action === 'run' ? { dead_end: true } : {}) };
     if (!prior && g.last?.result?.unrecorded && g.prev?.result?.unrecorded) return { parked: 'no_progress', op_id: g.last.op_id, dead_end: true };
     if (!prior && unchangedRefusal(ctx, t, S, g)) return { parked: cmd === 'init' ? 'init_refused' : 'no_effect_unchanged', cause: g.last.result.cause, op_id: g.last.op_id }; // ASTF-147: not an equivalent relaunch
-    const again = !prior && stalledAgain(J, ctx, t, S, op);
-    if (again) return { parked: 'no_progress', cause: 'no_progress', op_id: again.op_id }; // ASTF-148: nor a repeated cancelled stall
     const wait = prior ? null : heldWait(ctx, g);
     if (wait) return cmd === 'init' ? { parked: 'init_refused', cause: g.last?.result?.cause ?? null, retry_after_ms: wait.retry_after_ms } : wait; // parked: the slot is released while it waits
     if (cmd === 'init' && !prior) prefetchBase(deps, t); // ASTF-135 (C1)
     const pool = cmd === 'drive' ? secondPool(ctx, S) : [];
     const routes = cmd === 'drive' && (pool.length > 1 || ctx.secondRoutes?.length) ? ['--review-routes', pool.map(routeId).join(',')] : []; // a lone fallback model guards nothing
     const dag = cmd !== 'init' && dagFile ? ['--dag', dagFile] : []; // ASTF-173
-    return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t, [...extra, ...dag, ...routes, ...(afterStall(J, t, op) ? ['--after-stall', afterStall(J, t, op)] : [])]), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }),
+    return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t, [...extra, ...dag, ...routes]), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }),
       ...(g.nothing ? { nothing_ran: { count: g.nothing, last_cause: g.last?.result?.cause ?? null } } : {}) }; // D11: telemetry
   };
   // ASTF-137: a pending remedy is carried out by `drive` whatever else the engine's `next` is stopped on (a unit's terminal judgment, say)
