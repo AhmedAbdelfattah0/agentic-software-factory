@@ -504,6 +504,16 @@ export function deviationRequests(S) {
     const q = n?.deviation_request;
     if (n?.state === 'failed' && isObj(q) && Array.isArray(q.paths) && q.paths.length && q.paths.every(exactRel)) out.push({ node: id, paths: [...q.paths], cause: q.cause, ...(q.owned ? { owned: true } : {}) });
   }
+  // ASTF-216 (E2, BRD 7.1, 7.2): a failed repair that wrote outside its write set is replaced by a deviation carrying its obligation and
+  // brief with those paths; a security REAPPROVAL latch whose whole basis is out-of-plan paths is answered by a deviation adding them
+  // (recordDeviation clears only a latch the node's writes then cover; reassess runs again on the new contract, never waived)
+  const nodeOf = (paths) => Object.keys(S.nodes).find(id => (S.nodes[id].writes ?? []).some(w => paths.some(p => under(p, [w]) || posix.dirname(p) === posix.dirname(w)))) ?? Object.keys(S.nodes)[0];
+  for (const r of S.repairs ?? []) {
+    const q = r?.deviation_request;
+    if (r?.state === 'failed' && r.kind !== 'rca' && isObj(q) && q.paths?.length && q.paths.every(exactRel) && typeof r.promptFile === 'string') out.push({ node: nodeOf(r.writes ?? q.paths), paths: [...q.paths], cause: q.cause, replaces: r.id, brief: r.promptFile });
+  }
+  const basis = S.security?.reapproval?.basis;
+  if (Array.isArray(basis) && basis.length && basis.every(b => b?.kind === 'out-of-plan-path' && exactRel(b.path))) out.push({ node: nodeOf(basis.map(b => b.path)), paths: uniq(basis.map(b => b.path)), cause: 'out_of_plan_path' });
   return out;
 }
 

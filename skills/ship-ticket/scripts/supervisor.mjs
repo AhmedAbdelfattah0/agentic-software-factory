@@ -458,7 +458,7 @@ async function rearmStep(J, ctx, t, S) {
 async function deviateStep(J, ctx, t, S, ask) {
   // Codex 4: the builder asks again for paths it already owns (a recorded deviation did not help): no deviation can, so this ticket is Blocked
   if (ask.owned) return { blocked: await J.block(t.key, 'deviation_no_progress', `node ${ask.node} again needs ${ask.paths.join(', ')}, which it already owns: a deviation cannot resolve it`) };
-  const id = `dev-${ask.node}-${createHash('sha256').update(JSON.stringify(ask.paths)).digest('hex').slice(0, 12)}`;
+  const id = `dev-${ask.node}-${createHash('sha256').update(JSON.stringify(ask.replaces ? [ask.paths, ask.replaces] : ask.paths)).digest('hex').slice(0, 12)}`;
   const repo = ctx.repo(t), opOf = (k) => J.op(opId(repo, t.key, 'deviate', k ? `${id}.r${k}` : id));
   // the same request already recorded once and still present: the deviation did not resolve it, so this ticket is Blocked (never no_progress forever)
   let k = 0, last = null;
@@ -471,7 +471,7 @@ async function deviateStep(J, ctx, t, S, ask) {
   if (held) return { parked: 'held_reservation', by: held, paths: ask.paths };
   if (!o && last) { const w = providerWait(ctx, k, last.result.at, 'deviate'); if (w) return w; } // ASTF-147 pacing of a transient refusal
   if (!o) await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: 'deviate', gen: k ? `${id}.r${k}` : id });
-  const input = { id, objective: S.plan_digest, authorized_by: 'factory:supervisor', node: ask.node, paths: ask.paths,
+  const input = { id, objective: S.plan_digest, authorized_by: 'factory:supervisor', node: ask.node, paths: ask.paths, ...(ask.replaces ? { replaces: [ask.replaces], brief: ask.brief } : {}),
     reason: `node ${ask.node} needs ${ask.paths.join(', ')} to reach the approved objective (${ask.cause}); the combined candidate is reviewed with this deviation's row` };
   try {
     const r = await ctx.deps.deviate(t, input, { wave: ctx.manifest?.wave_id });
@@ -2839,16 +2839,19 @@ async function stepTicket(J, ctx, t) {
   if (n.code === 'deviation_outside_objective') return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
   // ASTF-216 (E2, BRD 7.1, 7.2): every other review stop is Factory corrective work through the existing technical deviation, which
   // itself authorizes the next original review (rx-dev-<id>; a unit's: engine-unit-review.mjs unitRemedy): no RETRY is asked
-  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'unit_review_terminal'].includes(n.code)) {
+  // (no progress is no authorization failure: corrective work that left the FAILed candidate unchanged, which the deviation's review
+  // never re-reviews, gets the next corrective deviation, told to change its approach)
+  const again = n.code === 'retry_unauthorized' && n.phase === 'REVIEW' ? openDeviations(S ?? {}).at(-1)?.id : null;
+  if (again || ['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'unit_review_terminal'].includes(n.code)) {
     const u = n.code === 'unit_review_terminal' ? n.facts?.judgments?.[0]?.node : null;
     const chain = u ? S.unit_reviews?.[u]?.chain ?? [] : S.review_chain, last = chain.findLast((r) => ['original', 'confirmation'].includes(r.kind));
     // the id and the brief are functions of the stopped record only (a deviation recorded again with other content is a conflict)
-    const id = fixId(u ? `unit:${u}:${last.review_execution}` : `${n.code}:${last.review_execution}:${chain.length}`);
+    const id = fixId(again ? `again:${again}` : u ? `unit:${u}:${last.review_execution}` : `${n.code}:${last.review_execution}:${chain.length}`);
     const work = (S.repairs ?? []).find((r) => r.deviation === id);
     if (work) return ['pending', 'running'].includes(work.state) ? engineRun('drive') : { parked: n.code, deviation: id }; // a unit's stop stands while its work runs
     const nodes = Object.keys(S.nodes ?? {}).filter((x) => !u || S.nodes[x].unit === u), paths = (last.findings ?? []).flatMap((f) => f.paths ?? []);
     const node = nodes.find((x) => (S.nodes[x].writes ?? []).some((w) => paths.some((p) => p === w || p.startsWith(`${w.replace(/\/$/, '')}/`)))) ?? nodes[0];
-    return factoryDeviation(J, ctx, t, S, id, node, `Independent review ${last.review_execution} of this work ended ${n.code}. ${n.code === 'candidate_moved' ? 'The work changed after its accepted review: check the change and correct only a real defect; changing nothing is a valid result.' : 'Correct what it found.'} Stay inside the approved objective and plan (${t.plan}); do not edit the plan, and never weaken, skip or delete a check.\nReview record: ${JSON.stringify(last)}\n`,
+    return factoryDeviation(J, ctx, t, S, id, node, `${again ? `The corrective work of deviation ${again} left the work unchanged, so it cannot be reviewed again: find why and take a different approach. ` : ''}Independent review ${last.review_execution} of this work ended ${last.outcome === 'PASS' ? n.code : 'FAIL'}. ${n.code === 'candidate_moved' ? 'The work changed after its accepted review: check the change and correct only a real defect; changing nothing is a valid result.' : 'Correct what it found.'} Stay inside the approved objective and plan (${t.plan}); do not edit the plan, and never weaken, skip or delete a check.\nReview record: ${JSON.stringify(last)}\n`,
       `review stop ${n.code} (${last.review_execution}): corrective work inside the approved objective`);
   }
   // a rerun that refused the same way again is `no_progress`: what it reported is still corrected, or its prerequisite still named

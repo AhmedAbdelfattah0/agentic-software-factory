@@ -217,7 +217,7 @@ function recordOutcome(E, a, item, env) {
   if (outside.length) {
     item.state = 'failed'; item.reason = 'wrote outside its write set: ' + outside.join(', ');
     pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason); // a write outside its authority is the owner's, for a remedy too: never recovered or rebound
-    if (a.kind === 'node' && S.authority_model === 2) item.deviation_request = { paths: outside, cause: 'ownership_violation' }; // ASTF-133: what a deviation would add
+    if (S.authority_model === 2) item.deviation_request = { paths: outside, cause: a.kind === 'node' ? 'ownership_violation' : 'repair_outside_findings' }; // ASTF-133: what a deviation would add (ASTF-216 E2: a repair's too)
     return;
   }
   if (env.exit_code === 0 && !env.spawn_error && providerOk(a.provider, out)) {

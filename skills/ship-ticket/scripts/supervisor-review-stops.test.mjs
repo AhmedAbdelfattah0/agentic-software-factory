@@ -17,6 +17,8 @@ import { fileURLToPath } from 'node:url';
 import { POSIX, fixture, passReview, primaryReview, secondOpinion, failReview, confirmReview, runStateEvents, waitUntil } from './engine-test-fixture.mjs';
 import { examRows, qualityRows } from './engine-test-fixture.mjs';
 import { fixId } from './engine-unit-review.mjs';
+import { deriveTicketState } from './wave.mjs';
+import * as SP from './security-plan.mjs';
 
 const SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment (known limit N7)';
 const J = JSON.stringify;
@@ -177,7 +179,8 @@ test('E2 routing: each Factory review stop records one factory deviation (id and
     // (a failed confirmation of a repaired finding is a second occurrence: the existing RCA recovery takes it first, so the stop is
     // seeded on a run whose chain the RCA path does not claim: the routing is the same branch)
     ['confirmation_fail', [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: 'c' }]],
-    ['candidate_moved', [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: 'c-old' }]], ['unit_review_terminal', []], ['deviation_outside_objective', [fail]]];
+    ['candidate_moved', [{ review_execution: 'rx-1', kind: 'original', outcome: 'PASS', candidate_id: 'c-old' }]], ['unit_review_terminal', []], ['deviation_outside_objective', [fail]],
+    ['retry_unauthorized', [fail]]]; // no progress: the open deviation's work left the FAILed candidate unchanged
   for (const [code, chain] of cases) {
     const dir = rp(mk(join(tmpdir(), 'sup-e2-')));
     t.after(() => rm(dir, { recursive: true, force: true }));
@@ -185,6 +188,7 @@ test('E2 routing: each Factory review stop records one factory deviation (id and
     const S = readState(dir, 'T1');
     const unit = code === 'unit_review_terminal';
     writeState(dir, 'T1', { ...S, review_chain: chain, nodes: { a: { writes: ['src/a.txt'], ...(unit ? { unit: 'api' } : {}) }, b: { writes: ['src/b.txt'], ...(unit ? { unit: 'api' } : {}) } }, repairs: [],
+      ...(code === 'retry_unauthorized' ? { deviations: [{ id: 'fix-prev', paths: [] }] } : {}),
       ...(unit ? { unit_reviews: { api: { chain: [{ review_execution: 'urx-1', kind: 'original', outcome: 'FAIL', findings: [{ id: 'F1', paths: ['src/b.txt'] }] }] } } } : {}) });
     const devs = []; let last;
     const next = async () => ({ action: 'stop', phase: 'REVIEW', command: null, code, stop_class: 'owner', reason: code, facts: unit ? { judgments: [{ code, node: 'api' }] } : {} });
@@ -198,7 +202,75 @@ test('E2 routing: each Factory review stop records one factory deviation (id and
     assert.ok(devs.length >= 1, `${code}: ${JSON.stringify(last?.out?.tickets)}`);
     assert.ok(devs.every((d) => d.id === devs[0].id && d.text === devs[0].text), `${code}: the same id and brief every tick (never a deviation_conflict)`);
     assert.deepEqual([devs[0].authorized_by, devs[0].objective], ['factory:supervisor', S.plan_digest], code);
-    assert.equal(devs[0].id, unit ? fixId('unit:api:urx-1') : fixId(`${code}:${chain.findLast((r) => r.kind !== 'repair').review_execution}:${chain.length}`), code);
+    assert.equal(devs[0].id, code === 'retry_unauthorized' ? fixId('again:fix-prev') : unit ? fixId('unit:api:urx-1') : fixId(`${code}:${chain.findLast((r) => r.kind !== 'repair').review_execution}:${chain.length}`), code);
+    if (code === 'retry_unauthorized') assert.match(devs[0].text, /different approach/);
     if (unit) assert.equal(devs[0].node, 'b', 'the unit node whose writes hold the finding');
   }
+});
+
+// ---- outside-write-scope work: one deviation request each, through the same supervisor deviateStep ------------------
+test('E2 engine: a repair that wrote outside its write set is a deviation request carrying its obligation (replaces, brief); the deviation\'s work runs and authorizes the fresh original', { skip: SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: PROOF }, behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed', 'src/extra.txt': 'helper' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  const brief = fx.prompt('fix');
+  ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', brief)));
+  fx.cli('drive');
+  const s = fx.cli('status').out;
+  assert.ok(s.judgments.some((j) => j.code === 'repair_outside_findings'), J(s.judgments));
+  assert.deepEqual(s.deviation_requests, [{ node: 'a', paths: ['src/extra.txt'], cause: 'repair_outside_findings', replaces: 'repair-rx-1', brief }]);
+  assert.equal(deriveTicketState({ status: s, runId: 'run-1' }).state, 'pending', 'stepped: the supervisor records it');
+  const q = s.deviation_requests[0];
+  ok(deviate(fx, { id: 'dev-r', node: q.node, paths: q.paths, replaces: [q.replaces], brief: q.brief }));
+  const S = fx.readState();
+  assert.deepEqual([S.repairs[0].state, S.repairs[1].kind, S.judgments.some((j) => j.code === 'repair_outside_findings')], ['replaced', 'deviation', false]);
+  ok(fx.cli('drive'));
+  assert.equal(fx.readState().repairs[1].state, 'done');
+  ok(fx.gate('prove', {}));
+  assert.deepEqual(nextOf(fx).command?.input, { kind: 'original', review_execution: 'rx-dev-dev-r' });
+});
+
+test('E2 engine: a REAPPROVAL latch whose whole basis is out-of-plan paths is a Factory deviation request (the ticket is stepped, not the owner\'s); the deviation clears it and reassess still judges the new contract', { skip: SKIP }, (t) => {
+  const CATALOG = SP.loadCatalog();
+  const BOOLS = Object.entries(CATALOG.catalog.fact_vocabulary).filter(([, v]) => v.type === 'bool').map(([k]) => k);
+  const SEC_SPEC = 'spec/sec.test.mjs';
+  const sel = SP.selectControls(CATALOG, { security_policy: 2, surfaces: [{ boundary_id: 'orders-api', kind: 'server-input', path: 'src/orders.ts', principals: ['service'] }],
+    facts: Object.fromEntries(BOOLS.map((k) => [k, false])), evidence: Object.fromEntries(BOOLS.map((k) => [k, 'src/orders.ts:handler'])) });
+  const ids = sel.pairs.map((p) => p.pair_id);
+  const cov = sel.pairs.map((p) => ({ boundary: p.boundary_id, control: p.control_id, node: 'api', specs: [{ file: SEC_SPEC, name: p.pair_id }] }));
+  const spec = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\nfor (const id of ${J(ids)}) test(id, () => { assert.ok(fs.existsSync('src/impl.txt'), 'not implemented'); });\n`;
+  const fx = fixture(t, { commit: true, narrativeExtra: SP.renderSection3a(sel) + '\n\n',
+    config: { width: 1, testCommands: { unit: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', SEC_SPEC], format: 'tap' } }, securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov },
+    nodes: [{ id: 'api', writes: ['spec'], redSpecs: cov.flatMap((c) => c.specs) }, { id: 'impl', deps: ['api'], writes: ['src'] }],
+    behaviour: { api: { write: { [SEC_SPEC]: spec } }, impl: { write: { 'src/impl.txt': 'done' } } } });
+  const g = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: fx.repo, encoding: 'utf8' });
+  g('add', '-A'); assert.equal(g('commit', '-q', '-m', 'base').status, 0);
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.gate('red', { node: 'api' })); ok(fx.cli('drive'));
+  writeFileSync(join(fx.repo, 'package.json'), J({ name: 'x', dependencies: { leftpad: '1.0.0' } }));
+  assert.equal(fx.gate('reassess', {}).out?.code, 'security_reapproval');
+  const s = fx.cli('status').out;
+  assert.ok(s.judgments.some((j) => j.code === 'security_reapproval'), J(s.judgments));
+  const q = s.deviation_requests.find((x) => x.cause === 'out_of_plan_path');
+  assert.deepEqual(q?.paths, ['package.json'], J(s.deviation_requests));
+  assert.equal(deriveTicketState({ status: s, runId: 'run-1' }).state, 'pending', 'stepped by the Factory');
+  assert.equal(deriveTicketState({ status: { ...s, deviation_requests: [] }, runId: 'run-1' }).state, 'waiting_owner', 'any other REAPPROVAL stays the owner\'s');
+  ok(deviate(fx, { id: 'dev-oop', node: q.node, paths: q.paths }));
+  assert.equal(fx.readState().security?.reapproval, undefined);
+  assert.equal(fx.gate('reassess', {}).out?.code, 'reassess_unclassified', 'the security verification of the new contract still runs');
+});
+
+test('E2 routing: a repair\'s deviation request is recorded by the supervisor with replaces and the repair\'s brief', { skip: SKIP }, async (t) => {
+  const { mkdtempSync: mk, realpathSync: rp, rmSync: rm } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { makeWorld, worldDeps, opts, journal, readState, writeState } = await import('./supervisor.test-helper.mjs');
+  const { tick } = await import('./supervisor.mjs');
+  const dir = rp(mk(join(tmpdir(), 'sup-e2r-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  makeWorld(dir, [{ key: 'T1' }]);
+  writeState(dir, 'T1', { ...readState(dir, 'T1'), authority_model: 2, start: { authority_model: 2 }, nodes: { a: { state: 'done', writes: ['src/a.txt'] } },
+    repairs: [{ id: 'repair-rx-1', kind: 'repair', state: 'failed', writes: ['src/a.txt'], promptFile: '/brief/fix.md', deviation_request: { paths: ['src/extra.txt'], cause: 'repair_outside_findings' } }] });
+  const devs = [];
+  await tick(opts(dir), worldDeps(dir, { deviate: async (_t, input) => { devs.push(input); } }));
+  assert.equal(journal(dir).blocked.T1, undefined);
+  assert.deepEqual(devs.map((d) => [d.node, d.paths, d.replaces, d.brief, d.authorized_by]), [['a', ['src/extra.txt'], ['repair-rx-1'], '/brief/fix.md', 'factory:supervisor']]);
 });
