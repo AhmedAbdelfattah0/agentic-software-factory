@@ -1334,7 +1334,7 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     // only when an unparsable CI answer is the SOLE remaining blocker (anything else beside it, e.g. unreadable rules or PR, hands off as
     // before); fail-closed throughout. One validation op per read, on the full hold back-off (to 30 min), so the journal grows slowly: a
     // recorded op is terminal and is never re-used (supervisor-journal MOVES)
-    if (unread(failures)) return pacedRecheck(J, ctx, key, pub.head_sha, { code: 'ci_unreadable', parked: 'ci_external',
+    if (unread((failures ?? []).filter((f) => !OWNER_MERGE_PRECONDITIONS.has(f?.code)))) return pacedRecheck(J, ctx, key, pub.head_sha, { code: 'ci_unreadable', parked: 'ci_external',
       reason: `the CI status of head ${pub.head_sha} came back unreadable (${unsettled.filter((f) => f.code.includes('unreadable')).map((f) => f.detail).join('; ')}); it is read again until it is readable` }, revalidate);
     return handoff();
   }

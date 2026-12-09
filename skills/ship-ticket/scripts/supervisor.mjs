@@ -366,7 +366,7 @@ async function deviateStep(J, ctx, t, S, ask) {
   const o = opOf(k), sid = opId(repo, t.key, 'deviate', k ? `${id}.r${k}` : id);
   if (o?.state === 'recorded') return o.result?.outcome === 'recorded'
     ? { parked: 'deviation_no_progress', op_id: sid, reason: `the recorded deviation ${id} did not resolve node ${ask.node}'s request for ${ask.paths.join(', ')}` }
-    : { blocked: o.result?.code ?? 'deviation_refused' };
+    : J.doc.blocked[t.key] ? { blocked: J.doc.blocked[t.key] } : { blocked: await J.block(t.key, o.result?.code ?? 'deviation_refused', `deviation ${id} was refused by the engine`, { op_id: sid }) };
   const held = ctx.reservedBy?.(t.key, ask.paths); // reservation first: nothing is recorded while another ticket holds a requested path
   if (held) return { parked: 'held_reservation', by: held, paths: ask.paths };
   if (!o && last) { const w = providerWait(ctx, k, last.result.at, 'deviate'); if (w) return w; } // ASTF-147 pacing of a transient refusal
@@ -1765,7 +1765,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const opx = refused.length ? `${keyed}.f${refused.length}` : keyed;
   if (refused.length) {
     const wait = refused.length > 1 && !J.op(opId(repo, t.key, `${prefix}.primary`, opx)) ? providerWait(ctx, refused.length - 1, endedAt(refused.at(-1)), 'review_refused') : null;
-    if (wait) return wait;
+    if (wait) return { ...wait, gate_code: refused.at(-1).result.code ?? null, reasons: refusalReasons(refused.at(-1)) }; // the wait names what the gate refused
     // ASTF-166 (BRD 10.4): an adversarial row the engine could not accept (unsupported, unbacked, no usable probe) names its
     // subject; it leaves everything carried so far, or no later review could differ from it. Its finding stays.
     const unverified = [];
@@ -1957,8 +1957,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
 const refusedReviews = (J, repo, t, prefix, opx) => {
   const head = opId(repo, t.key, prefix, opx);
   return opsOf(J, t.key).filter((o) => o.op_id.startsWith(head) && /^(\.b-[0-9a-f]{40}(?:[0-9a-f]{24})?)?(\.f\d+)?(\.r\d+)?$/.test(o.op_id.slice(head.length))
-    && o.state === 'recorded' && o.result?.outcome !== 'collected' && (ARTIFACT_REFUSALS.has(o.result?.code) || o.result?.code === 'prove_required' // ASTF-126: re-proved, then collected afresh
-      || (o.result?.outcome === 'refused' && fallbackSecond(o, prefix)))); // ASTF-215: a refused FALLBACK second opinion gets fresh legs too (paced, findings carried)
+    && o.state === 'recorded' && o.result?.outcome !== 'collected' && (ARTIFACT_REFUSALS.has(o.result?.code) || o.result?.code === 'prove_required')); // ASTF-126: re-proved, then collected afresh
 };
 /** The collect op used a fallback second opinion (not one of the approved `second` legs). */
 const fallbackSecond = (o, prefix) => Boolean(o.second_opinion_op) && !o.second_opinion_op.includes(`:${prefix}.second:`);
@@ -2098,10 +2097,10 @@ async function collect(J, ctx, t, { prefix, kind, rx, opx = rx, input, provenanc
   const prior = J.op(opId(repo, t.key, prefix, g.gen));
   if (prior?.state === 'recorded') {
     if (prior.result?.outcome === 'collected') return { collected: prior.op_id };
-    // a FALLBACK second opinion the real gate refused: review() takes fresh legs under a derived generation (refusedReviews); this park is
-    // only the answer for the tick that recorded it (ASTF-215)
+    // a FALLBACK second opinion the real gate refused (an artifact refusal already took fresh legs in review()): a fresh review under the same
+    // routing would get the same independence refusal, so the ticket parks naming the gate code and reasons, recomputed every tick (ASTF-215)
     if (fallbackSecond(prior, prefix))
-      return { parked: 'second_opinion_unavailable', op_id: prior.op_id, gate_code: prior.result?.code ?? null, reason: `the gate refused the fallback second opinion ${prior.second_opinion_op}: ${prior.result?.code ?? 'refused'}` }; // ASTF-215
+      return { parked: 'second_opinion_unavailable', op_id: prior.op_id, gate_code: prior.result?.code ?? null, reasons: refusalReasons(prior), reason: `the gate refused the fallback second opinion ${prior.second_opinion_op}: ${prior.result?.code ?? 'refused'}${refusalReasons(prior).length ? ` (${refusalReasons(prior).join('; ')})` : ''}` };
     return { parked: 'gate_refused', op_id: prior.op_id, code: prior.result?.code ?? null };
   }
   if (!prior && g.last?.result?.unrecorded && g.prev?.result?.unrecorded) return { parked: 'no_progress', op_id: g.last.op_id, dead_end: true }; // ASTF-172

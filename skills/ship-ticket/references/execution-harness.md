@@ -1208,14 +1208,16 @@ holds 60 s doubling to 30 min); G5 a finding's third failed review, or its confi
 stop is visible with its cause. An engine stop is PARKED in the supervisor and recomputed every tick: the supervising
 agent reads `status` (judgments, node `reason`, counters), decides, and continues with `mark --node <id> --transition
 failed->pending --reason <why>` (a failed node) or `resume` (spent judgments), or hands the decision to the owner. A
-journal Block is kept for a genuine dead end; every operator `run` re-evaluates the Blocks a later state can clear (ASTF-215). What wakes each park (ASTF-215; a park is recomputed every tick and never journaled): a correction without progress
-(`proof_`/`unit_correction_no_progress`, `proof_correction_no_effect`, `deviation_`/`security_no_progress`, `planning_challenge_unresolved`,
-`recovery_no_different_path`, a repeated RCA refusal) wakes on a new failure, request or answer in the engine state, or on the operator's
-entry (the first tick of each `run` that holds the journal: one more round); an unreadable reply (`*_unreadable`,
-`second_opinion_unavailable`) and a terminally failed primary leg wake on that entry (one more ask); a missing or
-non-independent route (`review_route_refused`, `second_opinion_route_missing`, `second_opinion_not_distinct`, `reviewer_is_builder`,
-`planning_challenge_route_missing`) wakes only when the owner's re-approved plan or new wave names a route (a changed manifest is
-`wave_plan_changed`); a CI park (`ci_recovery_no_progress`, `ci_correction_red_spec`, `ci_correction_unsupported`) wakes on a new head, or the
+journal Block is kept for a genuine dead end; every operator `run` re-evaluates the Blocks a later state can clear (ASTF-215). What wakes each park (ASTF-215; a park is recomputed every tick and never journaled): `proof_correction_no_effect`,
+`deviation_no_progress` and `security_no_progress` wake only when the engine state changes (a new failure, request or reassessment);
+`proof_`/`unit_correction_no_progress`, `planning_challenge_unresolved`, `recovery_no_different_path` and a repeated RCA refusal wake on such a
+change or on the operator's entry (the first tick of each `run` that holds the journal: one more round); an unreadable reply (`*_unreadable`,
+`second_opinion_unavailable` after unreadable replies) and a terminally failed primary leg wake on that entry (one more ask, a terminal leg
+under a new generation); a missing or non-independent route (`review_route_refused`, `second_opinion_route_missing`,
+`second_opinion_not_distinct`, `reviewer_is_builder`, `planning_challenge_route_missing`) and a fallback second opinion the gate refused for
+independence (`second_opinion_unavailable` with the gate code and reasons) wake only when the owner's re-approved plan or new wave changes the
+routes (a changed manifest is `wave_plan_changed`); a gate refusal of the reviewers' artifact takes fresh legs on the paced back-off, the wait
+naming the gate code. A CI park (`ci_recovery_no_progress`, `ci_correction_red_spec`, `ci_correction_unsupported`) wakes on a new head, or the
 operator's entry re-reads the exact head's CI; `ci_external` re-reads itself on the paced back-off.
 
 **Factory defects** (BRD 22). The supervisor tells three failures apart:

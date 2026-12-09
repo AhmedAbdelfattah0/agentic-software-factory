@@ -87,6 +87,7 @@ import(${JSON.stringify(helperUrl)}).then(({ greenWorld, fakeGh, HEAD, BASE, MB,
   W = JSON.parse(JSON.stringify(W).split(HEAD).join(head).split(BASE).join(base).split(MB).join(mb).split(REPO).join(${JSON.stringify(REPO_SLUG)}));
   const pr = st.prs.find((x) => x.headRefName === ci.branch);
   W.pr.number = pr ? pr.number : 0; W.pr.head.ref = ci.branch;
+  if (ci.mergeable) W.pr.mergeable_state = ci.mergeable; // an owner merge precondition beside the CI answer
   const live = path.join(R, 'ci-live.json'); fs.writeFileSync(live, JSON.stringify(W));
   const r = fakeGh(live)(a); process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exitCode = r.status ?? 1;
 });
@@ -326,9 +327,9 @@ test('ASTF-175 BRD 24.4 Independent Review negative control (24.7): a review of 
 // ------------------------------------------------------------------------------------------------- T2: ASTF-168 host-entry case (unreadable CI status)
 
 /** A world whose CI status read answers malformed bytes `n` times while the remote jobs are already terminal green; a peer runs meanwhile. */
-async function unreadableCi(t, n) {
+async function unreadableCi(t, n, extra = {}) {
   let clock = 1_000_000_000;
-  const w = acceptanceWave(t, { ci: { mode: 'green', garbage: n }, peer: 'late', now: () => (clock += 10 * 60_000) }); // pacing is virtual: never a real wait
+  const w = acceptanceWave(t, { ci: { mode: 'green', garbage: n, ...extra }, peer: 'late', now: () => (clock += 10 * 60_000) }); // pacing is virtual: never a real wait
   w.passingReview('T-1', 'rx-1', w.predicted(RED_DONE));
   await w.run((J) => validations(w).some((x) => x.state === 'recorded'), 60);
   w.addPeer(); // the independent ticket starts only now, after the first unreadable CI read
@@ -381,6 +382,17 @@ test('ASTF-175 BRD 24.6 External integration failure (ASTF-168 host entry, ASTF-
   assert.notEqual(rec?.merge, 'awaiting_owner_merge', `never handed to the owner for a count: ${JSON.stringify(rec)}`);
   assert.notEqual(rec?.shipped, true, 'never SHIPPED');
   assert.equal(merges(w), 0, 'never merged');
+});
+
+test('ASTF-215: an unreadable CI answer beside an owner merge precondition (mergeable_state:blocked) is still re-read, never a terminal hand-off for it', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = await unreadableCi(t, 1000, { mergeable: 'blocked' });
+  const unread = () => validations(w).filter(unreadableAnswer).length;
+  await w.run((J) => unread() > 4 || Boolean(J.blocked['T-1']) || J.ship_ready['T-1']?.merge === 'awaiting_owner_merge', 40);
+  const J = w.J(), rec = J.ship_ready['T-1'];
+  assert.ok(unread() > 4, `re-read: ${unread()} ${JSON.stringify(rec)}`);
+  assert.ok(validations(w).some((x) => (x.result?.failures ?? []).some((f) => f.code === 'mergeable_state:blocked')), 'the precondition was really read beside it');
+  assert.notEqual(rec?.merge, 'awaiting_owner_merge', `no hand-off while the CI answer is unreadable: ${JSON.stringify(rec)}`);
+  assert.equal(J.blocked['T-1'], undefined);
 });
 
 test('ASTF-175 BRD 24.6 External integration failure (ASTF-168 host entry, failed gh call): a CI status call that itself exits non-zero (no JSON at all) is handed to the owner at once: one validation, awaiting_owner_merge, not SHIPPED, never merged', { skip: SKIP, timeout: 900000 }, async (t) => {
