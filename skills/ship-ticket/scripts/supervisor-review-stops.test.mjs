@@ -10,13 +10,14 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { POSIX, fixture, passReview, primaryReview, secondOpinion, failReview, confirmReview, runStateEvents, waitUntil } from './engine-test-fixture.mjs';
 import { examRows, qualityRows } from './engine-test-fixture.mjs';
 import { fixId } from './engine-unit-review.mjs';
+import { SUPERVISOR_ENV } from './engine-supervised.mjs';
 import { deriveTicketState } from './wave.mjs';
 import * as SP from './security-plan.mjs';
 
@@ -273,4 +274,54 @@ test('E2 routing: a repair\'s deviation request is recorded by the supervisor wi
   await tick(opts(dir), worldDeps(dir, { deviate: async (_t, input) => { devs.push(input); } }));
   assert.equal(journal(dir).blocked.T1, undefined);
   assert.deepEqual(devs.map((d) => [d.node, d.paths, d.replaces, d.brief, d.authorized_by]), [['a', ['src/extra.txt'], ['repair-rx-1'], '/brief/fix.md', 'factory:supervisor']]);
+});
+
+test('E2 supervised: a unit whose corrective work left its FAILed evidence unchanged gets the next corrective deviation (a changed approach), never a park; its work releases the unit (no RETRY)', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const fx = fixture(t, { commit: true, config: { unitReview: true, acceptanceIds: ['AC1'], testCommands: { ok: PASS }, modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } },
+    nodes: [{ id: 'a', writes: ['src/a.txt'], checks: ['ok'], unit: 'api', acceptance: ['AC1'] }],
+    behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } }, noop: {}, unknown: { write: { 'src/a.txt': 'changed approach' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  // an overflow FAIL: terminal at its first occurrence (a failed confirmation of a repaired finding is a second one: the RCA path's)
+  const { id: ev1, ...b1 } = unitBound(fx, 'api');
+  const { second_opinion: _s, ...f } = overflowFail('urx-1', ev1);
+  assert.equal(fx.gate('unit-review', { ...b1, ...f }).out.code, 'unit_review_terminal');
+  const base = fixId('unit:api:urx-1');
+  ok(deviate(fx, { id: base, node: 'a', brief: fx.prompt('noop') })); // the first correction changes nothing
+  fx.cli('drive');
+  writeFileSync(join(fx.root, 'fake-reviewer.cjs'), FAKE_REVIEWER);
+  const WAVE = 'W-E2U';
+  const manifest = { schema: 'ship-ticket-wave-v1', wave_id: WAVE, endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }],
+    tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, deps: [], dep_mode: 'merged', resources: [] }] };
+  const D = 'sha256:' + '6'.repeat(64);
+  const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
+    admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, verifySubscription: () => true,
+    agentSpec: (plan) => ({ file: process.execPath, args: [join(fx.root, 'fake-reviewer.cjs'), plan.provider], shell: false }) };
+  const so = { manifestPath: join(fx.root, 'W-E2U.wave.json'), stateDir: join(fx.root, 'journal') };
+  const Jd = () => { try { return JSON.parse(readFileSync(join(so.stateDir, WAVE, 'journal.json'), 'utf8')); } catch { return null; } };
+  const groupGone = (g) => { try { process.kill(-g, 0); return false; } catch (e) { return e.code !== 'EPERM'; } };
+  t.after(() => { for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } });
+  const sup = await fx.runModule('supervisor.mjs');
+  const outs = [];
+  // the first release review is refused (the FAILed evidence is unchanged); the supervisor records the next correction, drives it and
+  // dispatches the release review on the changed evidence. (The fake reviewer's artifact is not a unit review's: the gate is then
+  // answered directly with a complete one, as the engine test above does.)
+  const done = () => { const S = fx.readState(); return (S.deviations ?? []).length === 2 && S.repairs.find((r) => r.deviation === S.deviations[1].id)?.state === 'done'
+    && Object.values(Jd()?.ops ?? {}).filter((o) => /:ureview\.api:urx-api-2\.e-/.test(o.op_id)).length >= 2; };
+  for (let i = 0; i < 30 && !done(); i++) {
+    outs.push((await sup.tick(so, deps)).out);
+    for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) assert.ok(await waitUntil(() => groupGone(o.pgid), 60000), `op ${o.op_id} ended`);
+  }
+  assert.ok(done(), `${J(outs.slice(-3))} ${J(Jd()?.blocked)} ${J(fx.readState().deviations?.map((d) => d.id))}`);
+  const ids = fx.readState().deviations.map((d) => d.id);
+  assert.ok(ids[1].startsWith(`${base}-`), J(ids));
+  assert.match(readFileSync(fx.readState().deviations[1].brief, 'utf8'), /different approach/);
+  assert.equal(readFileSync(join(fx.repo, 'src/a.txt'), 'utf8'), 'changed approach');
+  const { id, ...b } = unitBound(fx, 'api');
+  const { second_opinion: _s2, ...r } = passReview('urx-api-3', id);
+  fx.env[SUPERVISOR_ENV] = WAVE; // the gate answered as the supervisor's own command (the run is supervised)
+  const rel = fx.gate('unit-review', { ...b, ...r });
+  ok(rel, 'the second correction releases the unit');
+  assert.equal(fx.cli('status').out.units.api.review.state, 'pass');
+  assert.ok(!runStateEvents(fx.planFile).some((e) => e.event === 'RETRY'));
+  assert.deepEqual(Jd().blocked, {});
 });

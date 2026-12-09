@@ -2766,6 +2766,24 @@ async function stepTicket(J, ctx, t) {
     return { launched: await launch(J, ctx, t, { op, gen, argv: engineArgv(cmd, t, [...extra, ...dag, ...routes, ...(afterStall(J, t, op) ? ['--after-stall', afterStall(J, t, op)] : [])]), bound: cmd === 'drive' ? DRIVE_BOUND_MS : GATE_BOUND_MS, input }),
       ...(g.nothing ? { nothing_ran: { count: g.nothing, last_cause: g.last?.result?.cause ?? null } } : {}) }; // D11: telemetry
   };
+  /**
+   * ASTF-216 (E2, BRD 7.1, 7.2): a review stop is Factory corrective work through the existing technical deviation, which itself
+   * authorizes the next original review (rx-dev-<id>; a unit's: engine-unit-review.mjs unitRemedy): no RETRY is asked. The id and the
+   * brief are functions of the stopped record (a deviation recorded again with other content is a conflict). `again`: the deviation
+   * whose work left the FAILed work unchanged (`true`: a unit's latest); the next one is told to change its approach.
+   */
+  const fix = async (code, u, again) => {
+    const chain = u ? S.unit_reviews?.[u]?.chain ?? [] : S.review_chain, last = chain.findLast((r) => ['original', 'confirmation'].includes(r.kind));
+    const base = u ? fixId(`unit:${u}:${last.review_execution}`) : null;
+    if (again === true) again = (S.deviations ?? []).filter((d) => d.id.startsWith(base)).at(-1)?.id ?? null;
+    const id = again ? (u ? `${base}-${fixId(`again:${again}`).slice(4, 12)}` : fixId(`again:${again}`)) : base ?? fixId(`${code}:${last.review_execution}:${chain.length}`);
+    if ((S.repairs ?? []).some((r) => [again, id].includes(r.deviation) && ['pending', 'running'].includes(r.state))) return engineRun('drive'); // a unit's stop stands while its work runs
+    if ((S.deviations ?? []).some((d) => d.id === id)) return { parked: code, deviation: id };
+    const nodes = Object.keys(S.nodes ?? {}).filter((x) => !u || S.nodes[x].unit === u), paths = (last.findings ?? []).flatMap((f) => f.paths ?? []);
+    const node = nodes.find((x) => (S.nodes[x].writes ?? []).some((w) => paths.some((p) => p === w || p.startsWith(`${w.replace(/\/$/, '')}/`)))) ?? nodes[0];
+    return factoryDeviation(J, ctx, t, S, id, node, `${again ? `The corrective work of deviation ${again} left the work unchanged, so it cannot be reviewed again: find why and take a different approach. ` : ''}Independent review ${last.review_execution} of this work ended ${last.outcome === 'PASS' ? code : 'FAIL'}. ${code === 'candidate_moved' ? 'The work changed after its accepted review: check the change and correct only a real defect; changing nothing is a valid result.' : 'Correct what it found.'} Stay inside the approved objective and plan (${t.plan}); do not edit the plan, and never weaken, skip or delete a check.\nReview record: ${JSON.stringify(last)}\n`,
+      `review stop ${code} (${last.review_execution}): corrective work inside the approved objective`);
+  };
   // ASTF-137: a pending remedy is carried out by `drive` whatever else the engine's `next` is stopped on (a unit's terminal judgment, say)
   if (remedy && ['pending', 'running'].includes(remedy.state)) return engineRun('drive');
   // ASTF-135: so is a base conflict's corrective work (the engine's `next` may already name the generation's review)
@@ -2801,12 +2819,14 @@ async function stepTicket(J, ctx, t) {
     const started = opsOf(J, t.key).some((o) => o.op.startsWith(`${prefix}.`) && (o.gen === rx || String(o.gen).startsWith(`${rx}.`)));
     const drift = unit || started ? null : await baseSyncStep(J, ctx, t, S, 'review');
     if (drift) return drift;
-    return review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id), security_subjects: !unit && S ? securitySubjects(S, kind) : null, security_checks: !unit && S ? checkResults(S, S.local_proof) : [], security_claims: !unit && S ? S.security?.reassessed?.declared?.claims ?? [] : [],
+    const res = await review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id), security_subjects: !unit && S ? securitySubjects(S, kind) : null, security_checks: !unit && S ? checkResults(S, S.local_proof) : [], security_claims: !unit && S ? S.security?.reassessed?.declared?.claims ?? [] : [],
       adversarial_subjects: !unit && S && kind === 'original' ? examSubjects(S) : null, // ASTF-166
       quality_rows: !unit && kind === 'original' && qualityRowsOn(S), // ASTF-167
       adversarial_owed: !unit && S && kind === 'original' && examSubjects(S) ? owedProbes(S).map((r) => ({ subject: r.subject, ...r.probe })) : [],
       adversarial_runner: S && probeRunner(S.config) ? (({ name, cmd, args }) => ({ name, cmd, args }))(probeRunner(S.config)) : null,
       ...(!unit && OID_RE.test(String(S?.base?.merge_base)) ? { review_base: S.base.merge_base } : {}) }, generation, unit }); // ASTF-135: the verified pin, never a local base branch
+    // ASTF-216 (E2): a unit's release review refused because its corrective work left the FAILed evidence unchanged: the next corrective work
+    return unit && res?.parked === 'gate_refused' && res.code === 'retry_unauthorized' ? fix('unit_review_terminal', unit, true) : res;
   }
   // stop
   // ASTF-168 (BRD 17.3, 18.4): attempts the engine still records as live whose process groups are all proven gone (a killed drive or
@@ -2837,23 +2857,11 @@ async function stepTicket(J, ctx, t) {
   // ---- PR-6a / PR-6b (end) ----
   // ASTF-133: deviation_outside_objective is the owner's call (BRD 7.3): the same hand-off as every owner RETRY (the Block releases the marker)
   if (n.code === 'deviation_outside_objective') return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
-  // ASTF-216 (E2, BRD 7.1, 7.2): every other review stop is Factory corrective work through the existing technical deviation, which
-  // itself authorizes the next original review (rx-dev-<id>; a unit's: engine-unit-review.mjs unitRemedy): no RETRY is asked
+  // ASTF-216 (E2, BRD 7.1, 7.2): every other review stop is Factory corrective work (fix, above)
+  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'unit_review_terminal'].includes(n.code)) return fix(n.code, n.code === 'unit_review_terminal' ? n.facts?.judgments?.[0]?.node : null, null);
   // (no progress is no authorization failure: corrective work that left the FAILed candidate unchanged, which the deviation's review
   // never re-reviews, gets the next corrective deviation, told to change its approach)
-  const again = n.code === 'retry_unauthorized' && n.phase === 'REVIEW' ? openDeviations(S ?? {}).at(-1)?.id : null;
-  if (again || ['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'unit_review_terminal'].includes(n.code)) {
-    const u = n.code === 'unit_review_terminal' ? n.facts?.judgments?.[0]?.node : null;
-    const chain = u ? S.unit_reviews?.[u]?.chain ?? [] : S.review_chain, last = chain.findLast((r) => ['original', 'confirmation'].includes(r.kind));
-    // the id and the brief are functions of the stopped record only (a deviation recorded again with other content is a conflict)
-    const id = fixId(again ? `again:${again}` : u ? `unit:${u}:${last.review_execution}` : `${n.code}:${last.review_execution}:${chain.length}`);
-    const work = (S.repairs ?? []).find((r) => r.deviation === id);
-    if (work) return ['pending', 'running'].includes(work.state) ? engineRun('drive') : { parked: n.code, deviation: id }; // a unit's stop stands while its work runs
-    const nodes = Object.keys(S.nodes ?? {}).filter((x) => !u || S.nodes[x].unit === u), paths = (last.findings ?? []).flatMap((f) => f.paths ?? []);
-    const node = nodes.find((x) => (S.nodes[x].writes ?? []).some((w) => paths.some((p) => p === w || p.startsWith(`${w.replace(/\/$/, '')}/`)))) ?? nodes[0];
-    return factoryDeviation(J, ctx, t, S, id, node, `${again ? `The corrective work of deviation ${again} left the work unchanged, so it cannot be reviewed again: find why and take a different approach. ` : ''}Independent review ${last.review_execution} of this work ended ${last.outcome === 'PASS' ? n.code : 'FAIL'}. ${n.code === 'candidate_moved' ? 'The work changed after its accepted review: check the change and correct only a real defect; changing nothing is a valid result.' : 'Correct what it found.'} Stay inside the approved objective and plan (${t.plan}); do not edit the plan, and never weaken, skip or delete a check.\nReview record: ${JSON.stringify(last)}\n`,
-      `review stop ${n.code} (${last.review_execution}): corrective work inside the approved objective`);
-  }
+  if (n.code === 'retry_unauthorized' && n.phase === 'REVIEW' && openDeviations(S ?? {}).length) return fix(n.code, null, openDeviations(S).at(-1).id);
   // a rerun that refused the same way again is `no_progress`: what it reported is still corrected, or its prerequisite still named
   const gate = ['gate_refused', 'no_progress'].includes(n.code) ? n.facts?.key?.gate : null;
   if (gate === 'prove' || gate === 'ship-ready') {
