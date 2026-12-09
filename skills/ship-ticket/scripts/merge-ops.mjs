@@ -304,6 +304,8 @@ export function prFailures(pr, cmp, input, S) {
 
 /** ASTF-198: the back-off steps of an unconcluded CI re-read (1, then 2 minutes). */
 const CI_RECHECK_STEPS = 2;
+/** ASTF-175: unreadable CI answers re-read before the owner is told (an answer that arrived but cannot be parsed). */
+const CI_UNREADABLE_READS = 8;
 
 /**
  * CI: green only for a valid snapshot of the exact head that classifies no_failure_observed, with no workflow run of the head
@@ -1323,7 +1325,16 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     // the Factory itself just produced); an ordinary head keeps the pre-existing hand-off (ASTF-143)
     const corrected = Object.values(J.doc.ops).some((o) => o.ticket === key && o.op === CORRECT_OP && o.result?.outcome === 'recorded');
     const unsettled = (failures ?? []).filter((f) => f?.kind === 'pending' && CI_PENDING.has(f.code));
-    if (corrected && unsettled.length) return pacedRecheck(J, ctx, key, pub.head_sha, { code: v.result?.ci_active === true ? 'ci_running' : 'ci_pending', parked: 'ci_pending', reason: `CI of the corrected head ${pub.head_sha} has not concluded (${unsettled.map((f) => f.code).join(', ')}). Nothing is cancelled or re-requested: check it on the host; the run re-reads it by itself` }, revalidate);
+    if ((corrected && unsettled.length)) return pacedRecheck(J, ctx, key, pub.head_sha, { code: v.result?.ci_active === true ? 'ci_running' : 'ci_pending', parked: 'ci_pending', reason: `CI of the corrected head ${pub.head_sha} has not concluded (${unsettled.map((f) => f.code).join(', ')}). Nothing is cancelled or re-requested: check it on the host; the run re-reads it by itself` }, revalidate);
+    // ASTF-175 (ASTF-168 host entry, BRD 17.3, 24.6): an answer the Factory received but cannot parse is no evidence either way, so on an ordinary head it
+    // is re-read with back-off (named for what it is, parked `ci_external`; never pending, never delivery) up to CI_UNREADABLE_READS times in all; if it
+    // never becomes readable the owner is told (the hand-off below, naming it). A gh call that itself failed (exit, timeout, rate limit) and a genuinely
+    // not-green CI keep the ASTF-143 hand-off at once.
+    const parseFail = (f) => (f?.code === 'ci_unreadable' || f?.code === 'ci_status_unreadable') && !/\b(exit|timeout)\b/.test(String(f.detail ?? ''));
+    const unread = (fs) => (fs ?? []).length > 0 && fs.every(parseFail); // ONLY unparsable answers: a failed gh call or a not-green CI beside one hands off at once
+    const unreadReads = vOps.filter((o) => o.state === 'recorded' && unread((o.result?.failures ?? []).filter((f) => f?.kind === 'pending' && CI_PENDING.has(f.code)))).length;
+    if (unread(unsettled) && unreadReads < CI_UNREADABLE_READS) return pacedRecheck(J, ctx, key, pub.head_sha, { code: 'ci_unreadable', parked: 'ci_external', maxStep: CI_RECHECK_STEPS,
+      reason: `the CI status of head ${pub.head_sha} came back unreadable (${unsettled.filter((f) => f.code.includes('unreadable')).map((f) => f.detail).join('; ')}); it is read again, and the owner is told after ${CI_UNREADABLE_READS} unreadable reads` }, revalidate);
     return handoff();
   }
   const cov = coverage(ctx.manifest, t, S);

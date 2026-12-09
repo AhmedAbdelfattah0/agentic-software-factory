@@ -1342,7 +1342,7 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
     if (o.op === 'init') return J.move(o.op_id, 'recorded', { result });
     if (result.outcome === 'nothing_ran' && !o.collect && o.spec_kind === 'engine') return J.move(o.op_id, 'recorded', { result: { ...result, ...(o.timed_out ? { timed_out: o.timed_out } : {}) } });
     if (o.collect) return J.move(o.op_id, 'recorded', { result });
-    return J.move(o.op_id, 'recorded', { result: { outcome: o.timed_out ? 'timed_out' : 'lost', ...(o.timed_out ? { charged_ms: o.timed_out.charged_ms } : {}) } });
+    return J.move(o.op_id, 'recorded', { result: { outcome: o.timed_out ? 'timed_out' : 'lost', ...(o.timed_out ? { charged_ms: o.timed_out.charged_ms } : {}), ...(o.spec_kind === 'agent' ? { at: deps.now() } : {}) } }); // an agent leg's loss is stamped, so its retry is paced like a failed leg's (ASTF-176)
   }
   if (o.state === 'acted') return reprobe(`group identity ${id}: neither verified running nor proven gone`);
   return id === 'gone' ? bounded('ambiguous_unresolved', `no envelope; group ${id}`) : reprobe(`no envelope; group ${id}`);
@@ -1415,7 +1415,7 @@ export function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier 
  * A route the carrier refuses for other reasons stays terminal (the caller Blocks).
  */
 const RETRYABLE_REFUSALS = new Set(['spawn_failed', 'subscription_unverified']);
-const legRetryable = (o) => o?.state === 'recorded' && (o.result?.outcome === 'failed' || (o.result?.outcome === 'refused' && RETRYABLE_REFUSALS.has(o.result.code))
+const legRetryable = (o) => o?.state === 'recorded' && (o.result?.outcome === 'failed' || o.result?.outcome === 'lost' /* ASTF-176 (BRD 18.4): its whole process group was killed with no result: a read-only leg is asked again */ || (o.result?.outcome === 'refused' && RETRYABLE_REFUSALS.has(o.result.code))
   || (o.result?.outcome === 'ran' && !isObj(agentJson(o))));
 /**
  * ASTF-200 (BRD 17.4): the provider ran and answered, but not with an artifact. Unlike a provider failure (paced, never a Block),
@@ -1512,13 +1512,55 @@ async function proofCorrectionStep(J, ctx, t, S, key) {
   }
   // a first addition is new information: it gets its own root-cause round and never alone establishes that recovery is exhausted
   if (stalled >= 2 + Object.keys(S.nodes).length && (repeat || added >= 2)) return { blocked: await J.block(t.key, 'proof_correction_no_progress', `${names.join(', ')}: the last ${stalled} corrections, a root-cause correction of every node included, produced no failure report not already seen (proof failure ${f.id}). The checks need a diagnosis the Factory could not reach.`) };
+  const unstarted = f.failed.filter((x) => repoStart(t, S, x)).map((x) => `${x.name}: ${x.error ?? x.spawn_error}`);
+  const start = unstarted.length ? `These could not even start (${unstarted.join('; ')}): make the command itself runnable from the repository, running the real tool; never replace it with a stub or a command that checks nothing. If it needs something only the owner can provide, change nothing.\n` : '';
+  return factoryDeviation(J, ctx, t, S, id, node, checksBrief(J, t, S, names, Math.max(again, stalled), start), `pre-review proof failed: ${names.join(', ')}`);
+}
+/** The brief of a correction of the repository's own failed checks `names` (failed `rounds` times before), shared by both corrections. */
+function checksBrief(J, t, S, names, rounds, start = '') {
   const run = names.map((n) => { const c = S.config.testCommands?.[n]; return c ? `${n}: ${JSON.stringify([c.cmd, ...(c.args ?? [])])}` : n; });
   // ASTF-173 (BRD 15.2): hand edits kept at a take-over are remediated in place, never rebuilt
   const hand = J.doc.adopted?.[t.key]?.kept?.length ? `Files of this work hold edits a person made by hand and committed (HEAD and its history). Make only the targeted change the failure needs, in place: keep what their edits intend and everything the failure does not require changing (a hand-written line that is itself the defect may be corrected); never revert, regenerate or rewrite those files.\n` : '';
-  const unstarted = f.failed.filter((x) => repoStart(t, S, x)).map((x) => `${x.name}: ${x.error ?? x.spawn_error}`);
-  const start = unstarted.length ? `These could not even start (${unstarted.join('; ')}): make the command itself runnable from the repository, running the real tool; never replace it with a stub or a command that checks nothing. If it needs something only the owner can provide, change nothing.\n` : '';
-  return factoryDeviation(J, ctx, t, S, id, node, `${hand}${start}The repository's own checks failed on the work before review. Run them, find the cause and correct it inside the approved objective and plan (${t.plan}). Do not edit the plan, and never weaken, skip or delete a check.\nFailed:\n${run.join('\n')}\n${again >= 2 || stalled >= 2 ? `These checks have now failed ${Math.max(again, stalled) + 1} times: state the root cause first and change the approach.\n` : ''}`,
-    `pre-review proof failed: ${names.join(', ')}`);
+  return `${hand}${start}The repository's own checks failed on the work before review. Run them, find the cause and correct it inside the approved objective and plan (${t.plan}). Do not edit the plan, and never weaken, skip or delete a check.\nFailed:\n${run.join('\n')}\n${rounds >= 2 ? `These checks have now failed ${rounds + 1} times: state the root cause first and change the approach.\n` : ''}`;
+}
+/**
+ * ASTF-203 (BRD 7.1, 17.3, 17.10): a unit check that failed before the freeze (its nodes failed by that check alone) is corrected by the
+ * Factory through the same technical deviation: corrective work on one of the unit's nodes, least-corrected first, whose changed bound work
+ * the drive re-checks (engine-deviation.mjs). A correction already recorded for the same failed evidence changed nothing it could re-check: the
+ * engine's own unit_check_failed stop stands (no second correction). The same failing checks after 2 + (the unit's nodes) corrections Block
+ * unit_correction_no_progress. Null when no unit node is failed by its check.
+ */
+async function unitCheckStep(J, ctx, t, S) {
+  const failedBy = (u) => Object.entries(S.nodes).filter(([, n]) => n.unit === u && n.state === 'failed' && n.unit_check_failed).map(([id]) => id);
+  for (const u of Object.keys(S.unit_checks ?? {})) {
+    const ev = S.unit_checks[u]?.evidence;
+    if (ev?.state !== 'failed') continue;
+    const id = `unit-check-${createHash('sha256').update(`${S.run_id}\0${ev.id}`).digest('hex').slice(0, 16)}`;
+    const names = [...new Set((ev.results ?? []).filter((r) => r.result !== 'pass').map((r) => r.name))].sort();
+    const mine = (S.deviations ?? []).filter((d) => d.id.startsWith('unit-check-') && S.nodes[d.node]?.unit === u);
+    // this very evidence was already corrected: a correction that changed nothing the check could re-run leaves the engine's own named stop
+    // (unit_check_failed, the owner's), and a changed bound work writes NEW evidence and a new correction
+    if (mine.some((d) => d.id === id)) return null; // a correction that changed nothing stops the ticket at the engine's named stop until it is diagnosed: another unit's repair could not run beside it
+    if (!failedBy(u).length) continue;
+    // what this report names: the failing checks, or (checks that passed but changed declared files or moved the base) the engine's cause
+    const said = names.length ? names : [String(ev.reason)];
+    const prefix = `unit ${u} check failed: `, reason = prefix + said.join(', ');
+    // BRD 12.8-12.12, 17.4, the proof correction's own rule: a report is progress when something every earlier report of this unit said is gone;
+    // a repeated report, or one that only ADDS to an earlier one, is not. Rounds without progress get the root cause, then no safe recovery remains.
+    const reported = (d) => new Set(String(d.reason).startsWith(prefix) ? String(d.reason).slice(prefix.length).split(', ') : []);
+    const seen = [];
+    let stalled = 0, added = 0, repeat = false;
+    for (const now of [...mine.map(reported), new Set(said.join(', ').split(', '))]) { // the current report is read exactly as a recorded one is (a cause may itself hold ', ')
+      const covered = seen.filter((old) => [...old].every((x) => now.has(x)));
+      repeat = covered.some((old) => old.size === now.size);
+      if (covered.length) { stalled += 1; if (!repeat) added += 1; } else { stalled = 0; added = 0; }
+      seen.push(now);
+    }
+    if (stalled >= 2 + Object.values(S.nodes).filter((n) => n.unit === u).length && (repeat || added >= 2)) return { blocked: await J.block(t.key, 'unit_correction_no_progress', `${said.join(', ')}: the last ${stalled} corrections of unit ${u}, a root-cause correction of every node included, produced nothing new: diagnose it`) };
+    const node = failedBy(u).sort((x, y) => mine.filter((d) => d.node === x).length - mine.filter((d) => d.node === y).length || (x < y ? -1 : 1))[0];
+    return factoryDeviation(J, ctx, t, S, id, node, checksBrief(J, t, S, said, mine.length, `Unit ${u} ${ev.reason}.\n`), reason);
+  }
+  return null;
 }
 /**
  * ASTF-140 (BRD 4.4, 12.2): a task raised AFTER a one-reviewer original review was accepted owes two reviews of it. A recorded deviation
@@ -2558,6 +2600,8 @@ async function stepTicket(J, ctx, t) {
   if (!(remedy?.outside && (S?.judgments ?? []).some((j) => j.node === remedy.id)) && (remedy?.state === 'done' || remedy?.state === 'failed' || (!remedy && work.length))) return ctx.taskGate?.(t.key) ?? recover(J, ctx, t, S);
   const ask = S ? deviationRequest(S) : null; // ASTF-133: a builder stopped for want of exact paths: a factory deviation, then drive
   if (ask) return deviateStep(J, ctx, t, S, ask);
+  const unitFix = S ? await unitCheckStep(J, ctx, t, S) : null; // ASTF-203: a unit check failed before the freeze: a factory correction, then drive
+  if (unitFix) return unitFix;
   const secAsk = S ? securityRequest(S) : null; // ASTF-134: what reassess still owes, through the same deviation channel
   if (secAsk) return securityStep(J, ctx, t, secAsk, S);
   // an interrupted deviate call the engine no longer requests (it took effect, or the node moved on) holds nothing

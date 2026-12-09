@@ -372,9 +372,14 @@ export async function runUnitChecks(E, transient = []) {
   }
 }
 
-/** Computed `unit_check_failed` judgments: units whose latest check failed (until a re-check replaces it). */
-export const unitJudgments = (S, states) => Object.keys(states).filter(u => S.unit_checks[u].evidence?.state === 'failed')
+/**
+ * Computed `unit_check_failed` judgments: units whose latest check failed (until a re-check replaces it), except while corrective work a
+ * recorded deviation of one of the unit's nodes owes is pending or running (ASTF-203): the drive carries it out and re-checks the changed unit.
+ */
+export const unitJudgments = (S, states) => Object.keys(states).filter(u => S.unit_checks[u].evidence?.state === 'failed' && !correcting(S, u))
   .map((u) => judgment('unit_check_failed', u, `unit ${u} ${S.unit_checks[u].evidence.reason}`));
+const correcting = (S, u) => S.repairs.some(r => r.kind === 'deviation' && ['pending', 'running'].includes(r.state)
+  && S.nodes[(S.deviations ?? []).find(d => d.id === r.deviation)?.node]?.unit === u);
 
 /** Units not verified now (gate review and ship-ready refuse while any exist), except the units named in `except`. */
 export function unverified(E, except = new Set()) {
