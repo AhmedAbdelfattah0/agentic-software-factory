@@ -277,7 +277,7 @@ test('[ASTF-151] a genuine later stage stays deferrable: a push-only deployment,
 test('[ASTF-151] only a condition that surely keeps a job off pull requests makes it a later stage', { skip: WIN_SKIP }, async (t) => {
   const { availabilityRefusal } = await SO();
   const fx = planned(t, STAGED());
-  const policy = { deferred: STAGED().deferred, rows: STAGED().rows };
+  const policy = { deferred: STAGED().deferred, rows: STAGED().rows, stages: STAGED().stages };
   const run = (cond) => { workflow(fx, `on: [push, pull_request]\njobs:\n  e2e:\n    if: ${cond}\n    environment: staging\n`); return availabilityRefusal(policy, fx.repo)?.code ?? null; };
   for (const c of ["github.ref != 'refs/heads/main'", "github.event_name == 'pull_request' || github.ref == 'refs/heads/main'", "!startsWith(github.ref, 'refs/tags/')"])
     assert.equal(run(c), 'stage_deferral_invalid', c);
@@ -354,6 +354,25 @@ test('[ASTF-151] sign-off re-reads the project: a stage added after init, or rem
     assert.equal(sr.out?.code, 'stage_deferral_invalid', sr.stdout);
     assert.equal(fx.readState().ship_ready ?? null, null);
   }
+});
+
+test('[ASTF-151] a stage the pull-request CI runs and the plan leaves out of its stages blocks sign-off (preflight, init, SHIP_READY); declared, or a later stage, it does not', { skip: WIN_SKIP }, async (t) => {
+  const omit = () => LOCAL_ONLY(); // no deferral, no row for the stage: the plan simply never mentions it
+  await rejects(pf(planned(t, omit(), { 'ci.yml': PR_STAGING })), 'stage_omitted');
+  const has = planned(t, omit(), { 'ci.yml': PR_STAGING });
+  assert.equal(initCode(has.cli('init', { dag: has.dagFile })), 'stage_omitted');
+  const declared = { ...omit(), stages: ['local', 'staging', 'merge'] };
+  assert.equal((await pf(planned(t, declared, { 'ci.yml': PR_STAGING }))).code, 'preflight_ok', 'declared, CI verifies it before the merge');
+  assert.equal((await pf(planned(t, omit(), { 'deploy.yml': 'on:\n  push:\n    branches: [main]\njobs:\n  deploy:\n    environment: staging\n    runs-on: x\n' }))).code, 'preflight_ok', 'a later stage is not omitted');
+  assert.equal((await pf(planned(t, omit()))).code, 'preflight_ok', 'no workflow, no stage');
+  // the stage appears after init: SHIP_READY asks again
+  const fx = stageRun(t, { policy: omit() });
+  okc(fx.cli('init', { dag: fx.dagFile }), 'init');
+  okc(fx.cli('drive'), 'drive');
+  workflow(fx, PR_STAGING);
+  okc(fx.gate('review', passReview('review-1', fx.candidate())), 'review');
+  const sr = fx.gate('ship-ready', {});
+  assert.equal(sr.out?.code, 'stage_omitted', sr.stdout);
 });
 
 // =============================================================================================== preflight
