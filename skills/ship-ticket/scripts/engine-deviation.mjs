@@ -17,6 +17,8 @@
  * - `brief` without a node replacement is ONE corrective work item (S.repairs kind 'deviation') dispatched by the existing
  *   repair/attempt machinery (runRepairs), whose completion rebinds the affected fingerprints (completeRepair);
  * - a security REAPPROVAL latch whose whole basis is out-of-plan paths the deviation now covers is cleared, retained.
+ * ASTF-196: a path another node writes is a scheduling constraint, not a refusal: `node` and its corrective work wait for that node
+ * (deviationWaits, derived, nothing stored), and the shared write rebinds the other writer's fingerprints (sharedRebinds).
  * Review binding: every original review must carry a purpose-vs-objective row per deviation (deviation_rows); a deviation
  * no accepted original covered refuses a confirmation, ship-ready, next and publication (deviation_unreviewed): the deviation
  * itself authorizes one fresh original review of the combined candidate it is bound to (deviationAuthorization, BRD 12.7).
@@ -53,13 +55,15 @@ function canonical(d) {
 export const briefDigest = (file) => 'sha256:' + createHash('sha256').update(readFileSync(file)).digest('hex');
 
 /** Why `p` may never be a deviation path: a pinned exclusion, a plan root, a git dir or another owner's path. Null when allowed. */
-function protectedPath(S, p) {
+function protectedPath(S, p, node) {
   const low = p.toLowerCase();
   const same = (x) => overlap(low, x.toLowerCase()); // a case-insensitive work tree names one file two ways (ASTF-197)
   if ((S.pinned_exclusions ?? []).some(same)) return 'a pinned candidate exclusion';
   if (PLAN_ROOTS.some(r => low === r || low.startsWith(r + '/'))) return 'a plan artifact root';
   if (p.split('/').some(x => x.toLowerCase() === '.git')) return 'a git directory';
-  if (Object.values(S.nodes).some(n => (n.othersOwned ?? []).some(same))) return 'a path the approved plan names as owned by others';
+  // ASTF-196: "others" that are a node of THIS run (it writes the path) are ordered, not refused (deviationWaits)
+  const inRun = Object.entries(S.nodes).some(([id, n]) => id !== node && (n.writes ?? []).some(w => under(low, [w.toLowerCase()])));
+  if (!inRun && Object.values(S.nodes).some(n => (n.othersOwned ?? []).some(same))) return 'a path the approved plan names as owned by others';
   return null;
 }
 
@@ -124,18 +128,20 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
   const n = S.nodes[d.node];
   if (!n || !Object.hasOwn(S.nodes, d.node)) return no('deviation_invalid', [`node ${d.node} is not a node of this run`]);
   for (const p of d.paths) {
-    const why = protectedPath(S, p);
+    const why = protectedPath(S, p, d.node);
     if (why) return no('deviation_path_protected', [`${p} is ${why}: never a technical deviation`], { judgment_point: true });
     // a deviation names files: a directory (existing, or the parent of another node's writes) would widen a whole subtree
     let dir = false;
     try { dir = statSync(join(E.ctx.repoRoot, p)).isDirectory(); } catch { dir = false; }
     if (dir || Object.values(S.nodes).some(x => (x.writes ?? []).some(w => w.startsWith(p + '/'))))
       return no('deviation_invalid', [`${p} is a directory${dir ? '' : ' holding another node\'s write paths'}: a deviation names exact files`]);
-    const other = Object.entries(S.nodes).find(([id, x]) => id !== d.node && (x.writes ?? []).some(w => w.toLowerCase() === p.toLowerCase())); // D2: never another node's declared write
-    if (other) return no('deviation_invalid', [`${p} is a declared write of node ${other[0]}: a deviation names new exact files`]);
-    // N5: never re-claims or widens over another deviation's paths; ASTF-156: corrective work (a brief) naming a path its node already
-    // writes claims nothing, it SCOPES the work to exact paths (a later correction may name the file an earlier one changed)
-    const taken = !(d.brief !== undefined && owns(S, p, n.writes)) && (S.deviations ?? []).find(x => x.paths.some(q => q === p || q.startsWith(p + '/')));
+    // ASTF-196 (BRD 7.2): a path another node writes is a SCHEDULING constraint (deviationWaits), never a refusal; only a second spelling
+    // of a declared path is refused: ownership is judged on the exact bytes of the name
+    const spelled = Object.values(S.nodes).flatMap(x => x.writes ?? []).find(w => w !== p && w.toLowerCase() === p.toLowerCase());
+    if (spelled) return no('deviation_invalid', [`${p} is spelled ${spelled} in the run's write sets: name it as declared`]);
+    // N5: never re-claims its own node's deviation paths or contains any deviation's; ASTF-156: corrective work (a brief) naming a path
+    // its node already writes claims nothing, it SCOPES the work to exact paths (a later correction may name the file an earlier one changed)
+    const taken = !(d.brief !== undefined && owns(S, p, n.writes, null, d.node)) && (S.deviations ?? []).find(x => x.paths.some(q => (q === p && x.node === d.node) || q.startsWith(p + '/')));
     if (taken) return no('deviation_invalid', [`${p} equals or contains a path of deviation ${taken.id}: a deviation names new exact files`]);
   }
   // ASTF-134: controls are judged by THE add-only addendum rules (securityEvents), on the state this deviation would leave
@@ -167,7 +173,7 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
   };
   // the paths the node's write set does not already OWN (the engine's ownership rule: a directory covers its files, a deviation-added
   // path only itself), decided before the set grows; only they widen it (ASTF-156: a covered path adds nothing and resets nothing)
-  const added = d.paths.filter(p => !owns(S, p, n.writes));
+  const added = d.paths.filter(p => !owns(S, p, n.writes, null, d.node));
   n.writes = uniq([...n.writes, ...added]);
   if (replacesNode) {
     retained.push({ node: d.node, state: n.state, reason: n.reason ?? null, fps: n.fps ?? null, promptFile: n.promptFile, attempts: n.attempts ?? 0,
@@ -370,15 +376,110 @@ export function deviationLatchHolds(S, code, candidate) {
 /** Every deviation-added path: owned EXACTLY (never as a subtree) at the runtime ownership check and in the scope record (Codex-5). */
 export const exactPaths = (S) => new Set((S?.deviations ?? []).flatMap(d => d.added ?? []));
 /**
+ * The entries of `node`'s write set that are exact files: the ones its own deviations added. ASTF-196: another node's declared write
+ * keeps its meaning (a directory stays a directory) when a deviation also names it. Without a node: every added path no node declared.
+ */
+export function exactFor(S, node = null) {
+  const addedBy = (id) => new Set((S?.deviations ?? []).filter(d => (d.node ?? id) === id).flatMap(d => d.added ?? [])); // a grant naming no node stays exact for all
+  if (node && S?.nodes?.[node]) return addedBy(node);
+  const declared = new Set(Object.entries(S?.nodes ?? {}).flatMap(([id, n]) => { const mine = addedBy(id); return (n.writes ?? []).filter(w => !mine.has(w)); }));
+  return new Set([...exactPaths(S)].filter(p => !declared.has(p)));
+}
+/**
  * Whether `p` lies in write set `allowed`: under an entry, except that a deviation-added path is owned exactly, never as a subtree (Codex-5).
  * `work`: the id of a deviation's corrective work item; ASTF-156: the paths that deviation NAMED are exact for it too, whether or not they
  * widened the node's set (a named file covered by the node's directory never becomes a directory the work may write under).
  */
-export function owns(S, p, allowed, work = null) {
-  const exact = exactPaths(S);
-  const named = new Set(work ? (S?.deviations ?? []).find(d => d.work === work)?.paths ?? [] : []);
+export function owns(S, p, allowed, work = null, node = null) {
+  const exact = node ? exactFor(S, node) : exactPaths(S); // a repair keeps every grant exact, an inherited one included
+  const named = new Set();
+  const chain = new Set(work ? [work] : []); // a replacement keeps the exact names of the work it replaced (a Set grows while walked)
+  for (const id of chain) {
+    const d = (S?.deviations ?? []).find(x => x.work === id);
+    for (const p of d?.paths ?? []) named.add(p);
+    for (const x of d?.replaces ?? []) chain.add(x);
+  }
   return allowed.some(w => (exact.has(w) || named.has(w) ? p === w : under(p, [w])));
 }
+
+const clash = (a, b) => overlap(a.toLowerCase(), b.toLowerCase());
+
+/**
+ * Whether `m` cannot finish before `id` does: it needs `id`, by deps or an added wait. A DEPENDENCY on a node of another unit needs
+ * that whole unit (a unit is verified, and its dependents released, only when all its nodes are done); a wait needs only its node.
+ */
+function orderedAfter(S, m, id, waits) {
+  const seen = new Set(), todo = [m];
+  while (todo.length) {
+    const at = todo.pop(), own = S.nodes[at]?.unit;
+    const needed = (S.nodes[at]?.deps ?? []).flatMap(x => {
+      const u = S.nodes[x]?.unit;
+      return u && u !== own ? Object.keys(S.nodes).filter(k => S.nodes[k].unit === u) : [x];
+    });
+    for (const x of [...needed, ...(waits.get(at) ?? [])]) {
+      if (x === id) return true;
+      if (!seen.has(x)) { seen.add(x); todo.push(x); }
+    }
+  }
+  return false;
+}
+
+/**
+ * ASTF-196 (BRD 7.2, 21.5): the order recorded deviations add to the DAG's, derived from engine state alone: node -> the nodes it
+ * waits for. A node given a path that another node writes (the same file, or inside its directory) starts only after that node.
+ * A node already ordered after it (by deps, its unit or an earlier wait) cannot be waited for: it runs later anyway.
+ */
+export function deviationWaits(S) {
+  const waits = new Map();
+  for (const d of S?.deviations ?? []) for (const p of d.added ?? []) {
+    for (const [m, x] of Object.entries(S.nodes)) {
+      if (m === d.node || x.state === 'cancelled' || !(x.writes ?? []).some(w => clash(w, p)) || orderedAfter(S, m, d.node, waits)) continue;
+      waits.set(d.node, new Set([...(waits.get(d.node) ?? []), m]));
+    }
+  }
+  return waits;
+}
+
+/** Whether `node` may write now: every node a deviation ordered it after is done (or cancelled). */
+export const deviationReady = (S, node, waits = deviationWaits(S)) => [...(waits.get(node) ?? [])].every(m => ['done', 'cancelled'].includes(S.nodes[m].state));
+
+/**
+ * Corrective work of deviation `id` writes after every other node that writes a shared path it names is done: unlike its node, it
+ * does not run again after them, so one ordered later would overwrite it.
+ */
+export function workBlockers(S, id) {
+  const d = S.deviations.find(x => x.id === id), added = [...exactPaths(S)];
+  const writes = (S.repairs ?? []).find(r => r.kind === 'deviation' && r.deviation === id)?.writes ?? d.paths; // a replacement inherits paths
+  const shared = writes.filter(p => added.some(q => clash(p, q)));
+  return Object.entries(S.nodes).filter(([m, n]) => m !== d.node && !['done', 'cancelled'].includes(n.state) && (n.writes ?? []).some(w => shared.some(p => clash(w, p)))).map(([m]) => m);
+}
+
+/** The paths a deviation shares that `writes` may change. */
+const sharedOf = (S, paths) => { const added = [...exactPaths(S)]; return paths.filter(p => added.some(q => clash(p, q))); };
+
+/**
+ * After node `id` changed `changed`: a shared path among them is an authorized write, so it is no drift of the done nodes that write
+ * it and ran before `id`. One ordered after `id` is `later`: it must write again; a node that only reads it goes stale as ever.
+ * -> the [node, fingerprint keys, later] entries.
+ */
+export function sharedRebinds(S, id, changed) {
+  const shared = sharedOf(S, changed), waits = deviationWaits(S), out = [];
+  for (const [m, x] of Object.entries(S.nodes)) {
+    if (m === id || x.state !== 'done' || !x.fps) continue;
+    const keys = Object.keys(x.fps).filter(k => shared.some(p => clash(k, p) && (x.writes ?? []).some(w => clash(w, p))));
+    if (keys.length) out.push([m, keys, orderedAfter(S, m, id, waits)]);
+  }
+  return out;
+}
+
+/**
+ * The shared paths node attempts still in flight may write: a change there is theirs until they settle (sharedRebinds), so it makes
+ * no other node stale in a command that runs meanwhile (a `resume` beside a live worker).
+ */
+export const inFlightShared = (S) => (S.attempts ?? []).filter(a => LIVE.includes(a.status)).flatMap(a => {
+  const added = [...exactPaths(S)];
+  return added.filter(q => (a.allowed ?? []).some(w => clash(w, q)));
+});
 
 /**
  * The supervisor's read: the first failed node of a classed run whose builder recorded what it needs outside its write set
