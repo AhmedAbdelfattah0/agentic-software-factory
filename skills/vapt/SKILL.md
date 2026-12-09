@@ -86,7 +86,10 @@ unbounded and collapses into rubber-stamping — a date formatter has no adversa
 so a security test of it produces cost and nothing else.
 
 A changed (GATE) or existing (AUDIT) file is **in scope** if it introduces or
-changes any of:
+changes any of the kinds below. In GATE an **unchanged** boundary is in scope too
+when the change alters its behavior: a route, handler or consumer that calls a
+shared helper, middleware, policy, query or serializer the change modified.
+Enumerate it with the changed file as its cause:
 
 | Kind | Trust boundary | Examples (detect the repo's idiom, don't assume one) |
 |---|---|---|
@@ -108,9 +111,12 @@ whole: its existing authorization, tenancy and validation controls, not only the
 added lines. A pre-existing hole there (an IDOR in the route the change extends)
 is a finding of this run and is remediated in it (under ship-ticket, by a
 recorded technical deviation when the fix lies outside the planned paths). A
-vulnerability in a boundary the change does not touch is recorded separately
-for tracking and reported privately, as in AUDIT; GATE never becomes a
-project-wide pentest.
+vulnerability in a boundary the change neither touches nor alters, that safe
+delivery does not need fixed, is not a finding of this run: it is reported
+separately for its own follow-up, privately as in AUDIT (rule 5): anything
+public (under ship-ticket, the primary review's `pre_existing` exclusion that
+the pull request lists) names only the path and the class of weakness, never how
+to exploit it. GATE never becomes a project-wide pentest.
 
 **Explicitly out of scope:** pure functions over trusted input, type/DTO
 declarations, styling, copy, existing tests, build config that touches none of

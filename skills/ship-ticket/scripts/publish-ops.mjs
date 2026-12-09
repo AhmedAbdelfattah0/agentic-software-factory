@@ -316,6 +316,13 @@ export function publishBody(t, pre, target, S = {}, planText = '') {
     for (const f of findings) { const k = `${String(f?.severity ?? 'unknown')} ${String(f?.disposition ?? 'undisposed')}`; by[k] = (by[k] ?? 0) + 1; }
     out.push(`Findings across the review rounds: ${joinCapped(capList(Object.entries(by).sort(([a], [b]) => a.localeCompare(b)).map(([k, n]) => `${n} ${k}`)), ', ')}.`);
   }
+  // ASTF-180 (BRD 13.12, 14.6): unrelated pre-existing problems a reviewer reported separately (the review record's reported_separately)
+  const seen = new Set(), separate = chain.filter((r) => r?.kind === 'original').flatMap((r) => (Array.isArray(r.reported_separately) ? r.reported_separately : []))
+    .filter((x) => isObj(x) && !seen.has(`${x.path}\n${x.reason}`) && seen.add(`${x.path}\n${x.reason}`));
+  if (separate.length) {
+    out.push('', 'Pre-existing problems reported separately (unrelated to this change and not findings against it; each needs its own follow-up item):');
+    for (const x of capList(separate)) out.push(isOverflow(x) ? `- ${overflowLine(x)}` : `- \`${String(x.path).replace(/`/g, "'")}\`: ${String(x.reason)}`);
+  }
   out.push('');
   const re = S.security?.reassessed;
   out.push('## Security', '', isObj(re) && re.candidate_id === X ? `Security reassessment of this candidate: ${String(re.outcome ?? 'outcome not recorded')}.` : `Security reassessment of this candidate: ${NR}.`);

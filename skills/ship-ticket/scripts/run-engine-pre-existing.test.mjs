@@ -1,5 +1,5 @@
 // ASTF-180 (BRD 13.12, 14.5, 14.6): a pre-existing defect on the touched feature's call path is diagnosed, corrected through a recorded
-// technical deviation (ASTF-133) and verified, to SHIP_READY; an unrelated pre-existing problem is recorded separately and never
+// technical deviation (ASTF-133) and verified, to SHIP_READY; an unrelated pre-existing problem is reported separately (it reaches the PR body) and never
 // billed to the candidate, while an unrelated blocker or major finding stays exactly as strict as before (no gate is relaxed).
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -7,6 +7,7 @@ import { writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview, primaryReview } from './engine-test-fixture.mjs';
+import { publishBody } from './publish-ops.mjs';
 
 const SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown (known limit N7)';
 const ok = (r, msg) => assert.equal(r.status, 0, `${msg ?? ''} ${r.stdout}${r.stderr}`);
@@ -44,16 +45,22 @@ test('P1 a seeded pre-existing defect on an unplanned path of the touched featur
   ok(fx.cli('drive'), 'the corrective work runs');
   assert.equal(crossUserRefused(fx), true, 'verified: the cross-user read is refused now');
   const cand = fx.candidate();
-  // the unrelated pre-existing debt is recorded separately: a minor finding out of scope, with the follow-up as its evidence
-  const unrelated = (severity) => ({ ...passReview('rx-1', cand, { primary: primaryReview(cand, { findings: [{ id: 'U1', severity, path: 'src/legacy.mjs' }] }),
-    reconciliation: { dispositions: [{ finding_id: 'U1', source: 'primary', disposition: 'reject — out of scope', evidence: 'pre-existing and unrelated to the objective: recorded as a separate follow-up' }] } }),
-    deviation_rows: [{ id: 'dev-scope', outcome: 'PASS', evidence: 'the export the objective adds is only safe with the owner compared' }] });
-  const major = fx.gate('review', unrelated('major'));
-  assert.equal(major.out?.code, 'invalid_disposition', `an unrelated major finding is never shipped around: ${major.stdout}`);
-  ok(fx.gate('review', unrelated('minor')));
+  const devRow = { deviation_rows: [{ id: 'dev-scope', outcome: 'PASS', evidence: 'the export the objective adds is only safe with the owner compared' }] };
+  // gates unchanged: once raised as a finding, an unrelated major is never put out of scope
+  const asFinding = { ...passReview('rx-1', cand, { primary: primaryReview(cand, { findings: [{ id: 'U1', severity: 'major', path: 'src/legacy.mjs' }] }),
+    reconciliation: { dispositions: [{ finding_id: 'U1', source: 'primary', disposition: 'reject — out of scope', evidence: 'pre-existing and unrelated; follow-up item FU-1' }] } }), ...devRow };
+  assert.equal(fx.gate('review', asFinding).out?.code, 'invalid_disposition', 'an unrelated major finding is never shipped around');
+  // the unrelated pre-existing debt is reported separately, not as a finding against the candidate (BRD 14.6)
+  const separate = { path: 'src/legacy.mjs', reason: 'pre-existing, unrelated: an exported constant nothing reads Fixes #12', pre_existing: true };
+  ok(fx.gate('review', { ...passReview('rx-1', cand, { primary: primaryReview(cand, { reasoned_exclusions: [separate, { path: 'package.json', reason: 'unchanged manifest' }] }) }), ...devRow }));
   ok(fx.gate('ship-ready', {}));
-  const rec = fx.readState().review_chain.find((r) => r.kind === 'original');
-  assert.deepEqual(rec.findings.map((f) => [f.id, f.disposition]), [['U1', 'reject — out of scope']], 'the unrelated item stays on the record');
+  const S2 = fx.readState(), rec = S2.review_chain.find((r) => r.kind === 'original');
+  assert.deepEqual(rec.findings, [], 'not a finding against the candidate');
+  assert.deepEqual(rec.reported_separately, [{ path: 'src/legacy.mjs', reason: separate.reason }], 'only the pre_existing entry is kept');
+  const body = publishBody({ key: 'T-1', run_id: 'run-1', plan: '.specs/plans/T-1.md' }, { candidate: rec.candidate_id }, { branch: 'b', base: 'main', identity: 'o/r' }, S2, '');
+  assert.match(body, /Pre-existing problems reported separately[^\n]*\n- `src\/legacy\.mjs`: pre-existing, unrelated: an exported constant nothing reads/, body);
+  assert.doesNotMatch(body, /Fixes #12/, 'redacted like the rest of the body: no closing reference');
+  assert.doesNotMatch(body, /unchanged manifest/, 'an ordinary exclusion is not listed');
 });
 
 test('P2 both reviewer briefs of an original (primary and second opinion) put affected call paths and the touched boundary\'s existing controls in scope', async () => {
@@ -65,10 +72,12 @@ test('P2 both reviewer briefs of an original (primary and second opinion) put af
     assert.match(text, /existing controls of every trust boundary it touches/, `${leg} ${kind}`);
     assert.match(text, /recorded technical deviation/, `${leg} ${kind}`);
     assert.match(text, /blocker or major finding is never shipped around/, `${leg} ${kind}`);
+    assert.match(text, /NOT a finding against this candidate/, `${leg} ${kind}`);
   }
+  assert.match(reviewPrompt(t, 'primary', 'original', 'rx-1', { candidate_id: 'c1' }), /"reasoned_exclusions" as \{ "path", "reason" \(what the problem is\), "pre_existing": true \}/);
   assert.doesNotMatch(reviewPrompt(t, 'reconcile', 'original', 'rx-1', { candidate_id: 'c1' }), /call paths it reaches/, 'the reconciler decides disputes only');
-  assert.match(reviewPrompt(t, 'reconcile', 'original', 'rx-1', { candidate_id: 'c1' }), /PRE-EXISTING problem: "fix" when it affects the approved objective[^]*"reject — out of scope"[^]*never put out of scope/,
-    'the reconciler puts an unrelated, non-blocking pre-existing finding out of scope, recorded separately');
+  assert.match(reviewPrompt(t, 'reconcile', 'original', 'rx-1', { candidate_id: 'c1' }), /PRE-EXISTING problem: "fix" when it affects the approved objective[^]*"reject — out of scope"[^]*follow-up tracker item opened for it[^]*never put out of scope/,
+    'the reconciler puts an unrelated, non-blocking pre-existing finding out of scope with the follow-up item review.md requires');
   assert.doesNotMatch(reviewPrompt(t, 'primary', 'confirmation', 'rx-1', { candidate_id: 'c1' }), /call paths it reaches/, 'a confirmation stays targeted');
 });
 
@@ -80,5 +89,9 @@ test('P3 the review wording no longer limits pre-existing problems to an explici
   }
   const vapt = read('vapt/SKILL.md');
   assert.match(vapt, /existing controls/);
-  assert.match(vapt, /recorded separately/);
+  assert.match(vapt, /reported\s+separately/);
+  assert.match(vapt, /an \*\*unchanged\*\* boundary is in scope too\s+when the change alters its behavior: a route, handler or consumer that calls a\s+shared helper/);
+  const review = read('ship-ticket/references/review.md');
+  assert.match(review, /pre_existing: true/);
+  assert.doesNotMatch([read('code-quality/SKILL.md'), read('code-quality/references/review-standard.md'), read('test-quality/SKILL.md'), review].join('\n'), /recorded separately/, 'no claim that nothing backs');
 });

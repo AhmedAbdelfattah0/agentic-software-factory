@@ -372,7 +372,7 @@ opinion does not claim the primary workflow's checklist coverage.
 reviewer_identity
 candidate_id
 reviewed_paths[]
-reasoned_exclusions[]
+reasoned_exclusions[]: path · reason (· pre_existing: true, see "Pre-existing problems")
 coverage_partitions[]: identity · owned paths/rules · outcome
 acceptance_criteria[]: criterion · outcome · evidence
 rule_rows[]: subject_id · outcome · evidence
@@ -383,6 +383,21 @@ findings[]: id · severity · path · quoted evidence · consequence · fix shap
 overflow: true | false
 outcome: PASS | FAIL
 ```
+
+**Pre-existing problems (ASTF-180, BRD 13.12, 14.5, 14.6).** The scope of an original review is
+the change, the call paths it reaches and the existing controls of every trust boundary it touches,
+not only the added lines; never the whole project. A pre-existing problem there that affects the
+approved objective, makes delivery unsafe or prevents a mandatory check is a finding under the
+usual rules: fixed in this run (the repair, or a recorded technical deviation when the fix lies
+outside the planned paths), and a blocker or major is never shipped around. A pre-existing problem
+unrelated to the objective that safe delivery does not need fixed is not a finding against the
+candidate: the primary reports it in `reasoned_exclusions` as `{ path, reason, pre_existing: true }`.
+The review record keeps it (`reported_separately`) and the PR body lists it under "Pre-existing
+problems reported separately", defused like the rest of the body; each needs its own follow-up
+item. The body may be public: a security vulnerability's reason names only its class, never how
+to exploit it (vapt rule 5). When such a problem was instead raised as a finding, the reconciler's
+`reject — out of scope` needs the follow-up tracker item like any other out-of-scope row. No gate
+reads these entries.
 
 **Deviation rows (mandatory when the run recorded a technical deviation).** The original
 review input carries `deviation_rows[]: id · outcome (PASS | FAIL) · evidence`, exactly one row
@@ -497,7 +512,7 @@ Give every finding one disposition:
 |---|---|---|
 | `fix` | a real in-scope defect | affected contract path and planned repair (the row's `approach`, short, is recorded for the RCA) |
 | `reject — factually wrong` | its premise is false | cited code or ticket fact |
-| `reject — out of scope` | real but excluded from this ticket | approved exclusion; a residual within the plan's recorded ship threshold plus the follow-up tracker item opened for it; or the user's same-run answer: queued as its own ticket in this run, or explicitly deferred (a gap the user folds in becomes `fix`) |
+| `reject — out of scope` | real but excluded from this ticket | approved exclusion; a residual within the plan's recorded ship threshold plus the follow-up tracker item opened for it; a pre-existing problem unrelated to the objective that safe delivery does not need fixed (BRD 13.12, 14.6) plus the follow-up tracker item opened for it; or the user's same-run answer: queued as its own ticket in this run, or explicitly deferred (a gap the user folds in becomes `fix`) |
 | `not applicable` | a rule does not fire | named rule ID and applicability evidence |
 | `human waiver` | an `[NN]` invariant would bend | `WAIT_FOR_USER`; never self-approve; not a gate disposition (the gate refuses it) |
 

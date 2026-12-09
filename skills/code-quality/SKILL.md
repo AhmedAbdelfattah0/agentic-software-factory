@@ -243,8 +243,9 @@ Rules:
   plus one row per rule of the project's `.code-quality.md`, each with evidence.
 - **Scope discipline**: the pass verifies the diff and its affected call paths, not the whole
   repo. A pre-existing problem on those paths, or in the existing controls of a boundary the
-  change touches, that affects the task is reported and fixed with it (BRD 13.12, 14.5); an
-  unrelated one is marked `pre-existing` and recorded separately, never billed to the change.
+  change touches, that affects the task or makes delivery unsafe is a finding, fixed with it
+  (BRD 13.12, 14.5). An unrelated one that safe delivery does not need fixed is not a finding
+  against the change: it is marked `pre-existing` and reported separately (BRD 14.6).
   Full findings contract: `references/review-standard.md`.
 
 ---
