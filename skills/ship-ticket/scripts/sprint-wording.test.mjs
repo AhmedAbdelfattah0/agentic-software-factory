@@ -203,7 +203,7 @@ test('extended-run preflight and cold resume', () => {
   has(sprint, 'If either check fails, do not start.');
   has(sprint, 'Before acting on anything outside the run it RE-CHECKS the live tracker status, the PR states and the freshly fetched base; the artifacts win when they disagree.');
   has(sprint, 'A fresh session with no conversation context first lists what is unfinished (`run-engine.mjs list --repo <repo>` and `supervisor.mjs status`, read-only) and reports it; it waits for the user\'s explicit resume only when an owner stop is recorded'); // ASTF-218
-  has(sprint, 'The ONLY owner stop is `supervisor.mjs stop --wave <manifest>` (a signal, Ctrl-C included, is an interruption)');
+  has(sprint, 'An owner stop is `supervisor.mjs stop --wave <manifest>` or a deliberate Ctrl-C of `run` at a terminal (any other signal, or a SIGINT with no terminal on stdin, is an interruption)');
 });
 
 test('SKILL.md additions', () => {

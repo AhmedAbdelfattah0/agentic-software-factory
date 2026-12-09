@@ -1,7 +1,8 @@
 /**
  * ASTF-218 (owner decision, BRD 18.3): work the owner authorized resumes by itself after a crash, an interrupted process or a reboot;
  * an INTENTIONAL owner stop is respected until the owner runs the wave again.
- *  - the owner's stop is `stop` only (a signal is an interruption): tick and sweep settle what already ran and launch nothing; `run` clears it;
+ *  - the owner's stop is `stop`, or a deliberate Ctrl-C at a terminal (any other signal, or SIGINT with no TTY, is an interruption): tick
+ *    and sweep settle what already ran and launch nothing; `run` clears it;
  *  - a job's tick launches nothing while a live `run` of the wave (another process) steps it;
  *  - the wave's two LaunchAgents are registered before the first tick of `run` and removed when the wave is finished or refused,
  *    through an injected launchctl and a temporary home only (`jobsHost`: no test reaches the real launchctl or ~/Library/LaunchAgents);
@@ -134,7 +135,7 @@ function childRun(dir) {
   return { p, closed };
 }
 
-for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) test(`ASTF-218: ${sig} to \`run\` is an interruption, never a stop: nothing is recorded and the job's tick resumes the work without launching it again`, { skip: SKIP, timeout: 120000 }, async (t) => {
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) test(`ASTF-218: ${sig} to \`run\` with no terminal on stdin (background, host-driven) is an interruption, never a stop: nothing is recorded and the job's tick resumes the work without launching it again`, { skip: SKIP, timeout: 120000 }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
   const { p, closed } = childRun(dir);
   t.after(() => { try { p.kill('SIGKILL'); } catch { /* gone */ } });
@@ -149,6 +150,32 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) test(`ASTF-218: ${sig} to \`r
   const r = await tickNotBusy();
   assert.equal(r.out.outcome, 'ticked', JSON.stringify(r.out));
   assert.equal(drives(dir).length, n, 'the running work is not launched again');
+  assert.ok(drives(dir).every((o) => !o.pgid || alive(o.pgid)), 'the launched work was not signalled');
+});
+
+test('ASTF-218 (owner decision): a deliberate Ctrl-C at a terminal (SIGINT, stdin a TTY) is the owner\'s stop: `run` records it and ends; the job\'s next tick launches nothing', { skip: SKIP || (spawnSync('script', ['-q', '/dev/null', 'true']).error ? 'no script(1) for a pseudo-terminal' : false), timeout: 120000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
+  const pidFile = join(dir, 'run.pid'), driverFile = join(dir, 'driver.mjs');
+  writeFileSync(driverFile, `import { writeFileSync } from 'node:fs';
+    const SUP = await import(${JSON.stringify(new URL('./supervisor.mjs', import.meta.url).href)});
+    const H = await import(${JSON.stringify(new URL('./supervisor.test-helper.mjs', import.meta.url).href)});
+    writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+    await SUP.run(H.opts(${JSON.stringify(dir)}), { ...H.worldDeps(${JSON.stringify(dir)}), runPaceMs: 100 });\n`);
+  // script(1) gives the run a pseudo-terminal on stdin, as an owner's shell does (BSD and util-linux spell it differently)
+  const argv = process.platform === 'darwin' ? ['-q', '/dev/null', process.execPath, driverFile] : ['-qec', `${process.execPath} ${driverFile}`, '/dev/null'];
+  const p = spawn('script', argv, { env: { ...process.env, SUP_WORLD: dir }, stdio: ['ignore', 'pipe', 'pipe'] });
+  p.stdout.on('data', () => {}); p.stderr.on('data', () => {});
+  const closed = new Promise((res) => p.once('close', res));
+  t.after(() => { try { p.kill('SIGKILL'); } catch { /* gone */ } try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch { /* gone */ } });
+  await waitFor(() => drives(dir).some((o) => o.state === 'acted' && o.pgid && alive(o.pgid)), 'the run launched its work', { ms: 30000 });
+  const runPid = Number(readFileSync(pidFile, 'utf8'));
+  process.kill(runPid, 'SIGINT');
+  await waitFor(() => { try { process.kill(runPid, 0); return false; } catch { return true; } }, 'the run ended', { ms: 40000 });
+  await closed;
+  assert.ok(Number.isFinite(journal(dir).wave_stop?.at), 'the stop is recorded');
+  const before = launches(dir);
+  assert.equal((await SUP.tick(opts(dir), worldDeps(dir))).out.outcome, 'owner_stopped');
+  assert.equal(launches(dir), before);
   assert.ok(drives(dir).every((o) => !o.pgid || alive(o.pgid)), 'the launched work was not signalled');
 });
 

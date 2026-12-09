@@ -13,9 +13,9 @@
  *   supervisor.mjs run    --wave <manifest> [--state-dir <dir>]   ASTF-152: THE entry of every approved task (a batch of one or N): `tick` repeated
  *                          (and `sweep` now and then) until every ticket is SHIPPED (an Automatic merge: delivered, ASTF-158), Blocked or the batch stalls.
  *                          ASTF-218: before its first tick it registers the wave's two LaunchAgents (macOS) so a crash, an interrupted
- *                          process or a reboot resumes the work by itself; they are removed once every ticket has ended. A signal (Ctrl-C
- *                          included) is an interruption, never a stop. `run` clears a recorded stop
- *   supervisor.mjs stop   --wave <manifest> [--state-dir <dir>]   ASTF-218: the ONLY owner stop: ticks settle, nothing new starts; kills nothing
+ *                          process or a reboot resumes the work by itself; they are removed once every ticket has ended. A deliberate Ctrl-C
+ *                          at a terminal records the owner's stop; any other signal is an interruption. `run` clears a recorded stop
+ *   supervisor.mjs stop   --wave <manifest> [--state-dir <dir>]   ASTF-218: the owner's stop: ticks settle, nothing new starts; kills nothing
  *   supervisor.mjs tick   --wave <manifest> [--state-dir <dir>]   one-shot, under the journal lock (a held lock is a no-op)
  *   supervisor.mjs status --wave <manifest> [--state-dir <dir>] [--format text]   read-only: the operator view; `text` is the plain-language report (ASTF-169)
  *   supervisor.mjs sweep  --wave <manifest> [--state-dir <dir>]   recovery and duration telemetry, never under the journal lock
@@ -112,6 +112,7 @@ import { recompute, obligations } from './engine-classification.mjs'; // ASTF-13
 import { basename, dirname, join, resolve, isAbsolute, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
+import { isatty } from 'node:tty';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
@@ -3273,6 +3274,9 @@ export function waveFinished(doc, out) {
 export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR(), jobs = null }, depsIn = {}) {
   const pinnedRun = await waveRuntimeRun(manifestPath, stateDir, depsIn); // ASTF-213: the whole command goes to the pinned copy, as tick and sweep do (before run adds its own newRun)
   if (pinnedRun) return pinnedRun;
+  // ASTF-218 (owner decision): a deliberate Ctrl-C at a terminal is the owner's stop: recorded (as `stop` records it), then `run` ends.
+  // SIGINT without a terminal on stdin, and every other signal, stay interruptions the jobs resume (no handler: the default)
+  if (isatty(0)) process.once('SIGINT', () => { process.on('SIGINT', () => {}); recordWaveStop({ manifestPath, stateDir }, depsIn).then((x) => x, (e) => ({ out: { reason: e.message } })).then((x) => { process.stderr.write(`supervisor: ${JSON.stringify(x.out)}\n`); process.exit(130); }); });
   const sleep = depsIn.sleep ?? delay, pace = Number.isFinite(depsIn.runPaceMs) ? depsIn.runPaceMs : RUN_PACE_MS;
   const callDeps = { ...depsIn }; delete callDeps.sleep; delete callDeps.runPaceMs; delete callDeps.closeTracker; delete callDeps.warn; delete callDeps.report; delete callDeps.reportIntervalMs;
   // ASTF-168: a day-long hold never ends `run`, so the tick's `long_hold` flag is said once per ticket while it waits (retries unchanged)
@@ -3643,10 +3647,10 @@ async function waveRuntimeRun(manifestPath, stateDir, deps = {}) {
   let stdout = '';
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (d) => { if (stdout.length < OUTPUT_CAP * 16) stdout += d; });
-  // a terminal Ctrl-C reaches the child twice (its process group and this forward): harmless, the supervisor installs no SIGINT handler
-  // (ASTF-218: a signal is an interruption, never the owner's stop; `stop` is)
+  // a terminal Ctrl-C reaches the child twice (its process group and this forward): harmless, the child (stdin not a terminal) installs no SIGINT handler.
+  // ASTF-218: here, with a terminal on stdin, Ctrl-C is the owner's stop: recorded first, then forwarded; any other signal is only forwarded
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'], forward = (sig) => { try { child.kill(sig); } catch { /* already gone */ } };
-  const handlers = signals.map((sig) => { const f = () => forward(sig); process.on(sig, f); return [sig, f]; });
+  const handlers = signals.map((sig) => { const f = () => (sig === 'SIGINT' && isatty(0) ? recordWaveStop({ manifestPath, stateDir }).catch(() => null).finally(() => forward(sig)) : forward(sig)); process.on(sig, f); return [sig, f]; });
   try {
     const [status, signal] = await new Promise((resolveExit) => { child.once('error', () => resolveExit([null, 'spawn_error'])); child.once('close', (c, sg) => resolveExit([c, sg])); });
     return handoverResult(stdout, status, signal, h.found, 'run');
@@ -3811,8 +3815,8 @@ export function clearPredecessorBlock(J, key, S, runId) {
 /** ASTF-218: how long a stop waits for a tick that holds the journal (a tick holds it briefly; one attempt fails `journal_busy`). */
 export const STOP_WAIT_MS = 30000;
 /**
- * ASTF-218: record the owner's intentional stop of the wave, the ONLY stop (`supervisor.mjs stop`; a signal is an interruption, which
- * the jobs resume): `wave_stop = { at }` in the journal, under its lock. While it is recorded, tick (the LaunchAgent) only settles what
+ * ASTF-218: record the owner's intentional stop of the wave, by `supervisor.mjs stop` or a deliberate Ctrl-C of `run` at a terminal (any other
+ * signal is an interruption, which the jobs resume): `wave_stop = { at }` in the journal, under its lock. While it is recorded, tick (the LaunchAgent) only settles what
  * already ran and launches nothing; `run` (the owner's explicit resume) clears it. Kills nothing. Idempotent: an existing stop keeps its
  * time. Handed to the wave's pinned copy as tick and sweep are; a copy older than ASTF-218 cannot honor it and says so.
  */

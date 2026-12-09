@@ -1027,12 +1027,13 @@ message look like completion.
   nothing outside until the owner asks to resume. Otherwise the work is already resuming:
   report, never wait, and run `supervisor.mjs run --wave <manifest>` yourself (on any OS; it
   repeats no stage). A crash, an interrupted
-  process, a signal (Ctrl-C included) or a reboot is no stop. The wave's LaunchAgents resume
+  process, a host's kill or signal (SIGTERM, SIGHUP, SIGKILL, a SIGINT with no terminal) or a
+  reboot is no stop; a deliberate Ctrl-C of `run` at a terminal is the owner's stop. The wave's LaunchAgents resume
   it between sessions: macOS only, only after login, and only for a run pinned
   to a Factory copy at or after ASTF-218; on any other host the session's `run` is the
   resume. Never ask the user to repeat the task or to approve an approved plan again.
-- **The user says stop:** run `supervisor.mjs stop --wave <manifest>` (the only owner stop;
-  it kills nothing already running). Its `owner_stopped` result is **WAIT_FOR_USER**: never
+- **The user says stop:** run `supervisor.mjs stop --wave <manifest>` (an owner stop, like
+  a deliberate Ctrl-C of `run` at a terminal; it kills nothing already running). Its `owner_stopped` result is **WAIT_FOR_USER**: never
   run `run` again until the user asks to resume. A result saying the pinned copy cannot
   honor stop means the wave was NOT stopped: tell the user.
 - **Active execution** (BRD 18.4): a lost notification, a context compaction, an
