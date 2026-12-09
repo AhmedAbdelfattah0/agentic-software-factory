@@ -65,11 +65,13 @@ export function claudeRoleArgs(readOnly, billing, env = process.env, platform = 
   const args = ['--setting-sources', readOnly ? 'project' : 'user,project', ...(readOnly ? ['--strict-mcp-config'] : [])];
   if (Object.keys(settings).length) {
     const json = JSON.stringify(settings);
-    // only a Windows .cmd shim takes no JSON argument: the same settings then go in a private file
-    if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(resolveWindowsCommand('claude', env))) args.push('--settings', json);
+    // On Windows the settings always go in a private file: whether `claude` is a .cmd shim (which takes no JSON argument) is
+    // decided where it is spawned, not here, and a quoted JSON argument is not portable there. The long form of the temp
+    // folder is used (a runner's 8.3 name, RUNNER~1, is not a safe shim argument; spawnSpec refuses what remains unsafe).
+    if (platform !== 'win32') args.push('--settings', json);
     else {
-      const file = join(tmpdir(), `ship-ticket-agent-${createHash('sha256').update(json).digest('hex').slice(0, 16)}.json`).replaceAll('\\', '/');
-      if (!SAFE_ARG.test(file)) fail('claude: the temp folder path cannot be passed to a Windows shim; set TEMP to a path without spaces');
+      let dir = tmpdir(); try { dir = realpathSync.native(dir); } catch { /* keep the given path */ }
+      const file = join(dir, `ship-ticket-agent-${createHash('sha256').update(json).digest('hex').slice(0, 16)}.json`).replaceAll('\\', '/');
       writeFileSync(file, json, { mode: 0o600 });
       args.push('--settings', file);
     }

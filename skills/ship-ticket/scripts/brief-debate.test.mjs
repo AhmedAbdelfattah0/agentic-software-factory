@@ -1375,9 +1375,11 @@ test('[rr3-B2] inherited GIT_* overrides are scrubbed and the workdir must be a 
 
 test('[rr3-B4] the pinned CLI must report a non-empty version that the relay reports too', { skip: POSIX_ONLY }, (t) => {
   const f = probeFixture(t);
-  const out = JSON.parse(probe({ ...f, codex: '/usr/bin/true' }, 'ok').stdout);
+  const silent = join(f.d, 'silent-codex'); // exits 0 and prints no version, on every OS (GNU `true --version` prints one)
+  writeFileSync(silent, '#!/bin/sh\nexit 0\n'); chmodSync(silent, 0o755);
+  const out = JSON.parse(probe({ ...f, codex: silent }, 'ok').stdout);
   assert.equal(out.codex_route.dispatch.result, 'fail', JSON.stringify(out.codex_route.dispatch));
-  assert.equal(B.classifyProbe({ relay_present: true, codex_version: { status: 0, version: '', path: '/usr/bin/true' }, login: { status: 0 }, nonce: 'n',
+  assert.equal(B.classifyProbe({ relay_present: true, codex_version: { status: 0, version: '', path: silent }, login: { status: 0 }, nonce: 'n',
     dispatch: { result: { status: 'completed', threadId: 't', sandbox: 'read-only', codexVersion: '', finalMessage: PROBE_MSG('n') } } }).dispatch.result, 'fail', 'an empty version fails closed');
 });
 

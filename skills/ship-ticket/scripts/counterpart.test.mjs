@@ -13,6 +13,17 @@ const CLI = join(dirname(fileURLToPath(import.meta.url)), 'counterpart.mjs');
 const POSIX_ONLY = process.platform === 'win32' && 'the fake codex is a POSIX script';
 const tmp = (t) => { const d = realpathSync(mkdtempSync(join(tmpdir(), 'counterpart-'))); t.after(() => rmSync(d, { recursive: true, force: true })); return d; };
 
+test('claude on Windows: the settings are always a file argument, whichever environment finds the shim (a .cmd takes no JSON)', (t) => {
+  const d = tmp(t);
+  for (const env of [{ HOME: d }, { HOME: d, PATH: d, PATHEXT: '.CMD' }]) {
+    const args = claudeRoleArgs(false, 'subscription', env, 'win32');
+    const file = args[args.indexOf('--settings') + 1];
+    assert.ok(/^[A-Za-z0-9_.,:=@%+\/\[\]-]+$/.test(file) && file.endsWith('.json'), `a plain path, not JSON: ${file}`);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).permissions.deny, ['Bash(git commit:*)', 'Bash(git push:*)']);
+    rmSync(file, { force: true });
+  }
+});
+
 test('claude: a builder keeps the person\'s environment, may not deliver and runs the router\'s model; a reviewer may only read', (t) => {
   const d = tmp(t);
   mkdirSync(join(d, '.claude'));
