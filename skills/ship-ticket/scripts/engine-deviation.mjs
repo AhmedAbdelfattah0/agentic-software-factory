@@ -201,6 +201,16 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
     Object.assign(r, { state: 'replaced', reason: `replaced by deviation ${d.id}` });
     takeJudgments(id);
   }
+  // ASTF-216 (E2): a failed RCA remedy's out-of-scope judgment whose stray paths the node now owns is taken, as a covered latch is (retained)
+  // (its edits are then all authorized: no drift, as for a remedy that wrote only inside its paths, engine-attempts.mjs record)
+  for (const r of S.repairs.filter(x => x.kind === 'rca' && x.state === 'failed' && x.outside?.length && x.outside.every(p => owns(S, p, n.writes, null, d.node)))) {
+    takeJudgments(r.id);
+    if (fingerprints) for (const [id, x] of Object.entries(S.nodes)) {
+      if (!x.fps) continue;
+      const now = fingerprints(Object.keys(x.fps)), drifted = Object.keys(x.fps).filter(p => x.fps[p] !== now[p]);
+      if (drifted.length && drifted.every(p => (r.changed ?? []).includes(p))) { retained.push({ node: id, fps: x.fps, rebound: drifted }); x.fps = now; }
+    }
+  }
   if (S.security?.reapproval && latchCovered(S, n.writes)) {
     retained.push({ reapproval: S.security.reapproval });
     delete S.security.reapproval;
@@ -511,6 +521,8 @@ export function deviationRequests(S) {
   for (const r of S.repairs ?? []) {
     const q = r?.deviation_request;
     if (r?.state === 'failed' && r.kind !== 'rca' && isObj(q) && q.paths?.length && q.paths.every(exactRel) && typeof r.promptFile === 'string') out.push({ node: nodeOf(r.writes ?? q.paths), paths: [...q.paths], cause: q.cause, replaces: r.id, brief: r.promptFile });
+    // an RCA remedy's stray writes: a paths-only request (the remedy itself is superseded by the next RCA, engine-rca.mjs, once they are covered)
+    else if (r?.state === 'failed' && r.kind === 'rca' && r.outside?.length && r.outside.every(exactRel) && S.judgments.some(j => j.node === r.id)) out.push({ node: nodeOf(r.outside), paths: [...r.outside], cause: 'repair_outside_findings' });
   }
   const basis = S.security?.reapproval?.basis;
   if (Array.isArray(basis) && basis.length && basis.every(b => b?.kind === 'out-of-plan-path' && exactRel(b.path))) out.push({ node: nodeOf(basis.map(b => b.path)), paths: uniq(basis.map(b => b.path)), cause: 'out_of_plan_path' });

@@ -1170,7 +1170,7 @@ supervised run the review stops `candidate_moved`, `confirmation_fail`, `review_
 `unit_review_terminal` are one factory corrective deviation each (ASTF-216 E2, `supervisor.mjs`): its work, then the original
 review the deviation authorizes (a unit's: released by that work, `engine-unit-review.mjs` `fixId`); no RETRY is asked. Corrective
 work that left the FAILed candidate unchanged gets the next corrective deviation (a changed approach), never an owner stop. A
-failed review repair that wrote outside its write set, and a `security_reapproval` latch whose whole basis is out-of-plan paths,
+failed review repair that wrote outside its write set, a failed RCA remedy's stray paths (then the next RCA supersedes it), and a `security_reapproval` latch whose whole basis is out-of-plan paths,
 are `deviation_requests` (`engine-deviation.mjs`) the supervisor records like a builder's; reassess then judges the new contract. A code the table does
 not list is a Factory defect (BRD 21.5, 21.6): the ticket is stepped, and when no step consumes the code it is parked under
 that code, recomputed every tick and named in the tick output (ASTF-216: `wave.mjs` `ownerJudgment` holds the Owner rows,

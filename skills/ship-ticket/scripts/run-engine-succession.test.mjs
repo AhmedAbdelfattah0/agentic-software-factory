@@ -31,6 +31,7 @@ import { findingRecurrence } from './gate.mjs';
 import { validateEngineDag } from './engine-dag.mjs';
 import { tmpDir } from './lib/test-tmp.test-helper.mjs';
 
+const J = JSON.stringify;
 const SKIP = POSIX ? false : 'POSIX process groups (Windows quiescence is unknown)';
 /** win32: symlinks need privileges, there is no exec bit, and file systems are case-insensitive by default (D-RED export semantics are POSIX-only). */
 const FS_SKIP = POSIX ? false : 'platform_unsupported: POSIX file semantics (symlinks, exec bit, case-sensitive names) on win32';
@@ -1672,7 +1673,7 @@ test('P4-16d idempotence: after the renewal the next drive is a no-op; a done re
   ok(g.gate('ship-ready', {}));
 });
 
-for (const exit of [0, 1]) test(`ASTF-137: a remedy that writes OUTSIDE its write set (exit ${exit}) is the owner's (a standing judgment, nothing rebound), never recovered by a new RCA as valid work`, { skip: SKIP }, (t) => {
+for (const exit of [0, 1]) test(`ASTF-137, ASTF-216 (E2): a remedy that writes OUTSIDE its write set (exit ${exit}) stands judged until a recorded factory deviation covers its stray paths; then the existing supersede path runs one new RCA (never one beside an open remedy)`, { skip: SKIP }, (t) => {
   const { fx } = run(t, { behaviour: { r: { write: { 'spec/red.test.mjs': spec() } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } }, fix: { write: { 'src/impl.mjs': IMPL_V2 + '// fix 1\n' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.gate('red', { node: 'r', command: 'unit' })); ok(fx.cli('drive'));
   ok(fx.gate('review', failReview('rx1', candidate(fx, stateOf(fx)), 'src/impl.mjs', fx.prompt('fix'), { distinct: true, approach: 'patch the formatter' })), 'round 1 FAIL');
@@ -1686,5 +1687,28 @@ for (const exit of [0, 1]) test(`ASTF-137: a remedy that writes OUTSIDE its writ
   fx.cli('drive');
   assert.equal(stateOf(fx).repairs.find(r => r.id === id).state, 'failed');
   assert.ok(fx.cli('status').out.judgments.some(j => ['repair_outside_findings', 'ownership_violation'].includes(j.code)), 'the out-of-scope write stands as the owner\'s judgment: ' + JSON.stringify(fx.cli('status').out.judgments));
-  assert.equal(gateRca(fx, RCA({ remedy: 'invalidate the cache at the producer and add a regression spec' })).out.code, 'rca_remedy_outside', 'and no new RCA supersedes it');
+  const RCA2 = RCA({ remedy: 'invalidate the cache at the producer and add a regression spec', paths: ['src/impl.mjs', 'src/elsewhere.mjs'] });
+  assert.equal(gateRca(fx, RCA2).out.code, 'rca_remedy_outside', 'no new RCA supersedes it while its stray paths are uncovered');
+  // ASTF-216 (E2): the stray paths are a Factory deviation request; the deviation covers them and takes the remedy's judgment (retained)
+  const q = fx.cli('status').out.deviation_requests;
+  assert.deepEqual(q, [{ node: 'impl', paths: ['src/elsewhere.mjs'], cause: 'repair_outside_findings' }], J(q));
+  const file = join(fx.root, 'dev-stray.json');
+  writeFileSync(file, J({ id: 'dev-stray', objective: stateOf(fx).plan_digest, authorized_by: 'factory:supervisor', reason: 'the remedy needs src/elsewhere.mjs', node: q[0].node, paths: q[0].paths }));
+  ok(fx.cli('deviate', { input: file }));
+  const st = fx.cli('status').out;
+  assert.ok(!st.judgments.some(j => j.node === id), J(st.judgments));
+  assert.equal(st.deviation_requests, undefined, 'answered');
+  assert.ok(stateOf(fx).deviations[0].retained.some(x => x.judgment?.node === id), 'the judgment is retained in the record');
+  const rec2 = gateRca(fx, RCA2);
+  ok(rec2, rec2.stdout);
+  assert.equal(stateOf(fx).repairs.find(r => r.id === id).state, 'cancelled', 'the failed remedy is superseded');
+  assert.equal(stateOf(fx).repairs.filter(r => r.kind === 'rca' && !['cancelled', 'replaced'].includes(r.state)).length, 1, 'one open remedy');
+  assert.equal(gateRca(fx, RCA({ remedy: 'yet another remedy beside it, other words' })).out.code, 'rca_pending', 'never a second RCA beside it');
+  // the new remedy is carried out, the formerly stray path now inside its write set
+  const id2 = rec2.out.record.id;
+  writeFileSync(stateOf(fx).repairs.find(r => r.id === id2).promptFile, 'NODE=remedy2\n');
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')), remedy2: { write: { 'src/impl.mjs': IMPL_V2 + '// remedy 2\n', 'src/elsewhere.mjs': 'export const x = 2;\n' } } });
+  const dr = fx.cli('drive');
+  assert.equal(stateOf(fx).repairs.find(r => r.id === id2).state, 'done', dr.stdout.slice(0, 1500));
+  assert.ok(!fx.cli('status').out.judgments.some(j => ['repair_outside_findings', 'ownership_violation'].includes(j.code)));
 });
