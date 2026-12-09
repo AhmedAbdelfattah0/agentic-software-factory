@@ -3499,7 +3499,7 @@ function waveRuntime(cmd, manifestPath, stateDir, deps = {}) {
   if (!h || h.refusal) return h?.refusal ?? null;
   const r = spawnSync(process.execPath, handoverArgv(h.found, cmd, manifestPath, stateDir),
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], env: process.env, maxBuffer: OUTPUT_CAP * 16 });
-  return handoverResult(r.stdout, r.status, r.signal, h.found);
+  return handoverResult(r.stdout, r.status, r.signal, h.found, cmd);
 }
 /** The part of the handover every command shares: null (run here), { refusal }, or { found } (the pinned copy to run). */
 function handoverTarget(manifestPath, deps) {
@@ -3515,11 +3515,11 @@ function handoverTarget(manifestPath, deps) {
   return { found };
 }
 const handoverArgv = (found, cmd, manifestPath, stateDir) => [join(found.dir, 'scripts', 'supervisor.mjs'), cmd, '--wave', manifestPath, '--state-dir', stateDir];
-function handoverResult(stdout, status, signal, found) {
+function handoverResult(stdout, status, signal, found, cmd) {
   let out = null;
   try { out = JSON.parse(stdout); } catch { /* reported below */ }
   return out ? { code: typeof status === 'number' ? status : 2, out }
-    : { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'handover_failed', reason: `the pinned supervisor at ${found.dir} gave no result (exit ${status ?? signal}); a run pinned to a copy older than this command cannot take it over` } };
+    : { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'handover_failed', reason: `the pinned supervisor at ${found.dir} gave no result (exit ${status ?? signal})${cmd === 'run' ? '; a run pinned to a copy older than this command cannot take it over' : ''}` } };
 }
 /**
  * ASTF-213: `run` lasts as long as the wave, so its handover keeps the process lifetime: the pinned copy runs asynchronously and
@@ -3533,11 +3533,12 @@ async function waveRuntimeRun(manifestPath, stateDir, deps = {}) {
   let stdout = '';
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (d) => { if (stdout.length < OUTPUT_CAP * 16) stdout += d; });
+  // a terminal Ctrl-C reaches the child twice (its process group and this forward): harmless, the supervisor installs no SIGINT handler
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'], forward = (sig) => { try { child.kill(sig); } catch { /* already gone */ } };
   const handlers = signals.map((sig) => { const f = () => forward(sig); process.on(sig, f); return [sig, f]; });
   try {
     const [status, signal] = await new Promise((resolveExit) => { child.once('error', () => resolveExit([null, 'spawn_error'])); child.once('close', (c, sg) => resolveExit([c, sg])); });
-    return handoverResult(stdout, status, signal, h.found);
+    return handoverResult(stdout, status, signal, h.found, 'run');
   } finally { for (const [sig, f] of handlers) process.removeListener(sig, f); }
 }
 
