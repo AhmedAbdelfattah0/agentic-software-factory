@@ -1496,7 +1496,7 @@ is no prune.
 Compatible tickets share one instance. Nothing new is built for it: a DAG node's `resources` name may end in `:R` (a shared read;
 without it the name is exclusive, as before). The scheduler runs two readers of one name together and serializes a reader against
 its writer; the supervisor's launch claims a `:R` name shared and every other declared name for writing. For a service `<key>`
-(a safe id naming the image and its configuration, unique on the host):
+(a safe id of up to 80 characters naming the image and its configuration, unique on the host):
 
 | What | Convention |
 |---|---|
@@ -1512,8 +1512,10 @@ only and refuses an `svc-` run. At teardown each ticket runs `host-admit.mjs ser
 services it used; it takes the exclusive claim on `docker:<key>`, so any user holds it (exit 75, the holders named, nothing
 removed), a dead holder's claim is reclaimed on proof as for any claim, and the last ticket's teardown removes the service.
 A ticket uses the service for as long as the supervisor drives it, not only while a command runs: the supervisor holds a read
-lease on each `docker:<key>` the ticket declares `:R` (and not also exclusive) from its first tick until the ticket's cleanup is
-done (`leasePass`), so a peer's teardown between two of its commands finds the service in use.
+lease (under `supervisor run`; a one-shot `tick` ends with its process) on each `docker:<key>` the ticket declares `:R` (and not
+also exclusive) from its first tick until the ticket's SHIP_READY is recorded (`leasePass`), so a peer's teardown between two of its
+commands finds the service in use. The ticket's own teardown meets no lease of its own once SHIP_READY is recorded; run before
+that tick it exits 75 naming the lease, and is run again.
 
 Limits, accepted: a ticket parked for the owner (the supervisor ended) holds no lease and a peer's teardown may then remove the
 service, which its next start step recreates (it is test infrastructure holding no evidence or work of record); within one run

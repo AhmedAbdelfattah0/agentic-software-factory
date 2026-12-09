@@ -424,7 +424,7 @@ export function peakSampler({ loadavg = osLoadavg, intervalMs = 5000 } = {}) {
   return { stop: () => { clearInterval(timer); take(); return { ...m }; } };
 }
 
-const SERVICE_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const SERVICE_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/; // `lock:<key>-start` and `docker:<key>` stay within the 100-character opaque names
 /**
  * ASTF-179 (BRD 8.5, 8.6, 15.8): remove a SHARED service (containers labelled owner + run `svc-<key>`) only when no ticket still
  * uses it. A ticket that uses the service holds an `R` claim on `docker:<key>` (readers share, so compatible tickets share one

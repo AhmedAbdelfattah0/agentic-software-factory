@@ -121,6 +121,7 @@ test('fail closed: an unreadable claim record keeps the service; an unsafe key i
   assert.deepEqual([r.kept, r.removed, r.held_by], [true, 0, ['mystery']], 'a holder that cannot be read is charged, never assumed gone');
   assert.deepEqual(fake.removed(), []);
   await assert.rejects(cleanupSharedService({ dir, owner: OWNER, key: '../x', dryRun: false, spawn: fake.spawn }), /host_claim_invalid/);
+  await assert.rejects(cleanupSharedService({ dir, owner: OWNER, key: 'k'.repeat(81), dryRun: false, spawn: fake.spawn }), /host_claim_invalid/, 'a key whose start lock would pass the 100-character opaque name is refused');
 });
 
 test('host-admit service-cleanup: dry run lists, a held service exits 75 with the users named, a free one is removed with --apply', { skip: SKIP }, async (t) => {
@@ -163,10 +164,13 @@ test('through the real launch command: two tickets run against one service toget
 
 test('the supervisor holds the ticket\'s read lease between its commands: a peer\'s service cleanup waits until the ticket is cleaned up', { skip: SKIP }, async (t) => {
   const dir = tmp(t), fake = fakeDocker([{ ...SVC }]);
-  const J = { doc: { ship_ready: {} } };
+  const J = { doc: { ship_ready: {}, ops: {} } };
   const manifest = { tickets: [{ key: 'T1', run_id: 'r1', resources: [`docker:${KEY}:R`, 'db:mig', `docker:solo:R`, 'docker:solo'] }] };
   assert.deepEqual(leaseNames(manifest.tickets[0]), [`docker:${KEY}`], 'a name the ticket also holds exclusive is not leased (it would block the ticket itself)');
   const deps = { lease: { acquire: (opId, resource) => claim({ dir, opId, cls: 'light', weight: 0, resources: [{ resource, mode: 'R' }] }), release: (opId) => releaseClaim({ dir, opId }) } };
+  await leasePass(J, manifest, deps);
+  assert.equal(existsSync(join(dir, 'claims')) ? readdirSync(join(dir, 'claims')).length : 0, 0, 'a ticket with no work under way (a waiting dependent) holds no lease');
+  J.doc.ops.o1 = { ticket: 'T1' };
   await leasePass(J, manifest, deps);
   await leasePass(J, manifest, deps); // a second tick does not take it twice
   assert.equal(readdirSync(join(dir, 'claims')).length, 1);
@@ -174,9 +178,9 @@ test('the supervisor holds the ticket\'s read lease between its commands: a peer
   const held = await cleanupSharedService({ dir, owner: OWNER, key: KEY, dryRun: false, spawn: fake.spawn });
   assert.deepEqual([held.kept, held.removed], [true, 0]);
   assert.equal(held.held_by.length, 1);
-  J.doc.ship_ready.T1 = { cleanup: { outcome: 'cleaned' } };
+  J.doc.ship_ready.T1 = { shipped: false };
   await leasePass(J, manifest, deps);
-  assert.deepEqual(readdirSync(join(dir, 'claims')), [], 'released once the ticket is cleaned up');
+  assert.deepEqual(readdirSync(join(dir, 'claims')), [], 'released once SHIP_READY is recorded, so the last ticket\'s own teardown is not held by its own lease');
   const gone = await cleanupSharedService({ dir, owner: OWNER, key: KEY, dryRun: false, spawn: fake.spawn });
   assert.deepEqual([gone.kept, gone.removed], [false, 1]);
 });
