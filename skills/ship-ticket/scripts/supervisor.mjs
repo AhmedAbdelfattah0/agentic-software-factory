@@ -98,7 +98,7 @@
 import { examSubjects, probeRunner, owedProbes } from './engine-adversarial.mjs';
 import { qualityRowsOn, QUALITY_BRIEF } from './engine-quality.mjs'; // ASTF-167
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync, lstatSync, openSync, closeSync, fstatSync, statSync, constants as FS } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { scrubbedGitEnv, strictGitEnv } from './lib/git-env.mjs';
 import { createHash } from 'node:crypto';
 import { sameReviewer, builtBy, canonicalProvider, reviewPair } from './gate.mjs';
@@ -3228,7 +3228,7 @@ export function deliveryOf(r, obs) {
  * -> { code: 0 every ticket delivered | 3 a tracker closure is due | 2 any other end, out: { outcome: 'settled' | 'tracker_due' | 'stalled' | 'busy' | 'refused', tickets, reasons } }
  */
 export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
-  const pinnedRun = waveRuntime('run', manifestPath, stateDir, depsIn); // ASTF-213: the whole command goes to the pinned copy, as tick and sweep do (before run adds its own newRun)
+  const pinnedRun = await waveRuntimeRun(manifestPath, stateDir, depsIn); // ASTF-213: the whole command goes to the pinned copy, as tick and sweep do (before run adds its own newRun)
   if (pinnedRun) return pinnedRun;
   const sleep = depsIn.sleep ?? delay, pace = Number.isFinite(depsIn.runPaceMs) ? depsIn.runPaceMs : RUN_PACE_MS;
   const callDeps = { ...depsIn }; delete callDeps.sleep; delete callDeps.runPaceMs; delete callDeps.closeTracker; delete callDeps.warn; delete callDeps.report; delete callDeps.reportIntervalMs;
@@ -3495,7 +3495,15 @@ export function installPlan({ manifestPath, stateDir, home = homedir(), remove =
  * are pinned to SEVERAL versions or whose state cannot be read: nothing is settled, admitted or written then.
  */
 function waveRuntime(cmd, manifestPath, stateDir, deps = {}) {
-  const refused = (code, reason) => ({ code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, reason } });
+  const h = handoverTarget(manifestPath, deps);
+  if (!h || h.refusal) return h?.refusal ?? null;
+  const r = spawnSync(process.execPath, handoverArgv(h.found, cmd, manifestPath, stateDir),
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], env: process.env, maxBuffer: OUTPUT_CAP * 16 });
+  return handoverResult(r.stdout, r.status, r.signal, h.found);
+}
+/** The part of the handover every command shares: null (run here), { refusal }, or { found } (the pinned copy to run). */
+function handoverTarget(manifestPath, deps) {
+  const refused = (code, reason) => ({ refusal: { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, reason } } });
   const older = takeoverRuntimeProblem(manifestPath, import.meta.url); // ASTF-173: never handed to a version that cannot take it over
   if (older) return refused(older.code, older.problems[0].detail);
   let found;
@@ -3504,11 +3512,33 @@ function waveRuntime(cmd, manifestPath, stateDir, deps = {}) {
   // the copy runs as a child with only the manifest and state dir: a library caller's injected dependencies would be lost
   if (Object.keys(deps).length) return refused('handover_with_overrides', `this wave runs on the Factory version at ${found.dir}; `
     + 'a call with injected dependencies is made from that copy (its supervisor.mjs), never handed over without them');
-  const r = spawnSync(process.execPath, [join(found.dir, 'scripts', 'supervisor.mjs'), cmd, '--wave', manifestPath, '--state-dir', stateDir],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], env: process.env, maxBuffer: OUTPUT_CAP * 16 });
+  return { found };
+}
+const handoverArgv = (found, cmd, manifestPath, stateDir) => [join(found.dir, 'scripts', 'supervisor.mjs'), cmd, '--wave', manifestPath, '--state-dir', stateDir];
+function handoverResult(stdout, status, signal, found) {
   let out = null;
-  try { out = JSON.parse(r.stdout); } catch { /* reported below */ }
-  return out ? { code: typeof r.status === 'number' ? r.status : 2, out } : refused('handover_failed', `the pinned supervisor at ${found.dir} gave no result (exit ${r.status ?? r.signal})`);
+  try { out = JSON.parse(stdout); } catch { /* reported below */ }
+  return out ? { code: typeof status === 'number' ? status : 2, out }
+    : { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'handover_failed', reason: `the pinned supervisor at ${found.dir} gave no result (exit ${status ?? signal}); a run pinned to a copy older than this command cannot take it over` } };
+}
+/**
+ * ASTF-213: `run` lasts as long as the wave, so its handover keeps the process lifetime: the pinned copy runs asynchronously and
+ * SIGINT/SIGTERM/SIGHUP sent to this process are forwarded to it, so stopping the installed CLI never orphans a run that still
+ * holds the journal. Same contract as waveRuntime: null, or { code, out }.
+ */
+async function waveRuntimeRun(manifestPath, stateDir, deps = {}) {
+  const h = handoverTarget(manifestPath, deps);
+  if (!h || h.refusal) return h?.refusal ?? null;
+  const child = spawn(process.execPath, handoverArgv(h.found, 'run', manifestPath, stateDir), { stdio: ['ignore', 'pipe', 'inherit'], env: process.env });
+  let stdout = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (d) => { if (stdout.length < OUTPUT_CAP * 16) stdout += d; });
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'], forward = (sig) => { try { child.kill(sig); } catch { /* already gone */ } };
+  const handlers = signals.map((sig) => { const f = () => forward(sig); process.on(sig, f); return [sig, f]; });
+  try {
+    const [status, signal] = await new Promise((resolveExit) => { child.once('error', () => resolveExit([null, 'spawn_error'])); child.once('close', (c, sg) => resolveExit([c, sg])); });
+    return handoverResult(stdout, status, signal, h.found);
+  } finally { for (const [sig, f] of handlers) process.removeListener(sig, f); }
 }
 
 /**
