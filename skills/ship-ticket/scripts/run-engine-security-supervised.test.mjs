@@ -870,12 +870,12 @@ test('C16 a mandatory verification that is missing is Not Verified and does not 
   assert.ok(!shipped(fx));
 });
 
-test('C15 supervised: a control correction that changes nothing Blocks the ticket with the evidence, never ships and never loops', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
+test('C15 supervised: a control correction that changes nothing parks the ticket with the evidence (ASTF-215: never a Block), never ships and never loops', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
   const fx = secRun(t, broken, { runners: [], checks: ALL_UNIT });
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const { until, Jd, trail } = await supervise(t, fx);
-  assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 80), `blocked: ${trail()}`);
-  assert.match(Jd().blocked['T-1'].code, /^proof_correction_no_/, trail());
+  const { until, Jd, trail, parked } = await supervise(t, fx);
+  assert.ok(await until(() => /^proof_correction_no_/.test(parked() ?? ''), 80), `parked: ${trail()}`);
+  assert.deepEqual(Jd().blocked, {}, trail());
   assert.ok(!shipped(fx));
 });
 
@@ -950,12 +950,12 @@ test('U2 supervised: a scanner script the repository lacks is corrected by the F
   assert.ok(S.review_chain.find((r) => r.kind === 'original').deviation_rows.some((r) => r.id === d.id), 'the reviewer judged the correction');
 });
 
-test('U3 supervised: a repository scanner nothing makes runnable never ships; the ticket is Blocked with the evidence', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+test('U3 supervised: a repository scanner nothing makes runnable never ships; the ticket parks with the evidence (ASTF-215: never a Block)', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
   const fx = scanRun(t, './spec/tools/scan');
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const { until, Jd, trail } = await supervise(t, fx);
-  assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 40), `blocked: ${trail()}`);
-  assert.match(Jd().blocked['T-1'].code, /^proof_correction_no_/, trail());
+  const { until, Jd, trail, parked } = await supervise(t, fx);
+  assert.ok(await until(() => /^proof_correction_no_/.test(parked() ?? ''), 40), `parked: ${trail()}`);
+  assert.deepEqual(Jd().blocked, {}, trail());
   assert.ok(!shipped(fx));
 });
 
