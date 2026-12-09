@@ -8,6 +8,7 @@ import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, 
 import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 
 /** ASTF-152: the variable by which the supervisor issues its engine commands (engine-supervised.mjs); never inherited by a model. */
 export const SUPERVISOR_ENV = 'AI_SKILLS_SUPERVISOR';
@@ -153,11 +154,13 @@ export function codexAgentHome(env = process.env, billing = 'subscription', plat
  * isolated Codex home above.
  */
 export function childEnv(provider, billing, base = process.env) {
-  const env = { ...base };
+  // ASTF-192: a builder or reviewer runs git in its work tree; an inherited GIT_DIR, GIT_COMMON_DIR, GIT_WORK_TREE or
+  // GIT_INDEX_FILE would point that git at another repository (lib/git-env.mjs keeps transport, identity and config)
+  const env = scrubbedGitEnv({}, { from: base });
   delete env[SUPERVISOR_ENV]; // ASTF-152: no model (a reviewer, a worker) inherits the supervisor's authority over the run's engine commands
   if (provider === 'claude') {
     env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
-    const own = userSettings(base).env ?? {};
+    const own = scrubbedGitEnv({}, { from: userSettings(base).env ?? {} }); // ASTF-192: settings choose no repository either
     const wanted = (k) => NETWORK_ENV.includes(k.toUpperCase()) || (billing === 'api' && !NOT_AUTH_ENV.test(k));
     const named = process.platform === 'win32' ? (k) => k.toUpperCase() : (k) => k; // Windows names ignore case
     const taken = new Set([...Object.keys(env), SUPERVISOR_ENV].map(named)); // never over the process's own, never the supervisor's authority

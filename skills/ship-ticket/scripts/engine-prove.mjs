@@ -8,8 +8,8 @@
  * hung entry was bounded only by the run-wide timeout. `gate prove` runs, BEFORE REVIEW and in this order:
  *   1. the repository's declared working-tree early checks: the T0 declaration `.ship-ticket/t0.json` read from the trusted base
  *      (fast-checks.mjs prepare: the same declaration, scan set and argv as a builder's T0, no second format), each check under
- *      the engine's durable runner protocol with its declared `timeout_ms`. The record (S.early_checks) holds names, enums and
- *      numbers only, and each check's `.out` file is deleted after its group is proven gone: a secrets scanner echoes the secret;
+ *      the engine's durable runner protocol with its declared `timeout_ms`. The record (S.early_checks) holds names, enums,
+ *      numbers and each check's command name and executable identity digest (ASTF-191) only, and each check's `.out` file is deleted after its group is proven gone: a secrets scanner echoes the secret;
  *   2. the bounded proof: the same runProof, each entry with its own deadline (`timeoutMs`, default config.timeoutMs), in the
  *      declaration order (never reordered: D8). A timed-out entry is named; the next prove re-runs only the entries whose earlier
  *      result is not a reusable pass, plus their declared `after` setups and the teardowns of their resources. B59 (ASTF-183): a
@@ -23,13 +23,15 @@
  * record here satisfies it, and SHIP_READY of such a run says `final_gates: 'required'`.
  *
  * UNQUALIFIED environment identity: platform, arch, the engine's Node version and the inherited environment minus invocation
- * identifiers (proofEnv), plus each command's resolved executable (path, physical path, size, mtime, whole-file sha256). Not
- * covered: scripts or configs a command reads through its arguments, services, container images, network state, Windows PATHEXT.
+ * identifiers (proofEnv), plus each command's resolved executable (path, physical path, whole-file sha256, and a `#!` script's
+ * interpreter; ASTF-191). Not covered: scripts or configs a command reads through its arguments, services, container images,
+ * network state, Windows PATHEXT.
  */
 import { statSync, accessSync, openSync, readSync, closeSync, realpathSync, constants as FS } from 'node:fs';
 import { randomUUID, createHash } from 'node:crypto';
 import { delimiter, isAbsolute, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { prepare, checkInvocation } from './fast-checks.mjs';
 import { note, sha, estimateMs, securityOn, entryAncestors, earlyChecksOn, judgment, PROOF_CLASSIFICATIONS, openFailure } from './engine-dag.mjs';
 import { baseCandidate, baseCommit, onBase } from './engine-base-read.mjs';
@@ -125,10 +127,12 @@ const EARLY_OK = ['pass', 'not_declared'];
  * (an empty one is '.') relative to the repository, and a candidate counts only when it is a regular file with the execute bit
  * for this user. Paths are joined, never normalized (B02): the OS walks `missing/..` physically, so the lookup does too. The engine then RUNS this resolved path (runProof `resolved`), so the fingerprinted file is the executed one.
  * Windows (PATHEXT, .cmd shims) is not modelled: unresolved there, never reusable.
- * LIMIT (stated): the file can still change between this fingerprint and its exec, and a script's interpreter (#!) and the files
- * it reads through its arguments are not fingerprinted.
+ * ASTF-191: the identity is CONTENT (path, physical path, whole-file sha256), never size or mtime, so a reinstall with identical
+ * bytes (`npm ci`) keeps it; a `#!` script also carries its interpreter's identity (interpreterOf), one level deep.
+ * LIMIT (stated): the file can still change between this fingerprint and its exec, and the files a command reads through its
+ * arguments (and an interpreter's own interpreter) are not fingerprinted.
  */
-export function resolveExecutable(cmd, env, cwd, platform = process.platform) {
+export function resolveExecutable(cmd, env, cwd, platform = process.platform, followInterpreter = true) {
   if (platform === 'win32' || typeof cmd !== 'string' || !cmd) return null;
   const at = (p) => (isAbsolute(p) ? p : cwd + sep + p);
   if (!cmd.includes('/') && typeof env.PATH !== 'string') return null; // no PATH: exec does not search the repository; unresolved, never reused
@@ -144,9 +148,43 @@ export function resolveExecutable(cmd, env, cwd, platform = process.platform) {
       return null;
     }
     // B02: this is the file exec runs (the first executable on PATH); one that cannot be fingerprinted stays unresolved, never a later one
-    try { return { path: p, real: realpathSync.native(p), size: st.size, mtime_ms: st.mtimeMs, sha256: fileDigest(p) }; } catch { return null; } // real: a retargeted symlink
+    let id;
+    try { id = { path: p, real: realpathSync.native(p), sha256: fileDigest(p) }; } catch { return null; } // real: a retargeted symlink
+    if (!followInterpreter) return id;
+    const interpreter = interpreterOf(p, env, cwd, platform);
+    if (interpreter === null) return null; // a `#!` this resolver cannot resolve or does not model: unresolved, never reused
+    return interpreter === NO_SHEBANG ? id : { ...id, interpreter };
   }
   return null;
+}
+
+const NO_SHEBANG = Symbol('no #!');
+/** The longest `#!` line read (Linux's BINPRM_BUF_SIZE); a longer one is not modelled. */
+const SHEBANG_MAX = 256;
+/**
+ * ASTF-191 (B02 follow-up): the identity of the interpreter the `#!` file `p` runs under, one level deep: NO_SHEBANG for a file
+ * without `#!` (a binary), an identity, or null (unresolved). `#!/bin/sh` is that file (a name without a slash is relative to
+ * the runner's cwd, as the kernel reads it); `#!/usr/bin/env name` and `#!/usr/bin/env -S name ...` resolve `name` on PATH, as
+ * env does. Anything that can change env's lookup or the name (an assignment, any other option, a quote, a backslash, `$`) is
+ * not modelled: null, so the script is never reused rather than bound to an interpreter env might not run.
+ */
+function interpreterOf(p, env, cwd, platform) {
+  let head;
+  try {
+    const fd = openSync(p, 'r'), buf = Buffer.alloc(SHEBANG_MAX);
+    try { head = buf.subarray(0, readSync(fd, buf, 0, SHEBANG_MAX, 0)).toString('latin1'); } finally { closeSync(fd); }
+  } catch { return null; }
+  if (!head.startsWith('#!')) return NO_SHEBANG;
+  const nl = head.indexOf('\n');
+  if (nl < 0 && head.length === SHEBANG_MAX) return null; // the line goes on past what the kernel reads: not modelled
+  const [interp, ...args] = head.slice(2, nl < 0 ? undefined : nl).replace(/^[ \t]+|[ \t]+$/g, '').split(/[ \t]+/); // \r kept: exec keeps it
+  if (!interp) return null;
+  if (!/(^|\/)env$/.test(interp)) return resolveExecutable(interp.includes('/') ? interp : './' + interp, env, cwd, platform, false);
+  const at = args.findIndex(x => !x.startsWith('-'));
+  if (at < 0 || args.slice(0, at).some(x => x !== '-S') || /["'\\$=]/.test(args[at])) return null;
+  // both files exec runs: env itself and the name it finds
+  const launcher = resolveExecutable(interp, env, cwd, platform, false), target = resolveExecutable(args[at], env, cwd, platform, false);
+  return launcher && target ? { ...target, env: launcher } : null;
 }
 
 /** The run's base commit, or null when it cannot be resolved (then nothing is ever reused). */
@@ -354,7 +392,7 @@ function rerunSet(S, inputs, prior) {
 export function mergeBase(E) {
   const b = baseOf(E);
   if (!b) return null;
-  const r = onBase(E.S, () => spawnSync('git', ['merge-base', 'HEAD', b], { cwd: E.ctx.repoRoot, encoding: 'utf8', timeout: 60000 }));
+  const r = onBase(E.S, () => spawnSync('git', ['merge-base', 'HEAD', b], { cwd: E.ctx.repoRoot, encoding: 'utf8', timeout: 60000, env: scrubbedGitEnv() }));
   return r.status === 0 ? r.stdout.trim() : null;
 }
 
@@ -374,6 +412,8 @@ async function runEarlyChecks(E, candidate, generation, sink) {
       const inv = checkInvocation(prep.repoReal, c, prep);
       const row = { name: c.name, kind: c.kind, files: inv.files, timeout_ms: t0Timeout(c.timeout_ms) };
       if (inv.skip) { checks.push({ ...row, result: inv.skip === 'skipped' ? 'skipped' : 'fail', ...(inv.skip === 'skipped' ? {} : { code: inv.skip }) }); continue; }
+      // ASTF-191: the check's executable identity as it runs (null: unresolved), compared again by REVIEW and ship-ready (earlyExe)
+      Object.assign(row, { cmd: inv.cmd, exe: earlyExeDigest(E, inv.cmd) });
       const ran = await runEarlyAttempt(E, `early-check:${c.name}`, { cmd: inv.cmd, args: inv.args }, row.timeout_ms, sink); // B59: failures kept there
       const done = { ...row, result: ran.result?.exitCode === 0 && !ran.result?.timedOut ? 'pass' : 'fail', exit_code: ran.result?.exitCode ?? null,
         timed_out: ran.result?.timedOut === true, attempt_id: ran.a.attempt_id };
@@ -384,12 +424,40 @@ async function runEarlyChecks(E, candidate, generation, sink) {
     rec = { declared: true, result: failed ? 'fail' : 'pass', code: failed ? 't0_failed' : 'ok', checks };
   }
   S.early_checks = { candidate_id: candidate, base_commit: base, environment_digest: environmentDigest(E), scope: 'working-tree', replaces_final: false, ...rec, generation, seq: S.seq };
+  E.earlyFresh = generation; // ASTF-191: these early checks ran in this engine call (in memory only: a later call never sees it)
   note(S, 'EARLY_CHECKS', { candidate_id: candidate, result: rec.result, code: rec.code });
   // B59 (ASTF-183): an early check that ran and failed is a verification failure of this code (held like a failed proof entry); one
   // that could not run (no exit: a skip code, an unprepared base) is infrastructure
   await E.commit();
   return { record: S.early_checks };
 }
+
+/** ASTF-191: the digest of an early check's executable identity as the runner would resolve it now, or null (unresolved). */
+function earlyExeDigest(E, cmd) {
+  const id = resolveExecutable(cmd, proofEnv(E.ctx.env ?? process.env), E.ctx.repoRoot, E.ctx.platform ?? process.platform);
+  return id ? sha(J(id)) : null;
+}
+
+/**
+ * ASTF-191: the early checks of record `ec` that ran (attempt_id) whose executable no longer matches, by name:
+ *   changed     its identity differs from the recorded one, either side is unresolved while the other is not, or the check ran
+ *               without a recorded identity (before ASTF-191): REVIEW refuses prove_required; ship-ready proves again itself;
+ *   unresolved  unresolved when it ran and now. Never equal: it is not reused. REVIEW binds it, as it binds an unresolved proof
+ *               entry (the prove just ran it), and ship-ready proves again itself (proveMoved) unless these early checks ran in
+ *               this same engine call (E.earlyFresh), as a fresh proof run binds.
+ */
+export function earlyExe(E, ec) {
+  const changed = [], unresolved = [];
+  for (const c of ec?.checks ?? []) {
+    if (!c.attempt_id) continue; // never launched (skipped, a skip code): nothing ran to reuse
+    const now = typeof c.cmd === 'string' ? earlyExeDigest(E, c.cmd) : null;
+    if (!(typeof c.exe === 'string' || c.exe === null) || typeof c.cmd !== 'string') changed.push(c.name);
+    else if (c.exe === null && now === null) unresolved.push(c.name);
+    else if (c.exe !== now) changed.push(c.name);
+  }
+  return { changed, unresolved, fresh: ec?.generation !== undefined && E.earlyFresh === ec.generation };
+}
+const exeReason = (names) => `the executable of early check(s) ${names.join(', ')} changed since they ran, cannot be fingerprinted, or ran without a recorded identity: run gate prove again`;
 
 const earlyReasons = (ec) => (ec.checks.length ? ec.checks.filter(c => c.result === 'fail')
   .map(c => `early check ${c.name} (${c.kind}) failed${c.timed_out ? ` at its ${c.timeout_ms} ms deadline` : ''}${c.code ? `: ${c.code}` : ''}`)
@@ -439,6 +507,11 @@ export async function proveGate(E, input, candidate, hooks) {
     drop(['proof_inputs_changed']);
     return fail(gateNo('proof_inputs_changed', ['the proof inputs (base, environment or a command identity) changed while prove ran']));
   }
+  const toolMoved = earlyExe(E, early.record).changed; // ASTF-191: an entry that rewrote an early check's tool binds nothing
+  if (toolMoved.length) {
+    drop(['proof_inputs_changed']);
+    return fail(gateNo('proof_inputs_changed', [`the executable of early check(s) ${toolMoved.join(', ')} changed while prove ran`]));
+  }
   S.local_proof = { candidate_id: candidate, commands, seq: S.seq, phase: 'prove', generation: gen.id, ...(ran.spec_results ? { spec_results: ran.spec_results } : {}), ...proofExtras(commands, before, reused) };
   const passed = commands.length > 0 && commands.every(c => c.result === 'pass');
   note(S, 'LOCAL_PROOF', { candidate_id: candidate, passed, phase: 'prove', ran: [...run].sort(), reused: [...reused].sort() });
@@ -480,6 +553,7 @@ export async function proveRefusal(E, candidate, hooks) {
   if (!completedGeneration(S, candidate)) why.push(g?.state === 'running' ? `prove generation ${g.id} never completed (interrupted): run gate prove again`
     : g?.state === 'failed' ? `prove generation ${g.id} was refused (${g.code}): run gate prove again` : `no successfully completed prove generation of candidate ${candidate} (run gate prove)`);
   else if (!EARLY_OK.includes(ec.result)) why.push(...earlyReasons(ec));
+  else { const moved = earlyExe(E, ec).changed; if (moved.length) why.push(exeReason(moved)); } // ASTF-191 (an unresolved one binds; ship-ready re-proves it)
   if (why.length) return gateNo('prove_required', [`config.earlyChecks: REVIEW needs a passing pre-review prove of this candidate: ${why.join('; ')}`]);
   if (!proven(S, candidate)) why.push(`no passing proof of candidate ${candidate} (run gate prove)`);
   else if (!sameBinding(S.local_proof.inputs, proofInputs(E, candidate))) // an unfingerprinted executable (Windows, execute-only) binds its review and is re-run at ship-ready
@@ -494,7 +568,12 @@ export async function proveRefusal(E, candidate, hooks) {
  */
 export function proveMoved(E, candidate) {
   const S = E.S, ec = S.early_checks;
-  return earlyChecksPassed(S, candidate) && (ec.base_commit !== mergeBase(E) || ec.environment_digest !== environmentDigest(E));
+  if (!earlyChecksPassed(S, candidate)) return false;
+  if (ec.base_commit !== mergeBase(E) || ec.environment_digest !== environmentDigest(E)) return true;
+  // ASTF-191: an early check whose tool changed since it ran, ran without a recorded identity, or cannot be fingerprinted is never
+  // reused: proved again here, once (as a moved merge base is; a ship-ready prove_required latches the supervisor's `next`)
+  const x = earlyExe(E, ec);
+  return !x.fresh && (x.changed.length > 0 || x.unresolved.length > 0);
 }
 
 /**
@@ -511,6 +590,10 @@ export function staleProofRefusal(E, candidate) {
   if (ec.base_commit !== mergeBase(E) || ec.environment_digest !== environmentDigest(E)) {
     return gateNo('prove_required', ['config.earlyChecks: the early checks ran on another merge base or environment (run gate prove)']);
   }
+  // ASTF-191: an early check's tool rewritten since it ran (or one that ran without a recorded identity) needs a fresh prove; so
+  // does an unresolved one, unless it ran in this engine call. Reached when proveMoved did not prove it again (an owed RED)
+  const x = earlyExe(E, ec), moved = [...x.changed, ...(x.fresh ? [] : x.unresolved)];
+  if (moved.length) return gateNo('prove_required', [`config.earlyChecks: ${exeReason(moved)}`]);
   unbindStaleProof(E, candidate);
   return null;
 }

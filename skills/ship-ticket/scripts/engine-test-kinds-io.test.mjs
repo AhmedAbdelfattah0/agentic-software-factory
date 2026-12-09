@@ -1262,7 +1262,8 @@ function closure(entry) {
     if (seen.has(f)) continue;
     seen.add(f);
     const src = readFileSync(join(HERE, f), 'utf8');
-    for (const m of src.matchAll(/(?:from|import\()\s*'\.\/([^']+)'/g)) todo.push(m[1]);
+    // relative to the importing module (ASTF-192: lib/git-env.mjs imports ./git-exec.mjs, a sibling under lib/)
+    for (const m of src.matchAll(/(?:from|import\()\s*'\.\/([^']+)'/g)) todo.push(path.posix.join(path.posix.dirname(f), m[1]));
   }
   return [...seen].sort();
 }

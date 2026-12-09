@@ -155,7 +155,7 @@ Details: [docs/architecture.md](docs/architecture.md), [docs/gates-and-security.
   control pair needs a committed test that failed first and now passes before ship-ready.
 - **Rules of engagement.** Attacks target a local disposable instance, never production or shared
   staging; this is a rule the agent follows.
-- **Update trust.** Nothing updates unattended: a daily check and a session hook only tell you when a
+- **Update trust.** Nothing updates unattended: a daily check and session hooks only tell you when a
   newer version exists. Installing it is your explicit `update`, which trusts upstream with code your
   agent will execute, so read what changed first. Skip the check with `AI_SKILLS_NO_AUTOUPDATE=1`; see
   [SECURITY.md](SECURITY.md).

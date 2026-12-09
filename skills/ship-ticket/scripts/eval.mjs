@@ -51,8 +51,9 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { pathToFileURL } from 'node:url';
-import { aggregateUsage, attachUsage, buildRun, engineResources, truncatedOutputs, union } from './run-summary.mjs';
+import { aggregateUsage, attachUsage, buildRun, engineResources, truncatedOutputs, union, withMeasured } from './run-summary.mjs';
 import { unitProjection, unitStates } from './engine-units.mjs';
 import { withReviews } from './engine-unit-review.mjs';
 import { CEILING_METRICS, GAP_REASONS, REVIEW_ROLE_OF, expectedReviewRoles } from './review-intervals.mjs';
@@ -315,8 +316,8 @@ export function evaluateRun(run, { state, repoRoot = null, records = [], cycles 
   const matched = state && state.run_id === run.run_id ? state : null;
   const chain = Array.isArray(matched?.review_chain) ? matched.review_chain : null;
   const hasReview = run.intervals.some((i) => i.kind === 'phase' && i.name === 'REVIEW');
-  const logged = (counter) => (hasReview ? run.counters[counter].observed : UNKNOWN);
-  const wall = {};
+  const logged = (counter) => (hasReview || run.measured?.review ? run.counters[counter].observed : UNKNOWN);
+  const wall = { ...run.measured?.phases };
   for (const i of run.intervals.filter((x) => x.kind === 'phase')) wall[i.name] = (wall[i.name] ?? 0) + i.duration_ms;
   const { build_ms: buildMs, review_ms: reviewMs } = run.durations;
   const rounds = reviewRounds(run);
@@ -454,7 +455,7 @@ function parseArgs(argv) {
 }
 
 function git(repo, args) {
-  const r = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000 });
+  const r = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000, env: scrubbedGitEnv() });
   if (r.status !== 0) fail(r.stderr.trim() || `git ${args.join(' ')} failed`);
   return r.stdout.trim();
 }
@@ -574,6 +575,11 @@ function report(options) {
     const stateRun = states[ticket]?.run_id;
     // No synthetic run from engine state when this ticket's shared log is unavailable: its figures are unknown (repair 8).
     if (logDir && !unavailable && typeof stateRun === 'string' && SAFE_ID.test(stateRun) && !byRun.has(stateRun)) runs.push(buildRun(ticket, stateRun, []));
+    // ASTF-170: what the Engine measured fills what no logged interval covers (run-summary.mjs withMeasured)
+    let events = [];
+    if (log && !unavailable) { try { events = readEvents(readFileSync(log)).events.map((e) => e.end); } catch { /* the figures stay unknown */ } }
+    const own = runs.splice(0).reduce((acc, r) => (acc[r.ticket === ticket ? 1 : 0].push(r), acc), [[], []]);
+    runs.push(...own[0], ...withMeasured(ticket, own[1], events));
   }
   const skipped = { lines: 0 };
   const records = dedupeUsage(options.usage.flatMap((f) => readUsage(f, skipped)));

@@ -177,8 +177,8 @@ node scripts/cli.mjs update --force       # overwrite a copy WE installed that y
 node scripts/cli.mjs update --adopt       # take over a directory nobody recorded installing
 node scripts/cli.mjs update --auto        # the unattended CHECK: fetches, prints a notice, changes nothing
 node scripts/cli.mjs autoupdate           # are update notifications on? when did the last check run?
-node scripts/cli.mjs autoupdate --install # daily check + Claude Code SessionStart hook (notify only)
-node scripts/cli.mjs autoupdate --remove  # take both back out
+node scripts/cli.mjs autoupdate --install # daily check + Claude Code SessionStart hooks (notify only)
+node scripts/cli.mjs autoupdate --remove  # take the job and the hooks back out
 
 # Bash alternatives (macOS/Linux/Git Bash/WSL):
 ./install.sh                              # root-level curl bootstrap (clone + install + update notifications)
@@ -237,8 +237,9 @@ node scripts/cli.mjs autoupdate --remove  # take both back out
   check for itself — there is no moment at which the library could notice it is stale. Noticing
   necessarily means installing something that DOES run. `autoupdate --install` installs two such
   things: a **daily scheduled job** (launchd on macOS, a systemd user timer on Linux, schtasks on
-  Windows) and a **Claude Code `SessionStart` hook**, so a session hears when a newer version exists.
-  Both invoke `update --auto`. Neither can push: GitHub cannot reach a laptop, so both poll.
+  Windows) and **two Claude Code `SessionStart` hooks**, so a session hears when a newer version exists.
+  The job and the background hook invoke `update --auto`; the other hook shows its cached result.
+  Nothing can push: GitHub cannot reach a laptop, so the checks poll.
 - **`update --auto` is the unattended contract, and it only notifies** (BRD 23.2, 23.3, INV-24). It
   fetches the tracked upstream at most once an hour (a lock in the state dir keeps a launchd tick and a
   SessionStart from fetching at once), counts the commits HEAD is behind, and prints one line when there
@@ -259,10 +260,17 @@ node scripts/cli.mjs autoupdate --remove  # take both back out
   executed a substitution; and a `>>` redirect is opened *before* node starts, so an absent state
   directory killed the hook before it could recreate it. `update --auto` now opens its own log after
   creating the directory. Its only stdout is the one-line update notice, which is also logged.
-  The hook is `async`, and Claude Code documents plain stdout as session context only for a
-  synchronous `SessionStart` hook, so in a session the notice is not guaranteed to be shown; the log
-  and a terminal run always have it. For the same open-before-start reason, launchd
+  For the same open-before-start reason, launchd
   gets no `StandardOutPath` and systemd no `StandardOutput`.
+- **The notice in a session comes from a second, synchronous hook.** `update --auto` stays `async` and
+  caches the number of commits behind in the state dir (`behind`; removed when there is nothing to
+  say, and by an `update` whose pull succeeded). `autoupdate --notice` (matcher `startup|resume|clear`)
+  reads that one file and prints `{"systemMessage": …}`, the documented hook field shown to the user:
+  no network, no git, no writes; a missing or malformed cache is silent and exits 0. It is an
+  `autoupdate` flag because an older CLI answers an unknown `update` flag by really updating. It shows
+  what the previous check found, so a new version appears from the session after the check, and a
+  manual `git pull` can leave one stale notice until the next check. An install from before this hook
+  gets it by running `autoupdate --install` again (`autoupdate` says so).
 - **systemd values are quoted and `%`-escaped.** `ExecStart` splits on whitespace, so an unquoted
   `AI_SKILLS_HOME="/home/me/AI Skills"` installs a timer that can never run the CLI.
 - **The hook's identity is the absolute path of THIS `cli.mjs`.** Matching loose substrings (`cli.mjs`

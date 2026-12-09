@@ -23,7 +23,8 @@ skills at.
 
 - **Updating executes upstream code, so it is never unattended.** The one-line installer schedules a
   daily job and a session hook that run `update --auto`, which only fetches and prints a notice when the
-  tracked branch has new commits; it changes no installed file. `update` (a `git pull --ff-only`, then a
+  tracked branch has new commits, and a second session hook that shows that cached result; none changes an
+  installed file. `update` (a `git pull --ff-only`, then a
   re-sync) runs only when you run it, after you have read what changed. Skip the check with
   `AI_SKILLS_NO_AUTOUPDATE=1`.
 - **Skills direct an agent that has write tools.** Review the plan before approving it; the approval is

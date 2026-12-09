@@ -127,6 +127,7 @@
 import { obligations } from './engine-classification.mjs'; // ASTF-139
 import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, fsyncSync, closeSync, rmSync, readdirSync, linkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -659,7 +660,7 @@ export function mergeArgv({ number, repo, method, head }) {
 // ------------------------------------------------------------------------------------------------- the child: reads
 
 function gitOut(git, cwd, args) { const r = git(cwd, args); return r.status === 0 ? r.stdout : null; }
-const defaultGit = (cwd, args) => { const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: GH_READ_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 }); return { status: r.status, stdout: r.stdout ?? '' }; };
+const defaultGit = (cwd, args) => { const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: GH_READ_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, env: scrubbedGitEnv() }); return { status: r.status, stdout: r.stdout ?? '' }; };
 const excluded = (p, ex) => ex.some((e) => p === e || p.startsWith(e.replace(/\/$/, '') + '/'));
 
 /** Worktree HEAD is the evaluated head and the tree is clean outside the pinned exclusions (candidate == head commit content). */

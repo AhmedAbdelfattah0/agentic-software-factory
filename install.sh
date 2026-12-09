@@ -5,7 +5,7 @@
 #
 # It clones (or fast-forwards) the repo into a managed location, symlinks every
 # skill into your agents' skills directories, and turns on update notifications.
-# A daily check and a Claude Code SessionStart hook tell you when a newer version
+# A daily check and Claude Code SessionStart hooks tell you when a newer version
 # exists; they never install it. Installing an update is always your explicit
 # `node ~/.ai-skills/scripts/cli.mjs update` (or re-running this script).
 #

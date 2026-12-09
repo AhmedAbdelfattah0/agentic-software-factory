@@ -99,6 +99,7 @@
  *   rounds: { prove_repair_batches, review_repairs: { [review_execution]: n } }
  * ==================================================================================
  */
+import { isEventName } from './measure/events.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, realpathSync,
@@ -886,12 +887,12 @@ test('seam: engine events go to <ticket>.engine.jsonl; run-log.mjs start/end sti
   await (await fx.engine()).init(fx.ctx());
   await (await fx.engine()).mark(fx.ctx({ node: 'c', transition: 'pending->cancelled', reason: 'scope' }));
   assert.equal(runLogEvents(fx.engineLog()).filter(e => e.event === 'MARK').length, 1, 'MARK is in the engine event file');
-  assert.equal(runLogEvents(fx.runLog()).length, 0, 'the timing log holds no engine rows');
+  assert.deepEqual(runLogEvents(fx.runLog()).filter(r => !isEventName(r.name)), [], 'the timing log holds no engine journal rows, only measurement events (ASTF-170)');
   const started = runLogCli(fx, 'start');
   assert.equal(started.status, 0, started.stderr);
   const ended = runLogCli(fx, 'end', ['--outcome', 'pass']);
   assert.equal(ended.status, 0, ended.stderr);
-  assert.deepEqual(runLogEvents(fx.runLog()).map(r => r.event), ['start', 'end']);
+  assert.deepEqual(runLogEvents(fx.runLog()).filter(r => !isEventName(r.name)).map(r => r.event), ['start', 'end']);
 });
 
 test('seam: config.riskLabels (incl. ui) is validated, stored and enforced by ship-ready; node risk stays routing-only', async (t) => {

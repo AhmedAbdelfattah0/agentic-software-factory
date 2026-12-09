@@ -7,11 +7,14 @@
 //   a daily scheduled job     launchd / systemd / schtasks, per platform
 //   a Claude Code hook        SessionStart, so a session hears about a new version
 //
-// Both call `cli.mjs update --auto`, which is a CHECK: it fetches at most once an
+// The job and that background hook call `cli.mjs update --auto`, which is a CHECK: it fetches at most once an
 // hour, prints one line when the tracked branch is ahead, and changes no installed
 // byte (BRD 23.2, 23.3, INV-24). Installing an update is an explicit `update`.
 // Hooks and jobs installed by older versions call the same argv, so they became
 // notify-only with no migration. Everything installed here is removable with --remove.
+//
+// A second, SYNCHRONOUS SessionStart hook calls `autoupdate --notice`: it shows the
+// number the last check cached. No network, no git, no writes.
 
 import {
   chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync,
@@ -31,15 +34,14 @@ const SCHTASKS_NAME = 'AI Skills Update';
 // like "cli.mjs" + "update --auto" would also claim another checkout's updater,
 // or any unrelated `/opt/tool/cli.mjs update --auto`.
 const HOOK_ARGV = (cliPath) => [cliPath, 'update', '--auto'];
+const NOTICE_ARGV = (cliPath) => [cliPath, 'autoupdate', '--notice'];
+const sameArgv = (got, want) => Array.isArray(got) && got.length === want.length && want.every((a, i) => got[i] === a);
 
 const isOurHook = (h, cliPath) => {
   if (h?.type !== 'command') return false;
-  // Exec form: the EXACT argument vector we write. "args mentions this path"
+  // Exec form: an EXACT argument vector we write. "args mentions this path"
   // would also claim a hook of ours running `validate`, which is not this hook.
-  const want = HOOK_ARGV(cliPath);
-  if (Array.isArray(h.args)) {
-    return h.args.length === want.length && want.every((a, i) => h.args[i] === a);
-  }
+  if (Array.isArray(h.args)) return sameArgv(h.args, HOOK_ARGV(cliPath)) || sameArgv(h.args, NOTICE_ARGV(cliPath));
   // Legacy shell shape, so --remove can still clean up what older versions wrote.
   // The path must be followed by a boundary: a bare `includes` also matches
   // `/…/cli.mjs.backup`, i.e. a DIFFERENT installation.
@@ -160,6 +162,21 @@ function hookEntry(cliPath) {
   };
 }
 
+// No `async`: Claude Code reads a synchronous SessionStart hook's output. The
+// matcher leaves out `compact`, so a long session is not told again mid-way.
+function noticeGroup(cliPath) {
+  const { nodeBin } = jobEnv();
+  return {
+    matcher: 'startup|resume|clear',
+    hooks: [{ type: 'command', command: nodeBin, args: NOTICE_ARGV(cliPath), timeout: 5 }],
+  };
+}
+
+// `systemMessage` is the documented hook output field that is shown to the user.
+export function sessionNotice(notice) {
+  if (notice) console.log(JSON.stringify({ systemMessage: notice }));
+}
+
 function readJson(p) {
   try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return null; }
 }
@@ -185,7 +202,7 @@ function editHook(install, cliPath) {
     .map((g) => ({ ...g, hooks: (g.hooks || []).filter((h) => !isOurHook(h, cliPath)) }))
     .filter((g) => (g.hooks || []).length > 0);
 
-  if (install) kept.push({ hooks: [hookEntry(cliPath)] });
+  if (install) kept.push({ hooks: [hookEntry(cliPath)] }, noticeGroup(cliPath));
 
   if (kept.length) settings.hooks.SessionStart = kept;
   else delete settings.hooks.SessionStart;
@@ -234,9 +251,9 @@ function editHook(install, cliPath) {
   return true;
 }
 
-function hookInstalled(cliPath) {
+function ourHooks(cliPath) {
   const groups = readJson(settingsFile())?.hooks?.SessionStart;
-  return Array.isArray(groups) && groups.some((g) => (g.hooks || []).some((h) => isOurHook(h, cliPath)));
+  return Array.isArray(groups) ? groups.flatMap((g) => g.hooks || []).filter((h) => isOurHook(h, cliPath)) : [];
 }
 
 function installJob(cliPath) {
@@ -354,16 +371,16 @@ export function autoupdate(args, ctx) {
 
   if (remove) {
     if (!hookOnly) removeJob();
-    if (!jobOnly && editHook(false, ctx.cliPath)) console.log('🗑  Claude Code SessionStart hook removed');
+    if (!jobOnly && editHook(false, ctx.cliPath)) console.log('🗑  Claude Code SessionStart hooks removed');
     console.log('\n✅ update notifications are off. `update` still works whenever you run it.');
     return;
   }
 
   if (!hookOnly) installJob(ctx.cliPath);
   if (!jobOnly && editHook(true, ctx.cliPath)) {
-    console.log('🪝 Claude Code SessionStart hook installed (~/.claude/settings.json)');
-    console.log('   It runs in the background, so it never delays startup. It only says when');
-    console.log('   a newer version exists; it never installs one.');
+    console.log('🪝 Claude Code SessionStart hooks installed (~/.claude/settings.json)');
+    console.log('   One checks in the background; one shows the last check\'s result at session');
+    console.log('   start. Neither waits on the network or installs anything.');
   }
   console.log(`\n📋 log: ${log}`);
   console.log('   Checks fetch at most once an hour and never change what is installed.');
@@ -376,7 +393,11 @@ function report(ctx, log) {
   console.log(`log:           ${log}`);
   const job = jobStatus();
   console.log(`daily job:     ${job}`);
-  console.log(`SessionStart:  ${hookInstalled(ctx.cliPath) ? 'installed (~/.claude/settings.json)' : 'not installed'}`);
+  const hooks = ourHooks(ctx.cliPath);
+  const state = !hooks.length ? 'not installed'
+    : hooks.some((h) => sameArgv(h.args, NOTICE_ARGV(ctx.cliPath))) ? 'installed (~/.claude/settings.json)'
+    : 'check only — `autoupdate --install` also shows the notice in sessions';
+  console.log(`SessionStart:  ${state}`);
   const at = ctx.lastRun;
   if (at) {
     const mins = Math.round((Date.now() - at) / 60000);
@@ -384,7 +405,7 @@ function report(ctx, log) {
   } else {
     console.log('last check:    never');
   }
-  if (job === 'not installed' && !hookInstalled(ctx.cliPath)) {
+  if (job === 'not installed' && !hooks.length) {
     console.log('\n   `autoupdate --install` turns update notifications on (it never installs updates).');
   }
 }

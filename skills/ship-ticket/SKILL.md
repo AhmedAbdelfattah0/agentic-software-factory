@@ -70,8 +70,11 @@ explicit owner authority.
 
 Load [references/observability.md](references/observability.md) at workflow start.
 Before the first tracker/repository read, create one run ID and start the workflow
-and UNDERSTAND timers with the bundled `scripts/run-log.mjs` helper. Time every
-phase and the named expensive activities. End a phase before starting the next.
+and UNDERSTAND timers with the bundled `scripts/run-log.mjs` helper, and time PLAN.
+From Engine init on, the Engine and the supervisor record their own metrics in the same
+log (stage and delivery durations, model calls and tokens, gate calls, review verdicts,
+repairs): never call `run-log` for work they run. Time only an expensive activity you
+run yourself. Metrics never gate, budget or admit anything.
 
 Immediately before a legitimate `WAIT_FOR_USER`, start a wait interval; end it as
 the first action after resuming. An old open phase with no open wait warrants
@@ -220,6 +223,19 @@ the turn still ends only in the states of the continuation table.
   `unsettled` (a leftover process group that stopped moving and left no usable
   result; it is not signalled and the operation is not replayed). Report any
   `leftover_processes` it names; do not say nothing is stuck while one is listed.
+- **Relay the Factory's own reports; never compose or re-derive them.** `run`
+  writes plain-language blocks to stderr (a status about every 15 minutes,
+  significant events, and each task's outcome once) and returns `final_outcomes`
+  (and `summary` for a batch) in its result. Relay only the outcomes its
+  `new_outcomes` lists (and the summary only when `summary_new`): the others were
+  announced before. A resumed session
+  that never showed a task's outcome (the earlier one was interrupted) takes it
+  from `final_outcomes`. When a task ends, give its outcome
+  first, before any technical detail, in the user's language, keeping the headline
+  (`DONE & SHIPPED`, `READY - AWAITING OWNER ...`, `NOT DONE ...`), the facts, every
+  `unknown` and the action unchanged. For "status?" run
+  `supervisor.mjs status --wave <manifest> --format text`. After `tracker_due`,
+  close the item, run `tracker-done`, then `run` again: that run says the outcome.
 - **A delegate you started yourself** (research, a planning debate, any task
   outside the Engine) is collected from its process exit and the result it was
   asked to produce (the relay's result file, the returned schema). Run it as a
