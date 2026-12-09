@@ -416,6 +416,8 @@ test('ASTF-175 BRD 24.6 Interrupted execution + 24.4 Parallel Execution (ASTF-16
   const cand2 = w.passingReview('T-2', 'rx-1', w.predicted({ 'src/b.txt': 'b1\n' }, w.other, '.specs/plans/T-2.md'));
   await (await w.fx.runModule('supervisor.mjs')).tick(w.opts, w.deps); // T-1's drive (its worker hangs); T-2's init
   await waitFor(() => { try { return w.S().attempts.some((x) => x.pgid && x.status === 'launched'); } catch { return false; } }, 'the worker launched', { ms: 60000 });
+  // `launched` is recorded when the supervisor spawns the worker, before the fake CLI has started; the worker (hang: true) blocks only after it logs its run, so kill mid-build, not mid-spawn
+  await waitFor(() => runs('a') >= 1, 'the worker started (its run is logged)', { ms: 30000 });
   const drive = w.ops('T-1').find((x) => x.op === 'drive'), worker = w.S().attempts.find((x) => x.status === 'launched');
   for (const g of [drive.pgid, worker.pgid]) try { process.kill(-g, 'SIGKILL'); } catch { /* gone */ }
   await waitFor(() => !alive(worker.pgid) && !alive(drive.pgid), 'both groups gone', { ms: 30000 });
