@@ -1447,16 +1447,16 @@ async function factoryDeviation(J, ctx, t, S, id, node, text, reason) {
   return { deviated: id };
 }
 /**
- * ASTF-205 (BRD 14.9, 17.4, 17.10): a proof command that never started verified nothing, so it never passes. A command the repository
- * holds (a relative path git does not ignore) that cannot be executed is the repository's own defect: the proof correction below owns
- * it. Anything else (a host tool, an installed dependency) is outside the code (startStep).
+ * ASTF-205 (BRD 14.9, 17.4, 17.10): a proof command that never started verified nothing, so it never passes. A command that is a
+ * worktree-relative path (ignored by git or not) that cannot be executed is an ordinary engineering problem, a missing file or an
+ * installed dependency the worktree never got: the proof correction below owns it (ASTF-211). Anything else (a bare host tool, an
+ * absolute path) is outside the code (startStep).
  */
 const neverStarted = (x) => x.class === 'infrastructure';
 const startCode = (x) => x.spawn_error ?? /^command failed to start \((\w+)\)/.exec(x.error ?? '')?.[1] ?? null;
-function repoStart(t, S, x) {
+function repoStart(S, x) {
   const cmd = S.config.testCommands?.[x.name]?.cmd;
-  if (!neverStarted(x) || !['ENOENT', 'ENOTDIR', 'EACCES', 'ENOEXEC'].includes(startCode(x)) || typeof cmd !== 'string' || !/[\\/]/.test(cmd) || isAbsolute(cmd)) return false;
-  return spawnSync('git', ['check-ignore', '-q', '--', cmd], { cwd: t.worktree, env: scrubbedGitEnv() }).status === 1; // 1: not ignored
+  return neverStarted(x) && ['ENOENT', 'ENOTDIR', 'EACCES', 'ENOEXEC'].includes(startCode(x)) && typeof cmd === 'string' && /[\\/]/.test(cmd) && !isAbsolute(cmd);
 }
 /**
  * ASTF-205: a start failure no code change answers, retried like any environmental failure, then held until an operator `run`, the
@@ -1484,7 +1484,7 @@ export async function startStep(J, ctx, t, S, key, rerun) {
 async function proofCorrectionStep(J, ctx, t, S, key) {
   const failures = S?.proof_failures ?? [];
   if (!PROOF_RED.has(key.code)) return null; // a binding or identity refusal is not a defect of the code
-  const owed = (x) => x.class === 'verification' || repoStart(t, S, x);
+  const owed = (x) => x.class === 'verification' || repoStart(S, x);
   const f = failures.findLast((r) => r.candidate_id === key.candidate_id && !r.superseded_by && !r.rerun && r.failed.some(owed));
   if (!f) return null;
   const names = [...new Set(f.failed.filter(owed).map((x) => x.name))].sort();
@@ -1512,8 +1512,8 @@ async function proofCorrectionStep(J, ctx, t, S, key) {
   }
   // a first addition is new information: it gets its own root-cause round and never alone establishes that recovery is exhausted
   if (stalled >= 2 + Object.keys(S.nodes).length && (repeat || added >= 2)) return { blocked: await J.block(t.key, 'proof_correction_no_progress', `${names.join(', ')}: the last ${stalled} corrections, a root-cause correction of every node included, produced no failure report not already seen (proof failure ${f.id}). The checks need a diagnosis the Factory could not reach.`) };
-  const unstarted = f.failed.filter((x) => repoStart(t, S, x)).map((x) => `${x.name}: ${x.error ?? x.spawn_error}`);
-  const start = unstarted.length ? `These could not even start (${unstarted.join('; ')}): make the command itself runnable from the repository, running the real tool; never replace it with a stub or a command that checks nothing. If it needs something only the owner can provide, change nothing.\n` : '';
+  const unstarted = f.failed.filter((x) => repoStart(S, x)).map((x) => `${x.name}: ${x.error ?? x.spawn_error}`);
+  const start = unstarted.length ? `These could not even start (${unstarted.join('; ')}): make the command itself runnable from the repository, installing the project dependencies or preparing the environment with the project's own commands when that is what is missing, running the real tool; never replace it with a stub or a command that checks nothing. If it needs something only the owner can provide, change nothing.\n` : '';
   return factoryDeviation(J, ctx, t, S, id, node, checksBrief(J, t, S, names, Math.max(again, stalled), start), `pre-review proof failed: ${names.join(', ')}`);
 }
 /** The brief of a correction of the repository's own failed checks `names` (failed `rounds` times before), shared by both corrections. */

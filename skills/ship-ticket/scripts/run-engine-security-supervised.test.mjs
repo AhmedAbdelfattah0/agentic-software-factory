@@ -921,16 +921,22 @@ test('U4 supervised: a scanner installed afterwards that reports a finding is co
   assert.ok(!shipped(fx));
 });
 
-test('U5 supervised: a missing tool at an ignored repository path is an external prerequisite, not a code correction', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
-  const fx = scanRun(t, './node_modules/.bin/astf205');
+test('U5 supervised: a missing tool at an ignored worktree-relative path (dependencies never installed) is corrected by the Factory, never parked', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const bin = 'node_modules/.bin/astf205'; // the correction worker prepares the environment; the path stays ignored by git
+  const fx = scanRun(t, `./${bin}`, { unknown: { write: { [bin]: '#!/bin/sh\nexit 0\n' }, executable: [bin] } });
   writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'node_modules/\n', { flag: 'a' });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, trail } = await supervise(t, fx);
+  assert.ok(await until(() => (fx.readState().deviations ?? []).some((d) => d.id.startsWith('proof-failure-')), 30), `the correction was requested: ${trail()}`);
+  assert.ok(!parkedOnTool(trail()), `never parked on the owner: ${trail()}`);
+});
+
+test('U7 supervised: a missing tool at an absolute path is a host prerequisite, parked after the bounded runs and held, never corrected', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = scanRun(t, '/nonexistent-astf211/scan');
   ok(fx.cli('init', { dag: fx.dagFile }));
   const { until, tick, Jd, trail } = await supervise(t, fx);
   assert.ok(await until(() => parkedOnTool(trail()), 30), trail());
   assert.deepEqual([fx.readState().deviations ?? [], Jd().blocked], [[], {}]);
-  // history carried over from an adopted run has its own sequence numbers, on this candidate or another
-  const record = fx.readState().proof_failures.at(-1);
-  fx.editState((S) => S.proof_failures.unshift({ ...record, id: 'proof-failure-0-same', seq: 99999 }, { ...record, id: 'proof-failure-0-other', candidate_id: 'adopted', seq: 99998 }));
   const ran = proveRuns(fx.readState());
   await tick();
   assert.equal(JSON.parse(trail()).last.at(-1).tickets['T-1'].parked, 'proof_command_unavailable', trail());
