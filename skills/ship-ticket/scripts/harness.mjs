@@ -82,7 +82,7 @@ function conflicts(a, b) {
 export function validateNodes(input) {
   assert(input && typeof input === 'object' && !Array.isArray(input), 'input must be an object');
   assert(PHASES.includes(input.phase), 'PLAN is protected: harness supports UNDERSTAND, BUILD, PROVE, REVIEW, SHIP, REPAIR only');
-  assert(Array.isArray(input.nodes) && 'nodes must be an array');
+  assert(Array.isArray(input.nodes), 'nodes must be an array');
   const ids = new Set();
   const nodes = input.nodes.map(node => {
     assert(node && typeof node === 'object' && !Array.isArray(node), 'node must be an object');

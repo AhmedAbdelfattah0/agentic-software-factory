@@ -43,3 +43,14 @@ test('ASTF-212: a spawn that returns no pid and no stdin (EMFILE) is an infra re
   const types = fx.readState().events.map(e => e.type);
   assert.ok(types.includes('INFRA_RETRY'), JSON.stringify(types));
 });
+
+test('ASTF-212: a runner spawned after descriptors are used up (no pid, no stdin) hits the launcher-failed-to-spawn error, not a TypeError', async (t) => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { gateRunner } = await import('./engine-io.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'no-pid-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const spawnFn = () => { const e = new EventEmitter(); setImmediate(() => e.emit('error', Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' }))); return e; };
+  const run = gateRunner({ repoRoot: dir, dir, platform: 'linux', env: {}, toSpec: (cmd, args) => ({ cmd, args }), alive: () => false, spawnFn });
+  await assert.rejects(run({ attempt_id: 'a1', command: { cmd: 'x', args: [] } }), /runner launcher failed to spawn/);
+});

@@ -295,7 +295,7 @@ export function gateRunner({ repoRoot, dir, platform, env, toSpec, alive, spawnF
       child.stdout.on('close', () => r());
     });
     const exited = new Promise(r => { child.on('exit', (code, signal) => r({ code, signal })); child.on('error', () => r({ code: null, signal: null })); });
-    child.stdin.on('error', () => {});
+    child.stdin?.on('error', () => {});
     if (!child.pid) { await exited; throw new Error('runner launcher failed to spawn'); }
     const pgid = platform === 'win32' ? null : child.pid;
     const timedOut = false; // D10: no timer; elapsed time never ends a runner
