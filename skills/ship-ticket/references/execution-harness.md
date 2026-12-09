@@ -1159,10 +1159,10 @@ it inside the approved scope under the corrective-iteration rule in `SKILL.md` "
 means the ticket parks (only it and its genuine dependents) and the owner decides. The table governs: several
 engine messages and `status` stop kinds (`candidate_moved`, `confirmation_fail`, `review_fail_no_repair`,
 `review_terminal`, `rebind_*`) still say "owner RETRY" because they predate this change. A code the table does
-not list is a Factory defect, reported (BRD 21.5, 21.6); the ticket is stepped (ASTF-216: `wave.mjs` `OWNER_JUDGMENTS`
-holds the Owner rows; a supervised ticket whose judgments are all Factory-class is stepped, and one no step consumes is
-parked, recomputed every tick). The supervisor re-arms a failed node itself (`mark failed->pending`, under the progress rule)
-when its only judgment is its failure or a `crash_with_writes` inside its write set; a crash that wrote outside it,
+not list is a Factory defect (BRD 21.5, 21.6): the ticket is stepped, and when no step consumes the code it is parked under
+that code, recomputed every tick and named in the tick output (ASTF-216: `wave.mjs` `ownerJudgment` holds the Owner rows,
+checked before every other route). The supervisor re-arms a failed node itself (`mark failed->pending`, under the progress rule)
+when its only judgment is its failure or a `crash_with_writes` inside its write set; a crash that wrote outside it (judged by the same ownership rule as a completed attempt, recorded as the judgment's `ownership`),
 `ownership_violation`, `ownership_unavailable` and `quiescence_unknown` are never re-armed, because the mark clears them.
 
 | Judgment code | Goes to | Why |
@@ -1183,6 +1183,7 @@ when its only judgment is its failure or a `crash_with_writes` inside its write 
 | `security_no_progress` (a supervisor Block) | Owner | the same security request ran and a later reassessment still owes it: the evidence names the deviation |
 | any other security refusal ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned; none is waived (BRD 7.4), so one that cannot be met safely blocks only its ticket |
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |
+| `adopt_red_missing`, `adopt_red_unverified`, `billing_unverified` | Owner | an adopted node's archived RED evidence is missing or does not bind this run (the owner decides how its RED is re-established); the provider subscription login is not proven (never risk API billing) |
 
 Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h. The supervisor claims each ticket's manifest `resources` for writing (`--resource <name>:W`) on its heavy engine commands, so two tickets that declare one resource never run heavy work on it at once; the hold's `reason` is recorded as its cause. A hold recorded with no cause (written before ASTF-185, possibly a host pressure hold, which no longer exists) is rechecked once at once, not paced (ASTF-185). A nothing-ran outcome or a publication/merge launch failure is NOT paced like a hold: it is re-launched once per tick (no backoff), its count reported (`nothing_ran`, `failures`), and never a Block (D11; `retries_exhausted` appears only in an older journal). A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
 

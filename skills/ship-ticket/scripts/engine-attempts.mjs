@@ -518,10 +518,15 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false,
   if (changed.length) {
     a.status = stalled ? 'no_progress' : 'crashed'; item.state = 'failed'; item.reason = 'worker died without an envelope after writing';
     if (item.kind === 'rca') item.edited = true; // partial edits of a crashed remedy are the owner's
-    const outsideCrash = changed.filter(p => !under(p, a.allowed));
+    // ASTF-216 (E2): the SAME ownership predicate as a completed attempt (owns: a deviation's grant is exact), never a looser subtree test
+    const outsideCrash = changed.filter(p => !owns(S, p, a.allowed, a.kind === 'repair' ? a.node : null, a.kind === 'node' ? a.node : null));
     if (item.kind === 'rca') { item.changed = changed; if (outsideCrash.length) item.outside = outsideCrash; else rebindFps(E, changed); } // only a wholly authorized set of edits is no drift (a rebind refreshes the whole node)
+    const prior = S.judgments.find(j => j.code === 'crash_with_writes' && j.node === a.node), priorInside = !prior || prior.ownership === 'inside';
     if (outsideCrash.length) pushJudgment(S, 'crash_with_writes', a.node, `changed outside its write set: ${outsideCrash.join(', ')}`);
     else failJudgment(S, item, 'crash_with_writes', a.node, `changed: ${changed.join(', ')}`);
+    // ASTF-216: the structured ownership verdict a supervisor re-arm requires ('inside' only when every crash recorded on it wrote inside)
+    const j = S.judgments.find(x => x.code === 'crash_with_writes' && x.node === a.node);
+    if (j) j.ownership = priorInside && !outsideCrash.length ? 'inside' : 'outside';
     return;
   }
   if (!stalled) { a.status = 'abandoned'; item.state = 'pending'; return; }

@@ -384,12 +384,12 @@ export function markViaEngine(t, { node, reason }, { run = spawnSync, timeout = 
 const REARM_OP = 'rearm';
 /**
  * ASTF-216 (BRD 17.3, 18.4): the Factory-class judgments a re-arm resolves (the engine's `mark` clears the node's judgments). Only a
- * worker that died after writing INSIDE its write set (engine-attempts.mjs: `crash_with_writes` with the reason `changed: ...`): its
+ * worker that died after writing INSIDE its write set (engine-attempts.mjs: `crash_with_writes` with `ownership: 'inside'`, judged by `owns`): its
  * partial writes are its own paths, which the retry owns. Never one whose clearing would hide something: a crash that wrote outside
  * its write set, an `ownership_violation` or an `ownership_unavailable` (the retry's pre-snapshot would take the stray writes for the
  * existing tree), or a `quiescence_unknown` (the attempt may still run). Those stay judged: the ticket is stepped and parks on them.
  */
-const rearmable = (j) => j?.code === 'crash_with_writes' && typeof j.reason === 'string' && j.reason.startsWith('changed: ');
+const rearmable = (j) => j?.code === 'crash_with_writes' && j.ownership === 'inside'; // the engine's structured verdict; an older record without one stays parked
 const REARM_TRANSIENT = new Set(['lock_held', 'lock_timeout', 'mark_interrupted']);
 /** ASTF-210: a re-arm whose MARK the engine committed (the node left `failed`, or was marked since: its retries moved) is recorded, never made again. */
 function rearmTookEffect(S, o) {

@@ -56,7 +56,7 @@ import { defaultRecovery, suppliedPin, sameFileAt, hasFileAt } from './engine-ba
 import { succeed as succeedGeneration, headOid, transitionPhase } from './engine-succession.mjs'; // PR-4b
 import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal, stageBindingRefusal } from './stage-obligations.mjs';
 import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2: the CLI entry check only (main), never the library
-import { supervisedRefusal } from './engine-supervised.mjs'; // ASTF-152: the CLI entry check only (main): a supervised run's state-changing commands are the supervisor's
+import { supervisedRefusal, SUPERVISOR_ENV } from './engine-supervised.mjs'; // ASTF-152: the CLI entry check only (main): a supervised run's state-changing commands are the supervisor's
 import { identityStateHolds, bindIdentity } from './engine-identity.mjs';
 import { canonicalIdentity } from './gate.mjs';
 import { debateEvidence } from './brief.mjs';
@@ -945,6 +945,11 @@ export async function mark(ctx) {
     const n = S.nodes[ctx.node];
     const [from, to] = MARKS[ctx.transition];
     if (!n || n.state !== from) throw coded('mark_refused', `node ${ctx.node} is not ${from}`);
+    // ASTF-216 (E5): the SUPERVISOR's re-arm (its wave id in the env) never passes an untrusted authority line observed under this lock:
+    // that line is the owner's stop. The owner's own mark is unchanged (a forged line authorizes nothing; the owner may re-run the node)
+    const untrusted = (S.authority?.untrusted ?? []).map(u => JSON.parse(u.line)).filter(e => !RETIRED_AUTHORITY_EVENTS.includes(e?.event));
+    if (ctx.transition === 'failed->pending' && untrusted.length && process.env[SUPERVISOR_ENV])
+      throw coded('authority_untrusted', `${untrusted.length} RUN-STATE authority line(s) appeared while dispatched work could run and are not trusted: the owner re-appends them before node ${ctx.node} is re-armed`);
     // ASTF-133 (BRD 7.4): cancelling never drops an owed obligation in a classed run (a deviation replaces the approach instead)
     if (to === 'cancelled' && classedRun(S) && ((n.redSpecs ?? []).length || n.unit !== undefined || (securityOn(S) && (S.config.controlCoverage ?? []).some(p => p.node === ctx.node))))
       throw coded('mark_obligation_owed', `node ${ctx.node} owes RED, unit or security evidence: a cancellation would drop it; record a deviation that replaces its approach instead`);

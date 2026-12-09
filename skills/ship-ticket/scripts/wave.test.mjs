@@ -227,6 +227,14 @@ const S = {
     assert.deepEqual(d({ status: st({ judgments: [{ code: 'repair_failed' }, { code: 'x' }] }) }), { state: 'pending', reason: 'repair_failed' });
     assert.deepEqual(d({ status: st({ judgments: [{ code: 'repair_failed' }, { code: 'run_mismatch' }] }) }), { state: 'failed', reason: 'repair_failed' });
     assert.deepEqual(d({ status: st({ judgments: [{ code: 'retry_unauthorized' }] }) }), { state: 'waiting_owner', reason: 'retry_unauthorized' });
+    // ASTF-216 (E5): an owner stop beats the resumable shortcuts (a deviation request, a failed unit check)
+    const asks = { deviation_requests: [{ node: 'a', paths: ['src/x.txt'] }] }, human = { next_action: { owner: 'human', code: 'approve' } };
+    const ov = [{ code: 'ownership_violation', node: 'a' }, { code: 'node_failed', node: 'a' }];
+    assert.deepEqual(d({ status: st({ ...asks, judgments: ov }) }), { state: 'pending', reason: 'deviation_requested' });
+    assert.deepEqual(d({ status: st({ ...asks, ...human, judgments: ov }) }), { state: 'failed', reason: 'node_failed' });
+    const units = { units: { u1: { state: 'failed', nodes: ['a'] } } }, uf = [{ code: 'unit_check_failed', node: 'u1' }, { code: 'node_failed', node: 'a' }];
+    assert.deepEqual(d({ status: st({ ...units, judgments: uf }) }), { state: 'pending', reason: 'unit_check_failed' });
+    assert.deepEqual(d({ status: st({ ...units, ...human, judgments: uf }) }), { state: 'failed', reason: 'node_failed' });
     assert.deepEqual(d({ status: st({ authority_untrusted: [{}] }) }), { state: 'waiting_owner', reason: 'authority_untrusted' });
     assert.deepEqual(d({ status: st({ next_action: { owner: 'human', code: 'approve' } }) }), { state: 'waiting_owner', reason: 'approve' });
     assert.deepEqual(d({ status: st(), shipReady: 'verified' }), { state: 'ship_ready', reason: 'ship_ready' });
@@ -769,7 +777,9 @@ const MUTANTS = [
   ['complete-with-failed-ticket', "states.every((s) => s === 'ship_ready' || s === 'merged')", "states.some((s) => s === 'ship_ready' || s === 'merged')", ['verdict_is_truthful']],
   ['unverified-ship-ready-trusted', "if (shipReady === 'unverified') return withLive({ state: 'corrupt', reason: 'ship_ready_unverified' });", '', ['ticket_state_from_status']],
   ['failure-hidden', "if (failed) return withLive({ state: 'failed', reason: failed });", '', ['ticket_state_from_status']],
-  ['owner-code-stepped', "if (codes.length && !codes.some(ownerJudgment) &&", "if (codes.length &&", ['ticket_state_from_status']], // ASTF-216 (E5)
+  ['owner-code-stepped', "const ownerStop = codes.some(ownerJudgment) ||", "const ownerStop = false ||", ['ticket_state_from_status']], // ASTF-216 (E5)
+  ['owner-stop-after-deviation-shortcut', "if (!ownerStop && asked.size &&", "if (asked.size &&", ['ticket_state_from_status']], // ASTF-216 (E5)
+  ['owner-stop-after-unit-shortcut', "if (!ownerStop && status.judgments.some((j) => j?.code === 'node_failed')", "if (status.judgments.some((j) => j?.code === 'node_failed')", ['ticket_state_from_status']], // ASTF-216 (E5)
   ['security-refusal-factory', "(code.startsWith('security_') && !FACTORY_SECURITY.has(code))", 'false', ['ticket_state_from_status']], // ASTF-216 (E5)
   ['idle-entry-blocks-launch', "const others = entries.filter((e) => e.id !== id && isRunning(e.id));", "const others = entries.filter((e) => e.id !== id);", ['reservations']],
   ['launch-ignores-capacity', "if (others.length + 1 > slots) return 'held_slot';", '', ['reservations']],
