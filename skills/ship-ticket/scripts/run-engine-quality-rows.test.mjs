@@ -70,6 +70,15 @@ test('Q4 the path classes are a floor from the existing classifiers; the declare
   assert.equal(qualityRowsRefusal({}, input([]), []), null, 'a legacy run owes none');
 });
 
+test('Q6 test files are recognised by the names common runners use, on any stack; look-alikes and code files are not', () => {
+  const tests = ['pkg/user/user_test.go', 'app/test_models.py', 'app/tests.py', 'src/MyApp.Tests/UserServiceTests.cs', 'src/Billing/InvoiceTest.cs',
+    'src/Service/UserTest.php', 'lib/models/user_spec.rb', 'web/src/app.test.tsx', 'web/src/app.spec.ts'];
+  const others = ['pkg/user/user.go', 'app/contest.py', 'app/latest.py', 'src/Attestation.cs', 'lib/models/user.rb', 'app/models.py', 'src/inspect.php'];
+  const c = pathClasses([...tests, ...others]);
+  assert.deepEqual(c.TEST, tests);
+  assert.deepEqual(c.DOC, [], 'a docstring inside a code file is the DOC row\'s judgment, not a documentation path');
+});
+
 test('Q5 numeric ceilings in the code-quality references are signals to investigate, never a FAIL by themselves (BRD 13.3, 13.11)', () => {
   const ref = (f) => readFileSync(join(HERE, '..', '..', 'code-quality', f), 'utf8');
   for (const f of ['references/universal-principles.md', 'references/constitution.md', 'references/ai-failure-modes.md']) {

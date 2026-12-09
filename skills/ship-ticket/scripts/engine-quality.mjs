@@ -6,9 +6,11 @@
  *
  * The classes are a FLOOR read from classifiers the Factory already has (never project-specific globs): a test file is one
  * the test-kind evidence counts (BUILTIN_TEST_GLOBS plus the repository's declared `tests.globs`) or one under a supporting
- * test segment of the PR scope check (its supporting segments, `docs` aside); a documentation file is a text document by
- * extension or one under a `docs` segment. The floor only ADDS obligations: a reviewer still reports a TEST or DOC surface no
- * path shows (a docstring, an inline example). A run recorded without the flag keeps its old contract.
+ * test segment of the PR scope check (its supporting segments, `docs` aside), or one named as the common runners name tests
+ * (TEST_NAMES); a documentation file is a text document by extension or one under a `docs` segment. The floor only ADDS
+ * obligations: a reviewer still reports a TEST or DOC surface no path shows. A docstring or comment inside a code file is not a
+ * documentation PATH (classifying every code file as documentation would make DOC never waivable); the reviewer's DOC row covers
+ * it. A run recorded without the flag keeps its old contract.
  */
 import { globMatches } from './risk-floor.mjs';
 import { BUILTIN_TEST_GLOBS } from './engine-test-kinds-io.mjs';
@@ -23,10 +25,18 @@ const DOC_TEXT = /\.(md|mdx|markdown|rst|adoc)$/i;
  */
 export const TEST_SEGMENTS = Object.freeze(['tests', 'test', '__tests__', 'spec', 'e2e', 'fixtures', '__fixtures__']);
 const TEST_SEGMENT_SET = new Set(TEST_SEGMENTS);
+/**
+ * Test-file NAMES the common runners use, stack-neutral (no project globs): test_*.* and *_test.* (pytest, Go), *Test.* and *Tests.*
+ * (JUnit, PHPUnit, .NET; the capital T keeps `contest.py` out), *_spec.* (RSpec), tests.py (Django). A directory segment ending in
+ * `.tests` (a .NET test project) counts as a test directory. BUILTIN_TEST_GLOBS (*.test.*, *.spec.*) are unchanged and still apply.
+ */
+export const TEST_NAMES = Object.freeze([/^test_.+\.[^./]+$/, /_test\.[^./]+$/, /Tests?\.[^./]+$/, /_spec\.[^./]+$/, /^tests\.py$/]);
 
 export const qualityRowsOn = (S) => S?.quality_rows === 1;
 
 const dirsOf = (p) => p.split('/').slice(0, -1).map((s) => s.toLowerCase());
+const testName = (p) => { const name = p.split('/').at(-1); return TEST_NAMES.some((re) => re.test(name)); };
+const testDir = (p) => dirsOf(p).some((s) => TEST_SEGMENT_SET.has(s) || s.endsWith('.tests'));
 /** A glob that cannot be read, or a path it cannot be matched against, counts as a match: the floor fails closed. */
 const globHit = (g, p) => { try { return globMatches(g, p); } catch { return true; } };
 
@@ -34,7 +44,7 @@ const globHit = (g, p) => { try { return globMatches(g, p); } catch { return tru
 export function pathClasses(paths, testGlobs = []) {
   const globs = [...BUILTIN_TEST_GLOBS, ...testGlobs];
   return {
-    TEST: paths.filter((p) => dirsOf(p).some((s) => TEST_SEGMENT_SET.has(s)) || globs.some((g) => globHit(g, p))),
+    TEST: paths.filter((p) => testDir(p) || testName(p) || globs.some((g) => globHit(g, p))),
     DOC: paths.filter((p) => DOC_TEXT.test(p) || dirsOf(p).includes('docs')),
   };
 }
