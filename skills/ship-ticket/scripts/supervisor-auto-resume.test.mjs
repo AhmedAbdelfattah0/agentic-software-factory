@@ -88,8 +88,7 @@ test('ASTF-218: a recorded owner stop: tick and sweep settle what already ran an
     assert.equal(r.out.outcome, 'owner_stopped', JSON.stringify(r.out));
   }
   assert.equal(journal(dir).ops[d.op_id].state, 'recorded', 'the finished drive was settled (bookkeeping)');
-  const sw = await SUP.sweep(opts(dir), worldDeps(dir));
-  assert.equal(sw.out.wave_stop?.at, at, 'the sweep reports the stop');
+  await SUP.sweep(opts(dir), worldDeps(dir)); // launches nothing anyway (the engine's reconcile: bookkeeping)
   assert.equal(launches(dir), before, 'nothing new was launched while the stop is recorded');
   assert.equal(journal(dir).wave_stop?.at, at, 'tick and sweep never clear it');
   const { deps } = bounded(dir);
@@ -98,10 +97,6 @@ test('ASTF-218: a recorded owner stop: tick and sweep settle what already ran an
   assert.equal(r.out.tickets.T1, 'owner', JSON.stringify(r.out));
   assert.equal(effects(dir).filter((e) => e.kind === 'drive').length, 1, 'the drive that already ran was not repeated');
   assert.equal(effects(dir).filter((e) => e.kind === 'gate ship-ready').length, 1, 'the work went on after the resume');
-  // a `run` that returned (this process lives on) is no longer the wave's live run: another process's tick is not held
-  assert.equal(journal(dir).run_process, undefined, 'released when it returned');
-  const other = spawnSync(process.execPath, [HELPER, 'tick', dir], { encoding: 'utf8', timeout: 60000, env: { ...process.env, SUP_WORLD: dir } });
-  assert.equal(JSON.parse(other.stdout).outcome, 'ticked', other.stdout + other.stderr);
 });
 
 test('ASTF-218: `stop` kills nothing already running; the stopped wave\'s ticks leave it running and launch nothing; a `stop` during `run` ends that run', { skip: SKIP, timeout: 120000 }, async (t) => {
@@ -139,20 +134,13 @@ function childRun(dir) {
   return { p, closed };
 }
 
-for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) test(`ASTF-218: while \`run\` lives a job's tick launches nothing; ${sig} to \`run\` is an interruption, never a stop: nothing is recorded and the job's tick resumes the work`, { skip: SKIP, timeout: 120000 }, async (t) => {
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) test(`ASTF-218: ${sig} to \`run\` is an interruption, never a stop: nothing is recorded and the job's tick resumes the work without launching it again`, { skip: SKIP, timeout: 120000 }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
   const { p, closed } = childRun(dir);
   t.after(() => { try { p.kill('SIGKILL'); } catch { /* gone */ } });
   // released (acted): a launcher whose parent dies before the release byte runs nothing by design, which is not what is tested here
   await waitFor(() => drives(dir).some((o) => o.state === 'acted' && o.pgid && alive(o.pgid)), 'the run launched its work', { ms: 30000 });
   const tickNotBusy = async () => { for (let i = 0; i < 300; i++) { const r = await SUP.tick(opts(dir), worldDeps(dir)); if (r.out.outcome !== 'busy') return r; await new Promise((res) => setTimeout(res, 100)); } throw new Error('the journal stayed busy'); };
-  // a job's tick (another process) while the `run` lives: it settles and launches nothing
-  assert.equal(journal(dir).run_process?.pid, p.pid, 'the live run is recorded');
-  await waitFor(() => launches(dir) === 1, 'the drive logged its start', { ms: 10000 });
-  const before = launches(dir);
-  const held = await tickNotBusy();
-  assert.equal(held.out.outcome, 'run_active', JSON.stringify(held.out));
-  assert.equal(launches(dir), before, 'nothing launched beside the live run');
   p.kill(sig);
   const { code, signal } = await closed;
   assert.equal(signal, sig, `ended by the signal (${code})`);

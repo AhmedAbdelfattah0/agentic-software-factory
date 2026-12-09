@@ -1026,9 +1026,9 @@ message look like completion.
   (`wave_stop` in the status), **WAIT_FOR_USER**: start no `run`, edit nothing and change
   nothing outside until the owner asks to resume. Otherwise the work is already resuming:
   report, never wait, and run `supervisor.mjs run --wave <manifest>` yourself (on any OS; it
-  repeats no stage, and a job tick beside it launches nothing). A crash, an interrupted
-  process, a signal (Ctrl-C included) or a reboot is no stop. The wave's LaunchAgents only
-  cover the time no session runs it: macOS only, only after login, and only for a run pinned
+  repeats no stage). A crash, an interrupted
+  process, a signal (Ctrl-C included) or a reboot is no stop. The wave's LaunchAgents resume
+  it between sessions: macOS only, only after login, and only for a run pinned
   to a Factory copy at or after ASTF-218; on any other host the session's `run` is the
   resume. Never ask the user to repeat the task or to approve an approved plan again.
 - **The user says stop:** run `supervisor.mjs stop --wave <manifest>` (the only owner stop;

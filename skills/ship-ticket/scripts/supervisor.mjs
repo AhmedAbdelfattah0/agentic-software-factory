@@ -1271,11 +1271,11 @@ async function noteSilence(J, ctx, o, probesBefore) {
 }
 
 /**
- * ASTF-218: what a tick that may launch nothing (a recorded stop, a live `run` elsewhere) leaves for later: every publication, merge
+ * ASTF-218: what a tick under a recorded owner stop leaves for later: every publication, merge
  * and deployment op (their settle may act on a never-released one or launch a probe child). Engine and agent ops are settled: their
  * settle never releases an intent (only the ticket's step does, which such a tick never reaches).
  */
-const holdDefers = (o) => o.spec_kind === 'publish' || isMergeOp(o) || isDeployOp(o);
+const stopDefers = (o) => o.spec_kind === 'publish' || isMergeOp(o) || isDeployOp(o);
 
 /** Settle one unsettled op (every tick, before any new effect). */
 async function settle(J, ctx, o, { gateChecked = false } = {}) {
@@ -1346,7 +1346,7 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
     return J.move(o.op_id, 'recorded', { result });
   }
   if (id === 'verified') { // still running, however long: elapsed time never ends it (D10); only a CONFIRMED stall does (ASTF-148)
-    if (ctx.hold) return J.op(o.op_id); // ASTF-218: a stop signals nothing already running (and a live `run` handles its own stalls)
+    if (ctx.stopped) return J.op(o.op_id); // ASTF-218: an owner stop signals nothing already running
     if (!(await stalledOp(J, ctx, o))) return J.op(o.op_id);
     return cancelStalled(J, ctx, o, reprobe);
   }
@@ -2874,16 +2874,14 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_plan_changed', reason: 'the manifest (its merge strategy, review routes or publication) changed since this wave started: a plan change is the owner\'s' } };
       }
       J.doc.manifest_path = resolve(manifestPath); // ASTF-168: `list` names the command that resumes this wave (never part of the binding)
-      // ASTF-218: `run` is the owner's explicit resume (newRun: its first tick that ran), so it clears a recorded stop and records itself as the
-      // wave's live `run`; a job's tick never does either (a reboot is no new evidence). While another live `run` holds the wave, or a stop
-      // is recorded, this tick settles and launches nothing (a job's tick runs with launchd's PATH and HOME only)
-      if (deps.newRun) { delete J.doc.wave_stop; J.doc.run_process = { pid: process.pid, start_identity: info.startTime ?? null }; }
-      const rp = J.doc.run_process, rpInfo = rp && rp.pid !== process.pid ? processInfo(rp.pid) : null;
-      ctx.hold = J.doc.wave_stop ? 'owner_stopped' : rpInfo?.alive && (rp.start_identity == null || rpInfo.startTime === rp.start_identity) ? 'run_active' : null;
+      // ASTF-218: `run` is the owner's explicit resume (newRun: its first tick that ran), so it clears a recorded stop; a job's tick never
+      // does (a reboot is no new evidence). While a stop is recorded, this tick settles and launches nothing
+      if (deps.newRun) delete J.doc.wave_stop;
+      ctx.stopped = J.doc.wave_stop ?? null;
       await J.commit('after-tick-start');
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, publication: w.publication, settled: [], tickets: {} };
       for (const o of Object.values(J.doc.ops).filter(live).filter((x) => !orphans.has(x.ticket))) {
-        if (ctx.hold && holdDefers(o)) continue; // ASTF-218: settled once nothing holds the wave
+        if (ctx.stopped && stopDefers(o)) continue; // ASTF-218: settled once the owner resumes
         const held = await environmentHold(J, ctx, o.op_id); // ASTF-172: a settle that failed on the environment is held the same way
         if (held) { out.tickets[o.ticket] = held; continue; } // named even when the ticket is not stepped (its slot went to a peer)
         try {
@@ -2897,11 +2895,10 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       let cleared = false;
       for (const t of w.manifest.tickets) { try { if (clearPredecessorBlock(J, t.key, deps.readState(t), t.run_id)) cleared = true; } catch { /* the state is read again below */ } }
       if (cleared) await J.commit('after-predecessor-block-cleared');
-      // ASTF-218: an intentional owner stop, or a live `run` of this wave in another process (that `run` steps it). What already ran was
-      // settled above (bookkeeping); nothing is stepped, admitted, moved, published, merged, deployed or cleaned here
-      if (ctx.hold) {
-        Object.assign(out, { outcome: ctx.hold, ...(ctx.hold === 'owner_stopped' ? { wave_stop: J.doc.wave_stop, reason: 'the owner stopped this wave: work already running finishes and is recorded, nothing new starts; run the wave again to resume' }
-          : { run_process: J.doc.run_process, reason: `a live \`run\` of this wave (pid ${J.doc.run_process.pid}) steps it; this tick only settled what already ran` }) });
+      // ASTF-218: an intentional owner stop. What already ran was settled above (bookkeeping); nothing is stepped, admitted, moved,
+      // published, merged, deployed or cleaned until the owner runs the wave again
+      if (ctx.stopped) {
+        Object.assign(out, { outcome: 'owner_stopped', wave_stop: ctx.stopped, reason: 'the owner stopped this wave: work already running finishes and is recorded, nothing new starts; run the wave again to resume' });
         J.doc.tick = null;
         await J.commit();
         return { code: 0, out };
@@ -3188,8 +3185,7 @@ export async function sweep({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, de
   if (!w.ok) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: w.code } };
   const paths = journalPaths(stateDir, w.manifest.wave_id);
   const doc = readJournal(paths, w.manifest.wave_id);
-  // ASTF-218: a sweep launches nothing anyway (the engine's reconcile settles dead attempts: bookkeeping), so an owner stop only shows here
-  const out = { schema: SUPERVISOR_SCHEMA, outcome: 'swept', reconcile: {}, ops: {}, tick: null, measurement: 'measured', ...(doc.wave_stop ? { wave_stop: doc.wave_stop } : {}) };
+  const out = { schema: SUPERVISOR_SCHEMA, outcome: 'swept', reconcile: {}, ops: {}, tick: null, measurement: 'measured' };
   for (const t of w.manifest.tickets) {
     if (!deps.readState(t)?.durable) { out.reconcile[t.key] = 'no_durable_run'; continue; }
     const r = deps.reconcile(t);
@@ -3277,23 +3273,6 @@ export function waveFinished(doc, out) {
 export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR(), jobs = null }, depsIn = {}) {
   const pinnedRun = await waveRuntimeRun(manifestPath, stateDir, depsIn); // ASTF-213: the whole command goes to the pinned copy, as tick and sweep do (before run adds its own newRun)
   if (pinnedRun) return pinnedRun;
-  try { return await runTicks({ manifestPath, stateDir, jobs }, depsIn); } finally { await releaseRun(manifestPath, stateDir, depsIn); }
-}
-/** ASTF-218: a `run` that returned (its process may live on: a library caller) is no longer the wave's live `run`. Best effort: a pid that is gone holds nothing anyway. */
-async function releaseRun(manifestPath, stateDir, depsIn) {
-  let m;
-  try { m = withDefaults(depsIn).readManifest(manifestPath); } catch { return; }
-  if (!m?.ok) return;
-  const paths = journalPaths(stateDir, m.manifest.wave_id);
-  if (!existsSync(paths.file)) return;
-  for (let left = 25; left > 0; left -= 1) {
-    try { await withJournal(paths, m.manifest.wave_id, async (J) => { if (J.doc.run_process?.pid === process.pid) { delete J.doc.run_process; await J.commit(); } }); return; }
-    catch (e) { if (e?.code !== 'journal_busy') return; await delay(200); }
-  }
-}
-
-/** The tick loop of `run` (above: its handover, and the release of its `run_process` record). `jobs`: the wave's LaunchAgents (resumeJobs), or null. */
-async function runTicks({ manifestPath, stateDir, jobs }, depsIn) {
   const sleep = depsIn.sleep ?? delay, pace = Number.isFinite(depsIn.runPaceMs) ? depsIn.runPaceMs : RUN_PACE_MS;
   const callDeps = { ...depsIn }; delete callDeps.sleep; delete callDeps.runPaceMs; delete callDeps.closeTracker; delete callDeps.warn; delete callDeps.report; delete callDeps.reportIntervalMs;
   // ASTF-168: a day-long hold never ends `run`, so the tick's `long_hold` flag is said once per ticket while it waits (retries unchanged)
@@ -3368,9 +3347,8 @@ async function runTicks({ manifestPath, stateDir, jobs }, depsIn) {
     ticks += 1;
     if (r.out.outcome === 'refused') return autoResume ? { ...r, out: { ...r.out, auto_resume: jobs.remove() } } : r;
     if (r.out.outcome !== 'busy') resumed = true;
-    // ASTF-218: the owner ran `stop` while this `run` went on, or another `run` of this wave took it over: this one ends here
-    if (r.out.outcome === 'owner_stopped' || r.out.outcome === 'run_active') return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: r.out.outcome, wave_id: r.out.wave_id,
-      ...(r.out.wave_stop ? { wave_stop: r.out.wave_stop } : {}), ...(r.out.run_process ? { run_process: r.out.run_process } : {}), ticks, ...(autoResume ? { auto_resume: autoResume } : {}), reason: r.out.reason } };
+    // ASTF-218: the owner ran `stop` while this `run` went on: it ends here, the stop stays recorded
+    if (r.out.outcome === 'owner_stopped') return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'owner_stopped', wave_id: r.out.wave_id, wave_stop: r.out.wave_stop, ticks, ...(autoResume ? { auto_resume: autoResume } : {}), reason: r.out.reason } };
     if (r.out.outcome === 'busy') {
       if (++busy >= RUN_BUSY_TICKS) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'busy', ticks, reason: `another process has held the wave journal for ${busy} ticks: ${r.out.reason}; nothing was signalled, run again once it ends` } };
       await sleep(pace);
@@ -3570,7 +3548,8 @@ const realLaunchctl = (args) => spawnSync('launchctl', args, { encoding: 'utf8',
  * out. Every failure is returned, never thrown: it is reported and never stops `run`. Not macOS: a declared degradation.
  * Native limits: a LaunchAgent runs only while the owner is logged in, so nothing resumes before login (nor anything needing the
  * login keychain); after a reboot the work resumes at login (RunAtLoad), then every StartInterval. The job runs with launchd's PATH
- * and HOME only, and with the node binary that ran `run` (process.execPath): after node moves (an upgrade, another nvm version) the
+ * and HOME only (and ticks also while a `run` of the wave is live: the journal lock keeps them apart and the fixed op ids keep any
+ * dispatch single, but work the job's tick launches runs with that reduced environment), and with the node binary that ran `run` (process.execPath): after node moves (an upgrade, another nvm version) the
  * job fails until the next `run` rewrites and reloads it. The jobs of a wave that never finishes stay until `uninstall --write true`
  * plus `launchctl bootout gui/<uid>/<label>` (the owner's way out). Only a pinned copy at or after ASTF-218 registers them.
  */
