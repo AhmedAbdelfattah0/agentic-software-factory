@@ -304,8 +304,36 @@ export function prFailures(pr, cmp, input, S) {
 
 /** ASTF-198: the back-off steps of an unconcluded CI re-read (1, then 2 minutes). */
 const CI_RECHECK_STEPS = 2;
-/** ASTF-175: unreadable CI answers re-read before the owner is told (an answer that arrived but cannot be parsed). */
-const CI_UNREADABLE_READS = 8;
+/** ASTF-175: the validation failures that are a failed provider (gh) read: diagnosed (diagnoseGh) and routed, never a bare hand-off. */
+const GH_READ_FAILURES = new Set(['pr_unreadable', 'merge_base_unreadable', 'rules_unreadable', 'base_tip_unreadable', 'ci_unreadable', 'ci_status_unreadable', 'deploy_coupling_unreadable', 'repo_settings_unreadable']);
+
+const ghReadFailure = (f) => f?.kind === 'pending' && GH_READ_FAILURES.has(f.code);
+/**
+ * ASTF-175 (PO 2026-12-09): the deterministic diagnosis of a failed provider read, by read-only gh calls through the same runner:
+ * `gh auth status` fails -> credentials; the API's rate_limit read fails (exit, timeout) -> unreachable; it reads 0 remaining ->
+ * rate_limited; the repository read is refused (404, a 403 that is not a rate limit) -> repo_not_accessible; else the provider is
+ * reachable and gh authenticated: a timeout, rate limit or 5xx of the failed read itself -> provider_unavailable, anything else
+ * (an unparsable or malformed answer, a 401/404 of this endpoint alone) -> read_specific. The signature is the class and the shape of
+ * the failed reads (shas and long numbers elided): the supervisor's ladder compares it. -> { class, why, signature, evidence }.
+ */
+export function diagnoseGh(gh, repo, failures, evidence = []) {
+  const reads = failures.filter(ghReadFailure);
+  const shape = (d) => String(d ?? '').replace(/\b[0-9a-f]{40}\b/g, '<sha>').replace(/\b\d{5,}\b/g, '<n>');
+  const out = (cls, why) => ({ class: cls, why, signature: `${cls}|${reads.map((f) => `${f.code}:${shape(f.detail)}`).sort().join(',')}`, evidence: evidence.slice(0, 5) });
+  const line = (r) => String(r.stderr ?? '').trim().split('\n')[0].slice(0, 200);
+  const auth = gh(['auth', 'status']);
+  if (auth.status !== 0) return out('credentials', `gh is not authenticated (gh auth status: ${auth.timedOut ? 'timeout' : line(auth) || `exit ${auth.status}`})`);
+  const rl = readValidated(gh, 'rate_limit', 'rate_limit');
+  if (!rl.ok && /\bHTTP 401\b/.test(rl.reason ?? '')) return out('credentials', `the provider refuses gh's credentials (rate_limit: ${rl.reason})`);
+  if (!rl.ok && /^(timeout|exit)/.test(rl.reason ?? '')) return out('unreachable', `the provider API is not reachable (rate_limit: ${rl.reason})`);
+  if (rl.ok && rl.value.resources.core.remaining === 0) return out('rate_limited', 'the provider API rate limit is exhausted (rate_limit: 0 remaining)');
+  const rp = readValidated(gh, 'repo', `repos/${repo}`);
+  if (!rp.ok && (rp.refused || (/\bHTTP (401|403|404)\b/.test(rp.reason ?? '') && !/rate limit/i.test(rp.reason ?? ''))))
+    return out('repo_not_accessible', `the authenticated gh account cannot read ${repo} (${rp.reason})`);
+  if (!rp.ok && /^(timeout|exit)/.test(rp.reason ?? '') && !/\bHTTP 4\d\d\b/.test(rp.reason ?? '')) return out('unreachable', `the provider API is not reachable (repos/${repo}: ${rp.reason})`);
+  if (reads.some((f) => /\btimeout\b|rate limit|\bHTTP 5\d\d\b/i.test(String(f.detail ?? '')))) return out('provider_unavailable', 'gh is authenticated and the provider reachable; the failed read answered a timeout, a rate limit or a server error');
+  return out('read_specific', `gh is authenticated, the provider reachable and ${repo} readable: the failure is this read's own`);
+}
 
 /**
  * CI: green only for a valid snapshot of the exact head that classifies no_failure_observed, with no workflow run of the head
@@ -491,7 +519,12 @@ export const ghRunner = (env = process.env) => (args, timeout = GH_READ_TIMEOUT_
  * an unavailable feature, so it WAITS like every other 403 (a rate limit, abuse detection, SAML enforcement) and a timeout.
  */
 function ghJson(gh, path, { pages = false } = {}) {
-  const r = gh(['api', ...(pages ? ['--paginate', '--slurp'] : []), path]);
+  // ASTF-175: the changed read approach of the diagnosis ladder: a list as its one non-paginated page (ghList's completeness checks
+  // still apply, so a list beyond one page stays unreadable), a body with an explicit Accept header
+  const shape = READS.alternate ? (pages ? [] : ['-H', 'Accept: application/vnd.github+json']) : pages ? ['--paginate', '--slurp'] : [];
+  const r = gh(['api', ...shape, path]);
+  READS.last = { path, response: String((r.status === 0 ? r.stdout : r.stderr) ?? '').trim().slice(0, 300) };
+  if (READS.alternate && pages && r.status === 0) { try { const v = JSON.parse(r.stdout); return { ok: true, value: [v] }; } catch { return { ok: false, reason: 'not_json' }; } }
   if (r.status !== 0) {
     const http = /\bHTTP (\d{3})\b/.exec(String(r.stderr ?? ''))?.[1] ?? null, limited = /rate limit/i.test(String(r.stderr ?? ''));
     return { ok: false, reason: r.timedOut ? 'timeout' : `exit ${r.status ?? r.error}${http ? `: HTTP ${http}` : ''}${limited ? ' (rate limit)' : ''}`,
@@ -575,9 +608,22 @@ export const PROVIDER_READS = Object.freeze({
   workflow_run_list: { body: V.obj({ workflow_runs: V.arr(V.obj({ id: V.int, head_sha: V.sha, head_branch: V.nullable(V.str), created_at: V.nstr, status: V.nstr, conclusion: V.nullable(V.str) })) }) },
   workflow_run: { body: V.obj({ id: V.int, head_sha: V.sha, status: V.nstr, conclusion: V.nullable(V.str) }) },
   commit: { body: V.obj({ commit: V.obj({ tree: V.obj({ sha: V.sha }) }) }) },
+  // ASTF-175: the diagnosis of a failed read (diagnoseGh): is the provider reachable, and is its rate limit exhausted
+  rate_limit: { body: V.obj({ resources: V.obj({ core: V.obj({ remaining: V.int }) }) }) },
 });
+/**
+ * ASTF-175: the read approach of this child (`alternate`: the diagnosis ladder's changed approach) and the evidence of its failed reads
+ * (endpoint, reason, the first bytes of the raw answer), reset by runMerge for each run.
+ */
+const READS = { alternate: false, last: null, failed: [] };
 /** THE read path: `name` must be registered. -> { ok, value } (a body) | { ok, items, pages } (a list) | { ok: false, reason, refused }. */
 function readValidated(gh, name, path) {
+  READS.last = null;
+  const r = readValidatedOnce(gh, name, path);
+  if (!r.ok && READS.failed.length < 8) READS.failed.push({ read: name, endpoint: path, reason: r.reason ?? null, response: READS.last?.path === path ? READS.last.response : null });
+  return r;
+}
+function readValidatedOnce(gh, name, path) {
   const S = PROVIDER_READS[name];
   if (!S) return { ok: false, reason: `unregistered read ${name}` };
   if (Object.hasOwn(S, 'pages')) {
@@ -915,6 +961,7 @@ function writeMarker(file) { const fd = openSync(file, 'wx', 0o600); try { write
  */
 export async function runMerge(input, inputFile, io = {}) {
   const gh = io.gh ?? ghRunner(), git = io.git ?? defaultGit, logger = io.logger ?? { warning: () => {} };
+  Object.assign(READS, { alternate: input?.mode === 'validate' && input?.read_approach === 'alternate', last: null, failed: [] }); // ASTF-175
   if (input?.schema !== INPUT_SCHEMA || !['automatic', 'validate'].includes(input.mode) || !SLUG.test(input.repo ?? '') || !SHA40.test(input.head_sha ?? ''))
     return out({ acted: false, outcome: 'held', failures: [pending('merge_input_invalid')] });
   const failures = [];
@@ -998,7 +1045,9 @@ export async function runMerge(input, inputFile, io = {}) {
   const method = repoR.ok ? (repoR.value.allow_merge_commit === true ? 'merge' : repoR.value.allow_squash_merge === true ? 'squash' : null) : null;
   if (!repoR.ok) failures.push(pending('repo_settings_unreadable', repoR.reason));
   else if (!method) failures.push(hard('merge_method_unavailable', 'neither merge commits nor squash merges are allowed'));
-  if (input.mode === 'validate') return res({ acted: false, outcome: 'validated', failures });
+  // ASTF-175: a failed provider read of a validation is diagnosed here, with the same gh (read-only), for the supervisor's routing
+  if (input.mode === 'validate') return res({ acted: false, outcome: 'validated', failures, read_approach: READS.alternate ? 'alternate' : 'normal',
+    ...(failures.some(ghReadFailure) ? { gh_diagnosis: diagnoseGh(gh, input.repo, failures, READS.failed) } : {}) });
   const verdict = decideOutcome(failures);
   if (verdict) return res({ acted: false, outcome: verdict, failures });
   // INTERNAL MERGE SERIALIZATION: the act CLAIM of this repository + base (exclusive create, like the marker). Another op holds
@@ -1260,8 +1309,8 @@ export async function mergeStep(J, ctx, t, S, published = null) {
   // item"); a merge recorded without that reading (merged externally) is `unknown`, never "none"
   if (merged) return write({ merge: 'merged', shipped: true, op_id: merged.op_id, merge_commit_sha: merged.result.merge_commit_sha, deploy_obligations: Array.isArray(merged.result.deploy_obligations) ? merged.result.deploy_obligations : 'unknown' });
   const pub = publicationOf(published);
-  const launchChild = (op, gen, mode) => ctx.launch(J, ctx, t, { op, gen, argv: [process.execPath, MERGE_OPS_SCRIPT, op === PROBE_OP ? 'probe' : 'run'], direct: true, // no bound: owner D10/D11, a slow capture is never killed for elapsed time
-    input: childInput(ctx, J, t, S, pub, mode) });
+  const launchChild = (op, gen, mode, extra = {}) => ctx.launch(J, ctx, t, { op, gen, argv: [process.execPath, MERGE_OPS_SCRIPT, op === PROBE_OP ? 'probe' : 'run'], direct: true, // no bound: owner D10/D11, a slow capture is never killed for elapsed time
+    input: { ...childInput(ctx, J, t, S, pub, mode), ...extra } });
   // ASTF-156: a hard CI red of the published head is recovered, never a terminal record. `recheck` reads the head's CI again as a NEW op
   // (the red capture of the evidence op stays); `rerun` is the one re-request of a head whose runner never started
   // a closed PR, a moved head or any other hard refusal is not CI's to correct; (Manual) a precondition of the owner's merge never hides a red
@@ -1293,7 +1342,7 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     const v = vOps.at(-1) ?? null;
     if (!v) return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v`, 'validate') };
     const failures = v.result?.outcome === 'validated' && Array.isArray(v.result.failures) ? v.result.failures : null;
-    const handoff = () => write({ merge: 'awaiting_owner_merge', shipped: failures !== null && failures.every((f) => OWNER_MERGE_PRECONDITIONS.has(f?.code)),
+    const handoff = (extra = {}) => write({ ...extra, merge: 'awaiting_owner_merge', shipped: failures !== null && failures.every((f) => OWNER_MERGE_PRECONDITIONS.has(f?.code)),
       validation: failures !== null ? { failures } : `not validated: ${v.result?.outcome ?? 'unknown'}`, ...(Array.isArray(v.result?.deploy_obligations) ? { deploy_obligations: v.result.deploy_obligations } : {}) });
     if (v.state === 'recorded' && S?.config?.succession !== undefined && failures?.some((f) => f?.code === 'ci_failed') && drifted(failures.filter((f) => !OWNER_MERGE_PRECONDITIONS.has(f?.code))))
       return { parked: 'base_moved', op_id: v.op_id, reason: 'the base moved under a red head: the run follows it (routine base drift) before any CI correction' };
@@ -1318,23 +1367,45 @@ export async function mergeStep(J, ctx, t, S, published = null) {
       return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate'), waiting: 'validation_held' };
     // fail closed: SHIPPED only when every remaining validation failure is one of the owner's own merge preconditions (approvals
     // branch rules still require, a base to update, the merge order, the merge method or queue); any other failure (CI not green,
-    // unreadable rules or checks, an unstable state, a review or gate mismatch) is the owner's hand-off without SHIPPED
+    // an unstable state, a review or gate mismatch) is the owner's hand-off without SHIPPED; a failed provider read
+    // waits instead (ASTF-175, below)
     const revalidate = async () => ({ validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate') });
     if (hardRed(failures, true)) return recover(v, revalidate);
     // a CORRECTED head whose CI is still pending, unreadable or incomplete stays in paced validation (never the owner's hand-off of a head
-    // the Factory itself just produced); an ordinary head keeps the pre-existing hand-off (ASTF-143)
+    // the Factory itself just produced); an ordinary head keeps the pre-existing hand-off (ASTF-143) except for a failed provider read (below)
     const corrected = Object.values(J.doc.ops).some((o) => o.ticket === key && o.op === CORRECT_OP && o.result?.outcome === 'recorded');
     const unsettled = (failures ?? []).filter((f) => f?.kind === 'pending' && CI_PENDING.has(f.code));
     if ((corrected && unsettled.length)) return pacedRecheck(J, ctx, key, pub.head_sha, { code: v.result?.ci_active === true ? 'ci_running' : 'ci_pending', parked: 'ci_pending', reason: `CI of the corrected head ${pub.head_sha} has not concluded (${unsettled.map((f) => f.code).join(', ')}). Nothing is cancelled or re-requested: check it on the host; the run re-reads it by itself` }, revalidate);
-    // ASTF-175 (ASTF-168 host entry, BRD 17.3, 24.6): an answer the Factory received but cannot parse is no evidence either way, so on an ordinary head it
-    // is re-read with back-off (named for what it is, parked `ci_external`; never pending, never delivery) up to CI_UNREADABLE_READS times in all; if it
-    // never becomes readable the owner is told (the hand-off below, naming it). A gh call that itself failed (exit, timeout, rate limit) and a genuinely
-    // not-green CI keep the ASTF-143 hand-off at once.
-    const parseFail = (f) => (f?.code === 'ci_unreadable' || f?.code === 'ci_status_unreadable') && !/\b(exit|timeout)\b/.test(String(f.detail ?? ''));
-    const unread = (fs) => (fs ?? []).length > 0 && fs.every(parseFail); // ONLY unparsable answers: a failed gh call or a not-green CI beside one hands off at once
-    const unreadReads = vOps.filter((o) => o.state === 'recorded' && unread((o.result?.failures ?? []).filter((f) => f?.kind === 'pending' && CI_PENDING.has(f.code)))).length;
-    if (unread(unsettled) && unreadReads < CI_UNREADABLE_READS) return pacedRecheck(J, ctx, key, pub.head_sha, { code: 'ci_unreadable', parked: 'ci_external', maxStep: CI_RECHECK_STEPS,
-      reason: `the CI status of head ${pub.head_sha} came back unreadable (${unsettled.filter((f) => f.code.includes('unreadable')).map((f) => f.detail).join('; ')}); it is read again, and the owner is told after ${CI_UNREADABLE_READS} unreadable reads` }, revalidate);
+    // ASTF-175 (PO 2026-12-09, BRD 17.3, 17.4, 24.6): a provider read that failed is no evidence either way. On an ordinary head, when it is an
+    // unreadable CI reading, or every failure that is not the owner's own merge precondition is such a failed read, the child's diagnosis
+    // (diagnoseGh) routes it, never a bare HTTP code:
+    // - credentials / repo_not_accessible: a genuine external prerequisite: the owner's hand-off at once, NAMED (what the owner must do);
+    // - unreachable / rate_limited / provider_unavailable: waiting for a capability (availability recovery): re-read with back-off, no count
+    //   bound, the diagnosis in the wait; the ticket continues by itself when the reads succeed;
+    // - read_specific (reachable, authenticated, this read's own failure): a finite approach ladder, not a counter: the normal read again,
+    //   then on the same signature ONE changed approach (the child's `alternate` read), then, still the same signature, the hand-off NAMED
+    //   with the evidence. A changed signature is progress and restarts the ladder. Position and signature are telemetry fields of
+    //   ci_recovery[key]; its `checks` count is telemetry only. A genuinely not-green or red CI is unchanged.
+    const rest = (failures ?? []).filter((f) => !OWNER_MERGE_PRECONDITIONS.has(f?.code));
+    const reads = rest.filter(ghReadFailure);
+    if (reads.length && (unsettled.some(ghReadFailure) || rest.every(ghReadFailure))) {
+      const d = isObj(v.result?.gh_diagnosis) ? v.result.gh_diagnosis : { class: 'unreachable', why: 'no diagnosis was recorded', signature: 'undiagnosed', evidence: [] };
+      const named = (action) => handoff({ external_prerequisite: { class: d.class, action, diagnosis: d.why, signature: d.signature, evidence: d.evidence ?? [] } });
+      if (d.class === 'credentials') return named('authenticate gh for the provider (gh auth login, or renew the token the run uses); the run re-validates by itself afterwards');
+      if (d.class === 'repo_not_accessible') return named(`grant the authenticated gh account read access to ${pub.repo} (or correct the remote)`);
+      const rec0 = J.doc.ci_recovery?.[key];
+      const same = rec0?.head === pub.head_sha && rec0?.code === 'github_unreadable' && rec0?.signature === d.signature;
+      const step = d.class !== 'read_specific' ? 0 : rec0?.ladder_op === v.op_id ? rec0.ladder : same ? (rec0.ladder ?? 0) + 1 : 1;
+      if (step >= 3) return named(`the provider's answer to ${[...new Set((d.evidence ?? []).map((e) => e.endpoint))].join(', ') || 'the read'} stayed unreadable through the normal read and one changed read approach, while gh is authenticated and the provider reachable: check that endpoint's answer on the provider`);
+      const approach = step === 2 ? 'alternate' : 'normal';
+      const reason = `${d.class}: ${d.why}; failed reads: ${reads.filter((f) => f.detail != null).map((f) => `${f.code} [${f.detail}]`).join('; ') || reads.map((f) => f.code).join(', ')}`
+        + (d.class === 'read_specific' ? `; next: ${approach === 'alternate' ? 'one changed read approach' : 'the normal read again'}` : '; waiting for the provider, read again with back-off');
+      const r = await pacedRecheck(J, ctx, key, pub.head_sha, { code: 'github_unreadable', parked: 'ci_external', maxStep: CI_RECHECK_STEPS, reason },
+        async () => ({ validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate', approach === 'alternate' ? { read_approach: 'alternate' } : {}) }));
+      Object.assign(J.doc.ci_recovery[key], { class: d.class, signature: d.signature, ladder: step, ladder_op: v.op_id, approach });
+      await J.commit();
+      return r;
+    }
     return handoff();
   }
   const cov = coverage(ctx.manifest, t, S);

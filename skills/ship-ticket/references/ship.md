@@ -293,6 +293,11 @@ check is a previously declared degradation, not a check to poll forever.
   with the owner.
 - A host, network, rate-limit, PR-service, tracker-service or explicitly
   rerunnable CI infrastructure failure pauses only that external operation.
+  A failed provider read of the PR's validation (CI status, PR, rules, base or settings) is first
+  diagnosed with read-only `gh` calls (ASTF-175, `diagnoseGh`): missing credentials or no access to the
+  repository is handed to the owner at once, named; an unreachable or rate-limited provider is waited for
+  with back-off and the ticket resumes by itself (`github_unreadable`); a failure of that read alone gets
+  the normal read again, then one changed read approach, then a named hand-off with the evidence.
 - On resume, recompute the same candidate ID, verify the approved-plan digest and
   inspect which idempotent operations already succeeded. Continue only the
   missing operation.

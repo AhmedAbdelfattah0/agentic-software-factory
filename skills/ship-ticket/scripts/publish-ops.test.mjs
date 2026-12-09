@@ -39,6 +39,7 @@ const REAL_GIT = (SKIP ? '' : spawnSync('sh', ['-c', 'command -v git'], { encodi
 const X = 'a'.repeat(64);
 const IDENTITY = 'github.com/acme/widget';
 const URL = 'https://github.com/acme/widget.git';
+const GH_HELPER_URL = pathToFileURL(join(HERE, 'merge-ops.test-helper.mjs')).href; // the fake gh's read-only `gh api` world (ASTF-175)
 const live = (o) => o.state !== 'recorded';
 /** D10: an op's envelope counts only once its launcher leader is gone (engine-attempts.mjs workerResult). */
 const leaderAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
@@ -101,6 +102,26 @@ const log = (e) => fs.appendFileSync(path.join(W, 'effects.jsonl'), JSON.stringi
 const [c1, c2] = a;
 log({ kind: 'gh:call', argv: a }); // ASTF-155: EVERY invocation, logged on entry (an out-of-scope call is visible)
 if (c1 === 'pr' && c2 === 'merge') { log({ kind: 'gh:merge', argv: a }); process.stderr.write('fake gh: merge is never expected here'); process.exit(1); }
+// ASTF-175: read-only \`gh api\` calls are answered by merge-ops.test-helper.mjs's fakeGh (as acceptance-single-task.test.mjs wires it) over a
+// world built per call from greenWorld with the LIVE head of the PR the call names (its number, or a head sha in the path), the base tip
+// (refs/heads/main) and their merge base, the stored PR number and this repository. Its CI is reported but EMPTY (no check run, no workflow
+// run: never green), so an Owner Merge validation settles for real (the owner's hand-off, never SHIPPED); \`pub.ci_green\` keeps greenWorld's CI
+if (c1 === 'api' || c1 === 'auth') {
+  const g = (args) => (spawnSync(${JSON.stringify(realGit)}, ['--git-dir', path.join(W, 'remote.git'), ...args], { encoding: 'utf8' }).stdout || '').trim();
+  const p = a[a.length - 1], prsNow = st.prs.map((x) => ({ ...x, live: g(['rev-parse', '--verify', '--quiet', 'refs/heads/' + x.headRefName]) }));
+  const n = /\\/pulls\\/(\\d+)/.exec(p), shas = p.match(/[0-9a-f]{40}/g) || [];
+  const pr = (n && prsNow.find((x) => x.number === Number(n[1]))) || prsNow.find((x) => x.live && shas.includes(x.live)) || prsNow[0];
+  const base = g(['rev-parse', 'refs/heads/main']), head = (pr && pr.live) || base, mb = g(['merge-base', base, head]);
+  import(${JSON.stringify(GH_HELPER_URL)}).then(({ greenWorld, fakeGh, HEAD, BASE, MB, REPO }) => {
+    let Wd = greenWorld(pub.ci_green ? {} : { check_runs: [], runs: [], jobs: {} });
+    Wd = JSON.parse(JSON.stringify(Wd).split(HEAD).join(head).split(BASE).join(base).split(MB).join(mb).split(REPO).join('acme/widget'));
+    Wd.pr.number = pr ? pr.number : 0; Wd.pr.head.ref = pr ? pr.headRefName : 'none';
+    const lw = path.join(W, 'gh-api-world.' + process.pid + '.json'); fs.writeFileSync(lw, JSON.stringify(Wd));
+    const r = fakeGh(lw)(a); fs.rmSync(lw, { force: true }); fs.rmSync(lw + '.calls.jsonl', { force: true });
+    process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exitCode = r.status ?? 1;
+  });
+  return;
+}
 if (c1 !== 'pr') { process.stderr.write('fake gh: only pr list|create|edit'); process.exit(2); }
 const moveHead = (head) => { // a cooperating process fast-forwards the remote branch to an UNREVIEWED commit U
   // an explicit identity: commit-tree in the bare remote must not depend on the host's git config or identity auto-detection

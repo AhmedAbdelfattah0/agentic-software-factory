@@ -44,7 +44,10 @@ const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e)
  * built per call from greenWorld with the LIVE head (refs/heads/<branch>), base tip (refs/heads/main) and their merge base, the recorded PR
  * number and this repository slug. ci.json: { branch, mode: 'green' | 'red', garbage: n, fail: n } — `garbage` answers the next n check-runs reads
  * with bytes that are not JSON (exit 0: a status command whose output is malformed) while the remote jobs are already terminal; `fail`
- * makes the next n check-runs calls themselves fail (exit 1, no output).
+ * makes the next n check-runs calls themselves fail (exit 1, no output, `failErr` on stderr: e.g. `HTTP 401`, a rate limit); `outage`
+ * fails EVERY api call (a lost connection, `failErr` on stderr) until n check-runs calls have failed; `prFail` fails the next n PR reads;
+ * `seq` scripts each check-runs read (garbage | e<HTTP code> | ok; `served` records them, `:page` = the non-paginated changed approach);
+ * `slurpOnly` limits `garbage` to the paginated read; `auth: 'fail'` fails `gh auth status`; `rateLimit` ('down' | 'exhausted') the rate_limit read.
  * Every invocation is appended to gh-calls.jsonl on entry.
  */
 const GH = (root, bare, git, helperUrl) => `#!${process.execPath}
@@ -67,14 +70,27 @@ if (a[0] === 'pr' && a[1] === 'create') {
 }
 if (a[0] === 'pr' && a[1] === 'edit') { const p = st.prs.find((x) => x.number === Number(a[2])); if (!p) process.exit(1); p.body = fs.readFileSync(flag('body-file'), 'utf8'); save(); process.exit(0); }
 if (a[0] === 'pr' && a[1] === 'merge') { process.stderr.write('fake gh: a merge is never expected here'); process.exit(1); }
-if (a[0] !== 'api') { process.stderr.write('fake gh: not served'); process.exit(2); }
+if (a[0] !== 'api' && a[0] !== 'auth') { process.stderr.write('fake gh: not served'); process.exit(2); }
 const cf = path.join(R, 'ci.json'), ci = JSON.parse(fs.readFileSync(cf, 'utf8'));
 const p = a[a.length - 1];
+if (a[0] === 'api' && ci.outage > 0) { // the connection is lost: every api call fails; a check-runs call counts it down
+  if (/\\/check-runs(\\?|$)/.test(p)) { ci.outage -= 1; ci.failed = (ci.failed || 0) + 1; fs.writeFileSync(cf, JSON.stringify(ci)); }
+  process.stderr.write((ci.failErr || 'fake gh: connection reset by peer') + '\\n'); process.exit(1);
+}
+if (/\\/pulls\\/\\d+$/.test(p) && ci.prFail > 0) { // the PR read fails (\`failErr\` on stderr)
+  ci.prFail -= 1; ci.prFailed = (ci.prFailed || 0) + 1; fs.writeFileSync(cf, JSON.stringify(ci));
+  process.stderr.write((ci.failErr || 'fake gh: connection reset by peer') + '\\n'); process.exit(1);
+}
+if (/\\/check-runs(\\?|$)/.test(p) && (ci.seq || []).length) { // a scripted answer per check-runs read: garbage | e<HTTP code> | ok
+  const o = ci.seq.shift(); ci.served = [...(ci.served || []), o + (a.includes('--slurp') ? '' : ':page')]; fs.writeFileSync(cf, JSON.stringify(ci));
+  if (o === 'garbage') { process.stdout.write('{"total_count": 1, "check_runs": [{"id": 501, "status": "compl'); process.exit(0); }
+  if (o !== 'ok') { process.stderr.write('gh: scripted (HTTP ' + o.slice(1) + ')\\n'); process.exit(1); }
+}
 if (/\\/check-runs(\\?|$)/.test(p) && ci.fail > 0) { // the gh call itself fails: a non-zero exit, nothing on stdout
   ci.fail -= 1; ci.failed = (ci.failed || 0) + 1; fs.writeFileSync(cf, JSON.stringify(ci));
-  process.stderr.write('fake gh: connection reset by peer\\n'); process.exit(1);
+  process.stderr.write((ci.failErr || 'fake gh: connection reset by peer') + '\\n'); process.exit(1);
 }
-if (/\\/check-runs(\\?|$)/.test(p) && ci.garbage > 0) { // the status read answers bytes that are not JSON
+if (/\\/check-runs(\\?|$)/.test(p) && ci.garbage > 0 && (!ci.slurpOnly || a.includes('--slurp'))) { // the status read answers bytes that are not JSON
   ci.garbage -= 1; ci.garbled = (ci.garbled || 0) + 1; fs.writeFileSync(cf, JSON.stringify(ci));
   process.stdout.write('{"total_count": 1, "check_runs": [{"id": 501, "status": "compl'); process.exit(0);
 }
@@ -87,6 +103,7 @@ import(${JSON.stringify(helperUrl)}).then(({ greenWorld, fakeGh, HEAD, BASE, MB,
   W = JSON.parse(JSON.stringify(W).split(HEAD).join(head).split(BASE).join(base).split(MB).join(mb).split(REPO).join(${JSON.stringify(REPO_SLUG)}));
   const pr = st.prs.find((x) => x.headRefName === ci.branch);
   W.pr.number = pr ? pr.number : 0; W.pr.head.ref = ci.branch;
+  W.gh_auth = ci.auth; W.rate_limit = ci.rateLimit; // ASTF-175: the diagnosis reads (gh auth status, rate_limit)
   const live = path.join(R, 'ci-live.json'); fs.writeFileSync(live, JSON.stringify(W));
   const r = fakeGh(live)(a); process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exitCode = r.status ?? 1;
 });
@@ -353,7 +370,7 @@ test('ASTF-175 BRD 24.6 External integration failure (ASTF-168 host entry): a CI
 });
 
 test('ASTF-175 BRD 24.6 + 24.4 Manual Delivery (ASTF-168 host entry, REQUIRED continuation): after N unreadable CI status reads, valid green evidence for the exact head continues the normal path to SHIPPED with no owner step, and the unreadable reads stay bounded', { skip: SKIP, timeout: 900000 }, async (t) => {
-  const N = 3;
+  const N = 2; // ASTF-175: two unparsable answers, then the ladder's changed approach reads valid evidence
   const w = await unreadableCi(t, N);
   // the status command answers malformed output N times, then valid JSON (the remote jobs were terminal green all along)
   let out = null;
@@ -366,44 +383,128 @@ test('ASTF-175 BRD 24.6 + 24.4 Manual Delivery (ASTF-168 host entry, REQUIRED co
   assert.equal(merges(w), 0);
 });
 
-/** The recorded CI validations of the PUBLISHED head (gen h<head>.v*), and those whose answer arrived but could not be parsed (no exit/timeout). */
-const headValidations = (w, head) => validations(w).filter((x) => x.gen.startsWith(`h${head}.v`));
-const unreadableAnswer = (x) => x.state === 'recorded' && (x.result?.failures ?? []).some((f) => f.code === 'ci_unreadable' && !/\b(exit|timeout)\b/.test(String(f.detail ?? '')));
+/** The recorded CI validations of the PUBLISHED head (gen h<head>.v*); the head is the one the wave pushed. */
+const headValidations = (w, head) => validations(w).filter((x) => x.gen.startsWith(`h${head}.v`) && x.state === 'recorded');
+const pushedHead = (w) => w.remoteRef(`refs/heads/${BRANCH}`);
+const approaches = (w) => headValidations(w, pushedHead(w)).map((x) => x.result?.read_approach);
+const diagnoses = (w) => headValidations(w, pushedHead(w)).map((x) => x.result?.gh_diagnosis?.class ?? null);
+/** ASTF-175: T-1 on a CI world `ci` (virtual clock: pacing never waits for real), its first validation recorded, then independent T-2 added. */
+async function diagWave(t, ci) {
+  let clock = 1_000_000_000;
+  const w = acceptanceWave(t, { ci: { mode: 'green', garbage: 0, ...ci }, peer: 'late', now: () => (clock += 10 * 60_000) });
+  w.passingReview('T-1', 'rx-1', w.predicted(RED_DONE));
+  await w.run((J) => validations(w).some((x) => x.state === 'recorded'), 60);
+  w.addPeer();
+  return w;
+}
+/** Tick until T-1 is recorded (SHIPPED or handed over) or Blocked; asserts no Block. */
+async function settle(w, max = 40) {
+  for (let i = 0; i < max && !w.J().ship_ready['T-1'] && !w.J().blocked['T-1']; i++) await w.run(() => true, 1);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  return w.J().ship_ready['T-1'];
+}
+/** The independent ticket T-2 is built meanwhile (unrelated failures never stop it). */
+async function peerBuilt(w) {
+  for (let i = 0; i < 20 && w.S2()?.nodes?.b?.state !== 'done'; i++) await w.run(() => true, 1);
+  assert.equal(w.S2()?.nodes?.b?.state, 'done', 'the independent ticket was built meanwhile');
+}
+const shipped = (rec) => assert.deepEqual([rec?.merge, rec?.shipped, rec?.external_prerequisite], ['awaiting_owner_merge', true, undefined], `continued to SHIPPED with no owner step: ${JSON.stringify(rec)}`);
 
-test('ASTF-175 BRD 24.6 External integration failure (ASTF-168 host entry, bounded re-read): a CI status that stays unreadable on EVERY poll is read exactly 8 times (CI_UNREADABLE_READS), then handed to the owner (awaiting_owner_merge, not SHIPPED, naming ci_unreadable); never merged, never SHIPPED', { skip: SKIP, timeout: 900000 }, async (t) => {
-  const w = await unreadableCi(t, 1000);
-  await w.run((J) => Boolean(J.ship_ready['T-1']) || Boolean(J.blocked['T-1']), 40);
-  for (let i = 0; i < 3; i++) await w.run(() => true, 1); // later ticks add no read and change no record
-  const J = w.J(), rec = J.ship_ready['T-1'];
-  assert.equal(J.blocked['T-1'], undefined, JSON.stringify(J.blocked));
-  const head = rec?.publication?.pushed?.oid;
-  assert.ok(head, `the hand-off names the published head: ${JSON.stringify(rec)}`);
-  const v = headValidations(w, head), reads = v.map((x) => [x.gen, x.state, (x.result?.failures ?? []).map((f) => `${f.code}:${f.detail}`)]);
-  assert.equal(v.filter(unreadableAnswer).length, 8, `exactly 8 unreadable reads of the head: ${JSON.stringify(reads)}`);
-  assert.equal(v.length, 8, `no read beyond the 8th: ${JSON.stringify(reads)}`);
-  assert.equal(w.ciState().garbled, 8, 'the status command really answered malformed output 8 times');
-  assert.deepEqual([rec.merge, rec.shipped], ['awaiting_owner_merge', false], `the owner's hand-off, never SHIPPED: ${JSON.stringify(rec)}`);
-  assert.ok(rec.validation?.failures?.some((f) => f.code === 'ci_unreadable'), `the hand-off names ci_unreadable: ${JSON.stringify(rec.validation)}`);
-  assert.equal(merges(w), 0, 'never merged');
+test('ASTF-175 BRD 24.6 diagnosis (PO 2026-12-09): an HTTP 401 on the CI read with gh NOT authenticated (gh auth status fails) is diagnosed `credentials` and handed to the owner at once, named with what to do; one validation, never re-read', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = await diagWave(t, { fail: 1000, failErr: 'gh: Bad credentials (HTTP 401)', auth: 'fail' });
+  const rec = await settle(w);
+  assert.equal(headValidations(w, pushedHead(w)).length, 1, 'one validation, never re-read');
+  assert.deepEqual([rec.merge, rec.shipped, rec.external_prerequisite?.class, w.J().ci_recovery?.['T-1']], ['awaiting_owner_merge', false, 'credentials', undefined], JSON.stringify(rec));
+  assert.match(rec.external_prerequisite.action, /authenticate gh/, 'the hand-off names what the owner must do');
+  assert.match(rec.external_prerequisite.diagnosis, /gh auth status/, 'and the diagnosis behind it');
+  assert.equal(merges(w), 0);
+  await peerBuilt(w);
 });
 
-test('ASTF-175 BRD 24.6 External integration failure (ASTF-168 host entry, failed gh call): a CI status call that itself exits non-zero (no JSON at all) is handed to the owner at once: one validation, awaiting_owner_merge, not SHIPPED, never merged', { skip: SKIP, timeout: 900000 }, async (t) => {
-  let clock = 1_000_000_000;
-  const w = acceptanceWave(t, { ci: { mode: 'green', garbage: 0, fail: 1000 }, now: () => (clock += 10 * 60_000) }); // pacing is virtual: never a real wait
-  w.passingReview('T-1', 'rx-1', w.predicted(RED_DONE));
-  await w.run((J) => Boolean(J.ship_ready['T-1']) || Boolean(J.blocked['T-1']), 60);
-  for (let i = 0; i < 3; i++) await w.run(() => true, 1);
-  const J = w.J(), rec = J.ship_ready['T-1'];
-  assert.equal(J.blocked['T-1'], undefined, JSON.stringify(J.blocked));
-  const head = rec?.publication?.pushed?.oid;
-  assert.ok(head, `the hand-off names the published head: ${JSON.stringify(rec)}`);
-  const v = headValidations(w, head);
-  assert.equal(v.length, 1, `one validation, no re-read of a failed call: ${JSON.stringify(v.map((x) => [x.gen, x.result?.failures]))}`);
-  assert.ok(v[0].result.failures.some((f) => f.code === 'ci_unreadable' && /\bexit 1\b/.test(String(f.detail))), `the failed call is named (exit): ${JSON.stringify(v[0].result.failures)}`);
-  assert.equal(w.ciState().failed, 1, 'the gh call really failed once');
-  assert.deepEqual([rec.merge, rec.shipped], ['awaiting_owner_merge', false], JSON.stringify(rec));
-  assert.ok(rec.validation?.failures?.some((f) => f.code === 'ci_unreadable'), JSON.stringify(rec.validation));
-  assert.equal(merges(w), 0, 'never merged');
+test('ASTF-175 BRD 24.6 diagnosis: an HTTP 401 of the CI read while gh IS authenticated and the repository readable is this read\'s own failure (read_specific), never a hand-off: the normal read again, then the changed approach succeeds and the ticket continues to SHIPPED', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = await diagWave(t, { fail: 2, failErr: 'gh: Bad credentials (HTTP 401)' });
+  const rec = await settle(w);
+  shipped(rec);
+  assert.deepEqual(diagnoses(w).slice(0, 2), ['read_specific', 'read_specific'], JSON.stringify(diagnoses(w)));
+  assert.deepEqual(approaches(w), ['normal', 'normal', 'alternate'], 'the normal read, again, then the changed approach');
+  assert.equal(merges(w), 0);
+  await peerBuilt(w);
+});
+
+test('ASTF-175 BRD 24.6 availability recovery (PO 2026-12-09: connectivity): while EVERY gh api call fails (rate_limit unreachable) for 6 validations the ticket waits (diagnosed unreachable, no count bound, no hand-off), then resumes to SHIPPED by itself', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const OUT = 6;
+  const w = await diagWave(t, { outage: OUT, failErr: 'fake gh: HTTP 502: Bad Gateway (https://api.github.com/)' });
+  for (let i = 0; i < 40 && w.ciState().failed < OUT; i++) {
+    await w.run(() => true, 1);
+    if (w.ciState().failed < OUT) assert.equal(w.J().ship_ready['T-1'], undefined, 'an unreachable provider is waited for, never handed off');
+  }
+  const rec0 = w.J().ci_recovery['T-1'];
+  assert.deepEqual([rec0.code, rec0.class], ['github_unreadable', 'unreachable'], JSON.stringify(rec0));
+  assert.match(rec0.reason, /not reachable/, 'the wait names the diagnosis');
+  assert.ok(rec0.checks >= OUT - 1, `the read count is telemetry only: ${rec0.checks}`);
+  shipped(await settle(w));
+  assert.equal(merges(w), 0);
+  await peerBuilt(w);
+});
+
+test('ASTF-175 BRD 24.6 availability recovery: an exhausted rate limit (rate_limit: 0 remaining) waits as rate_limited and resumes to SHIPPED by itself', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = await diagWave(t, { fail: 3, failErr: 'gh: API rate limit exceeded for user ID 1. (HTTP 403)', rateLimit: 'exhausted' });
+  for (let i = 0; i < 30 && w.ciState().failed < 3; i++) { await w.run(() => true, 1); if (w.ciState().failed < 3) assert.equal(w.J().ship_ready['T-1'], undefined); }
+  assert.deepEqual([w.J().ci_recovery['T-1'].class, /rate limit/.test(w.J().ci_recovery['T-1'].reason)], ['rate_limited', true], JSON.stringify(w.J().ci_recovery['T-1']));
+  shipped(await settle(w));
+  assert.equal(merges(w), 0);
+  await peerBuilt(w);
+});
+
+test('ASTF-175 BRD 24.6 approach ladder: a CI answer that stays unparsable is read normally, again, then through ONE changed approach, then handed to the owner NAMED with the diagnosis evidence (endpoint, raw answer, signature); never re-read beyond the ladder, never SHIPPED or merged', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = await diagWave(t, { garbage: 1000 });
+  const rec = await settle(w);
+  for (let i = 0; i < 3; i++) await w.run(() => true, 1); // later ticks add no read
+  assert.deepEqual(approaches(w), ['normal', 'normal', 'alternate'], 'the changed approach was tried exactly once');
+  assert.deepEqual([rec.merge, rec.shipped, rec.external_prerequisite?.class], ['awaiting_owner_merge', false, 'read_specific'], JSON.stringify(rec));
+  const ev = rec.external_prerequisite.evidence.find((e) => /check-runs/.test(e.endpoint));
+  assert.ok(ev && /"status": "compl/.test(ev.response) && /not_json/.test(ev.reason), `the hand-off carries the raw answer of the endpoint: ${JSON.stringify(rec.external_prerequisite)}`);
+  assert.match(rec.external_prerequisite.signature, /^read_specific\|ci_unreadable:/);
+  assert.equal(merges(w), 0);
+  await peerBuilt(w);
+});
+
+test('ASTF-175 BRD 24.6 approach ladder: an answer unparsable only in the paginated form clears with the changed (non-paginated) approach and the ticket continues to SHIPPED with no owner step', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = await diagWave(t, { garbage: 1000, slurpOnly: true });
+  shipped(await settle(w));
+  assert.deepEqual(approaches(w), ['normal', 'normal', 'alternate']);
+  assert.equal(merges(w), 0);
+  await peerBuilt(w);
+});
+
+test('ASTF-175 BRD 24.6 approach ladder: a CHANGED failure signature is progress and restarts the ladder (parse failure twice, then a 404 of this read twice, then the changed approach answers): no hand-off, SHIPPED', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = await diagWave(t, { seq: ['garbage', 'garbage', 'e404', 'e404', 'ok'] });
+  shipped(await settle(w));
+  assert.deepEqual(w.ciState().served, ['garbage', 'garbage', 'e404:page', 'e404', 'ok:page'], 'each answer was served to the expected approach');
+  assert.deepEqual(approaches(w), ['normal', 'normal', 'alternate', 'normal', 'alternate'], 'the ladder restarted on the new signature');
+  assert.equal(merges(w), 0);
+  await peerBuilt(w);
+});
+
+test('ASTF-175 BRD 24.6 (PO 2026-12-09: a failed PR read is not the owner\'s): a PR read failing with HTTP 503 waits (provider_unavailable) and resumes to SHIPPED; a 401 on the PR read with gh not authenticated is handed over named (credentials)', { skip: SKIP, timeout: 900000 }, async (t) => {
+  await t.test('HTTP 503: a wait, then SHIPPED', async (t) => {
+    const w = await diagWave(t, { prFail: 3, failErr: 'gh: HTTP 503: Service Unavailable (https://api.github.com/)' });
+    for (let i = 0; i < 30 && w.ciState().prFailed < 3; i++) { await w.run(() => true, 1); if (w.ciState().prFailed < 3) assert.equal(w.J().ship_ready['T-1'], undefined); }
+    const rec0 = w.J().ci_recovery['T-1'];
+    assert.deepEqual([rec0.class, /pr_unreadable \[exit 1: HTTP 503\]/.test(rec0.reason)], ['provider_unavailable', true], JSON.stringify(rec0));
+    shipped(await settle(w));
+    assert.equal(merges(w), 0);
+    await peerBuilt(w);
+  });
+  await t.test('HTTP 401, gh not authenticated: the named hand-off at once', async (t) => {
+    const w = await diagWave(t, { prFail: 1000, failErr: 'gh: Bad credentials (HTTP 401)', auth: 'fail' });
+    const rec = await settle(w);
+    assert.equal(headValidations(w, pushedHead(w)).length, 1, 'one validation, never re-read');
+    assert.deepEqual([rec.merge, rec.shipped, rec.external_prerequisite?.class], ['awaiting_owner_merge', false, 'credentials'], JSON.stringify(rec));
+    assert.ok(rec.validation?.failures?.some((f) => f.code === 'pr_unreadable' && /HTTP 401/.test(String(f.detail))), JSON.stringify(rec.validation));
+    assert.equal(merges(w), 0);
+    await peerBuilt(w);
+  });
 });
 
 // ------------------------------------------------------------------------------------------------- T4: ASTF-168 recovery with an independent task

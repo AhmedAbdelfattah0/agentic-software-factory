@@ -1415,12 +1415,21 @@ async function shippedOnGreenCi(t, tick) {
   const red = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code: 'ci_not_green', kind: 'pending', detail: 'failure' }] } : HELD));
   await runUntil(b.dir, red, () => journal(b.dir).ship_ready.T2);
   assert.deepEqual([journal(b.dir).ship_ready.T2.merge, journal(b.dir).ship_ready.T2.shipped], ['awaiting_owner_merge', false], 'red CI: the owner\'s hand-off, never SHIPPED');
-  for (const [code, shipped] of [['rules_unreadable', false], ['mergeable_state:unstable', false], ['mergeable_state:blocked', true]]) {
+  // ASTF-175: a failed rules read is handed over only when diagnosed as an external prerequisite (here: credentials), named
+  const credentials = { class: 'credentials', why: 'gh is not authenticated', signature: 'credentials|rules_unreadable:x', evidence: [] };
+  for (const [code, shipped, diag] of [['rules_unreadable', false, credentials], ['mergeable_state:unstable', false], ['mergeable_state:blocked', true]]) {
     const w = await wave(t, [{ key: 'T3' }], { strategy: 'owner' });
-    const one = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code, kind: 'pending', detail: 'x' }] } : HELD));
+    const one = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code, kind: 'pending', detail: 'x' }], ...(diag ? { gh_diagnosis: diag } : {}) } : HELD));
     await runUntil(w.dir, one, () => journal(w.dir).ship_ready.T3);
     assert.equal(journal(w.dir).ship_ready.T3.shipped, shipped, `${code}: ${shipped ? 'an owner merge precondition only' : 'unproven assurance is never SHIPPED'}`);
+    if (diag) assert.equal(journal(w.dir).ship_ready.T3.external_prerequisite?.class, 'credentials', 'the hand-off names the diagnosed prerequisite');
   }
+  // ASTF-175: the same failed rules read diagnosed as an unreachable provider is waited for (re-read, paced), never handed over
+  const u = await wave(t, [{ key: 'T4' }], { strategy: 'owner' });
+  const down = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code: 'rules_unreadable', kind: 'pending', detail: 'exit 1' }], gh_diagnosis: { ...credentials, class: 'unreachable', signature: 'unreachable|x' } } : HELD));
+  down.now = () => (clock += 60 * 60_000);
+  await runUntil(u.dir, down, () => validateRuns(u.dir) >= 3);
+  assert.deepEqual([journal(u.dir).ship_ready.T4, validateRuns(u.dir) >= 3, journal(u.dir).ci_recovery?.T4?.class], [undefined, true, 'unreachable'], 'an unreachable provider: re-read, never the owner\'s');
 }
 
 test('ASTF-143: Owner Merge records SHIPPED only after required CI concludes green; CI in progress re-validates; red CI is recorded but never SHIPPED', { skip: SKIP, timeout: 300000 }, (t) => shippedOnGreenCi(t, tick));
