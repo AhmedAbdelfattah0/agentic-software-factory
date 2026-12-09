@@ -1501,7 +1501,7 @@ its writer; the supervisor's launch claims a `:R` name shared and every other de
 | What | Convention |
 |---|---|
 | The instance | one container labelled owner + run `svc-<key>` (`docker-lifecycle.mjs labels <owner> svc-<key>`) |
-| Starting it | a node that declares `docker:<key>` (exclusive): `reuse <owner> svc-<key>` first, start only if none runs, so two tickets never start two |
+| Starting it | a short command run through `host-admit.mjs run --class light --resource lock:<key>-start:W -- <start>` (never declared on a DAG node, whose resources are claimed on every heavy command): `reuse <owner> svc-<key>` first, start only if none runs, so two tickets never start two |
 | A ticket using it | nodes that declare `docker:<key>:R`: readers share the instance |
 | Its test data | its own namespace, declared `db:<key>/<ticket>` (exclusive, so never shared with a second runner of the same ticket) |
 | A migration | a node that declares `db:<key>` (exclusive); nodes touching the schema declare `db:<key>:R`, so the migration waits for them and they wait for it |
@@ -1509,12 +1509,18 @@ its writer; the supervisor's launch claims a `:R` name shared and every other de
 
 Releasing one ticket leaves the service running for the others. A ticket's own `cleanup <owner> <run-id>` matches its own labels
 only and refuses an `svc-` run. At teardown each ticket runs `host-admit.mjs service-cleanup <owner> <key> [--apply]` for the
-services it used; it takes the exclusive claim on `docker:<key>`, so a ticket with a command running holds it (exit 75, the
-holders named, nothing removed), a dead holder's claim is reclaimed on proof as for any claim, and the last ticket's teardown
-removes the service. Limits, accepted: a claim lasts one command, so a ticket idle between two commands does not hold the service
-and a teardown then may remove it (it is reconstructable test infrastructure holding no evidence or work of record: the next
-start step runs `reuse`, finds none, and starts it); and `docker rm` of an already-claimed removal is not tied to the claim's
-process.
+services it used; it takes the exclusive claim on `docker:<key>`, so any user holds it (exit 75, the holders named, nothing
+removed), a dead holder's claim is reclaimed on proof as for any claim, and the last ticket's teardown removes the service.
+A ticket uses the service for as long as the supervisor drives it, not only while a command runs: the supervisor holds a read
+lease on each `docker:<key>` the ticket declares `:R` (and not also exclusive) from its first tick until the ticket's cleanup is
+done (`leasePass`), so a peer's teardown between two of its commands finds the service in use.
+
+Limits, accepted: a ticket parked for the owner (the supervisor ended) holds no lease and a peer's teardown may then remove the
+service, which its next start step recreates (it is test infrastructure holding no evidence or work of record); within one run
+the engine's durable locks still serialize two nodes that declare the same `:R` name (safe, only slower); a cleanup process
+killed in the instant of its `docker rm` can let a new user find a container being removed, whose start step then runs again;
+a teardown that never ran leaves the service for the next `docker-lifecycle.mjs orphans <owner>` look and `service-cleanup`
+(the same manual recovery as a ticket's own containers); a literal DAG name ending `:R` now means a shared read.
 
 ## Take-over of a run executed without the supervisor (ASTF-173)
 

@@ -20,7 +20,7 @@ import { claim, releaseClaim, cleanupSharedService } from './host-claims.mjs';
 import { cleanupOwned } from './docker-lifecycle.mjs';
 import { run as hostAdmit, ADMISSION_HELD_EXIT } from './host-admit.mjs';
 import { schedule } from './harness.mjs';
-import { admittedCommand } from './supervisor.mjs';
+import { admittedCommand, leasePass, leaseNames } from './supervisor.mjs';
 
 const SKIP = process.platform === 'win32' ? 'host claims are POSIX-only (known limit D4)' : false;
 const HELPER = fileURLToPath(new URL('./host-claims.test-helper.mjs', import.meta.url));
@@ -159,4 +159,24 @@ test('through the real launch command: two tickets run against one service toget
   writeFileSync(gate, '');
   const [ra, rb] = await Promise.all([a, b]);
   assert.deepEqual([ra.code, rb.code], [0, 0], 'both readers were admitted and ran');
+});
+
+test('the supervisor holds the ticket\'s read lease between its commands: a peer\'s service cleanup waits until the ticket is cleaned up', { skip: SKIP }, async (t) => {
+  const dir = tmp(t), fake = fakeDocker([{ ...SVC }]);
+  const J = { doc: { ship_ready: {} } };
+  const manifest = { tickets: [{ key: 'T1', run_id: 'r1', resources: [`docker:${KEY}:R`, 'db:mig', `docker:solo:R`, 'docker:solo'] }] };
+  assert.deepEqual(leaseNames(manifest.tickets[0]), [`docker:${KEY}`], 'a name the ticket also holds exclusive is not leased (it would block the ticket itself)');
+  const deps = { lease: { acquire: (opId, resource) => claim({ dir, opId, cls: 'light', weight: 0, resources: [{ resource, mode: 'R' }] }), release: (opId) => releaseClaim({ dir, opId }) } };
+  await leasePass(J, manifest, deps);
+  await leasePass(J, manifest, deps); // a second tick does not take it twice
+  assert.equal(readdirSync(join(dir, 'claims')).length, 1);
+  // no command of T1 runs now (between two commands), yet a peer's teardown finds the service in use
+  const held = await cleanupSharedService({ dir, owner: OWNER, key: KEY, dryRun: false, spawn: fake.spawn });
+  assert.deepEqual([held.kept, held.removed], [true, 0]);
+  assert.equal(held.held_by.length, 1);
+  J.doc.ship_ready.T1 = { cleanup: { outcome: 'cleaned' } };
+  await leasePass(J, manifest, deps);
+  assert.deepEqual(readdirSync(join(dir, 'claims')), [], 'released once the ticket is cleaned up');
+  const gone = await cleanupSharedService({ dir, owner: OWNER, key: KEY, dryRun: false, spawn: fake.spawn });
+  assert.deepEqual([gone.kept, gone.removed], [false, 1]);
 });

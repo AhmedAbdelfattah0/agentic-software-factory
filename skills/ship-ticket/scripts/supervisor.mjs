@@ -130,6 +130,7 @@ import { enginePaths, exists } from './lib/run-placement.mjs';
 import { AUTHORITY_EVENTS, runStateEvents } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
+import { claim as claimResource, releaseClaim, storeDir, boundedOpId } from './host-claims.mjs'; // ASTF-179: the lease on a shared service
 import { engineCommand, heavyCommand } from './engine-host-claim.mjs'; // ASTF-185: which launches claim the ticket's resources
 import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS, approvedPlan, planObjective } from './publish-ops.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
@@ -474,6 +475,28 @@ export function archiveViaEngine(t, { spawn = spawnSync } = {}) {
 }
 
 /**
+ * ASTF-179 (BRD 8.6, 15.8): a ticket uses a shared service for as long as the supervisor drives it, not only while one of its
+ * commands runs. For each `docker:<key>:R` the ticket declares (and does not also declare exclusive) the supervisor, which
+ * stays alive for the wave, holds a read claim on `docker:<key>` from the first tick until the ticket's cleanup is done, so the
+ * claim-gated `host-admit.mjs service-cleanup` of a peer finds the service in use between two of its commands. Held by this
+ * process and never bound, so a supervisor that died is reclaimed on proof like any claim, and a restarted one takes it again.
+ * A lease that cannot be taken now (the cleanup holds the service) is retried on the next tick.
+ */
+const leased = new Set();
+export const leaseNames = (t) => (t.resources ?? []).filter((r) => r.startsWith('docker:') && r.endsWith(':R') && !t.resources.includes(r.slice(0, -2))).map((r) => r.slice(0, -2));
+export async function leasePass(J, manifest, deps) {
+  for (const t of manifest.tickets) {
+    const cleaned = J.doc.ship_ready[t.key]?.cleanup?.outcome === 'cleaned';
+    for (const name of leaseNames(t)) {
+      const id = boundedOpId(['lease', t.key, t.run_id, name]);
+      try {
+        if (cleaned) { if (leased.delete(id)) await deps.lease.release(id); }
+        else if (!leased.has(id)) { const c = await deps.lease.acquire(id, name); if (c?.admit || c?.reasons?.includes('claim_exists')) leased.add(id); }
+      } catch { /* the claim store is unreadable: retried on the next tick; the cleanup side fails closed */ }
+    }
+  }
+}
+/**
  * ASTF-160 (BRD 15.7, 15.8): once a ticket's delivery is SHIPPED (manual: the PR's required CI passed; automatic: merged) and no
  * deployment is still to be verified, remove its local work tree and branch. Re-evaluated every tick until it is `cleaned`, so a
  * deferred cleanup (dirty tree, active ticket) completes by itself once its prerequisite holds, and an
@@ -532,6 +555,9 @@ const defaultDeps = () => ({
   challenge: (t, input, opts) => deviateViaEngine(t, input, { ...opts, command: 'challenge' }), // ASTF-140: the same bounded engine call
   baseTip, planSync, applySync, // ASTF-135: the Git step of a base move (seams only so a test can observe or interrupt it)
   syncSuccession: (t, step, opts) => syncSuccessionViaEngine(t, step, opts),
+  lease: { // ASTF-179: a seam only so a test can observe the lease; the real one is the host claim store
+    acquire: (opId, resource) => claimResource({ dir: storeDir(), opId, cls: 'light', weight: 0, resources: [{ resource, mode: 'R' }] }),
+    release: (opId) => releaseClaim({ dir: storeDir(), opId }) },
   cleanup: (input) => cleanupWorkspace(input), // ASTF-160 (BRD 15.7): a seam only so a test can observe or interrupt it
   archiveRun: (t) => archiveViaEngine(t),
   prMerged: (rec) => prMergedViaGh(rec),
@@ -3044,6 +3070,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       reconcile();
       recordFacts(J, ctx, w.manifest); // before cleanup archives the run
       await cleanupPass(J, w.manifest, deps, out);
+      await leasePass(J, w.manifest, deps); // ASTF-179
       // `unknown`: holders kept because their state cannot be read (the owner's to look at: the slot stays held until they can be)
       const unread = J.doc.slots.filter((e) => nodeStates[e.id]?.evidence === 'unknown').map((e) => e.id);
       out.slots = { agreed: slots, held_by: J.doc.slots.map((e) => e.id), running: J.doc.slots.filter((e) => isRunning(e.id)).map((e) => e.id), ...(unread.length ? { unknown: unread } : {}) };
