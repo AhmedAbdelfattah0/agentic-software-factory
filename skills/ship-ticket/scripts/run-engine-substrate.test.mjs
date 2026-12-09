@@ -136,6 +136,18 @@ test('a durable state whose policy version, S.durable and placement disagree is 
   assert.match(r.stderr, /durable_state_missing/);
 });
 
+for (const [hatch, opts] of [['config.durableRun: false', { config: { durableRun: false } }], ['SHIP_TICKET_PLACEMENT=legacy', { env: { SHIP_TICKET_PLACEMENT: 'legacy' } }]]) {
+  test(`ASTF-181 the escape hatch ${hatch} is not issued for a run approved after the cutoff; nothing is written`, { skip: SKIP }, async (t) => {
+    const fx = fixture(t, { config: opts.config ?? {}, startAt: '2026-12-10T00:00:00Z' });
+    Object.assign(fx.env, opts.env ?? {});
+    const r = fx.cli('init', { dag: fx.dagFile });
+    assert.notEqual(r.status, 0);
+    assert.match(`${r.stdout}${r.stderr}`, /durable_hatch_retired/);
+    assert.equal(existsSync(gitPath(fx.repo, 'ai-skills/ship-ticket/T-1.state.json')), false);
+    assert.equal(existsSync(durableState(fx.repo)), false);
+  });
+}
+
 // ---------------------------------------------------------------- N1/N2: the deadline sweep (test clock)
 
 test('N1 (D10) kill -9 driver + hung worker: the sweep at 10x and 100x its recorded estimate never signals it; it keeps running, its measured duration is recorded', { skip: SKIP }, async (t) => {
