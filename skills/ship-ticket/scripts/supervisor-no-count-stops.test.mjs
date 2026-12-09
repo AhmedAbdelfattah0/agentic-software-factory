@@ -22,7 +22,7 @@ async function parkedWorld(t) {
   const r = await tick(opts(dir), worldDeps(dir));
   return { dir, r, restore: () => writeState(dir, 'T1', { ...readState(dir, 'T1'), config }) };
 }
-const plant = (dir, key, block) => { const J = journal(dir); J.blocked[key] = block; writeFileSync(journalFile(dir), JSON.stringify(J)); };
+const plant = (dir, key, block) => { const J = journal(dir); if (block) J.blocked[key] = block; else delete J.blocked[key]; writeFileSync(journalFile(dir), JSON.stringify(J)); };
 const agents = (dir) => effects(dir).filter((e) => e.kind === 'agent').length;
 
 test('ASTF-215: no route is a park the tick names, recomputed every tick, never a journal Block; nothing is launched', { skip: SKIP }, async (t) => {
@@ -57,4 +57,8 @@ test('ASTF-215 (S03): a re-evaluated cause that still holds is decided again at 
   plant(dir, 'T1', { code: 'second_opinion_provenance_mismatch', reason: 'the served model is not the requested one' });
   await tick(opts(dir), worldDeps(dir, { newRun: true }));
   assert.equal(journal(dir).blocked.T1?.code, 'second_opinion_provenance_mismatch', 'evidence integrity (E4/E5): kept until the owner acts');
+  plant(dir, 'T1', null); plant(dir, 'T1', { code: 'ambiguous_unresolved', reason: 'op x: no envelope; group gone', op_id: 'x' });
+  await tick(opts(dir), worldDeps(dir, { newRun: true }));
+  assert.equal(journal(dir).blocked.T1?.code, 'ambiguous_unresolved', 'an op whose effect is unknown is never replayed: kept');
+  assert.equal(agents(dir), 0);
 });

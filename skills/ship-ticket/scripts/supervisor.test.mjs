@@ -572,6 +572,12 @@ test('ASTF-137, ASTF-215: an RCA the engine refuses for its substance is given b
   let n4 = 0;
   const J4 = await settleAll(dir4, { rca: async () => { n4 += 1; if (n4 === 1) throw refuse('rca_not_substantive'); if (n4 === 2) throw refuse('rca_out_of_scope'); return { repair: 'rca-x' }; } });
   assert.deepEqual([n4, count(dir4, (e) => e.kind === 'agent' && e.leg === 'rca'), J4.blocked.T1], [3, 3, undefined], 'no attempt count: a different refusal gets the next agent');
+  // oscillation is not progress: A, B, A parks on the third, naming A
+  const dir5 = world(t, [{ key: 'T1', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: RCA_REPLY } }]);
+  const seq5 = ['rca_not_substantive', 'rca_out_of_scope', 'rca_not_substantive'];
+  let n5 = 0;
+  const J5 = await settleAll(dir5, { rca: async () => { throw refuse(seq5[Math.min(n5++, 2)]); } });
+  assert.deepEqual([J5.parked.T1?.code, J5.blocked.T1, count(dir5, (e) => e.kind === 'agent' && e.leg === 'rca')], ['rca_not_substantive', undefined, 3]);
 });
 
 test('ASTF-137: a gate rca call that TIMED OUT is an unknown outcome, never recorded as a refusal (settle() reads the engine state)', { skip: SKIP }, async (t) => {

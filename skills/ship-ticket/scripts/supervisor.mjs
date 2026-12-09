@@ -1512,10 +1512,11 @@ async function challengeStep(J, ctx, t, S, facts) {
       let id = base, taken;
       for (let n = 2; (taken = (S.deviations ?? []).find((d) => d.id === id)) && !['pending', 'running', 'failed', 'done'].includes(correctionState(S, taken, last)); n++) id = `${base}-r${n}`;
       if (taken) continue;
-      // ASTF-215 (the progress rule): a round is progress when its standing findings differ from the round before; two rounds in a row
-      // without that park the ticket naming them (each operator `run` tries one more round), never a count and never a Block
+      // ASTF-215 (the progress rule): a round is progress when its standing findings were not seen in an earlier round (oscillation is not
+      // progress); two rounds in a row without that park the ticket naming them (each operator `run` tries one more round), never a Block
       const said = (c) => JSON.stringify(c.findings.map((f) => f.id).sort());
-      if (rounds.length >= 3 && rounds.slice(-3).every((c) => said(c) === said(last)) && !ctx.deps.newRun) return { parked: 'planning_challenge_unresolved', reason: `independent challengers request the same changes after ${rounds.length - 1} corrections: ${last.findings.map((f) => f.id).join(', ')}` };
+      const stale = (i) => rounds.slice(0, i).some((c) => said(c) === said(rounds[i]));
+      if (rounds.length >= 3 && stale(rounds.length - 1) && stale(rounds.length - 2) && !ctx.deps.newRun) return { parked: 'planning_challenge_unresolved', reason: `independent challengers request the same changes after ${rounds.length - 1} corrections: ${last.findings.map((f) => f.id).join(', ')}` };
       return factoryDeviation(J, ctx, t, S, id, node, `Correct these findings of the independent planning challenge, inside the approved objective and plan (${t.plan}). Do not edit the plan.\n${JSON.stringify(last.findings, null, 1)}\n`, `planning challenge round ${last.round} requested changes within the approved objective`);
     }
   }
@@ -2119,11 +2120,12 @@ async function recover(J, ctx, t, S) {
   if (remedy?.state === 'done') return succeedStep(J, ctx, t, S, remedy);
   const due = createHash('sha256').update(JSON.stringify([remedy?.id ?? null, ...work.map((k) => [k.key, k.occurrences])])).digest('hex').slice(0, 8);
   const rx0 = `${(S?.review_chain ?? []).filter((r) => r.kind === 'original').at(-1)?.review_execution ?? 'rx'}-${due}`;
-  // ASTF-215 (the progress rule, no attempt count): a refusal of an RCA (the engine's reasons) is given back to the next agent; the same
-  // refusal twice in a row is no progress and parks the ticket naming it (each operator `run` gets one more attempt)
+  // ASTF-215 (the progress rule, no attempt count): a refusal of an RCA (the engine's reasons) is given back to the next agent; a refusal
+  // this chain already had (twice in a row, or oscillating) is no progress and parks the ticket naming it (each operator `run` gets one more)
   const rxOf = (n) => (n === 1 ? rx0 : `${rx0}.a${n}`);
   const began = (n) => J.op(opId(ctx.repo(t), t.key, 'rca', rxOf(n))) ?? J.op(opId(ctx.repo(t), t.key, 'rcarec', rxOf(n)));
   const refusalOf = (n) => { const x = n > 0 ? J.op(opId(ctx.repo(t), t.key, 'rcarec', rxOf(n))) : null; return x?.state === 'recorded' && x.result?.outcome === 'refused' ? x.result : null; };
+  const seenBefore = (n, code) => { for (let i = 1; i < n; i++) if (refusalOf(i)?.code === code) return true; return false; }; // oscillation is not progress
   let first = 1;
   while (began(first + 1)) first++; // the latest attempt is the one in progress; earlier ones are its evidence
   let refusal = refusalOf(first - 1) ? `${refusalOf(first - 1).code ?? 'refused'}: ${refusalOf(first - 1).reason ?? ''}` : null;
@@ -2164,9 +2166,8 @@ async function recover(J, ctx, t, S) {
     if (live(o)) return { waiting: 'rca live' };
     if (r?.state === 'recorded') {
       if (r.result?.outcome === 'recorded') return { rca_recorded: r.result };
-      const again = refusalOf(attempt - 1);
       refusal = `${r.result?.code ?? 'refused'}: ${r.result?.reason ?? ''}`;
-      if (again?.code === r.result?.code && !ctx.deps.newRun) return { parked: r.result?.code ?? 'rca_failed', op_id: r.rca_op ?? id, reason: `two RCAs in a row were refused for the same reason: ${refusal}` };
+      if (seenBefore(attempt, r.result?.code) && !ctx.deps.newRun) return { parked: r.result?.code ?? 'rca_failed', op_id: r.rca_op ?? id, reason: `an RCA was refused again for a reason an earlier one already had: ${refusal}` };
       continue; // the next attempt, with the engine's reasons
     }
     if (r) return { waiting: 'rca record unsettled' }; // an interrupted call: settle() reads the engine's own state (committed: recorded) or leaves it ambiguous (bounded)
@@ -3580,23 +3581,24 @@ async function bindPublishTarget(J, t, S, deps) {
 /**
  * ASTF-215 (BRD 21.6): no Block is permanent. A Block whose cause a later state can remove is RE-EVALUATED by every operator `run`: it is
  * cleared (kept as an `unblocked` record) and the ticket's step decides again from the engine state and the journal's ops, so a cause that
- * still holds Blocks it again at once, with the same evidence. Re-evaluated: an owner authority need (the owner may have recorded it), an
- * unresolved ambiguous op (a succession call may have committed), a repeated Factory defect (the Factory may be fixed), and every code a
- * Block of an older journal used that is now a park. Every other Block is a genuine dead end the step cannot re-derive safely, kept until
+ * still holds Blocks (or parks) it again at once. Re-evaluated: an owner authority need (the owner may have recorded it), a repeated Factory
+ * defect (the Factory may be fixed), every code a Block of an older journal used that is now a park, and an older journal's second RCA
+ * substance refusal (only when its op is an RCA's: a generic engine code elsewhere is kept). An unresolved ambiguous op is NOT re-evaluated:
+ * its effect is unknown and it is never replayed (E4). Every other Block is a genuine dead end the step cannot re-derive safely, kept until
  * the owner acts: state corruption or a refused engine record, a refusal of scope or evidence integrity (E1, E4: a reviewer artifact
  * altered or not carried, a provenance mismatch, a protected or out-of-scope CI correction, a base move refused or left with conflict
  * markers, a publication target outside the approved plan).
  */
-export const REEVALUATED_BLOCKS = new Set(['authority_required', 'ambiguous_unresolved', 'factory_defect',
+export const REEVALUATED_BLOCKS = new Set(['authority_required', 'factory_defect',
   'deviation_no_progress', 'security_no_progress', 'proof_correction_no_effect', 'proof_correction_no_progress', 'unit_correction_no_progress',
   'planning_challenge_unresolved', 'planning_challenge_route_missing', 'planning_challenge_unreadable', 'review_route_refused', 'second_opinion_route_missing',
   'second_opinion_not_distinct', 'reviewer_is_builder', 'reviewer_independence_unmapped_builder', 'review_leg_unreadable', 'second_opinion_unavailable',
-  'review_leg_failed', 'rca_unreadable', 'rca_failed', 'recovery_no_different_path', 'rca_not_substantive', 'incomplete_contract', 'rca_out_of_scope', 'bad_input',
-  'ci_recovery_no_progress', 'ci_diagnosis_unreadable', 'ci_correction_red_spec', 'ci_correction_unsupported']);
+  'review_leg_failed', 'rca_unreadable', 'recovery_no_different_path', 'ci_recovery_no_progress', 'ci_diagnosis_unreadable', 'ci_correction_red_spec', 'ci_correction_unsupported']);
 async function reevaluateBlocks(J) {
   let cleared = false;
   for (const [key, b] of Object.entries(J.doc.blocked)) {
-    if (!REEVALUATED_BLOCKS.has(b?.code)) continue;
+    const rcaRefusal = RCA_RETRYABLE.has(b?.code) && ['rca', 'rcarec'].includes(J.doc.ops[b.op_id]?.op);
+    if (!REEVALUATED_BLOCKS.has(b?.code) && !rcaRefusal) continue;
     await J.unblocked(key, { code: b.code, op_id: b.op_id ?? null, reevaluated: true });
     delete J.doc.blocked[key];
     cleared = true;
