@@ -290,8 +290,8 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   progress when something every earlier report since the last accepted proof said is gone (a repeated report, or one that
   only adds lines, is not progress), judged on their failure lines from stdout
   and the last 64 KiB of stderr, with times, ids, temp paths, source positions and failure totals beside the failures removed, order ignored. Only digests are
-  stored, never the text. Once every node has had a root-cause correction without progress the ticket is Blocked
-  `proof_correction_no_progress`; a report that first only adds to an earlier one gets one more root-cause correction before
+  stored, never the text. Once every node has had a root-cause correction without progress the ticket parks
+  `proof_correction_no_progress` (a new failure report or the next operator `run` resumes it); a report that first only adds to an earlier one gets one more root-cause correction before
   that. On a taken-over run that kept hand edits the correction is targeted: the brief requires keeping them. A mandatory security check left unverified is
   refused `security_check_unproven` and routed to its verification instead.
 - **A command that never started.** It verified nothing and never passes (ASTF-205). A command the repository holds (a relative

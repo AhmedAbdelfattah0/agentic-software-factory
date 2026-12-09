@@ -11,7 +11,7 @@
  *   diagnosis    ONE read-only agent op per captured failure (`ci.diagnose`, keyed by the head AND the red evidence; the RCA's strong
  *                route, no new model routing): { class: implementation | test | transient | external, cause, evidence, paths, brief,
  *                and the recurrence judgment below }. A failed provider (its process, or an error envelope printed with exit 0) cools
- *                the route and an alternate is taken; an unreadable reply is retried; the SAME field defect twice Blocks
+ *                the route and an alternate is taken; an unreadable reply is retried; the SAME field defect twice parks
  *                `ci_diagnosis_unreadable` (a reply whose defect has no recorded field code never counts as the same defect).
  *   external     (or a diagnosed transient of a job that ran: never a blind re-run) parked `ci_external`: the SAME head is read again
  *                on the existing back-off (a later green continues, nothing is journal-Blocked); `run` reports the park, it never spins.
@@ -29,13 +29,13 @@
  *                one approach is counted as the engine does (findingRecurrence: `same_approach: false` starts a new run); its 3rd
  *                occurrence needs a root-cause analysis with a materially changed approach (the diagnosis' `rca`, carried in the
  *                deviation and judged by its fresh review: rca_verdict). An RCA naming no changed approach, or ANY repeat of an
- *                identity that already had its RCA correction, Blocks `ci_recovery_no_progress`; the same head red after its own
- *                correction Blocks. Termination rests on that judgment, as in the engine's review loop; there is no task-wide cap.
+ *                identity that already had its RCA correction, parks `ci_recovery_no_progress`; the same head red after its own
+ *                correction parks (ASTF-215: a park, recomputed from the evidence, never a Block). Termination rests on that judgment, as in the engine's review loop; there is no task-wide cap.
  * Refusals (this ticket alone is Blocked, others continue): a CI definition path outside the approved write set (case-insensitive,
  * `ci_correction_protected_path`), an EXISTING file outside the approved write set (existence read from the published head's tree, in
  * any letter case; only genuinely new files are added, `ci_correction_out_of_scope`), a RED spec on a run that cannot re-establish RED after the
- * implementation (`ci_correction_red_spec`), a correction spanning nodes (`ci_correction_unsupported`), and no progress
- * (`ci_recovery_no_progress`). Decisions are read from the engine state (S.deviations) and the journal, never from elapsed time.
+ * implementation (`ci_correction_red_spec`, parked), a correction spanning nodes (`ci_correction_unsupported`, parked), and no progress
+ * (`ci_recovery_no_progress`, parked). Decisions are read from the engine state (S.deviations) and the journal, never from elapsed time.
  */
 import { mkdirSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
 import { join, basename } from 'node:path';
@@ -264,8 +264,10 @@ export async function ciRecover(J, ctx, t, S, pub, ev, io) {
   const H = pub.head_sha, key = t.key, repo = ctx.repo(t), devId = deviationIdOf(H);
   const failed = failedOf(ev), e = ev.result?.ci_evidence ?? {};
   const block = async (code, reason, extra = {}) => ({ blocked: await J.block(key, code, reason, { head: H, ...extra }) });
+  // ASTF-215: no progress is a PARK naming the blocker (recomputed every tick, so a new head or new evidence resumes it), never a Block
+  const stop = (code, reason, extra = {}) => ({ parked: code, reason, head: H, ...extra });
   // the correction of this very head was carried out and reviewed, and the head did not change: nothing changed it
-  if ((S?.deviations ?? []).some((d) => d.id === devId)) return block('ci_recovery_no_progress', `the CI correction ${devId} was carried out and reviewed, and the same head ${H} is red again (${failed.join(', ')})`);
+  if ((S?.deviations ?? []).some((d) => d.id === devId)) return stop('ci_recovery_no_progress', `the CI correction ${devId} was carried out and reviewed, and the same head ${H} is red again (${failed.join(', ')})`);
   const park = (code, reason) => pacedRecheck(J, ctx, key, H, { code, reason }, io.recheck);
   // ---- transient: every red item never started on a runner: ONE re-request of exactly those runs, then the head's CI is read again
   const rr = J.op(opId(repo, key, RERUN_OP, `h${H}`));
@@ -283,7 +285,7 @@ export async function ciRecover(J, ctx, t, S, pub, ev, io) {
   // the RCA's route choice (ASTF-141): a diagnosis whose provider or process failed cools its route, an alternate is taken at once
   const launchDiag = async (gen) => {
     const pick = ctx.strongRoute(S, mine.filter((o) => o.state === 'recorded' && ctx.agentFailed(o)), ctx.deps.now());
-    if (pick.refused) return block('review_route_refused', `ci diagnosis: ${pick.refused}`);
+    if (pick.refused) return stop('review_route_refused', `ci diagnosis: ${pick.refused}`);
     if (!pick.route) return { parked: 'provider_failed', leg: 'ci-diagnose', retry_after_ms: pick.retry_after_ms };
     return { ci_diagnosis: await ctx.launch(J, ctx, t, { op: DIAGNOSE_OP, gen, bound: ctx.agentBound, nodeId: 'ci-diagnose', prompt: diagnosisPrompt(t, S, pub, ev, candidates, material),
       route: pick.route, ...(pick.requested ? { requested: pick.requested } : {}), record: { head: H, failing: failed, candidates: candidates.map((g) => g.identity), evidence_op: ev.op_id } }) };
@@ -309,24 +311,27 @@ export async function ciRecover(J, ctx, t, S, pub, ev, io) {
     } else Object.assign(J.doc.ops[cur.op_id], { unreadable: r.reason, unreadable_code: r.code });
     await J.commit();
   }
-  // an unreadable reply is retried on the provider pacing; the SAME field defect twice Blocks (a model that cannot answer that part of the
-  // contract). Only a recorded field code compares: a reply without one (an older record) or a provider failure is never "the same defect"
+  // an unreadable reply is retried on the provider pacing; the SAME field defect twice parks (a model that cannot answer that part of the
+  // contract; each operator `run` asks once more). Only a recorded field code compares: a reply without one (an older record) or a provider
+  // failure is never "the same defect"
   if (!d) {
     const code = cur.unreadable_code;
-    return typeof code === 'string' && mine.filter((o) => o.unreadable_code === code).length >= 2 ? block('ci_diagnosis_unreadable', `CI diagnosis ${cur.op_id}: ${cur.unreadable}`, { op_id: cur.op_id }) : retry();
+    return typeof code === 'string' && mine.filter((o) => o.unreadable_code === code).length >= 2 && !ctx.deps.newRun ? stop('ci_diagnosis_unreadable', `CI diagnosis ${cur.op_id}: ${cur.unreadable}`, { op_id: cur.op_id }) : retry();
   }
   if (['external', 'transient'].includes(d.class)) return park('ci_external', `${d.class}: ${d.cause}`);
   const me = J.doc.ops[cur.op_id], occurrence = me.occurrence ?? 1;
   // the failure its root-cause correction addressed is here again: that correction did not hold
   const rcaDone = d.repeats ? groups.get(d.repeats)?.rca_done : false;
-  if (rcaDone) return block('ci_recovery_no_progress', `the failure ${d.repeats} recurred after its root-cause correction: ${failed.join(', ')}`, { op_id: cur.op_id });
-  if ((me.run ?? 1) >= RCA_OCCURRENCE && !d.rca) return block('ci_recovery_no_progress', `the failure ${me.identity} occurred ${me.run} times with one approach and its root-cause analysis names no changed approach`, { op_id: cur.op_id });
+  if (rcaDone) return stop('ci_recovery_no_progress', `the failure ${d.repeats} recurred after its root-cause correction: ${failed.join(', ')}`, { op_id: cur.op_id });
+  if ((me.run ?? 1) >= RCA_OCCURRENCE && !d.rca) return stop('ci_recovery_no_progress', `the failure ${me.identity} occurred ${me.run} times with one approach and its root-cause analysis names no changed approach`, { op_id: cur.op_id });
   // ---- correction: one recorded technical deviation (ASTF-133) of the diagnosis' exact paths, idempotent by its id
   let listed; // the published head's TREE, read once and only for a path no node owns (an ignored or untracked file is not in it)
   const exists = (p) => { if (listed === undefined) listed = headPaths(t.worktree, H, d.paths); return listed ? listed.has(p) : null; };
   const shape = correctionShape(S, d.paths, { exists });
   if (shape.wait) return { parked: shape.code, reason: shape.reason }; // a local read that failed: the next tick reads again, never "new"
-  if (!shape.ok) return block(shape.code, shape.reason, { op_id: cur.op_id });
+  // a protected CI path or an existing file outside the approved writes is a scope and evidence refusal (E1, E4): Blocked; a correction this
+  // run cannot carry (a RED spec, several nodes) is a limitation: parked until new evidence (ASTF-215)
+  if (!shape.ok) return (['ci_correction_red_spec', 'ci_correction_unsupported'].includes(shape.code) ? stop : block)(shape.code, shape.reason, { op_id: cur.op_id });
   const cid = opId(repo, key, CORRECT_OP, `h${H}`);
   let c = J.op(cid);
   if (c?.state === 'recorded' && c.result?.outcome === 'refused') return block(c.result.code ?? 'ci_correction_refused', c.result.reason ?? 'the engine refused the correction', { op_id: cid });

@@ -459,12 +459,13 @@ test('ASTF-173 the inherited PR closed after the take-over: no second PR is open
 
 const KEEP_HAND = /keep what their edits intend and everything the failure does not require changing.*never revert, regenerate or rewrite those files/;
 
-test('ASTF-173 a check that fails on the kept hand bytes gets targeted corrections that must keep them; corrections that change nothing Block by name; nothing is rebuilt or published', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-173 a check that fails on the kept hand bytes gets targeted corrections that must keep them; corrections that change nothing park by name (never a Block); nothing is rebuilt or published', { skip: SKIP, timeout: 900000 }, async (t) => {
   const failsOnHand = { cmd: process.execPath, args: ['-e', "process.exit(require('fs').readFileSync('src/a.txt', 'utf8').includes('edited by hand') ? 1 : 0)"] };
   const { h, s, attempts0 } = await takeOver(t, { moved: false, config: { testCommands: { proof: failsOnHand, unit: PASS_CMD } } });
   s.passing('original', 'rx-1', predicted(h, s, {}));
-  await s.run((o) => Boolean(s.journal()?.blocked['T-1']));
-  assert.equal(s.J().blocked['T-1'].code, 'proof_correction_no_effect', JSON.stringify(s.J().blocked));
+  const out = await s.run((o) => Boolean(s.journal()?.blocked['T-1']) || o?.tickets?.['T-1']?.parked === 'proof_correction_no_effect');
+  assert.equal(out.tickets['T-1'].parked, 'proof_correction_no_effect', JSON.stringify({ blocked: s.J().blocked, out: out.tickets }));
+  assert.equal(s.J().blocked['T-1'], undefined);
   const S = s.S();
   assert.ok(S.deviations.length >= 1, 'a correction was tried');
   for (const d of S.deviations) assert.match(readFileSync(d.brief, 'utf8'), KEEP_HAND);

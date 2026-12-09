@@ -61,11 +61,12 @@ async function settleAll(dir, over = {}, max = 40, tickFn = tick) { // ASTF-131:
   let last = '';
   for (let i = 0; i < max; i++) {
     await waitLive(dir);
-    await tickFn(opts(dir), worldDeps(dir, over));
+    const r = await tickFn(opts(dir), worldDeps(dir, over));
     await waitLive(dir);
     const J = journal(dir);
     const sig = JSON.stringify([J?.ops && Object.values(J.ops).map((o) => [o.op_id, o.state, o.probes]), J?.blocked, J?.ship_ready, effects(dir).length]);
-    if (sig === last) return J;
+    // ASTF-215: what each ticket is parked on in the last tick (a park is the tick's result, never a journal record); not serialized
+    if (sig === last) return Object.defineProperty(J, 'parked', { value: Object.fromEntries(Object.entries(r?.out?.tickets ?? {}).filter(([, v]) => typeof v?.parked === 'string').map(([k, v]) => [k, { code: v.parked, reason: v.reason ?? null }])) });
     last = sig;
   }
   throw new Error('world did not settle');
@@ -193,13 +194,13 @@ test('routing: every review leg and the RCA run on modelMap[tier] of their route
     assert.ok(a.args.includes('dontAsk') || a.args.includes('read-only'), 'read-only agent task');
   }
   for (const d of effects(dir).filter((e) => e.kind === 'drive')) assert.ok(!d.argv.includes('--model') && !d.argv.includes('-m'), 'build/correction/resume are routed inside the engine (carrier), never by the supervisor');
-  // an unresolved strong tier is refused, as the carrier always does: the ticket alone is Blocked, nothing launched
+  // an unresolved strong tier is refused, as the carrier always does: the ticket alone parks (ASTF-215), nothing launched
   const dir2 = world(t, [{ key: 'T1', phase: 'review_owed' }]);
   const S = readState(dir2, 'T1'); S.config.modelMap = {}; writeState(dir2, 'T1', S);
   const J = await settleAll(dir2);
   assert.equal(count(dir2, (e) => e.kind === 'agent'), 0, 'every route is resolved before any leg is launched');
-  assert.equal(J.blocked.T1.code, 'review_route_refused');
-  assert.match(J.blocked.T1.reason, /strong tier requires modelMap.strong/);
+  assert.deepEqual([J.parked.T1?.code, J.blocked.T1], ['review_route_refused', undefined]);
+  assert.match(J.parked.T1.reason, /strong tier requires modelMap.strong/);
 });
 
 // ------------------------------------------------------------------------------------------------- crash recovery
@@ -549,10 +550,12 @@ test('a finding failing review a third time -> RCA -> the engine records it (gat
   assert.equal(J2.blocked.T1, undefined);
   assert.equal(count(dir2, (e) => e.kind === 'agent' && e.leg === 'rca'), 1, 'recorded once: a later tick does not repeat the RCA');
   const dir3 = world(t, [{ key: 'T1', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: { cause: 'h', evidence: [], remedy: 'retry the same patch', path: 'succession' } } }]);
-  assert.equal((await settleAll(dir3)).blocked.T1.code, 'recovery_no_different_path');
+  const J3 = await settleAll(dir3);
+  assert.deepEqual([J3.parked.T1?.code, J3.blocked.T1], ['recovery_no_different_path', undefined], 'a park naming it, never a Block');
+  assert.ok(Object.values((await settleAll(dir3, { newRun: true }, 1).catch(() => journal(dir3))).ops).filter((o) => o.op === 'rca').length >= 2, 'the next operator run asks a fresh RCA agent');
 });
 
-test('ASTF-137: an RCA the engine refuses for its substance is given back ONCE to a second RCA agent with the engine\'s reasons; a second refusal Blocks the ticket alone', { skip: SKIP }, async (t) => {
+test('ASTF-137, ASTF-215: an RCA the engine refuses for its substance is given back to the next RCA agent with the engine\'s reasons; the same refusal twice in a row parks the ticket alone (never a Block)', { skip: SKIP }, async (t) => {
   const refuse = (code) => Object.assign(new Error(`${code}: the remedy restates the earlier approach`), { code });
   const dir = world(t, [{ key: 'T1', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: RCA_REPLY } }]);
   let calls = 0;
@@ -562,8 +565,13 @@ test('ASTF-137: an RCA the engine refuses for its substance is given back ONCE t
   assert.equal(J.blocked.T1, undefined);
   const dir2 = world(t, [{ key: 'T1', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: RCA_REPLY } }]);
   const J2 = await settleAll(dir2, { rca: async () => { throw refuse('rca_not_substantive'); } });
-  assert.equal(J2.blocked.T1.code, 'rca_not_substantive', 'a second refusal Blocks that ticket only');
+  assert.deepEqual([J2.parked.T1?.code, J2.blocked.T1], ['rca_not_substantive', undefined], 'the same refusal twice in a row parks that ticket only');
   assert.equal(count(dir2, (e) => e.kind === 'agent' && e.leg === 'rca'), 2);
+  // a refusal for another reason is progress: a third agent is asked
+  const dir4 = world(t, [{ key: 'T1', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: RCA_REPLY } }]);
+  let n4 = 0;
+  const J4 = await settleAll(dir4, { rca: async () => { n4 += 1; if (n4 === 1) throw refuse('rca_not_substantive'); if (n4 === 2) throw refuse('rca_out_of_scope'); return { repair: 'rca-x' }; } });
+  assert.deepEqual([n4, count(dir4, (e) => e.kind === 'agent' && e.leg === 'rca'), J4.blocked.T1], [3, 3, undefined], 'no attempt count: a different refusal gets the next agent');
 });
 
 test('ASTF-137: a gate rca call that TIMED OUT is an unknown outcome, never recorded as a refusal (settle() reads the engine state)', { skip: SKIP }, async (t) => {
@@ -712,27 +720,27 @@ test('ASTF-137 e2e (real engine): a unit review is dispatched by the supervisor,
   assert.equal(Object.values(w.J().ops).filter((o) => /:ureview\.u1\.primary:/.test(o.op_id)).length, 1);
 });
 
-test('ASTF-200 (BRD 17.4, real engine): a primary reviewer that keeps answering with no artifact is told why, asked three times, then the ticket is Blocked', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-200 (BRD 17.4, real engine): a primary reviewer that keeps answering with no artifact is told why, asked three times, then the ticket parks (ASTF-215: never a Block)', { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = unitWave(t);
   let now = Date.now(); w.deps.now = () => (now += 60_000);
   await w.run(() => Boolean(w.evidence()), 12);
   w.art('primary-original', 'I reviewed it and it looks fine.');
-  await w.run((J) => Boolean(J.blocked['T-1']), 30);
-  assert.equal(w.J().blocked['T-1'].code, 'review_leg_unreadable', JSON.stringify(w.J().blocked));
+  const r = await w.run((J, r) => Boolean(J.blocked['T-1']) || r?.out?.tickets?.['T-1']?.parked === 'review_leg_unreadable', 30);
+  assert.deepEqual([r.out.tickets['T-1']?.parked, w.J().blocked['T-1']], ['review_leg_unreadable', undefined], JSON.stringify(w.J().blocked));
   const legs = Object.values(w.J().ops).filter((o) => /:ureview\.u1\.primary:/.test(o.op_id));
   assert.equal(legs.length, 3);
   assert.deepEqual(legs.map((o) => /previous reply could not be read/.test(readFileSync(o.files.prompt, 'utf8'))), [false, true, true]);
 });
 
-test('ASTF-200 (BRD 17.4, real engine): a second reviewer that keeps answering with no artifact is asked three times, then the ticket is Blocked with no review accepted', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-200 (BRD 17.4, real engine): a second reviewer that keeps answering with no artifact is asked three times, then the ticket parks with no review accepted (ASTF-215: never a Block)', { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = unitWave(t);
   let now = Date.now(); w.deps.now = () => (now += 60_000);
   await w.run(() => Boolean(w.evidence()), 12);
   w.art('primary-original', unitPrimary(w.evidence()));
   await w.run(() => w.chain().some((r) => r.kind === 'original'), 12);
   w.art('primary-original', primaryReview(w.fx.candidate())); w.art('second-original', 'Looks good to me.');
-  await w.run((J) => Boolean(J.blocked['T-1']), 40);
-  assert.equal(w.J().blocked['T-1'].code, 'second_opinion_unavailable', JSON.stringify(w.J().blocked));
+  const r = await w.run((J, r) => Boolean(J.blocked['T-1']) || r?.out?.tickets?.['T-1']?.parked === 'second_opinion_unavailable', 40);
+  assert.deepEqual([r.out.tickets['T-1']?.parked, w.J().blocked['T-1']], ['second_opinion_unavailable', undefined], JSON.stringify(w.J().blocked));
   assert.equal(w.launches().filter((l) => l.startsWith('second ')).length, 3);
   assert.equal(w.S().review_chain.length, 0, 'nothing was accepted without the second review');
 });
@@ -747,14 +755,14 @@ test('ASTF-200 (real engine): an error envelope printed with exit 0 is a provide
   assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
 });
 
-test('ASTF-200 (BRD 17.4, real engine): a reconciler that keeps answering with no artifact is asked three times, then the ticket is Blocked', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-200 (BRD 17.4, real engine): a reconciler that keeps answering with no artifact is asked three times, then the ticket parks (ASTF-215: never a Block)', { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = unitWave(t);
   let now = Date.now(); w.deps.now = () => (now += 60_000);
   await w.run(() => Boolean(w.evidence()), 12);
   w.art('primary-original', stampedFail(w.evidence()).primary);
   w.art('reconcile-original', 'I agree with the finding.');
-  await w.run((J) => Boolean(J.blocked['T-1']), 30);
-  assert.equal(w.J().blocked['T-1'].code, 'review_leg_unreadable', JSON.stringify(w.J().blocked));
+  const r = await w.run((J, r) => Boolean(J.blocked['T-1']) || r?.out?.tickets?.['T-1']?.parked === 'review_leg_unreadable', 30);
+  assert.deepEqual([r.out.tickets['T-1']?.parked, w.J().blocked['T-1']], ['review_leg_unreadable', undefined], JSON.stringify(w.J().blocked));
   assert.equal(w.launches().filter((l) => l.startsWith('reconcile ')).length, 3);
 });
 
@@ -941,9 +949,9 @@ test('ASTF-137 e2e (real engine): a RISKY unit is reviewed by the primary AND a 
 
 test('ASTF-141: a node-risky unit built on the review tier with no second strong route is reported exhausted BEFORE any reviewer runs, naming the route', { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = unitWave(t, {}, {}, { risk: ['shared-contract'] });
-  await w.run((J) => Boolean(J.blocked['T-1']), 12);
-  assert.equal(w.J().blocked['T-1'].code, 'reviewer_is_builder');
-  assert.match(w.J().blocked['T-1'].reason, /claude:claude-strong-x: built this run/);
+  const r = await w.run((J, r) => Boolean(J.blocked['T-1']) || r?.out?.tickets?.['T-1']?.parked === 'reviewer_is_builder', 12);
+  assert.deepEqual([r.out.tickets['T-1']?.parked, w.J().blocked['T-1']], ['reviewer_is_builder', undefined]);
+  assert.match(r.out.tickets['T-1'].reason, /claude:claude-strong-x: built this run/);
   assert.equal(Object.values(w.J().ops).filter((o) => /ureview/.test(o.op_id)).length, 0, 'no reviewer agent was launched');
 });
 
@@ -1951,14 +1959,14 @@ test('real gate: FAIL -> supervisor repair brief -> repair_owed -> repair -> con
   const c2 = w.fx.candidate();
   w.art('primary-confirmation', { reviewer_identity: 'opus:review', candidate_id: c2, checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 still reproduces' });
   w.art('second-confirmation', { route: 'codex', reviewer_identity: 'codex:gpt', candidate_id: c2, checked_findings: ['F1'], outcome: 'FAIL', evidence: 'x' });
-  await w.run((J) => J.blocked['T-1']);
+  const stopped = await w.run((J, r) => Boolean(J.blocked['T-1']) || r?.out?.tickets?.['T-1']?.parked === 'recovery_no_different_path');
   assert.deepEqual(w.S().review_chain.map((r) => [r.kind, r.outcome ?? null]), [['original', 'FAIL'], ['repair', null], ['confirmation', 'FAIL']]);
   // ASTF-137: the one finding failed twice: not yet an RCA REQUIRED, but the engine would wait for a RETRY, so the supervisor takes the RCA path
   const rec = findingRecurrence(w.S().review_chain);
   assert.deepEqual(rec.keys.map((k) => [k.key, k.occurrences]), [['rx-1:F1', 2]], 'the one finding failed twice');
   assert.deepEqual(rec.needs_rca, []);
   assert.equal(Object.values(w.J().ops).filter((x) => x.op === 'rca').length, 1, 'the RCA path, not a RETRY request');
-  assert.equal(w.J().blocked['T-1'].code, 'recovery_no_different_path', 'this agent left no remedy (no artifact): the ticket alone is Blocked with the reason, not an owner RETRY');
+  assert.deepEqual([stopped.out.tickets['T-1']?.parked, w.J().blocked['T-1']], ['recovery_no_different_path', undefined], 'this agent left no remedy: the ticket alone parks with the reason (ASTF-215), not an owner RETRY');
   assert.equal(Object.values(w.J().ops).filter((x) => x.op === 'review.primary' || x.op === 'confirmation.primary').length, 2, 'no third review');
 });
 
@@ -2127,11 +2135,11 @@ test('wave validation: an unknown provider is refused before any effect; a missi
     assert.equal(effects(dir).length, 0);
     assert.equal((await sweep(opts(dir), worldDeps(dir))).code, 0, 'the sweep never stops enforcing on a route problem');
   }
-  // no second_opinion route: a task owed two reviews is Blocked before any reviewer launches; an explicit low + STANDARD task ships on one
+  // no second_opinion route: a task owed two reviews parks before any reviewer launches (ASTF-215); an explicit low + STANDARD task ships on one
   for (const routes of [[{ role: 'primary', provider: 'claude', model: 'claude-primary-5' }], null]) {
     const full = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes });
     const J = await settleAll(full);
-    assert.equal(J.blocked.T1?.code, 'second_opinion_route_missing', JSON.stringify(J.blocked));
+    assert.deepEqual([J.parked.T1?.code, J.blocked.T1], ['second_opinion_route_missing', undefined], JSON.stringify(J.blocked));
     assert.equal(agentLegs(full).length, 0, 'no reviewer launched');
     const l = classedWorld(t, { routes: routes ?? [{ role: 'primary', provider: 'claude', model: 'claude-primary-5' }] });
     assert.ok((await settleAll(l.dir)).ship_ready.T1, 'light ships with no second_opinion route');
@@ -2366,12 +2374,12 @@ test('ASTF-141: a usable second opinion never pins the review to an unavailable 
   assert.deepEqual(legs.sort(), ['primary claude', 'primary codex', 'second claude', 'second codex']);
 });
 
-test('an unmapped builder tier (provider-default) of a reviewer provider Blocks the ticket before any review leg, naming the fix', { skip: SKIP }, async (t) => {
+test('an unmapped builder tier (provider-default) of a reviewer provider parks the ticket before any review leg, naming the fix (ASTF-215: never a Block)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'review_owed' }, { key: 'T2', phase: 'review_owed' }, { key: 'T3' }], { routes: [CODEX_ROUTE, FABLE_ROUTE] });
   for (const [k, b] of [['T1', 'claude:provider-default'], ['T2', 'codex:provider-default']]) { const S = readState(dir, k); S.builders = [b]; writeState(dir, k, S); }
   const J = await settleAll(dir);
-  assert.equal(J.blocked.T1?.code, 'reviewer_independence_unmapped_builder');
-  assert.match(J.blocked.T1.reason, /modelMap/);
+  assert.deepEqual([J.parked.T1?.code, J.blocked.T1], ['reviewer_independence_unmapped_builder', undefined]);
+  assert.match(J.parked.T1.reason, /modelMap/);
   assert.equal(count(dir, (e) => e.ticket === 'T1' && e.kind === 'agent'), 0, 'T1: no review leg ran');
   // ASTF-141: an eligible configured alternate takes the ineligible first route's place
   assert.ok(J.ship_ready.T2, 'T2 is reviewed by the eligible alternate');
@@ -2379,7 +2387,7 @@ test('an unmapped builder tier (provider-default) of a reviewer provider Blocks 
   assert.ok(J.ship_ready.T3);
   const only = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [CODEX_ROUTE] });
   const So = readState(only, 'T1'); So.builders = ['codex:provider-default']; writeState(only, 'T1', So);
-  assert.equal((await settleAll(only)).blocked.T1?.code, 'reviewer_independence_unmapped_builder', 'no eligible second route at all');
+  assert.equal((await settleAll(only)).parked.T1?.code, 'reviewer_independence_unmapped_builder', 'no eligible second route at all');
   assert.equal(count(only, (e) => e.kind === 'agent'), 0);
   // only the reviewers ACTUALLY launched count: an unused Codex fallback never Blocks a ticket whose reviewers are independent
   const dir2 = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [FABLE_ROUTE, CODEX_ROUTE] });
@@ -2400,11 +2408,11 @@ test('an unmapped builder tier (provider-default) of a reviewer provider Blocks 
   assert.equal(count(dir3, (e) => e.kind === 'agent' && e.provider === 'codex'), 0);
 });
 
-test('a fallback second opinion the gate refuses Blocks the ticket second_opinion_unavailable (never a permanent gate_refused park)', { skip: SKIP }, async (t) => {
+test('a fallback second opinion the gate refuses parks the ticket second_opinion_unavailable (ASTF-215: never a Block, never a silent gate_refused park)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { second_provider: { codex: 'fail' }, 'gate review': 'refuse_claude_second' } }, { key: 'T2' }], { routes: [CODEX_ROUTE, FABLE_ROUTE] });
   const J = await settleAll(dir);
-  assert.equal(J.blocked.T1?.code, 'second_opinion_unavailable', JSON.stringify(J.blocked.T1));
-  assert.match(J.blocked.T1.reason, /reviewer_is_builder/);
+  assert.deepEqual([J.parked.T1?.code, J.blocked.T1], ['second_opinion_unavailable', undefined], JSON.stringify(J.blocked.T1));
+  assert.match(J.parked.T1.reason, /reviewer_is_builder/);
   assert.ok(J.ship_ready.T2);
 });
 
@@ -2772,13 +2780,13 @@ test('ASTF-139 supervised: a duplicate reviewer model is refused before ANY laun
   const same = [{ role: 'second_opinion', provider: 'claude', model: 'claude-strong-x' }]; // the primary runs claude:claude-strong-x
   const full = classedWorld(t, { cx: 'medium', routes: same });
   const J = await settleAll(full.dir);
-  assert.ok(J.blocked.T1, 'the ticket is blocked, not shipped');
+  assert.ok(J.parked.T1 && !J.blocked.T1, 'the ticket parks, not shipped');
   assert.equal(J.ship_ready.T1, undefined);
   assert.deepEqual(agentLegs(full.dir), [], 'no reviewer was launched');
   // the gate's own predicate: the same provider and model with a different suffix is the same reviewer, refused before any launch
   const suffixed = classedWorld(t, { cx: 'medium', routes: [{ role: 'second_opinion', provider: 'claude', model: 'claude-strong-x:relay' }] });
   const Js = await settleAll(suffixed.dir);
-  assert.equal(Js.blocked.T1?.code, 'second_opinion_not_distinct', JSON.stringify(Js.blocked));
+  assert.deepEqual([Js.parked.T1?.code, Js.blocked.T1], ['second_opinion_not_distinct', undefined], JSON.stringify(Js.blocked));
   assert.deepEqual(agentLegs(suffixed.dir), [], 'no reviewer was launched');
   const light = classedWorld(t, { routes: same });
   assert.ok((await settleAll(light.dir)).ship_ready.T1, 'one reviewer has no second to duplicate');

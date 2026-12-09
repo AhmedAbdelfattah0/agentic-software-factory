@@ -909,10 +909,12 @@ test('F: a path the node already owns is never a deviation request; a repeated i
   const supervisor = await fx.runModule('supervisor.mjs');
   await supervisor.tick(opts(dir), worldDeps(dir, { readState: () => realState() }));
   assert.equal(realState().deviations.length, 1);
-  // the same request again (the recorded deviation did not resolve it): a Block of this ticket, never no_progress forever
+  // the same request again (the recorded deviation did not resolve it): this ticket parks naming it (ASTF-215: never a Block)
   fx.editState((S) => { S.nodes.a.state = 'failed'; S.nodes.a.deviation_request = { paths: ['src/extra.txt'], cause: 'needs_outside_ownership' }; });
-  await supervisor.tick(opts(dir), worldDeps(dir, { readState: () => realState() }));
-  assert.equal(journal(dir).blocked['T-1']?.code, 'deviation_no_progress', J(journal(dir).blocked));
+  const again = await supervisor.tick(opts(dir), worldDeps(dir, { readState: () => realState() }));
+  assert.equal(again.out.tickets['T-1']?.parked, 'deviation_no_progress', J(again.out.tickets));
+  assert.equal(journal(dir).blocked['T-1'], undefined);
+  assert.equal(realState().deviations.length, 1, 'no second deviation');
 });
 
 test('G: the brief digest is part of the record: other bytes under the same id conflict, and changed bytes are never dispatched', { skip: WIN_SKIP }, (t) => {
@@ -1009,7 +1011,7 @@ test('Codex 2: on an earlyChecks run next owes gate prove of the changed candida
   assert.deepEqual([second.command?.cmd, second.command?.input?.review_execution], ['gate review', 'rx-dev-dev-e'], J(second));
 });
 
-test('Codex 4: a real repeated worker report (the same paths, now owned) Blocks the ticket (deviation_no_progress)', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+test('Codex 4: a real repeated worker report (the same paths, now owned) parks the ticket (deviation_no_progress, never a Block)', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
   const fx = fixture(t, { commit: true, config: { testCommands: PROOF, modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } }, nodes: [{ id: 'a', writes: ['src/a.txt'] }],
     behaviour: { a: { write: { 'src/a.txt': 'a1' }, report: { needs_outside_ownership: ['src/extra.txt'] } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
@@ -1025,11 +1027,13 @@ test('Codex 4: a real repeated worker report (the same paths, now owned) Blocks 
   const groupGone = (g) => { try { process.kill(-g, 0); return false; } catch (e) { return e.code !== 'EPERM'; } };
   t.after(() => { for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } });
   const sup = await fx.runModule('supervisor.mjs');
-  for (let i = 0; i < 12 && !Jd()?.blocked?.['T-1']; i++) {
-    await sup.tick(so, deps);
+  let last = null;
+  for (let i = 0; i < 12 && !Jd()?.blocked?.['T-1'] && last?.out?.tickets?.['T-1']?.parked !== 'deviation_no_progress'; i++) {
+    last = await sup.tick(so, deps);
     for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) assert.ok(await waitUntil(() => groupGone(o.pgid), 60000));
   }
-  assert.equal(Jd()?.blocked?.['T-1']?.code, 'deviation_no_progress', J(Jd()?.blocked));
+  assert.equal(last?.out?.tickets?.['T-1']?.parked, 'deviation_no_progress', J({ blocked: Jd()?.blocked, out: last?.out?.tickets }));
+  assert.equal(Jd()?.blocked?.['T-1'], undefined);
   assert.equal(fx.runs('a').length, 2, 'the worker ran again after the deviation and asked again');
   assert.equal(fx.readState().deviations.length, 1);
 });
@@ -1209,15 +1213,19 @@ async function defaultRun(t, behaviour, { nodes = [{ id: 'a', writes: ['src/a.tx
   t.after(() => { for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   const sup = await fx.runModule('supervisor.mjs');
+  let lastOut = null;
   const drive = async (until) => {
     let last;
     for (let i = 0; i < 40 && !until(Jd(), last); i++) {
-      last = await sup.tick(so, deps);
+      last = lastOut = await sup.tick(so, deps);
       for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) assert.ok(await waitUntil(() => groupGone(o.pgid), 60000));
     }
     return last;
   };
-  return { fx, Jd, drive, ops: () => Object.values(Jd()?.ops ?? {}) };
+  // ASTF-215: a correction without progress PARKS (the tick's result names it); a journal Block is something else
+  const parked = () => lastOut?.out?.tickets?.['T-1']?.parked ?? null;
+  const stop = () => Jd()?.blocked?.['T-1']?.code ?? parked();
+  return { fx, Jd, drive, parked, stop, ops: () => Object.values(Jd()?.ops ?? {}) };
 }
 const gates = (S, gate) => S.events.filter(e => e.type === 'GATE' && e.gate === gate);
 
@@ -1233,10 +1241,10 @@ test('ASTF-126: a new supervised run catches a failing check before any reviewer
   assert.ok(!w.ops().some(o => /rebind/.test(o.op)) && !S.events.some(e => e.type === 'REBIND'), 'no manual rebind');
 });
 
-test('ASTF-126: a correction that changes nothing Blocks the ticket with the failure; no reviewer is ever dispatched', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+test('ASTF-126: a correction that changes nothing parks the ticket with the failure; no reviewer is ever dispatched', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
   const w = await defaultRun(t, { a: { write: { 'src/a.txt': 'BROKEN' } } });
-  await w.drive((journal) => journal?.blocked?.['T-1']);
-  assert.equal(w.Jd().blocked['T-1']?.code, 'proof_correction_no_effect', J(w.Jd()));
+  await w.drive((journal) => w.stop());
+  assert.equal(w.parked(), 'proof_correction_no_effect', J(w.Jd()));
   assert.ok(!w.ops().some(o => o.kind === 'agent' || o.op === 'gate.review'), J(w.ops().map(o => o.op)));
 });
 
@@ -1249,7 +1257,7 @@ test('ASTF-126: corrections that change bytes without fixing never starve the no
     // the next correction's worker follows the node it was recorded for: a's changes bytes only, b's fixes the defect
     const last = w.fx.readState().deviations?.at(-1);
     if (last) w.fx.behave({ ...built, unknown: { write: last.id.endsWith('-b') ? { 'src/b.txt': 'fixed' } : { 'src/a.txt': `a-again-${++n}` } } });
-    return w.fx.readState().review_chain?.length || journal?.blocked?.['T-1'];
+    return w.fx.readState().review_chain?.length || w.stop();
   });
   const S = w.fx.readState();
   assert.deepEqual(S.deviations.map((d) => d.id.slice(-2)), ['-a', '-b'], J(S.deviations.map((d) => d.id)));
@@ -1257,14 +1265,14 @@ test('ASTF-126: corrections that change bytes without fixing never starve the no
   assert.ok(S.review_chain?.length, J({ events: S.events.slice(-8), journal: w.Jd().blocked }));
 });
 
-test('ASTF-126: corrections that keep changing bytes while the same check fails escalate, ask for a root cause, then Block', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+test('ASTF-126: corrections that keep changing bytes while the same check fails escalate, ask for a root cause, then park', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
   const built = { a: { write: { 'src/a.txt': 'BROKEN' } } };
   // two strong models: escalation never takes the only model left to review the work
   const testCommands = { proof: { cmd: process.execPath, args: ['-e', 'if (require("node:fs").readFileSync("src/a.txt", "utf8").includes("BROKEN")) { console.log("src/a.txt is broken"); process.exit(1); }'] } };
   const w = await defaultRun(t, built, { strong: ['claude-strong-x', 'claude-strong-y'], testCommands });
   const behave = () => w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': `BROKEN again ${w.fx.readState().deviations?.length ?? 0}` } } });
-  await w.drive((journal) => { behave(); return journal?.blocked?.['T-1']; });
-  assert.equal(w.Jd().blocked['T-1']?.code, 'proof_correction_no_progress', J(w.Jd().blocked));
+  await w.drive((journal) => { behave(); return w.stop(); });
+  assert.equal(w.parked(), 'proof_correction_no_progress', J(w.Jd().blocked));
   const launches = () => readFileSync(join(w.fx.root, 'launches.log'), 'utf8').trim().split('\n');
   const corrections = launches().filter((l) => l.startsWith('unknown '));
   assert.deepEqual(corrections, ['unknown claude-inherit-x', 'unknown claude-strong-x', 'unknown claude-strong-x']);
@@ -1280,7 +1288,7 @@ test('ASTF-126: corrections that keep changing bytes while the same check fails 
   assert.ok(!w.ops().some(o => o.kind === 'agent' || o.op === 'gate.review'), J(w.ops().map(o => o.op)));
 });
 
-test('ASTF-126: an early check that keeps failing the same way Blocks as no progress although every test command passes', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+test('ASTF-126: an early check that keeps failing the same way parks as no progress although every test command passes', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
   const built = { a: { write: { 'src/a.txt': 'a1' } } };
   const early = [{ name: 'lint', kind: 'lint', cmd: [process.execPath, '-e', 'console.log("src/a.txt: lint error"); process.exit(1)'], files: false, timeout_ms: 30000 }];
   const w = await defaultRun(t, built, { early, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } }, strong: ['claude-strong-x', 'claude-strong-y'] });
@@ -1288,10 +1296,10 @@ test('ASTF-126: an early check that keeps failing the same way Blocks as no prog
   await w.drive((journal) => {
     const n = w.fx.readState().deviations?.length ?? 0;
     w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': `harmless ${n}` } } });
-    return journal?.blocked?.['T-1'] || n > 5;
+    return w.stop() || n > 5;
   });
   const S = w.fx.readState();
-  assert.equal(w.Jd().blocked?.['T-1']?.code, 'proof_correction_no_progress', J({ blocked: w.Jd().blocked, failures: S.proof_failures?.map((r) => r.failed), events: S.events.slice(-8) }));
+  assert.equal(w.parked(), 'proof_correction_no_progress', J({ blocked: w.Jd().blocked, failures: S.proof_failures?.map((r) => r.failed), events: S.events.slice(-8) }));
   assert.ok(S.events.some((e) => e.type === 'LOCAL_PROOF' && e.passed), 'every test command passed');
   assert.equal(S.deviations.length, 3);
   assert.ok(!w.ops().some(o => o.kind === 'agent' || o.op === 'gate.review'), J(w.ops().map(o => o.op)));
@@ -1306,7 +1314,7 @@ test('ASTF-126: corrections whose failing check set keeps changing continue past
     const n = w.fx.readState().deviations?.length ?? 0;
     // the behaviour of the NEXT correction: set before its dispatch, after its record
     if (n) w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': rounds[n - 1] } } });
-    return w.fx.readState().review_chain?.length || journal?.blocked?.['T-1'];
+    return w.fx.readState().review_chain?.length || w.stop();
   });
   const S = w.fx.readState();
   assert.equal(S.deviations.length, 5, J({ deviations: S.deviations.map((d) => d.reason), journal: w.Jd().blocked }));
@@ -1322,7 +1330,7 @@ test('ASTF-126: one check whose report keeps improving is never stopped as no pr
   await w.drive((journal) => {
     const n = w.fx.readState().deviations?.length ?? 0;
     if (n) w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': rounds[n - 1] } } });
-    return w.fx.readState().review_chain?.length || journal?.blocked?.['T-1'];
+    return w.fx.readState().review_chain?.length || w.stop();
   });
   assert.ok(w.fx.readState().review_chain?.length, J(w.Jd().blocked));
   assert.equal(w.fx.readState().deviations.length, 5);
@@ -1360,7 +1368,7 @@ test('ASTF-126: incidental differences are not progress; real failure difference
   assert.equal(sig(' \n'), null, 'a silent check');
 });
 
-/** Drive a one-node run whose n-th correction writes `next(n)`, to review or Block (at most `cap` corrections). */
+/** Drive a one-node run whose n-th correction writes `next(n)`, to review or a park (at most `cap` corrections). */
 async function corrections(t, script, next, { cap = 8 } = {}) {
   const built = { a: { write: { 'src/a.txt': next(0) } } };
   const w = await defaultRun(t, built, { testCommands: { proof: { cmd: process.execPath, args: ['-e', `const s = require("node:fs").readFileSync("src/a.txt", "utf8"); ${script}`] } } });
@@ -1368,13 +1376,13 @@ async function corrections(t, script, next, { cap = 8 } = {}) {
   const step = (journal) => {
     const n = w.fx.readState().deviations?.length ?? 0;
     w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': next(Math.max(n, 1)) } } });
-    return w.fx.readState().review_chain?.length || journal?.blocked?.['T-1'] || n > cap;
+    return w.fx.readState().review_chain?.length || w.stop() || n > cap;
   };
-  for (let i = 0; i < 3 && !w.fx.readState().review_chain?.length && !w.Jd()?.blocked?.['T-1']; i++) await w.drive(step);
-  return { ...w, S: w.fx.readState(), code: w.Jd().blocked?.['T-1']?.code };
+  for (let i = 0; i < 3 && !w.fx.readState().review_chain?.length && !w.stop(); i++) await w.drive(step);
+  return { ...w, S: w.fx.readState(), code: w.parked() ?? undefined, blocked: w.Jd().blocked?.['T-1'] };
 }
 
-test('ASTF-126 supervised: output that differs only incidentally Blocks as no progress', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+test('ASTF-126 supervised: output that differs only incidentally parks as no progress', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
   const r = await corrections(t, 'const x = Math.random(); console.log("log " + x); const l = ["not ok " + (1 + (x * 9 | 0)) + " - adds (" + (x * 99 | 0) + " ms)", "Error at " + process.cwd() + "/src/a.txt:" + (x * 99 | 0) + " " + new Date().toISOString()]; console.log((x > 0.5 ? l.reverse() : l).join("\\n")); process.exit(1)', (n) => `v${n}`);
   assert.deepEqual([r.code, r.S.deviations.length], ['proof_correction_no_progress', 3]);
 });
@@ -1390,7 +1398,7 @@ test('ASTF-126 supervised: a silent failing check reaches the blocker', { skip: 
   assert.deepEqual([r.code, r.S.deviations.length], ['proof_correction_no_progress', 3]);
 });
 
-test('ASTF-126 supervised: A, A, A, A+B: a first added failure is not progress but gets its own root-cause correction before the Block', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+test('ASTF-126 supervised: A, A, A, A+B: a first added failure is not progress but gets its own root-cause correction before the park', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
   const reports = ['A', 'A', 'A', 'A+B'];
   const r = await corrections(t, 'for (const x of s.split("#")[0].split("+")) console.log("error " + x); process.exit(1)', (n) => `${reports[n] ?? 'A+B'}#${n}`);
   assert.deepEqual([r.code, r.S.deviations.length, r.S.proof_failures.length], ['proof_correction_no_progress', 4, 5]);
@@ -1416,9 +1424,9 @@ test('ASTF-126: a report that only gains lines, none of them failure-looking, is
   await w.drive((journal) => {
     const n = w.fx.readState().deviations?.length ?? 0;
     w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': ['widget is wrong', ...Array.from({ length: n + 1 }, (_, i) => `note ${'x'.repeat(i + 1)}`)].join('\n') } } });
-    return w.fx.readState().review_chain?.length || journal?.blocked?.['T-1'];
+    return w.fx.readState().review_chain?.length || w.stop();
   });
-  assert.equal(w.Jd().blocked['T-1']?.code, 'proof_correction_no_progress', J(w.Jd().blocked));
+  assert.equal(w.parked(), 'proof_correction_no_progress', J(w.Jd().blocked));
   assert.equal(w.fx.readState().deviations.length, 3);
 });
 
@@ -1436,16 +1444,16 @@ test('ASTF-126: a failure count beside the failures is not identity; alone it is
   assert.deepEqual(sig('ERROR 00:00:00,101 refused'), sig('ERROR 00:00:00,102 refused'));
 });
 
-test('ASTF-126 supervised: two different checks failing in turn get a root-cause correction before the Block', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
+test('ASTF-126 supervised: two different checks failing in turn get a root-cause correction before the park', { skip: WIN_SKIP, timeout: 300000 }, async (t) => {
   const check = (mark) => ({ cmd: process.execPath, args: ['-e', `process.exit(require("node:fs").readFileSync("src/a.txt", "utf8").startsWith("${mark}") ? 1 : 0)`] });
   const built = { a: { write: { 'src/a.txt': 'X0' } } };
   const w = await defaultRun(t, built, { testCommands: { proof: check('X'), lint: check('Y') } });
   await w.drive((journal) => {
     const n = w.fx.readState().deviations?.length ?? 0;
     w.fx.behave({ ...built, unknown: { write: { 'src/a.txt': `${n % 2 ? 'X' : 'Y'}${n + 1}` } } });
-    return w.fx.readState().review_chain?.length || journal?.blocked?.['T-1'];
+    return w.fx.readState().review_chain?.length || w.stop();
   });
-  assert.equal(w.Jd().blocked['T-1']?.code, 'proof_correction_no_progress', J(w.Jd().blocked));
+  assert.equal(w.parked(), 'proof_correction_no_progress', J(w.Jd().blocked));
   assert.match(readFileSync(w.fx.readState().deviations.at(-1).brief, 'utf8'), /state the root cause first/);
 });
 
@@ -1457,7 +1465,7 @@ test('ASTF-126: a proof that fails in ship-ready\'s own re-proof is corrected by
   // the base moves (same candidate), so ship-ready runs the proof again, and now it fails
   writeFileSync(join(w.fx.root, 'strict'), '');
   assert.equal(spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'base moves'], { cwd: w.fx.repo }).status, 0);
-  await w.drive((journal) => w.fx.readState().ship_ready || journal?.blocked?.['T-1']);
+  await w.drive((journal) => w.fx.readState().ship_ready || w.stop());
   const S = w.fx.readState();
   assert.equal(gates(S, 'ship-ready')[0]?.code, 'proof_failed', J(gates(S, 'ship-ready')));
   assert.match(S.deviations?.[0]?.id ?? '', /^proof-failure-.*-a$/, J({ events: S.events.slice(-8), journal: w.Jd().blocked }));

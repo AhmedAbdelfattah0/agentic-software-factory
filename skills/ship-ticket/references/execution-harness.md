@@ -184,7 +184,7 @@ What it enforces:
     escalates.
   - **Independence:** a builder takes a route that leaves a strong primary and (when two reviews are owed) a distinct
     approved second opinion that built nothing. Reviewers are chosen the same way. A high-risk task therefore needs at
-    least two strong routes; with one, the review is Blocked (`reviewer_is_builder`) naming each route and why.
+    least two strong routes; with one, the review parks (`reviewer_is_builder`) naming each route and why.
 - **Phase:** BUILD, PROVE, SHIP and REPAIR only; PLAN and REVIEW are refused.
   `REPAIR` (a review repair writer) routes like BUILD, is recorded as
   `phase: "REPAIR"` in results and usage, and requires `reviewExecution` (the
@@ -207,8 +207,8 @@ What it enforces:
   by the served-model equality for a provider that reports its model (claude),
   not for one that reports none (codex: adapter-level check only). Map every
   builder tier in `modelMap`: a builder on the default model of the primary's or
-  route 1's provider Blocks the review before either launches; a fallback route on
-  such a provider is skipped, and the ticket ends `second_opinion_unavailable`
+  route 1's provider parks the review before either launches; a fallback route on
+  such a provider is skipped, and the ticket parks `second_opinion_unavailable`
   only if no later route is usable.
 - **Plan roots are orchestrator-owned.** A change under `.specs`/`.spec` during a
   run is RUN-STATE bookkeeping: it is reported in `orchestrator_paths_changed`
@@ -338,23 +338,7 @@ check, early check, evidence), review leg, repair, carrier dispatch, T0 check or
 failed or settled because it ran longer than estimated: there is no owner timer, runner timer, carrier timer or sweep
 kill. `config.timeoutMs` (optional) and an early-check entry's `timeoutMs` are recorded estimates; the actual duration is
 `started_at`..envelope `ended_at` (`eval.mjs` attempt wall) and, with a measured clock, `deadline.charged_ms`. Nothing
-warns, asks for approval or interrupts on an overrun. **A confirmed stall is not an overrun** (ASTF-148, BRD 17.1, 17.3): a
-live worker attempt (engine recovery: `reconcile`, `resume`, `drive`) or a live supervisor agent or engine op is cancelled only when its
-group is positively identified as ours (`groupIdentity` verified, checked again at the moment of the signal; anything else is never signalled) AND
-every operation-specific progress signal has been unchanged for the quiet window (`STALL_QUIET_MS`): the CPU time of the work in its process tree
-(the groups its members started, found by parentage; the durable launcher's own sampler is not work and is excluded), the owned paths (the engine's
-snapshot; the supervisor's modified and untracked files by size and mtime), and for an engine op the engine's records and its live workers. Any
-change restarts the window, an unreadable signal is never a stall, and a gap between observations of more than half the window (a sleeping host)
-restarts it too; the observation persists on the attempt or op. A cancelled worker is `no_progress`, its locks released, and it takes the node's
-existing one retry (a worker that had written is the ordinary `crash_with_writes` judgment); a cancelled supervisor op also cancels the groups its
-members started, then is reconciled from the engine's own record before anything replays (took effect: `ran`; no effect: `held` on the existing
-exponential pacing; an agent leg: `failed`, retried on the provider pacing). A cancelled engine op records the node(s) its live workers were running (the engine's own record). The next drive carries
-`--after-stall true`: the engine counts the worker the cancel left behind as a stall of THAT node (`stalls`, never another node's), and the node's retry is routed up
-by the existing routing (high complexity, the strong tier; with no `modelMap.strong` it runs on its own route and `ESCALATION_UNAVAILABLE` is recorded); a repeat at the
-top tier fails the node (`node_failed`, the existing retry cap), so the supervisor never parks a worker-node stall. A second consecutive cancelled stall with NO attributable worker (the engine
-itself, a RED or proof runner, `init`) on an unchanged input state parks the ticket (`no_progress`, with the evidence) until that state changes: no different route exists, and
-no count ceiling exists. A group that survives the cancel (a process that cannot be signalled) is never recorded cancelled; a zombie (a dead process awaiting its parent) is not a survivor.
-A descendant detached and reparented to init before the scan is attributable only by the engine's record of its attempt, never by guesswork. Live output growth is not a signal (the durable launcher writes a command's output when it ends). Publication and merge ops keep their own settle. `reconcile --deadlines` only records the duration and settles an
+warns, asks for approval or interrupts on an overrun. **Silence is not an overrun either** (ASTF-215, D10): no live worker attempt or supervisor op is signalled, cancelled or failed because its progress signals stayed unchanged; a quiet op is only reported (`persistent_waits`, `silent`). Live output growth is not a signal (the durable launcher writes a command's output when it ends). Publication and merge ops keep their own settle. `reconcile --deadlines` only records the duration and settles an
 attempt whose boot ended (proven gone by boot identity); it measures with the real clock. Infrastructure timeouts stay, and none bounds development work: lock acquisition, connection and
 handshake (subscription check), short git/ps/sysctl reads, the 5 s post-exit result-pipe close, and the sweep's bounded
 bookkeeping subprocess. A slow attempt and a hung one cannot be told apart: a hung one keeps waiting until the owner ends
@@ -1176,7 +1160,7 @@ not list goes to the OWNER (fail closed).
 | `addendum_required`, `addendum_outside_contract`, `reassess_unclassified` (an additive control or a classification inside the approved objective) | Factory (ASTF-134) | add the control: its spec (a recorded deviation when the path is outside the node's writes), a factory-class `SECURITY_ADDENDUM` or a deviation carrying `controls` naming it, its own RED, the implementation, then reassess, proof and review; an unclassified signal gets corrective work whose builder classifies it or declares its boundary. The supervisor does all of this itself from `S.security.pending` (security-risk.md section 7a); an addendum only adds (re-pointing or restating an effective pair is `addendum_conflict`) |
 | `security_rows_missing`, `security_rows_unbacked`, `security_omission_open`, `security_unjudged`, `addendum_not_owed`, `surface_inventory_incomplete` (format 3, after BUILD) | Factory (ASTF-134) | every original review and confirmation carries the reviewer's own `security_rows` for every current subject (review.md); a FAIL row is a fix finding, an open omission or gap is corrective work that declares the boundary, controls are added on the current candidate's reassessment, then implemented and proven, and the next review judges them |
 | `security_check_missing`, `security_check_unproven` | Factory (ASTF-165) | a mandatory check with no source is corrective work that adds a test running the project's tool and declares it (security-risk.md 7b); a failed, skipped or missing result is a proof failure to remediate |
-| `security_no_progress` (a supervisor Block) | Owner | the same security request ran and a later reassessment still owes it: the evidence names the deviation |
+| `security_no_progress` (a supervisor park) | Owner | the same security request ran and a later reassessment still owes it: the evidence names the deviation |
 | any other security refusal ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned; none is waived (BRD 7.4), so one that cannot be met safely blocks only its ticket |
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |
 
@@ -1220,11 +1204,11 @@ What remains: G1 an ambiguous effect is never replayed (it is re-probed read-onl
 can resolve, and an ambiguous launch with no envelope whose group is gone Block after `MAX_PROBES` with the evidence); G2 ownership is judged
 from the attempt's own snapshot; G3 nothing executes for a terminal or Blocked ticket (not even a probe); G4 every
 automatic re-attempt is bounded within one command (one infra retry) and paced across commands (one launch per tick,
-holds 60 s doubling to 30 min); G5 a finding's third failed review, or its confirmation failing a second time, leads to the RCA (`gate rca`: a recorded, digest-bound remedy the carrier carries out, then a generation that owes its one fresh review), then a Block only if the RCA is refused; a finding's identity is the reconciler's recorded `repeats`/`distinct`, so an unrelated finding never shares its count, and its `same_approach` judgment (with the successor review's `rca_verdict`) decides whether an approach changed (ASTF-137); a remedy that failed, even after editing, is recovered by a new RCA that keeps the partial work (no owner decision); every unit review is dispatched and collected by the same supervisor path (`gate unit-review`); G6 every
+holds 60 s doubling to 30 min); G5 a finding's third failed review, or its confirmation failing a second time, leads to the RCA (`gate rca`: a recorded, digest-bound remedy the carrier carries out, then a generation that owes its one fresh review), then a park when two RCAs in a row are refused for the same reason or one names no different path (ASTF-215); a finding's identity is the reconciler's recorded `repeats`/`distinct`, so an unrelated finding never shares its count, and its `same_approach` judgment (with the successor review's `rca_verdict`) decides whether an approach changed (ASTF-137); a remedy that failed, even after editing, is recovered by a new RCA that keeps the partial work (no owner decision); every unit review is dispatched and collected by the same supervisor path (`gate unit-review`); G6 every
 stop is visible with its cause. An engine stop is PARKED in the supervisor and recomputed every tick: the supervising
 agent reads `status` (judgments, node `reason`, counters), decides, and continues with `mark --node <id> --transition
 failed->pending --reason <why>` (a failed node) or `resume` (spent judgments), or hands the decision to the owner. A
-journal Block is the owner's (a new wave journal).
+journal Block is kept for a genuine dead end; every operator `run` re-evaluates the Blocks a later state can clear (ASTF-215).
 
 **Factory defects** (BRD 22). The supervisor tells three failures apart:
 
