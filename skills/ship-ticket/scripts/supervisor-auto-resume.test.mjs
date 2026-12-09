@@ -98,6 +98,10 @@ test('ASTF-218: a recorded owner stop: tick and sweep settle what already ran an
   assert.equal(r.out.tickets.T1, 'owner', JSON.stringify(r.out));
   assert.equal(effects(dir).filter((e) => e.kind === 'drive').length, 1, 'the drive that already ran was not repeated');
   assert.equal(effects(dir).filter((e) => e.kind === 'gate ship-ready').length, 1, 'the work went on after the resume');
+  // a `run` that returned (this process lives on) is no longer the wave's live run: another process's tick is not held
+  assert.equal(journal(dir).run_process, undefined, 'released when it returned');
+  const other = spawnSync(process.execPath, [HELPER, 'tick', dir], { encoding: 'utf8', timeout: 60000, env: { ...process.env, SUP_WORLD: dir } });
+  assert.equal(JSON.parse(other.stdout).outcome, 'ticked', other.stdout + other.stderr);
 });
 
 test('ASTF-218: `stop` kills nothing already running; the stopped wave\'s ticks leave it running and launch nothing; a `stop` during `run` ends that run', { skip: SKIP, timeout: 120000 }, async (t) => {
@@ -107,7 +111,9 @@ test('ASTF-218: `stop` kills nothing already running; the stopped wave\'s ticks 
   await waitFor(() => journal(dir).ops[d.op_id].pgid && alive(journal(dir).ops[d.op_id].pgid), 'the drive runs', { ms: 10000 });
   assert.equal((await stopCmd(dir)).code, 0);
   const pgid = journal(dir).ops[d.op_id].pgid, before = launches(dir);
-  for (let i = 0; i < 2; i++) assert.equal((await SUP.tick(opts(dir), worldDeps(dir, { stallQuietMs: 0 }))).out.outcome, 'owner_stopped');
+  // every signal silent, ticked well past the quiet window (the ASTF-148 recipe that cancels a confirmed stall): under a stop it is not cancelled
+  const clock = { now: 5_000_000 }, quiet = { now: () => clock.now, stallQuietMs: 60_000, groupCpu: () => '1:0.01', fingerprint: () => 'fp' };
+  for (let i = 0; i < 6; i++) { clock.now += 25_000; assert.equal((await SUP.tick(opts(dir), worldDeps(dir, quiet))).out.outcome, 'owner_stopped'); }
   assert.ok(alive(pgid), 'the running work was not signalled');
   assert.notEqual(journal(dir).ops[d.op_id].state, 'recorded');
   assert.equal(launches(dir), before);
@@ -166,6 +172,10 @@ test('ASTF-218: a tick killed right after recording a launch intent, then restar
   assert.equal(killed.signal, 'SIGKILL', killed.stderr);
   assert.deepEqual(drives(dir).map((o) => [o.op_id, o.state, o.pid ?? null]), [['rtest:T1:drive:s1', 'intent', null]], 'precondition: an intent, nothing launched');
   assert.equal(effects(dir).filter((e) => e.kind === 'drive').length, 0);
+  // a stop recorded now: the intent is never released (settling it would launch it)
+  assert.equal((await stopCmd(dir)).code, 0);
+  assert.equal((await SUP.tick(opts(dir), worldDeps(dir))).out.outcome, 'owner_stopped');
+  assert.deepEqual([drives(dir)[0].state, effects(dir).filter((e) => e.kind === 'drive').length], ['intent', 0], 'not launched under the stop');
   const { deps } = bounded(dir);
   const r = await SUP.run(opts(dir), deps);
   assert.equal(r.out.tickets.T1, 'owner', JSON.stringify(r.out));

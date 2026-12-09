@@ -1271,11 +1271,11 @@ async function noteSilence(J, ctx, o, probesBefore) {
 }
 
 /**
- * ASTF-218: what a tick that may launch nothing (a recorded stop, a live `run` elsewhere) leaves for later: an op never released
- * (settling it would launch it), and every publication, merge and deployment op (their settle may launch a probe child). Engine
- * and agent ops already launched are settled.
+ * ASTF-218: what a tick that may launch nothing (a recorded stop, a live `run` elsewhere) leaves for later: every publication, merge
+ * and deployment op (their settle may act on a never-released one or launch a probe child). Engine and agent ops are settled: their
+ * settle never releases an intent (only the ticket's step does, which such a tick never reaches).
  */
-const holdDefers = (o) => (o.state === 'intent' && !o.pid) || o.spec_kind === 'publish' || isMergeOp(o) || isDeployOp(o);
+const holdDefers = (o) => o.spec_kind === 'publish' || isMergeOp(o) || isDeployOp(o);
 
 /** Settle one unsettled op (every tick, before any new effect). */
 async function settle(J, ctx, o, { gateChecked = false } = {}) {
