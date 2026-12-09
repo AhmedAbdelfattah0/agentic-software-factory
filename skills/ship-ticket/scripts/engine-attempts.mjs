@@ -523,6 +523,7 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false,
     if (item.kind === 'rca') { item.changed = changed; if (outsideCrash.length) item.outside = outsideCrash; else rebindFps(E, changed); } // only a wholly authorized set of edits is no drift (a rebind refreshes the whole node)
     const prior = S.judgments.find(j => j.code === 'crash_with_writes' && j.node === a.node), priorInside = !prior || prior.ownership === 'inside';
     if (outsideCrash.length) pushJudgment(S, 'crash_with_writes', a.node, `changed outside its write set: ${outsideCrash.join(', ')}`);
+    if (outsideCrash.length && a.kind === 'node' && S.authority_model === 2) item.deviation_request = { paths: outsideCrash, cause: 'crash_with_writes' }; // ASTF-216 (E2): as an ownership violation
     else failJudgment(S, item, 'crash_with_writes', a.node, `changed: ${changed.join(', ')}`);
     // ASTF-216: the structured ownership verdict a supervisor re-arm requires ('inside' only when every crash recorded on it wrote inside)
     const j = S.judgments.find(x => x.code === 'crash_with_writes' && x.node === a.node);

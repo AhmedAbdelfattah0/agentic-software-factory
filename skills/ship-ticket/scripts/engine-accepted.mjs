@@ -292,13 +292,13 @@ function review({ S, X, at }) {
     return P('REVIEW', 'not_accepted', `the accepted review is of ${last.candidate_id}, the current candidate is ${X}: a new original review needs a RETRY (owner or factory, by the judgment-code table)${classedAuthority(S) ? ', or a deviation that records the change' : ''}`, ev, { code: 'candidate_moved' });
   }
   if (last.kind === 'original' && last.outcome === 'FAIL') {
-    if (last.overflow) return P('REVIEW', 'not_accepted', 'the original FAIL is terminal (overflow): only an owner RETRY continues', ev, { code: 'review_terminal' });
-    if (!(last.fix_findings ?? []).length) return P('REVIEW', 'not_accepted', 'the original FAILed with no finding to fix, so no repair opened: only an owner RETRY continues', ev, { code: 'review_fail_no_repair' });
+    if (last.overflow) return P('REVIEW', 'not_accepted', 'the original FAIL is terminal (overflow): a factory corrective deviation (its work, then the fresh original it authorizes) or a RETRY continues', ev, { code: 'review_terminal' });
+    if (!(last.fix_findings ?? []).length) return P('REVIEW', 'not_accepted', 'the original FAILed with no finding to fix, so no repair opened: a factory corrective deviation or a RETRY continues', ev, { code: 'review_fail_no_repair' });
     if (Array.isArray(last.rca_required) && last.rca_required.length) return P('REVIEW', 'not_accepted', 'a finding failed review a third time: no repair opens, the RCA and a changed approach (a succession generation) come first', ev, { code: 'rca_required' });
     return P('REVIEW', 'not_accepted', 'an accepted FAIL original: its finding-bound repair is owed', ev, { code: 'repair_owed' });
   }
   if (last.kind === 'repair') return proveFirst ?? P('REVIEW', 'not_accepted', 'the repair is recorded: a targeted confirmation is owed', ev, { code: 'confirmation_owed', review_execution: last.review_execution });
-  if (last.kind === 'confirmation') return P('REVIEW', 'not_accepted', 'the confirmation FAILed: only an owner RETRY continues', ev, { code: 'confirmation_fail' });
+  if (last.kind === 'confirmation') return P('REVIEW', 'not_accepted', 'the confirmation FAILed: a factory corrective deviation or a RETRY continues', ev, { code: 'confirmation_fail' });
   return P('REVIEW', 'not_accepted', `unrecognized last chain record ${last.kind}`, ev, { code: 'chain_unrecognized' });
 }
 

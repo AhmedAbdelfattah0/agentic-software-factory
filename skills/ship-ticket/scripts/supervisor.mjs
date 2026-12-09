@@ -116,7 +116,7 @@ import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the 
 import { challengeOwed, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
 import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDispositions, rejectionsToRevalidate, sameContent } from './gate.mjs';
 import { openRemedy, rcaRepairs } from './engine-rca.mjs';
-import { unitRemedy } from './engine-unit-review.mjs'; // ASTF-137
+import { unitRemedy, fixId } from './engine-unit-review.mjs'; // ASTF-137
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider, routeCandidates, routeId, chooseRoute } from './carrier.mjs';
 import { extractUsage, reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
 import { LOG_SUBDIR } from './lib/run-log-paths.mjs';
@@ -2836,7 +2836,21 @@ async function stepTicket(J, ctx, t) {
   }
   // ---- PR-6a / PR-6b (end) ----
   // ASTF-133: deviation_outside_objective is the owner's call (BRD 7.3): the same hand-off as every owner RETRY (the Block releases the marker)
-  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'deviation_outside_objective', 'unit_review_terminal'].includes(n.code)) return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
+  if (n.code === 'deviation_outside_objective') return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
+  // ASTF-216 (E2, BRD 7.1, 7.2): every other review stop is Factory corrective work through the existing technical deviation, which
+  // itself authorizes the next original review (rx-dev-<id>; a unit's: engine-unit-review.mjs unitRemedy): no RETRY is asked
+  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'unit_review_terminal'].includes(n.code)) {
+    const u = n.code === 'unit_review_terminal' ? n.facts?.judgments?.[0]?.node : null;
+    const chain = u ? S.unit_reviews?.[u]?.chain ?? [] : S.review_chain, last = chain.findLast((r) => ['original', 'confirmation'].includes(r.kind));
+    // the id and the brief are functions of the stopped record only (a deviation recorded again with other content is a conflict)
+    const id = fixId(u ? `unit:${u}:${last.review_execution}` : `${n.code}:${last.review_execution}:${chain.length}`);
+    const work = (S.repairs ?? []).find((r) => r.deviation === id);
+    if (work) return ['pending', 'running'].includes(work.state) ? engineRun('drive') : { parked: n.code, deviation: id }; // a unit's stop stands while its work runs
+    const nodes = Object.keys(S.nodes ?? {}).filter((x) => !u || S.nodes[x].unit === u), paths = (last.findings ?? []).flatMap((f) => f.paths ?? []);
+    const node = nodes.find((x) => (S.nodes[x].writes ?? []).some((w) => paths.some((p) => p === w || p.startsWith(`${w.replace(/\/$/, '')}/`)))) ?? nodes[0];
+    return factoryDeviation(J, ctx, t, S, id, node, `Independent review ${last.review_execution} of this work ended ${n.code}. ${n.code === 'candidate_moved' ? 'The work changed after its accepted review: check the change and correct only a real defect; changing nothing is a valid result.' : 'Correct what it found.'} Stay inside the approved objective and plan (${t.plan}); do not edit the plan, and never weaken, skip or delete a check.\nReview record: ${JSON.stringify(last)}\n`,
+      `review stop ${n.code} (${last.review_execution}): corrective work inside the approved objective`);
+  }
   // a rerun that refused the same way again is `no_progress`: what it reported is still corrected, or its prerequisite still named
   const gate = ['gate_refused', 'no_progress'].includes(n.code) ? n.facts?.key?.gate : null;
   if (gate === 'prove' || gate === 'ship-ready') {

@@ -518,14 +518,17 @@ const repair = (rx) => ({ review_execution: rx, kind: 'repair' });
 const THIRD_A = [origFail('rx-1', 'f1', 'src/a.txt'), repair('rx-1'), confFail('rx-1'), origFail('rx-2', 'F-reworded', 'src/a.txt', 'rx-1:f1')];
 const RCA_REPLY = { cause: 'the fixture seeds stale data', evidence: ['rx-1:original failed f1 in src/a.txt'], remedy: 'reseed the fixture instead of patching the parser', verification: 'the spec passes after reseeding', paths: ['src/a.txt'], path: 'succession' };
 
-test('authority: a terminal review needs an owner RETRY -> refused, Blocked; an RCA proposing a (retired) waiver -> refused, Blocked; others continue', { skip: SKIP }, async (t) => {
-  const dir = world(t, [{ key: 'T1', phase: 'terminal' },
+test('authority: a terminal review is Factory corrective work (ASTF-216: a recorded deviation, no owner RETRY); an RCA proposing a (retired) waiver -> refused, Blocked; others continue', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1', phase: 'terminal', chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'FAIL', overflow: true, fix_findings: [] }] },
     { key: 'T2', phase: 'confirmation_fail', chain: THIRD_A,
       behaviour: { rca: { hypothesis: 'h', evidence: ['e'], differs: 'd', path: 'succession', authority: [WAIVER] } } },
     { key: 'T3' }]);
-  const J = await settleAll(dir);
-  assert.equal(J.blocked.T1.code, 'authority_required');
-  assert.equal(J.blocked.T1.needs, 'RETRY');
+  const devs = [];
+  const J = await settleAll(dir, { deviate: async (tk, input) => { devs.push([tk.key, input]); } });
+  assert.equal(J.blocked.T1, undefined, 'no owner RETRY is asked');
+  assert.ok(devs.length >= 1 && devs.every(([k, d]) => k === 'T1' && d.id === devs[0][1].id), 'one deviation id, of T1 only (the stub records nothing: the real call is idempotent by id)');
+  assert.equal(devs[0][1].authorized_by, 'factory:supervisor');
+  assert.match(devs[0][1].id, /^fix-[0-9a-f]{16}$/);
   assert.equal(J.blocked.T2.code, 'authority_required');
   assert.equal(J.blocked.T2.needs, WAIVER);
   assert.ok(J.ship_ready.T3);
@@ -1491,9 +1494,10 @@ const SLOT = {
     await tk(opts(dir), worldDeps(dir));
     assert.deepEqual(inFlight(dir), ['A']);
     await idleExcept(dir);
-    writeState(dir, 'A', { ...readState(dir, 'A'), phase: 'terminal' }); // its next step needs an owner RETRY: Blocked
-    const r = await tk(opts(dir), worldDeps(dir));
-    assert.equal(journal(dir).blocked.A?.code, 'authority_required');
+    // its review stop's corrective deviation is refused (a protected path): Blocked (ASTF-216: no owner RETRY is asked any more)
+    writeState(dir, 'A', { ...readState(dir, 'A'), phase: 'terminal', review_chain: [{ review_execution: 'rx-1', kind: 'original', outcome: 'FAIL', overflow: true }] });
+    const r = await tk(opts(dir), worldDeps(dir, { deviate: async () => { throw Object.assign(new Error('protected'), { code: 'deviation_path_protected' }); } }));
+    assert.equal(journal(dir).blocked.A?.code, 'deviation_path_protected');
     assert.ok(r.out.tickets.B?.launched, `A's Block freed the only slot for B in the same tick: ${JSON.stringify(r.out)}`);
     assert.deepEqual(r.out.slots.held_by, ['B']);
   },
