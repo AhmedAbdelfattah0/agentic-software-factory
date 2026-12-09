@@ -106,6 +106,7 @@
  * **Exit 0 is never a commit or freeze permission.**
  */
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { readFileSync, readlinkSync, realpathSync, existsSync, lstatSync, openSync, readSync, closeSync } from 'node:fs';
 import { resolve, dirname, basename, isAbsolute, join, relative, sep, posix, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -512,13 +513,13 @@ export function classify(entries, { mode, planned, supporting, required = [], re
 // ---------------------------------------------------------------------------------------------------- git and files
 
 function git(cwd, args) {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 60000, maxBuffer: 64 * 1024 * 1024 });
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 60000, maxBuffer: 64 * 1024 * 1024, env: scrubbedGitEnv() });
   if (r.status !== 0) gitFail('git_failed', `git ${args.join(' ')}: ${(r.stderr || r.error?.message || '').trim()}`);
   return r.stdout.trim();
 }
 /** NUL-separated git output, split (no trim: a path may start or end with a space). */
 function gitZ(cwd, args) {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 60000, maxBuffer: 64 * 1024 * 1024 });
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 60000, maxBuffer: 64 * 1024 * 1024, env: scrubbedGitEnv() });
   if (r.status !== 0) gitFail('git_failed', `git ${args.join(' ')}: ${(r.stderr || r.error?.message || '').trim()}`);
   return r.stdout.split('\0').filter(Boolean);
 }

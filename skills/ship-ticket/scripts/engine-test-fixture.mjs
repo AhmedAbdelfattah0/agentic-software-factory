@@ -9,6 +9,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { createHash } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSpec } from './provider-env.mjs';
@@ -43,7 +44,7 @@ export const delay = (ms) => new Promise(r => setTimeout(r, ms));
 export const codes = (s) => (s?.judgments ?? []).map(j => j.code);
 
 export function gitPath(repo, rel) {
-  const r = spawnSync('git', ['rev-parse', '--git-path', rel], { cwd: repo, encoding: 'utf8' });
+  const r = spawnSync('git', ['rev-parse', '--git-path', rel], { cwd: repo, encoding: 'utf8', env: scrubbedGitEnv() });
   return resolve(repo, r.stdout.trim());
 }
 
@@ -166,7 +167,7 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
   const repo = join(root, 'repo');
   for (const d of ['src', 'docs', join('.specs', 'plans')]) mkdirSync(join(repo, d), { recursive: true });
   writeFileSync(join(repo, 'docs', 'in.txt'), 'input v1');
-  spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: repo }); // the same branch on every host, whatever init.defaultBranch says
+  spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: repo, env: scrubbedGitEnv() }); // the same branch on every host, whatever init.defaultBranch says
 
   const bin = join(root, 'bin');
   mkdirSync(bin);
@@ -212,7 +213,7 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
   writeFileSync(planFile, `${narrative}${BEGIN}\n${events.map(e => JSON.stringify(e)).join('\n')}\n${END}\n`);
   writeFileSync(join(root, 'behaviour.json'), JSON.stringify(behaviour));
   if (commit) {
-    const g = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: repo, encoding: 'utf8' });
+    const g = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: repo, encoding: 'utf8', env: scrubbedGitEnv() });
     assert.equal(g.status, 0, g.stderr);
   }
 
@@ -330,7 +331,7 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
  * same bare (reachable, the default: the identity is the only difference) or to a path that does not exist.
  */
 export function withOrigin(fx, { branch = 'main', github } = {}) {
-  const run = (cwd, ...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd, encoding: 'utf8' });
+  const run = (cwd, ...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd, encoding: 'utf8', env: scrubbedGitEnv() });
   const must = (cwd, ...a) => { const r = run(cwd, ...a); assert.equal(r.status, 0, `git ${a.join(' ')}: ${r.stderr}`); return r.stdout.trim(); };
   const origin = join(fx.root, 'origin.git'), up = join(fx.root, 'upstream');
   const ghUrl = (slug) => `https://github.com/${slug}.git`;

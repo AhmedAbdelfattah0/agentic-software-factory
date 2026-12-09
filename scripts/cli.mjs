@@ -29,7 +29,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { autoupdate } from './autoupdate.mjs';
+import { autoupdate, sessionNotice } from './autoupdate.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..');
@@ -370,6 +370,36 @@ function appendLog(lines) {
 function stampRun() {
   try { mkdirSync(stateDir(), { recursive: true }); writeFileSync(join(stateDir(), 'last-run'), String(Date.now())); }
   catch { /* a missing stamp only costs an extra run */ }
+}
+
+// The last check's result, for the synchronous SessionStart hook, which may not run
+// git or touch the network. Only the number of commits behind: never text, because
+// what the hook prints reaches the session. No file means nothing to say.
+const behindPath = () => join(stateDir(), 'behind');
+
+function cacheBehind(behind) {
+  try {
+    if (behind > 0) {
+      mkdirSync(stateDir(), { recursive: true });
+      // rename, never rewrite in place: the notice hook reads this while the check runs beside it
+      const tmp = `${behindPath()}.${process.pid}.tmp`;
+      try { writeFileSync(tmp, String(behind)); renameSync(tmp, behindPath()); }
+      finally { rmSync(tmp, { force: true }); } // gone after the rename; left over only if it failed
+    } else rmSync(behindPath(), { force: true });
+  } catch { /* best effort: the session then hears nothing, or hears it until the next check */ }
+}
+
+// Fixed text and a number only: no path or ref name, so nothing in the line can
+// carry control characters or change meaning when pasted into a shell.
+const noticeText = (behind) => `🔔 AI-Skills: ${behind} new commit(s) available — not installed. `
+  + 'To install, run this library\'s `update` command (`autoupdate` shows where it lives).';
+
+// A missing, unreadable or malformed cache is silence.
+function cachedNotice() {
+  try {
+    const raw = readFileSync(behindPath(), 'utf8').trim();
+    return /^[1-9]\d{0,8}$/.test(raw) ? noticeText(raw) : null;
+  } catch { return null; }
 }
 
 // ---- provenance: the source ------------------------------------------------
@@ -751,11 +781,11 @@ function autoCheck() {
 }
 
 function autoCheckInto(log) {
-  if (sourceIsEphemeral()) { log.push('📦 update check: npx cache source — nothing to check.'); return; }
-  if (!isGitClone()) { log.push(`📦 update check: ${REPO_ROOT} is not a git clone — nothing to check.`); return; }
+  if (sourceIsEphemeral()) { log.push('📦 update check: npx cache source — nothing to check.'); cacheBehind(0); return; }
+  if (!isGitClone()) { log.push(`📦 update check: ${REPO_ROOT} is not a git clone — nothing to check.`); cacheBehind(0); return; }
   const branch = git(['rev-parse', '--abbrev-ref', 'HEAD']);
   const upstream = git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
-  if (!upstream) { log.push(`📦 update check: ${branch} has no upstream (detached or a tag install) — nothing to check.`); return; }
+  if (!upstream) { log.push(`📦 update check: ${branch} has no upstream (detached or a tag install) — nothing to check.`); cacheBehind(0); return; }
   // Throttle the FETCH, not the notice: the session after the daily tick must
   // still hear about what that tick fetched. One fetcher at a time; a busy lock
   // means another check is fetching, so compare against what is already here.
@@ -786,11 +816,9 @@ function autoCheckInto(log) {
     }
   }
   const behind = Number(git(['rev-list', '--count', `HEAD..${upstream}`]) || 0);
+  cacheBehind(behind);
   if (behind > 0) {
-    // Fixed text and a number only: no path or ref name, so nothing in the line can
-    // carry control characters or change meaning when pasted into a shell.
-    const notice = `🔔 AI-Skills: ${behind} new commit(s) available — not installed. `
-      + 'To install, run this library\'s `update` command (`autoupdate` shows where it lives).';
+    const notice = noticeText(behind);
     // stdout on purpose: this one line is the notification. Nothing else is printed.
     console.log(notice);
     log.push(notice);
@@ -830,6 +858,8 @@ function runUpdate(args) {
   const pull = (noPull && !check)
     ? { status: sourceIsEphemeral() ? 'ephemeral' : 'no-pull', branch: git(['rev-parse', '--abbrev-ref', 'HEAD']) }
     : refreshSource({ check });
+  // The checkout now holds the upstream, so the cached notice is no longer true.
+  if (!check && (pull.status === 'pulled' || pull.status === 'already')) cacheBehind(0);
   reportSource(pull, say);
   // a pull that failed may have been killed mid-checkout and left its lock: nothing is synced from that tree either
   if (!check && sourceLocked()) { reportSource({ status: 'git-busy' }, say); process.exitCode = 1; return; }
@@ -1270,6 +1300,9 @@ function reportSource(r, say = console.log) {
 // Update notifications live in ./autoupdate.mjs; this hands it the paths and state
 // that cli.mjs already owns, so there is one definition of each, not two.
 function cmdAutoupdate(args) {
+  // The synchronous hook: one file read, nothing else. Under `autoupdate` on purpose —
+  // an older CLI answers an unknown `update` flag by really updating.
+  if (args.includes('--notice')) { sessionNotice(cachedNotice()); return; }
   let lastRun = null;
   try { lastRun = Number(readFileSync(join(stateDir(), 'last-run'), 'utf8').trim()) || null; } catch { /* never run */ }
   autoupdate(args, {
@@ -1776,7 +1809,7 @@ Usage:
   ai-skills update                    bring already-installed skills up to date
   ai-skills update <name> [name...]   update only the named skill(s)
   ai-skills autoupdate                show whether update notifications are on
-  ai-skills autoupdate --install      turn them on (daily check + Claude Code hook; never installs)
+  ai-skills autoupdate --install      turn them on (daily check + Claude Code hooks; never installs)
   ai-skills autoupdate --remove       turn them off again
   ai-skills validate                  lint every skill (same checks as CI)
   ai-skills help                      show this message
@@ -1816,7 +1849,8 @@ Update flags (--target / --dest work here too):
 Autoupdate flags:
   --install / --remove  turn update notifications on or off
   --job-only            only the daily scheduled job
-  --hook-only           only the Claude Code SessionStart hook
+  --hook-only           only the Claude Code SessionStart hooks
+  --notice              show the last check's cached result (what the second hook runs)
 
   Skills are passive files — nothing of ours ever runs, so there is no moment at
   which the library could notice it is stale by itself. Update notifications
@@ -1825,6 +1859,8 @@ Autoupdate flags:
   CHECK, not an update: it fetches at most once an hour, prints one line when the
   tracked branch has new commits, and changes nothing — no pull, no copy, no
   manifest. Installing an update is always an explicit "update".
+  A second SessionStart hook ("autoupdate --notice") only reads the last check's
+  cached result and shows it in the session: no network, no git.
 
 Examples:
   npx github:AhmedAbdelfattah0/agentic-software-factory install ship-ticket generate-ticket

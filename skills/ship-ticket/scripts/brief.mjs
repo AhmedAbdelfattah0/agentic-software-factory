@@ -32,6 +32,7 @@
 import { NOT_A_BOUNDARY } from './engine-security-decl.mjs'; // ASTF-199
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { readFileSync, writeFileSync, lstatSync, statSync, realpathSync, copyFileSync, mkdirSync, existsSync, renameSync, rmSync, readdirSync, openSync, fstatSync, readSync, closeSync, constants as fsConstants } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -587,7 +588,7 @@ const realOr = (p) => { try { return realpathSync.native(String(p)); } catch { r
  * GIT_* variable removed (GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR, GIT_INDEX_FILE, GIT_CEILING_DIRECTORIES, GIT_CONFIG*,
  * ...), so an inherited override can never make another directory look like the repository. Built per call.
  */
-const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+const gitEnv = () => scrubbedGitEnv();
 function gitOut(dir, args) {
   const r = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', env: gitEnv() });
   return r.status === 0 ? r.stdout.trim() : null;

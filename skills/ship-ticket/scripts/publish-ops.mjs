@@ -60,6 +60,7 @@ import { readFileSync, existsSync, openSync, writeSync, fsyncSync, closeSync, mk
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
@@ -253,6 +254,11 @@ const joinCapped = (items, sep) => items.map((x) => (isOverflow(x) ? overflowLin
 const OBJECTIVE = [/^(\d+\.\s*)?what\s*&\s*why\b/i, /^(\d+\.\s*)?(objective|goal|summary|problem)\b/i];
 const LIMITS = [/^(\d+\.\s*)?risks?\s*&\s*unknowns\b/i, /^(\d+\.\s*)?(known\s+)?limitations?\b/i, /^(\d+\.\s*)?residuals?\b/i];
 const firstSection = (planText, res) => { for (const re of res) { const x = planSection(planText, re); if (x) return x; } return ''; };
+/** ASTF-169: the approved plan's objective as one short line for a report; null when the plan records none. */
+export function planObjective(planText) {
+  const line = firstSection(planText, OBJECTIVE).replace(/[`*_>#]/g, '').replace(/[\u0000-\u001f\u007f\s]+/g, ' ').trim();
+  return !line ? null : line.length > 300 ? `${line.slice(0, 297)}...` : line;
+}
 /** The last line of every evidence body (publishBody); factoryEvidence requires the body to END with it. */
 const FOOTER = 'Opened by the ship-ticket Factory. It never merges, deploys or changes a tracker item; the run\'s delivery choice decides the merge.';
 /**
@@ -711,7 +717,7 @@ export const publishCommand = (mode, specFile) => ({ file: process.execPath, arg
 
 // ---------------------------------------------------------------------------------------------------- the child
 
-const CHILD_ENV = () => ({ ...process.env, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' });
+const CHILD_ENV = () => scrubbedGitEnv({ GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' }); // ASTF-192: git and gh children
 
 /** Durable act marker: created exclusively and fsynced (file and directory) BEFORE the one mutating command. */
 function writeDurable(file, value) {
@@ -902,7 +908,7 @@ function prChild(mode, s) {
  * ASTF-153 (BRD 9.1, 21.1): the ONE SHIP commit is the Engine's, not a model's git write. The title and the plan's rendered text
  * are the approved plan's only (its narrative digest equals the run's plan_digest); any other bytes leave the key alone.
  */
-function approvedPlan(t, S) {
+export function approvedPlan(t, S) {
   let title = t.key, planText = '';
   try {
     const text = readFileSync(join(t.worktree, t.plan), 'utf8');
@@ -1038,7 +1044,7 @@ function outsideConversion(s, tree, changed) {
     const co = join(dir, 'co'); // the empty repository's own work tree
     mkdirSync(co);
     const empty = (args, opts) => spawnSync('git', ['-c', `core.attributesFile=${join(dir, 'none')}`, `--git-dir=${bare}`, `--work-tree=${co}`, '--literal-pathspecs', ...args],
-      { cwd: co, env: { ...indexed, GIT_OBJECT_DIRECTORY: objects.stdout.trim(), GIT_ATTR_NOSYSTEM: '1' }, timeout: 120000, maxBuffer: 256 * 1024 * 1024, ...opts });
+      { cwd: co, timeout: 120000, maxBuffer: 256 * 1024 * 1024, ...opts, env: { ...indexed, GIT_OBJECT_DIRECTORY: objects.stdout.trim(), GIT_ATTR_NOSYSTEM: '1' } });
     const alone = empty(['check-attr', '--cached', '-z', '--stdin', ...CONVERTING], { encoding: 'utf8', input });
     if (here.status !== 0 || alone.status !== 0) return unreadable;
     const byPath = (out) => {

@@ -24,6 +24,7 @@
  * stdin closes without the release byte the launcher exits and the worker never starts.
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { existsSync, readFileSync, realpathSync as realpathJs, statSync, writeFileSync, appendFileSync, chmodSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -99,7 +100,7 @@ function canonical(path) {
 
 /** Git top level and metadata directory of `dir`, or nulls when it is not a work tree. */
 export function gitLayout(dir) {
-  const r = spawnSync('git', ['rev-parse', '--show-toplevel', '--absolute-git-dir'], { cwd: dir, encoding: 'utf8', timeout: 15000 });
+  const r = spawnSync('git', ['rev-parse', '--show-toplevel', '--absolute-git-dir'], { cwd: dir, encoding: 'utf8', timeout: 15000, env: scrubbedGitEnv() });
   if (r.status !== 0) return { top: null, gitDir: null };
   const [top, gitDir] = r.stdout.trim().split(/\r?\n/);
   return { top: realpathSync(resolve(top)), gitDir: realpathSync(resolve(gitDir)) };
@@ -155,7 +156,7 @@ export function verifyApproval(repoRoot, approval) {
  */
 export function verifyReviewExecution(repoRoot, approval, reviewExecution, writes) {
   // ASTF-189: the engine state of the repository at `repoRoot`, never one an ambient GIT_* points at
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+  const env = scrubbedGitEnv();
   const r = spawnSync('git', ['rev-parse', '--git-path', 'ai-skills/ship-ticket'], { cwd: repoRoot, env, encoding: 'utf8', timeout: 15000 });
   if (r.status !== 0) fail('REPAIR needs a Git repository with engine state or a run log');
   const dir = resolve(repoRoot, r.stdout.trim());
@@ -427,7 +428,7 @@ async function terminateTree(child, platform = process.platform) {
 
 /** Snapshot every dirty path (path -> status/size/mtime/hash signature; both paths of a rename) via git status; null when git is unavailable. */
 export function gitDirty(top) {
-  const r = spawnSync('git', ['status', '--porcelain', '-z', '--untracked-files=all'], { cwd: top, encoding: 'utf8', timeout: 30000 });
+  const r = spawnSync('git', ['status', '--porcelain', '-z', '--untracked-files=all'], { cwd: top, encoding: 'utf8', timeout: 30000, env: scrubbedGitEnv() });
   if (r.status !== 0) return null;
   const map = new Map();
   const entries = r.stdout.split('\0');

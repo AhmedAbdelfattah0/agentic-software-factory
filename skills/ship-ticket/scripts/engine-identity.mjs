@@ -29,7 +29,7 @@
  * ship_ready.base stays the freeze sha); `status` is an advisory read of the configured URL (OD-10), not the snapshot.
  */
 import { repoIdentityOn } from './engine-dag.mjs';
-import { underHardenedGit, wellFormedBase, localBaseMoved, movedRoute } from './engine-base-read.mjs';
+import { underHardenedGit, hardenedGitEnv, wellFormedBase, localBaseMoved, movedRoute } from './engine-base-read.mjs';
 import { verifyBase, authGit } from './engine-base.mjs';
 import { identityRecord, validIdentityRecord } from './github-identity.mjs';
 
@@ -63,7 +63,7 @@ export function identityStateHolds(S) {
  */
 export function readRepoIdentity(root, remote) {
   return underHardenedGit(() => {
-    const r = authGit(root, ['config', '-z', '--get-regexp', `^remote\\.${reEscape(remote)}\\.(url|pushurl)$`]);
+    const r = authGit(root, ['config', '-z', '--get-regexp', `^remote\\.${reEscape(remote)}\\.(url|pushurl)$`], { env: hardenedGitEnv() });
     const fail = (why) => ({ ok: false, code: 'remote_ambiguous', judgment_point: true, reasons: [`remote ${remote}: ${why}; configure exactly one URL `
       + '(and at most one push URL, of the same repository on github.com), or start a new run'] });
     if (r.error || (r.status !== 0 && r.status !== 1)) return fail(`git config failed (${(r.stderr || r.error?.message || `exit ${r.status}`).trim()})`);

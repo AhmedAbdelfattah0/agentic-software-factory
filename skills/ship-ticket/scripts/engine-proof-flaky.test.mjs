@@ -26,6 +26,8 @@
  *   F18 (pure) openFailure: an unreadable merge base on either side holds (fails closed); a new merge base releases.
  *   F19 ASTF-124 kept: an owed RED is reported beside a security refusal, a diagnosis given or not.
  *   F11 ASTF-124 kept: a diagnosis given while a RED is owed refuses with red_missing still among the reasons.
+ *   F15 (ASTF-191, pure) an env shebang whose lookup the resolver does not model (an assignment, any other option, a quoted name)
+ *       leaves the script unresolved; `env name` and `env -S name ...` resolve the name on PATH.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -448,4 +450,20 @@ test('F19 ASTF-124 kept: an owed RED is reported beside a security refusal (reas
   const withDiag = fx.gate('ship-ready', diag('proof-failure-1-00000000', 'transient_infrastructure'));
   assert.equal(withDiag.out?.code, 'proof_diagnosis_invalid', JSON.stringify(withDiag.out));
   assert.ok(withDiag.out.reasons.some(r => /without accepted RED: r/.test(r)), JSON.stringify(withDiag.out.reasons));
+});
+
+test('F15 an env shebang whose lookup the resolver cannot model (an assignment, another option, a quoted name) leaves the script unresolved', { skip: WIN_SKIP }, (t) => {
+  const dir = scratch(t);
+  let n = 0;
+  const script = (line) => { const f = join(dir, `s${++n}`); writeFileSync(f, `${line}\nexit 0\n`); chmodSync(f, 0o755); return f; };
+  const env = { PATH: process.env.PATH };
+  const sh = prove.resolveExecutable('sh', env, dir, 'darwin');
+  const viaEnv = { ...sh, env: prove.resolveExecutable('/usr/bin/env', env, dir, 'darwin') }; // both files exec runs
+  assert.deepEqual(prove.resolveExecutable(script('#!/usr/bin/env sh'), env, dir, 'darwin')?.interpreter, viaEnv, 'control: env sh is sh on PATH');
+  assert.deepEqual(prove.resolveExecutable(script('#!/usr/bin/env -S sh -e'), env, dir, 'darwin')?.interpreter, viaEnv, 'env -S sh: the command after -S');
+  assert.equal(prove.resolveExecutable(script('#!/usr/bin/env -S PATH=/opt/tools sh'), env, dir, 'darwin'), null, 'an assignment changes the lookup');
+  assert.equal(prove.resolveExecutable(script('#!/usr/bin/env -i sh'), env, dir, 'darwin'), null, 'another option');
+  assert.equal(prove.resolveExecutable(script('#!/usr/bin/env -S "sh"'), env, dir, 'darwin'), null, 'a quoted name');
+  assert.equal(prove.resolveExecutable(script('#!/usr/bin/env'), env, dir, 'darwin'), null, 'no command');
+  assert.equal(prove.resolveExecutable(script('#!/usr/bin/env sh'), {}, dir, 'darwin'), null, 'no PATH: env finds nothing to bind');
 });

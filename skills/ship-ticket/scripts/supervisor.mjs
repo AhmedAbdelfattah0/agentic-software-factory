@@ -13,6 +13,7 @@
  *   supervisor.mjs run    --wave <manifest> [--state-dir <dir>]   ASTF-152: THE entry of every approved task (a batch of one or N): `tick` repeated
  *                          (and `sweep` now and then) until every ticket is SHIPPED (an Automatic merge: delivered, ASTF-158), Blocked or the batch stalls; no scheduler install
  *   supervisor.mjs tick   --wave <manifest> [--state-dir <dir>]   one-shot, under the journal lock (a held lock is a no-op)
+ *   supervisor.mjs status --wave <manifest> [--state-dir <dir>] [--format text]   read-only: the operator view; `text` is the plain-language report (ASTF-169)
  *   supervisor.mjs sweep  --wave <manifest> [--state-dir <dir>]   recovery and duration telemetry, never under the journal lock
  *   supervisor.mjs install|uninstall --wave <manifest> [--state-dir <dir>] [--write true]
  *     prints the two LaunchAgent plists (tick, sweep) and their paths; only `--write true` writes (or removes) them, and only
@@ -97,6 +98,7 @@
 import { examSubjects, probeRunner, owedProbes } from './engine-adversarial.mjs';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync, lstatSync, openSync, closeSync, fstatSync, statSync, constants as FS } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv, strictGitEnv } from './lib/git-env.mjs';
 import { createHash } from 'node:crypto';
 import { sameReviewer, builtBy, canonicalProvider, reviewPair } from './gate.mjs';
 import { recompute, obligations } from './engine-classification.mjs'; // ASTF-139: the review count follows the recorded classification
@@ -115,7 +117,10 @@ import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDisposition
 import { openRemedy, rcaRepairs } from './engine-rca.mjs';
 import { unitRemedy } from './engine-unit-review.mjs'; // ASTF-137
 import { prepareAgentTask, childEnv, verifySubscription, spawnSpec, supportsAgentProvider, routeCandidates, routeId, chooseRoute } from './carrier.mjs';
-import { reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
+import { extractUsage, reportedModelNames, withoutObsoleteTokenJudgments } from './usage.mjs';
+import { LOG_SUBDIR } from './lib/run-log-paths.mjs';
+import { supervisorEvents } from './measure/derive.mjs';
+import { recordMetrics, recordedIds } from './run-log.mjs';
 import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './engine-io.mjs';
 import { finalMessage } from './worker-report.mjs';
 import { groupIdentity, leaderStart, processInfo, groupCpu, descendantGroups, zombieOnly, observeProgress, STALL_QUIET_MS, LIVE } from './engine-quiesce.mjs';
@@ -124,12 +129,14 @@ import { enginePaths, exists } from './lib/run-placement.mjs';
 import { AUTHORITY_EVENTS, runStateEvents } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
-import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS } from './publish-ops.mjs';
+import { engineCommand, heavyCommand } from './engine-host-claim.mjs'; // ASTF-185: which launches claim the ticket's resources
+import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS, approvedPlan, planObjective } from './publish-ops.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult } from './engine-attempts.mjs';
 import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mjs'; // ASTF-171
 import { observeWait, causeOf, digest } from './wait-report.mjs'; // ASTF-198
+import { factsOf, reportOf, renderOutcome, renderStatus, renderSummary, eventsOf } from './status-report.mjs'; // ASTF-169
 import { deliverReports, reportingAuthorized } from './defect-report.mjs'; // ASTF-172
 import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
 import { deviationRequest, openDeviations } from './engine-deviation.mjs'; // ASTF-133
@@ -181,7 +188,7 @@ const PERMANENT_CAUSES = new Set(['worktree_mismatch', 'approval_mismatch', 'dag
 function inputFingerprint(ctx, t, S, withSeq = true) {
   if (ctx.deps.fingerprint) return ctx.deps.fingerprint(t, S);
   if (!existsSync(t.worktree)) return `missing:${withSeq ? seqOf(S) : ''}`;
-  const git = (...a) => { try { const r = spawnSync('git', ['--no-optional-locks', '-C', t.worktree, ...a], { encoding: 'utf8', timeout: 15000, maxBuffer: 64 * 1024 * 1024 }); return r.status === 0 ? r.stdout : null; } catch { return null; } };
+  const git = (...a) => { try { const r = spawnSync('git', ['--no-optional-locks', '-C', t.worktree, ...a], { encoding: 'utf8', timeout: 15000, maxBuffer: 64 * 1024 * 1024, env: scrubbedGitEnv() }); return r.status === 0 ? r.stdout : null; } catch { return null; } };
   const parts = [git('rev-parse', 'HEAD'), git('symbolic-ref', '-q', 'HEAD') ?? '', git('diff', 'HEAD'), git('ls-files', '-o', '--exclude-standard'), git('config', '--get-regexp', '^(remote|branch)\\.') ?? ''];
   return parts[0] === null || parts[2] === null || parts[3] === null ? null : createHash('sha256').update([...parts, ...(withSeq ? [seqOf(S)] : [])].join('\0')).digest('hex').slice(0, 16);
 }
@@ -228,8 +235,26 @@ const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 // ---------------------------------------------------------------------------------------------------- seams (re-pointable)
 
-/** PR-2 adapter: the command that runs `argv` inside a host claim. The ONE place heavy commands are claimed. */
-export const admittedCommand = (argv) => ({ file: process.execPath, args: [HOST_ADMIT, 'run', '--', ...argv], shell: false });
+/**
+ * PR-2 adapter: the command that runs `argv` inside a host claim. The ONE place heavy commands are claimed. ASTF-185: each of
+ * `resources` (the ticket's declared exclusive resources, `claimedResources`) is claimed for writing, so two tickets in separate
+ * worktrees never run heavy work against one non-duplicable resource at once: the second is held (exit 75, held_resource).
+ */
+export const admittedCommand = (argv, resources = []) => ({ file: process.execPath,
+  args: [HOST_ADMIT, 'run', ...resources.flatMap((r) => ['--resource', `${r}:W`]), '--', ...argv], shell: false });
+/**
+ * ASTF-185: the resources a launch op claims: the manifest ticket's declared `resources` (wave.mjs, approval-bound), for a heavy
+ * engine command only (engine-host-claim.mjs heavyCommand: the commands that run the ticket's checks); a light command (init, a
+ * review collect without test kinds, reassess) touches none of them and is never held behind another ticket's work. Derived
+ * from the manifest at every launch, so an op launched after a restart claims the same resources.
+ */
+function claimedResources(ctx, o) {
+  const t = ctx.ticket(o.ticket), e = engineCommand(o.argv);
+  if (!e || !t?.resources?.length) return [];
+  let S = null;
+  try { S = ctx.deps.readState(t); } catch { /* unreadable: a review gate counts as light, as before init */ }
+  return heavyCommand(e.cmd, e.gateKind, S) ? t.resources : [];
+}
 
 /** The argv of an allowed engine command for ticket `t` (anything else is refused). */
 export function engineArgv(sub, t, extra = []) {
@@ -517,6 +542,9 @@ const defaultDeps = () => ({
   observeMerge: (input, env) => runProbe(input, { gh: ghRunner(env) }), // ASTF-157: the owner-merge observation (merge-ops' read-only probe, in process)
   prepareAgent: prepareAgentTask, // the carrier's routing of every agent task (a seam only so a test can drift it)
   now: () => Date.now(), // hold pacing only (never an op id, never a deadline)
+  metricsDir: (t) => join(commonGitDir(t.worktree), LOG_SUBDIR), // ASTF-170: where the ticket's run log lives
+  engineReady: (t) => readFileSync(enginePaths(t.worktree, t.key).log, 'utf8').split('\n').flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } })
+    .filter((r) => r.event === 'SHIP_READY' && r.run_id === t.run_id).at(-1)?.timestamp,
   publishCommand, // PR-6a: the detached publication child (git/gh are light ops: not admitted)
   hooks: undefined,
   env: process.env,
@@ -725,6 +753,66 @@ function reportWaits(J, ctx, manifest, out) {
     if (report) (out.persistent_waits ??= {})[key] = report;
   }
 }
+/**
+ * ASTF-169: what a report needs and cleanup takes away (the engine run is archived with its work tree) is snapshotted into
+ * `report[ticket]` of the journal: title, verification, review, security, cost and the ticket's timer. Never blocks the tick.
+ */
+function recordFacts(J, ctx, manifest) {
+  for (const t of manifest.tickets) {
+    try {
+      const ended = Boolean(J.doc.ship_ready[t.key] || J.doc.blocked[t.key] || J.doc.handed_off?.[t.key]);
+      if (!ended && !opsOf(J, t.key).length) continue;
+      const r = ((J.doc.report ??= {})[t.key] ??= { started_at: ctx.deps.now() });
+      if (ended) r.ended_at ??= ctx.deps.now();
+      else delete r.ended_at;
+      const read = ctx.measured?.[t.key];
+      r.metrics_dir ??= read?.dir;
+      // the SHIP_READY that is being delivered: the Engine's latest until the merge is seen (a later generation replaces an earlier one)
+      if (!r.merged_at && read?.ready) r.ready_at = read.ready;
+      // ASTF-170: the instants the delivery metrics measure; the log directory outlives the work tree
+      const rec = J.doc.ship_ready[t.key];
+      if (rec) {
+        if (rec.merge === 'merged') { r.merged_at ??= ctx.deps.now(); if (rec.observed === 'owner_merge') r.owner_merge = true; }
+        if (deliveryOf(rec).end === 'shipped') r.delivered_at ??= ctx.deps.now();
+      }
+      const S = ctx.deps.readState(t);
+      if (!S) continue;
+      Object.assign(r, factsOf(S));
+      if (typeof S.plan_digest === 'string' && (!r.title || !r.objective)) {
+        const { title, planText } = approvedPlan(t, S), objective = planText ? planObjective(planText) : null;
+        if (title !== t.key) r.title = title;
+        if (objective) r.objective = objective;
+      }
+    } catch { /* a report is never a reason to stop: the fact stays unknown */ }
+  }
+}
+/** ASTF-170: what the metrics need from each ticket's repository, read before the journal is locked (and before cleanup). */
+function readForMetrics(deps, manifest) {
+  const out = {};
+  for (const t of manifest.tickets) {
+    const read = (out[t.key] = {});
+    try { read.dir = deps.metricsDir(t); } catch { /* no repository to record in */ }
+    try { read.ready = deps.engineReady(t); } catch { /* no engine log: no delivery duration */ }
+  }
+  return out;
+}
+/** ASTF-170 (BRD 20.5): record the supervisor's own measurement events from the committed journal, outside its lock. Never changes the tick. */
+async function recordSupervisorMetrics(doc, manifest) {
+  for (const t of manifest.tickets) {
+    try {
+      const report = doc?.report?.[t.key];
+      if (!report?.metrics_dir) continue;
+      const usageOf = (o, provider) => extractUsage(provider, readReply(o.files.out));
+      await recordMetrics(report.metrics_dir, t.key, t.run_id, supervisorEvents(opsOf({ doc }, t.key), report, usageOf, recordedIds(report.metrics_dir, t.key, t.run_id)));
+    } catch { /* metrics never change execution */ }
+  }
+}
+/** ASTF-169: the batch's reports from the manifest and journal as they stand (`ended`: the state `run` stopped a ticket on). */
+function reportsOf(manifest, doc, now, ended = {}, wave = undefined) {
+  const deliveries = Object.fromEntries(manifest.tickets.map((t) => [t.key, deliveryOf(doc?.ship_ready?.[t.key])]));
+  const items = reportOf(manifest, doc, { now, deliveries, ended, wave });
+  return { items, status: renderStatus(manifest, operatorView(manifest, doc), items), summary: renderSummary(manifest, doc, items) };
+}
 /** ASTF-142: an op of the ticket actually launched (a pid) and did not end nothing_ran; until then its stacked-base gate holds. */
 const dispatchedOf = (J, key) => dispatchedOps(opsOf(J, key));
 const seqOf = (S) => (Number.isSafeInteger(S?.seq) ? S.seq : S?.events?.at(-1)?.seq ?? 0);
@@ -760,6 +848,13 @@ export function opFiles(dir, id) {
 }
 
 /**
+ * ASTF-185: a hold recorded with no cause was written before ASTF-185 (every exit 75 was recorded without one, so it may be an
+ * old host pressure hold, which ASTF-129 removed; every hold recorded since names its cause: a claim conflict, an identity
+ * hold, an engine refusal, a stall). Its cause cannot be told, so it is not paced: the next attempt is launched at once and
+ * the current claim store decides.
+ */
+const legacyHold = (o) => o?.result?.outcome === 'held' && o.result.cause === undefined;
+/**
  * The generation to use for op `op` at `base`: the base, or `<base>.r<k>` after k recorded nothing-ran outcomes (persisted,
  * deterministic). `nothing` counts the nothing-ran outcomes (telemetry) and `last` is the last retried op.
  */
@@ -772,7 +867,8 @@ function launchGen(J, repo, key, op, base) {
     // D9: a drive whose output ended ONLY in an older engine's token judgment did nothing: take the next generation
     if (out === 'ran' && op === 'drive' && (tokenOnly(o.result.out) || waitOf(o.result.out) !== null)) { prev = last; last = o; continue; } // (ASTF-141: a route wait did nothing; its pacing is checked before)
     if (!RETRYABLE.has(out)) return { gen, last, prev, held, firstHeld, nothing };
-    if (out === 'held') { held += 1; firstHeld ??= o; } else { nothing += 1; held = 0; firstHeld = null; }
+    if (out === 'held' && legacyHold(o)) { held = 0; firstHeld = null; } // ASTF-185: a pre-upgrade hold does not lengthen the pacing of later holds
+    else if (out === 'held') { held += 1; firstHeld ??= o; } else { nothing += 1; held = 0; firstHeld = null; }
     prev = last; last = o;
   }
 }
@@ -783,6 +879,7 @@ function launchGen(J, repo, key, op, base) {
  */
 function heldWait(ctx, g) {
   if (g.last?.result?.outcome !== 'held') return null;
+  if (legacyHold(g.last)) return null; // ASTF-185: rechecked now through the current claim store; that attempt's hold records its cause, so this happens once
   const now = ctx.deps.now(), at = g.last.result.at;
   const wait = Math.min(HOLD_RETRY_MAX_MS, HOLD_RETRY_BASE_MS * 2 ** Math.min(Math.max(g.held - 1, 0), 20));
   const since = g.firstHeld?.result?.at;
@@ -813,7 +910,7 @@ async function act(J, ctx, o) {
     ({ spec, env, plan } = o.spec_kind === 'agent' ? agentLaunch(ctx, o)
       : o.spec_kind === 'publish' ? { spec: deps.publishCommand(o.mode, f.spec), env: deps.env }
         : o.spec_kind === 'direct' ? { spec: { file: o.argv[0], args: o.argv.slice(1), shell: false }, env: deps.env } // PR-6b: a merge-ops child (not admitted: not heavy)
-          : { spec: deps.admitted(o.argv), env: { ...deps.env, [SUPERVISOR_ENV]: ctx.manifest?.wave_id } });
+          : { spec: deps.admitted(o.argv, claimedResources(ctx, o)), env: { ...deps.env, [SUPERVISOR_ENV]: ctx.manifest?.wave_id } });
   }
   catch (e) { return sameOpRetry(o) ? publishLaunchFailed(J, o, e.code ?? 'refused', e.message) : J.move(o.op_id, 'recorded', { result: classify(ctx, o, { launch_error: { code: e.code ?? 'refused', reason: e.message } }) }); }
   if (!existsSync(f.prompt)) writeFileSync(f.prompt, '', { mode: 0o600 });
@@ -832,7 +929,7 @@ async function act(J, ctx, o) {
   // ASTF-171: a failed journal write leaves the launcher unreleased; closing its input ends it, and the next tick starts over
   try { await J.update(o.op_id, { pid: child.pid, pgid, leader_start: leaderStart(pgid), attempt_id: attemptId,
     // no bound (a second-opinion leg, owner D10): no deadline record, so it is never killed for elapsed time
-    deadline: o.bound_ms ? armRecord(o.bound_ms, deps.armClock ?? undefined) : null, ...(o.requested ? { launched: { provider: plan.provider, model: plan.model } } : {}) }, 'after-pid'); }
+    started_at: deps.now(), deadline: o.bound_ms ? armRecord(o.bound_ms, deps.armClock ?? undefined) : null, ...(o.requested ? { launched: { provider: plan.provider, model: plan.model } } : {}) }, 'after-pid'); }
   catch (e) { child.stdin?.destroy(); child.unref(); for (const k of ['pid', 'pgid', 'leader_start', 'attempt_id', 'deadline']) delete J.op(o.op_id)[k]; try { await J.commit(); } catch { /* the first error is the one reported */ } throw e; }
   await new Promise((r) => child.stdin.end(RELEASE, r));
   await boundary(deps.hooks, 'after-release', { op_id: o.op_id });
@@ -979,7 +1076,8 @@ function classifyOutcome(ctx, o, env) {
   const out = readJsonFile(o.files.out);
   const cause = isObj(out) && typeof out.code === 'string' ? out.code : `exit ${env.exit_code ?? env.signal ?? 'unknown'}`;
   if (o.collect && inChain(S, o.collect)) return { outcome: 'collected' };
-  if (env.exit_code === ADMISSION_HELD_EXIT) return { outcome: 'held', at: ctx.deps.now() }; // collect included (PR-5b)
+  // collect included (PR-5b). ASTF-185: the hold's cause is recorded (host-admit's `reason` on stdout, else the exit), never absent
+  if (env.exit_code === ADMISSION_HELD_EXIT) return { outcome: 'held', at: ctx.deps.now(), cause: isObj(out) && typeof out.reason === 'string' && out.reason ? out.reason : cause };
   if (o.collect) {
     const refusal = (S?.events ?? []).find((e) => e.type === 'GATE' && e.gate === (o.collect.unit ? 'unit-review' : 'review') && e.ok === false && e.seq > (o.seq_at ?? 0)
       && (e.review_execution === undefined || e.review_execution === o.collect.rx));
@@ -1036,7 +1134,7 @@ function opSignature(ctx, o, leftover = false) {
 function ownedContent(ctx, t) {
   if (ctx.deps.fingerprint) return ''; // an injected fingerprint stands for the whole input state
   if (!existsSync(t.worktree)) return '';
-  const r = spawnSync('git', ['--no-optional-locks', '-C', t.worktree, 'ls-files', '-m', '-o', '--exclude-standard', '-z'], { encoding: 'utf8', timeout: 15000, maxBuffer: 64 * 1024 * 1024 });
+  const r = spawnSync('git', ['--no-optional-locks', '-C', t.worktree, 'ls-files', '-m', '-o', '--exclude-standard', '-z'], { encoding: 'utf8', timeout: 15000, maxBuffer: 64 * 1024 * 1024, env: scrubbedGitEnv() });
   if (r.status !== 0) return null;
   const h = createHash('sha256');
   for (const f of r.stdout.split('\0').filter(Boolean).sort()) {
@@ -1305,7 +1403,7 @@ const startCode = (x) => x.spawn_error ?? /^command failed to start \((\w+)\)/.e
 function repoStart(t, S, x) {
   const cmd = S.config.testCommands?.[x.name]?.cmd;
   if (!neverStarted(x) || !['ENOENT', 'ENOTDIR', 'EACCES', 'ENOEXEC'].includes(startCode(x)) || typeof cmd !== 'string' || !/[\\/]/.test(cmd) || isAbsolute(cmd)) return false;
-  return spawnSync('git', ['check-ignore', '-q', '--', cmd], { cwd: t.worktree }).status === 1; // 1: not ignored
+  return spawnSync('git', ['check-ignore', '-q', '--', cmd], { cwd: t.worktree, env: scrubbedGitEnv() }).status === 1; // 1: not ignored
 }
 /**
  * ASTF-205: a start failure no code change answers, retried like any environmental failure, then held until an operator `run`, the
@@ -1605,7 +1703,7 @@ function secondVerdict(o) {
 /** merge-base(HEAD, base) of the worktree (engine-prove mergeBase of an unpinned run): null with no base or no git work tree, undefined when git failed in one. */
 const reviewMergeBase = (cwd, base) => {
   if (!base || !existsSync(join(cwd, '.git'))) return null;
-  const r = spawnSync('git', ['merge-base', 'HEAD', base], { cwd, encoding: 'utf8', timeout: 60000 });
+  const r = spawnSync('git', ['merge-base', 'HEAD', base], { cwd, encoding: 'utf8', timeout: 60000, env: scrubbedGitEnv() });
   return r.status === 0 ? r.stdout.trim() : undefined;
 };
 
@@ -2630,6 +2728,8 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   const priorSupervisor = process.env[SUPERVISOR_ENV];
   process.env[SUPERVISOR_ENV] = w.manifest.wave_id; // the synchronous engine children of this tick (succeed, archive, reconcile) inherit it
   try {
+    ctx.measured = readForMetrics(deps, w.manifest);
+    let committed = null;
     const ticked = await withJournal(paths, w.manifest.wave_id, async (J) => {
       const info = processInfo(process.pid);
       J.doc.tick = { pid: process.pid, start_identity: info.startTime ?? null, deadline: armRecord(TICK_BOUND_MS, deps.armClock ?? undefined) };
@@ -2915,6 +3015,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       }
       reapAll(J); // a failed cleanup of a finished deployment command's checkout is retried every tick
       reconcile();
+      recordFacts(J, ctx, w.manifest); // before cleanup archives the run
       await cleanupPass(J, w.manifest, deps, out);
       // `unknown`: holders kept because their state cannot be read (the owner's to look at: the slot stays held until they can be)
       const unread = J.doc.slots.filter((e) => nodeStates[e.id]?.evidence === 'unknown').map((e) => e.id);
@@ -2926,11 +3027,14 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         for (const k of out.version_unknown) out.tickets[k] ??= { parked: 'version_unknown', reason: 'its worktree no longer locates its run, so this code cannot show the run to be its own version' };
       }
       reportWaits(J, ctx, w.manifest, out);
+      recordFacts(J, ctx, w.manifest);
+      committed = J.doc;
       J.doc.tick = null;
       await J.commit();
       if (J.doc.defects) out.factory_defects = Object.values(J.doc.defects);
       return { code: 0, out };
     }, { hooks: deps.hooks });
+    if (committed) await recordSupervisorMetrics(committed, w.manifest); // ASTF-170: after the journal lock too
     // ASTF-172 (BRD 22.6): reports go out after the journal lock is released; they never change a ticket
     await deliverReports(stateDir, { gh: deps.reportGh, home: deps.reportHome, now: deps.now, hooks: deps.hooks });
     if (ticked.out.factory_defects) { try { ticked.out.factory_defects = Object.values(readJournal(paths, w.manifest.wave_id).defects); } catch { /* the tick's own copy */ } }
@@ -2977,6 +3081,8 @@ export async function sweep({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, de
 
 /** ASTF-152: the pause between the ticks of `run`, and the identical ticks (nothing live, nothing moved) after which `run` reports and ends. */
 export const RUN_PACE_MS = 5000;
+/** ASTF-169 (BRD 19.1): the interval at which `run` writes the status of the batch while it is active. */
+export const REPORT_INTERVAL_MS = 15 * 60 * 1000;
 export const RUN_STALLED_TICKS = 3;
 export const RUN_SWEEP_EVERY = 5;
 /** Consecutive ticks another process held the journal before `run` reports it (it never signals the holder: D10). */
@@ -3021,12 +3127,65 @@ export function deliveryOf(r, obs) {
  */
 export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
   const sleep = depsIn.sleep ?? delay, pace = Number.isFinite(depsIn.runPaceMs) ? depsIn.runPaceMs : RUN_PACE_MS;
-  const callDeps = { ...depsIn }; delete callDeps.sleep; delete callDeps.runPaceMs; delete callDeps.closeTracker; delete callDeps.warn;
+  const callDeps = { ...depsIn }; delete callDeps.sleep; delete callDeps.runPaceMs; delete callDeps.closeTracker; delete callDeps.warn; delete callDeps.report; delete callDeps.reportIntervalMs;
   // ASTF-168: a day-long hold never ends `run`, so the tick's `long_hold` flag is said once per ticket while it waits (retries unchanged)
   const warn = depsIn.warn ?? ((line) => {
     if (!process.stderr.listenerCount('error')) process.stderr.on('error', () => {}); // a closed reader (EPIPE) never ends the wait
     process.stderr.write(`${line}\n`);
   }), told = new Set();
+  // ASTF-169: plain-language status, events and outcomes from recorded facts only; writing one never changes what `run` does
+  const say = depsIn.report ?? ((text) => {
+    if (!process.stderr.listenerCount('error')) process.stderr.on('error', () => {});
+    process.stderr.write(`${text}\n\n`);
+  });
+  const now = depsIn.now ?? Date.now, every = depsIn.reportIntervalMs ?? REPORT_INTERVAL_MS;
+  let saidAt = now();
+  const newOutcomes = new Set(); // the outcomes first announced by THIS run (a resumed run returns older ones too)
+  let newSummary = false;
+  /** Announce what is new. Recorded in the journal BEFORE it is written, so a resumed or concurrent `run` never repeats it. */
+  const announce = async (waveId, ended, finalKeys, stopped) => {
+    let reports = null;
+    try {
+      const { manifest } = withDefaults(callDeps).readManifest(manifestPath), paths = journalPaths(stateDir, waveId);
+      /** What `doc` holds that was not announced yet, marked in it as told. */
+      const unsaid = (doc) => {
+        const reports = reportsOf(manifest, doc, now(), ended), told = (doc.announced ??= {}), fresh = [], ids = [];
+        const once = (id, value, text) => { if (told[id] !== value) { told[id] = value; fresh.push(text); ids.push(id); } };
+        for (const e of eventsOf(manifest, doc)) once(`event:${e.id}`, true, e.text);
+        for (const x of reports.items) if (finalKeys.includes(x.key)) once(`outcome:${x.key}`, x.kind, renderOutcome(x));
+        if (stopped && manifest.tickets.length > 1) once('summary', digest(reports.items.map((x) => [x.key, x.kind])), reports.summary);
+        return { fresh, ids, reports };
+      };
+      const note = (ids) => { for (const id of ids) { if (id.startsWith('outcome:')) newOutcomes.add(id.slice(8)); else if (id === 'summary') newSummary = true; } };
+      const write = (text) => { try { say(text); } catch { /* an unwritable stream: `status` and the result of `run` still say it */ } };
+      const seen = unsaid(readJournal(paths, waveId)); // lock-free: the lock is taken only when there is something to record
+      reports = seen.reports;
+      if (seen.fresh.length) {
+        let u;
+        // a concurrent tick holds the journal only briefly: wait it out, bounded, so what is said is also recorded as told
+        for (let left = stopped ? 25 : 0; ; left -= 1) {
+          try { u = await withJournal(paths, waveId, async (J) => { const x = unsaid(J.doc); if (x.fresh.length) await J.commit(); return x; }, { hooks: depsIn.hooks }); break; }
+          catch (e) {
+            if (left > 0 && e?.code === 'journal_busy') { await delay(200); continue; }
+            // mid-run it is announced on a later pass; only at the end of `run` is it still returned as new (twice is better than never)
+            if (stopped) note(seen.ids);
+            throw e;
+          }
+        }
+        note(u.ids);
+        u.fresh.forEach(write);
+      }
+      if (!stopped && now() - saidAt >= every) { saidAt = now(); write(reports.status); }
+    } catch { /* a busy journal: announced on a later tick or run */ }
+    return reports;
+  };
+  /** The end of `run`: the outcomes are announced, and returned ahead of the technical result. */
+  const finish = async (code, out, per, finalKeys = Object.keys(per)) => {
+    const reports = typeof out.wave_id === 'string' ? await announce(out.wave_id, per, finalKeys, true) : null;
+    if (!reports) return { code, out };
+    const { schema, outcome, ...rest } = out;
+    return { code, out: { schema, outcome, final_outcomes: Object.fromEntries(reports.items.map((x) => [x.key, renderOutcome(x)])), new_outcomes: Object.keys(out.tickets ?? {}).filter((k) => newOutcomes.has(k)), ...(reports.items.length > 1 ? { summary: reports.summary, summary_new: newSummary } : {}), ...rest } };
+  };
   let last = null, same = 0, ticks = 0, busy = 0;
   for (;;) {
     const r = await tick({ manifestPath, stateDir }, ticks ? callDeps : { ...callDeps, newRun: true });
@@ -3100,17 +3259,19 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
       const failed = [];
       for (const k of due) { let ok = false; try { ok = (await depsIn.closeTracker(k)) === true; } catch { ok = false; } if (ok) await trackerDone({ manifestPath, stateDir, ticket: k }, callDeps); else failed.push(k); }
       if (!failed.length) continue;
-      return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: failed, tracker_close_failed: failed, tickets: per, reasons, ticks, ...notes } }; // the tracker could not be closed: handed over, never retried in a tight loop
+      return finish(3, { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: failed, tracker_close_failed: failed, tickets: per, reasons, ticks, ...notes }, { ...per, ...Object.fromEntries(failed.map((k) => [k, 'tracker_close_failed'])) }); // the tracker could not be closed: handed over, never retried in a tight loop
     }
-    if (due.length) return { code: 3, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: due, tickets: per, reasons, ticks, ...notes } };
+    // a closure this session is about to make is not the task's end: its outcome is said when `run` runs again after `tracker-done`
+    if (due.length) return finish(3, { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_due', wave_id: r.out.wave_id, tracker_due: due, tickets: per, reasons, ticks, ...notes }, per, Object.keys(per).filter((k) => end(k) && !due.includes(k)));
     const done = keys.length > 0 && keys.every((k) => end(k));
-    if (done) return { code: keys.every((k) => per[k] === 'shipped') ? 0 : 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'settled', wave_id: r.out.wave_id, tickets: per, reasons, ticks, ...notes } };
+    if (done) return finish(keys.every((k) => per[k] === 'shipped') ? 0 : 2, { schema: SUPERVISOR_SCHEMA, outcome: 'settled', wave_id: r.out.wave_id, tickets: per, reasons, ticks, ...notes }, per);
+    if (typeof r.out.wave_id === 'string') await announce(r.out.wave_id, {}, keys.filter((k) => end(k) && end(k) !== 'tracker_due'), false);
     const sig = JSON.stringify([r.out.outcome, per]); // op ids change every tick (a probe, a validation): only the tickets' states say whether anything moved
     const open = keys.filter((k) => !end(k)), delivering = open.length > 0 && open.every((k) => dl(k)?.wait); // the pace follows the delivery only when nothing else is open
     const moving = open.some((k) => dl(k)?.moving); // a deployment or trigger in flight: the self-ending wait, never a stall
     same = !liveOps && !keys.some(waits) && !moving && sig === last ? same + 1 : 0;
     last = sig;
-    if (same >= (open.some((k) => dl(k)?.wait) ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, ...notes, reason: 'nothing is running and nothing moved: each ticket above names its blocker (a delivery stall names the deployment or cleanup it waits for; the tick keeps observing it); fix its cause and run again (state and evidence are kept)' } };
+    if (same >= (open.some((k) => dl(k)?.wait) ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return finish(2, { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, ...notes, reason: 'nothing is running and nothing moved: each ticket above names its blocker (a delivery stall names the deployment or cleanup it waits for; the tick keeps observing it); fix its cause and run again (state and evidence are kept)' }, per);
     await sleep(Number.isFinite(depsIn.runPaceMs) ? pace : delivering ? RUN_DELIVERY_PACE_MS : pace);
   }
 }
@@ -3146,7 +3307,9 @@ export function status({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn 
   if (!p.ok) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: p.problems[0]?.code ?? 'wave_manifest_unreadable', problems: p.problems } };
   let doc;
   try { doc = readJournal(journalPaths(stateDir, p.manifest.wave_id), p.manifest.wave_id); } catch (e) { return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: e.code ?? 'journal_invalid', problems: [{ detail: e.message }] } }; }
-  return { code: 0, out: { outcome: 'status', ...operatorView(p.manifest, doc) } };
+  const reports = reportsOf(p.manifest, doc, deps.now(), {}, `${manifestPath}${stateDir === DEFAULT_STATE_DIR() ? '' : ` --state-dir ${stateDir}`}`);
+  const ended = reports.items.filter((x) => x.rec || x.blocked || x.handedOff).map(renderOutcome);
+  return { code: 0, out: { outcome: 'status', text: [reports.status, ...ended].join('\n\n'), ...operatorView(p.manifest, doc) } };
 }
 
 // ---------------------------------------------------------------------------------------------------- launchd (LaunchAgents)
@@ -3280,7 +3443,7 @@ const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 const REMOTE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** The bound of one remote read made under the journal lock (a slow remote parks the ticket; it never holds the batch for long). */
 export const VERIFY_TIMEOUT_MS = 15000;
-const gitIn = (cwd, args) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+const gitIn = (cwd, args) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS, env: scrubbedGitEnv({ GIT_TERMINAL_PROMPT: '0' }) });
 
 /** The remote's ONE github.com repository (strict parse of its one URL) -> { ok, identity } | { ok: false, code, reason }. */
 export function publishIdentity(worktree, remote) {
@@ -3320,7 +3483,7 @@ export function verifyRemoteBase(worktree, remote, base, mergeBase) {
 export function syncBase(t, { merge, remote, base, pinned = false }) {
   const no = (reason) => ({ ok: false, code: 'base_sync_failed', reason });
   const g = (args) => spawnSync('git', ['-C', t.worktree, ...args], { encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS,
-    env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))), GIT_TERMINAL_PROMPT: '0' } }); // no GIT_DIR/GIT_INDEX_FILE/... override
+    env: strictGitEnv({ GIT_TERMINAL_PROMPT: '0' }) }); // no GIT_* at all, as before ASTF-192 (a base sync)
   if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(merge ?? '')) return no('the dependency has no recorded merge commit');
   if (!BRANCH_RE.test(String(t.branch)) || !REMOTE_RE.test(String(remote)) || !BRANCH_RE.test(String(base))) return no('the merge target is not a valid remote and branch');
   const on = g(['symbolic-ref', '-q', 'HEAD']);
@@ -3421,12 +3584,12 @@ export async function main(argv, deps = {}) {
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) {
     const k = rest[i]?.startsWith('--') ? rest[i].slice(2) : null;
-    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !['wave', 'state-dir', 'write', 'ticket'].includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
+    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !['wave', 'state-dir', 'write', 'ticket', 'format'].includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
     flags[k] = rest[i + 1];
   }
   if (cmd === 'tracker-done' && flags.wave && flags.ticket) return trackerDone({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket }, deps);
-  if (!['run', 'status', 'tick', 'sweep', 'install', 'uninstall'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true'))
-    throw Object.assign(new Error('usage: supervisor.mjs run|status|tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>]'), { usage: true });
+  if (!['run', 'status', 'tick', 'sweep', 'install', 'uninstall'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true') || (flags.format !== undefined && (cmd !== 'status' || flags.format !== 'text')))
+    throw Object.assign(new Error('usage: supervisor.mjs run|status|tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true] [--format text (status)] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>]'), { usage: true });
   const manifestPath = resolve(flags.wave);
   const stateDir = flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR();
   if (!isAbsolute(stateDir)) throw Object.assign(new Error('--state-dir must resolve to an absolute path'), { usage: true });
@@ -3435,13 +3598,16 @@ export async function main(argv, deps = {}) {
     await (deps.sleep ?? delay)(J.base + Math.floor((deps.random ?? Math.random)() * J.spread));
   }
   if (cmd === 'run') return run({ manifestPath, stateDir }, deps); // ASTF-152: the unified entry (ticks until SHIPPED, Blocked or stalled)
-  if (cmd === 'status') return status({ manifestPath, stateDir }, deps); // ASTF-153: the operator view, read-only
+  if (cmd === 'status') { // ASTF-153: the operator view, read-only; `--format text` is its plain-language report alone
+    const r = status({ manifestPath, stateDir }, deps);
+    return flags.format === 'text' && r.code === 0 ? { code: 0, out: r.out.text } : r;
+  }
   if (cmd === 'tick') return tick({ manifestPath, stateDir }, deps); // D10: no in-process time bound
   if (cmd === 'sweep') return sweep({ manifestPath, stateDir }, deps);
   return installPlan({ manifestPath, stateDir, remove: cmd === 'uninstall', write: flags.write === 'true', home: deps.home ?? homedir() }, deps);
 }
 
 if (isEntrypoint(import.meta.url)) {
-  main(process.argv.slice(2)).then(({ code, out }) => { process.stdout.write(JSON.stringify(out, null, 2) + '\n'); process.exitCode = code; },
+  main(process.argv.slice(2)).then(({ code, out }) => { process.stdout.write((typeof out === 'string' ? out : JSON.stringify(out, null, 2)) + '\n'); process.exitCode = code; },
     (e) => { process.stderr.write(`supervisor: ${e.message}\n`); process.exitCode = e.usage ? 1 : 2; });
 }

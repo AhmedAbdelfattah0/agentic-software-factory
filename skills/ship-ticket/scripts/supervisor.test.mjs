@@ -4,6 +4,8 @@
  * is the real one on lib/durable-io, and crashes are real SIGKILLs of a real tick process. No launchd, network or Docker.
  * NOT covered here (real-host work, H3/H4): launchd's own non-overlap, detached-child survival under launchd, credentials.
  */
+import { commonLogDir } from './lib/run-log-paths.mjs';
+import { readEvents } from './measure/events.mjs';
 import { prepareWorkspace } from './workspace.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -1196,6 +1198,89 @@ test('admission held: nothing ran, re-tried under a derived generation (not a du
   }
   assert.equal(Object.keys(journal(dir).ops).length, n, 'one paced attempt per wait, not one per tick');
   assert.deepEqual(journal(dir).blocked, {});
+});
+
+// ASTF-185: the ticket's declared exclusive resources are claimed by its heavy engine commands (real host-admit, real claim store)
+const driveOf = (dir, key) => Object.values(journal(dir).ops).filter((o) => o.ticket === key && o.op === 'drive');
+const envelopeOf = (o) => (existsSync(o.files.envelope) ? JSON.parse(readFileSync(o.files.envelope, 'utf8')) : null);
+/** The op ended as the settle pass counts it: its envelope is written and its launcher leader is gone (D10). */
+const ended = (dir, o) => { const x = journal(dir).ops[o.op_id]; return Boolean(envelopeOf(x) && x.pid && !leaderAlive(x.pid)); };
+const seedHolder = async (dir, resource) => { // a live foreign writer of `resource` (this test process: never reclaimable while it runs)
+  const { claim } = await import('./host-claims.mjs');
+  const c = await claim({ dir: join(dir, 'host-resources'), opId: 'foreign-writer', cls: 'heavy', resources: [{ resource, mode: 'W' }] });
+  assert.equal(c.admit, true, JSON.stringify(c));
+};
+
+test('ASTF-185: a second ticket writing the same declared resource waits (exit 75, held_resource, nothing ran) while a ticket on another resource proceeds', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'A', resources: ['db:integration'], behaviour: { drive: 'hang' } }, { key: 'B', resources: ['db:integration'], behaviour: { drive: 'hang' } },
+    { key: 'C', resources: ['db:other'] }]);
+  await tick(opts(dir), worldDeps(dir));
+  // A and B race for db:integration: exactly one wins (and hangs holding it), the other is held before its command starts
+  const [a, b] = [driveOf(dir, 'A')[0], driveOf(dir, 'B')[0]];
+  const loser = await waitFor(() => [a, b].find((o) => ended(dir, o)), 'the held drive ended');
+  const winner = loser === a ? b : a;
+  await waitFor(() => ended(dir, driveOf(dir, 'C')[0]), 'C drive ended');
+  await waitFor(() => effects(dir).some((e) => e.kind === 'drive' && e.ticket === winner.ticket), 'the winner runs');
+  assert.equal(envelopeOf(loser).exit_code, 75, 'host-admit held it: ADMISSION_HELD_EXIT');
+  await tick(opts(dir), worldDeps(dir));
+  const J = journal(dir);
+  assert.deepEqual([J.ops[loser.op_id].result.outcome, J.ops[loser.op_id].result.cause], ['held', 'held_resource'], JSON.stringify(J.ops[loser.op_id].result));
+  assert.equal(effects(dir).filter((e) => e.kind === 'drive' && e.ticket === loser.ticket).length, 0, 'nothing of the held ticket ran');
+  assert.equal(J.ops[winner.op_id].result, undefined, 'the writer still runs, holding the resource');
+  assert.equal(J.ops[driveOf(dir, 'C')[0].op_id].result.outcome, 'ran', 'a ticket on a different resource proceeds');
+  assert.deepEqual(J.blocked, {}, 'a resource hold is never a Block');
+});
+
+test('ASTF-185: only heavy engine commands claim the declared resources: a light review collect is never held behind another writer', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'R', phase: 'review_owed', resources: ['db:integration'] }]);
+  await seedHolder(dir, 'db:integration');
+  const J = await settleAll(dir);
+  const ops = Object.values(J.ops).filter((o) => o.ticket === 'R');
+  assert.equal(ops.find((o) => o.op === 'review')?.result?.outcome, 'collected', 'the light `gate review` collect ran while the resource is held');
+  const ship = ops.filter((o) => o.op === 'gate.ship-ready');
+  assert.ok(ship.length && ship.every((o) => o.result?.outcome === 'held' && o.result.cause === 'held_resource'), JSON.stringify(ship.map((o) => o.result)));
+  assert.equal(effects(dir).filter((e) => e.kind === 'gate ship-ready').length, 0, 'the heavy gate waits for the resource');
+});
+
+test('ASTF-185: after a restart the relaunched heavy command still claims the ticket\'s declared resources', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'X', resources: ['db:integration'] }]);
+  await seedHolder(dir, 'db:integration');
+  const r = child(dir, 'tick', 'after-receipt:1 kill'); // the session dies after the receipt, before anything was launched
+  assert.equal(r.signal, 'SIGKILL', r.stderr);
+  const [o] = driveOf(dir, 'X');
+  assert.deepEqual([o.state, o.pid ?? null], ['intent', null], 'nothing was launched before the restart');
+  await tick(opts(dir), worldDeps(dir)); // the restarted supervisor launches the op through the manifest's resources
+  await waitFor(() => ended(dir, driveOf(dir, 'X')[0]), 'the relaunched drive ended');
+  await tick(opts(dir), worldDeps(dir));
+  assert.deepEqual([journal(dir).ops[o.op_id].result.outcome, journal(dir).ops[o.op_id].result.cause], ['held', 'held_resource']);
+  assert.equal(effects(dir).filter((e) => e.kind === 'drive').length, 0, 'nothing ran while the foreign writer holds the resource');
+});
+
+test('ASTF-185: a legacy hold with no recorded cause is rechecked once at once through the claim store; a fresh resource hold keeps its normal pacing', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'L', resources: ['db:integration'] }]);
+  await seedHolder(dir, 'db:integration');
+  let now = 1e12;
+  const over = { now: () => now };
+  const step = async () => { await tick(opts(dir), worldDeps(dir, over)); await waitLive(dir); };
+  await step(); await step(); // s1 launched, held by the claim store, recorded
+  const [s1] = driveOf(dir, 'L');
+  assert.deepEqual([s1.result.outcome, s1.result.cause], ['held', 'held_resource']);
+  // a pre-upgrade journal: the same hold recorded without its cause (as every exit 75 was before ASTF-185)
+  const J0 = journal(dir); delete J0.ops[s1.op_id].result.cause; writeFileSync(journalFile(dir), JSON.stringify(J0));
+  const r = await tick(opts(dir), worldDeps(dir, over)); await waitLive(dir); // at the same instant: no backoff
+  assert.ok(r.out.tickets.L?.launched, `the legacy hold is rechecked now: ${JSON.stringify(r.out.tickets.L)}`);
+  await tick(opts(dir), worldDeps(dir, over)); await waitLive(dir);
+  const drives = driveOf(dir, 'L');
+  assert.deepEqual(drives.map((o) => [o.gen, o.result?.outcome, o.result?.cause]), [['s1', 'held', undefined], ['s1.r1', 'held', 'held_resource']], 'the recheck records its cause');
+  // the recheck's fresh hold is paced from its first attempt (the legacy hold is not counted), and only once: no further launch
+  for (let i = 0; i < 2; i++) {
+    const p = await tick(opts(dir), worldDeps(dir, over));
+    assert.deepEqual([p.out.tickets.L?.held, p.out.tickets.L?.attempts, p.out.tickets.L?.retry_after_ms], ['admission', 1, SUP.HOLD_RETRY_BASE_MS], JSON.stringify(p.out.tickets.L));
+  }
+  assert.equal(driveOf(dir, 'L').length, 2, 'rechecked once, then paced');
+  now += SUP.HOLD_RETRY_BASE_MS;
+  assert.ok((await tick(opts(dir), worldDeps(dir, over))).out.tickets.L?.launched, 'the paced retry launches when its wait is over');
+  await waitLive(dir);
 });
 
 // ------------------------------------------------------------------------------------------------- launchd templates
@@ -2592,6 +2677,10 @@ test('ASTF-152 V-01: a single task is a batch of one: the Engine takes it from a
   const entry = await (await fx.runModule('supervisor.mjs')).run(o, { ...deps, runPaceMs: 50 });
   assert.deepEqual([entry.code, entry.out.outcome, entry.out.tickets['T-1']], [2, 'settled', 'ship_ready'], JSON.stringify(entry.out)); // `run` ends at the hand-over and adds no stage
   assert.equal(Object.values(J().ops).length, ops.length, 'a later `run` repeats nothing');
+  // ASTF-170: the same driver run, from init, left the whole metric set with no run-log command
+  const rows = measured(commonLogDir(fx.repo), 'T-1');
+  for (const want of ['milestone:plan_approved', 'milestone:ship_ready', 'stage:build', 'stage:review', 'model_call:engine', 'model_call:supervisor', 'gate_call:prove', 'review_verdict:original'])
+    assert.ok(seen(rows).includes(want), `${want} in ${seen(rows)}`);
 });
 
 // ------------------------------------------------------------------------------------------------- ASTF-152: `run` waits for what is waiting, and releases the run
@@ -2638,7 +2727,13 @@ test('ASTF-152: a refused INIT is reported by `run` as that ticket\'s blocker (p
 
 // ------------------------------------------------------------------------------------------------- ASTF-139: proportional review in the supervised path
 
-const agentLegs = (dir, key = 'T1') => effects(dir).filter((e) => e.kind === 'agent' && e.ticket === key).map((e) => `${e.leg}:${e.review_kind}`);
+/** The agent launches in order. The two first-round reviewers run concurrently, so their own order is not a fact: primary is listed first. */
+const agentLegs = (dir, key = 'T1') => {
+  const legs = effects(dir).filter((e) => e.kind === 'agent' && e.ticket === key).map((e) => `${e.leg}:${e.review_kind}`);
+  const i = legs.indexOf('second:original');
+  if (i >= 0 && legs[i + 1] === 'primary:original') [legs[i], legs[i + 1]] = [legs[i + 1], legs[i]];
+  return legs;
+};
 const gitIn = (cwd, ...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd, encoding: 'utf8' });
 /** A world whose ticket worktree is a real repository with a recorded classification (what the engine binds at init). */
 function classedWorld(t, { cx = 'low', severity = 'STANDARD', decl = false, routes, behaviour } = {}) {
@@ -2811,7 +2906,8 @@ test('ASTF-140: two clean reviews launch NO reconcile model (two launches, never
   const { dir } = cls140(t, {});
   const J = await settleAll(dir);
   assert.ok(J.ship_ready.T1, JSON.stringify(J.blocked));
-  assert.deepEqual(agentLegs(dir), ['primary:original', 'second:original']);
+  // the two legs launch concurrently, so their effect order is not fixed: exactly those two launches, in either order
+  assert.deepEqual(agentLegs(dir).sort(), ['primary:original', 'second:original']);
   assert.equal(J.ops['rtest:T1:review.reconcile:rx-1'], undefined, 'no reconcile op was ever created');
   assert.deepEqual(disputedIds(dir), []);
 });
@@ -2950,4 +3046,88 @@ test('ASTF-140 e2e (real engine): a task raised AFTER its one-reviewer review wa
   assert.ok(w.S().review_chain.at(-1).second_opinion_route);
   assert.ok(!w.S().events.some((e) => e.type === 'GATE' && e.gate === 'ship-ready' && !e.ok), 'ship-ready was never refused on the way');
   await w.run(() => true, 1);
+});
+
+// ASTF-170 (BRD 20.5, 19.6): the engine and the supervisor record the metrics themselves; no run-log command is ever called here
+const measured = (dir, key) => readEvents(readFileSync(join(dir, `${key}.jsonl`))).events.map((e) => e.end);
+const seen = (rows) => [...new Set(rows.map((r) => `${r.name}:${r.metrics.stage ?? r.metrics.at ?? r.metrics.source ?? r.metrics.gate ?? r.metrics.round_kind}`))];
+
+test('ASTF-170 (real engine): a driver run records the whole metric set by itself, once, without the review text; a replay adds nothing', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = realWave(t);
+  const CANARY = 'sk-ant-canary-0123456789';
+  const agent = join(w.fx.root, 'agent.cjs');
+  writeFileSync(agent, readFileSync(agent, 'utf8').replaceAll('result: out', `result: out, usage: { input_tokens: 11, output_tokens: 7 }, note: '${CANARY}'`));
+  await w.run((J) => Object.values(J.ops).some((o) => o.op === 'drive' && o.state === 'recorded'));
+  const cand = w.fx.candidate();
+  const primary = primaryReview(cand, { evidence: `read ${CANARY}` }), second = secondOpinion(cand);
+  w.art('primary-original', primary); w.art('second-original', second);
+  w.art('reconcile-original', { kind: 'original', review_execution: 'rx-1', primary: { ...primary, reviewer_identity: 'claude:claude-strong-x' },
+    second_opinion: { ...second, route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' }, reconciliation: { dispositions: [] } });
+  await w.run((J) => Boolean(J.handed_off?.['T-1']));
+  const dir = commonLogDir(w.fx.repo), rows = measured(dir, 'T-1');
+  for (const want of ['milestone:plan_approved', 'milestone:ship_ready', 'stage:build', 'stage:review', 'model_call:engine', 'model_call:supervisor',
+    'gate_call:prove', 'gate_call:review', 'review_verdict:original']) assert.ok(seen(rows).includes(want), `${want} in ${seen(rows)}`);
+  const built = rows.find((r) => r.name === 'model_call' && r.metrics.source === 'engine');
+  assert.deepEqual([built.metrics.output_tokens, built.metrics.attempt, built.metrics.duration_known], [4, 1, true]);
+  assert.ok(rows.some((r) => r.name === 'model_call' && r.metrics.source === 'supervisor' && r.metrics.input_tokens === 11), 'reviewer tokens are recorded');
+  assert.equal(new Set(rows.map((r) => r.event_id)).size, rows.length);
+  assert.doesNotMatch(readFileSync(join(dir, 'T-1.jsonl'), 'utf8'), /canary/);
+  await (await w.fx.runModule('supervisor.mjs')).tick(w.o, w.deps);
+  const again = () => { const r = w.fx.cli('reconcile', { deadlines: 'true' }); assert.equal(r.status, 0, r.stdout + r.stderr); };
+  again();
+  assert.equal(measured(dir, 'T-1').length, rows.length, 'a replay adds nothing');
+  // a lost or interrupted write is made good by the next command, from what the engine recorded
+  rmSync(join(dir, 'T-1.jsonl'));
+  again();
+  assert.deepEqual(measured(dir, 'T-1').filter((r) => r.name === 'gate_call').map((r) => r.event_id), rows.filter((r) => r.name === 'gate_call').map((r) => r.event_id));
+});
+
+test('ASTF-170: a run log that cannot take the metrics changes nothing about the run, and stays as it was', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const w = realWave(t);
+  const dir = commonLogDir(w.fx.repo), log = join(dir, 'T-1.jsonl');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(log, 'not a log line\n');
+  const drive = w.fx.cli('drive');
+  assert.equal(drive.status, 0, drive.stdout + drive.stderr);
+  assert.equal(readFileSync(log, 'utf8'), 'not a log line\n');
+  assert.deepEqual(w.S().telemetry_degraded, []);
+});
+
+test('ASTF-170: the delivery of a merged ticket is measured from what the supervisor recorded, once', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }]);
+  const logs = join(dir, 'metrics');
+  let now = Date.parse('2026-01-01T00:00:00Z');
+  let ready;
+  const over = { metricsDir: () => logs, engineReady: () => ready, now: () => (now += 1000) };
+  await settleAll(dir, over);
+  recordOwnerMerge(dir, 'T1');
+  // the Engine's latest SHIP_READY (a later generation than the first) as the delivery starts, also when first seen already merged
+  ready = '2025-12-31T23:00:00.000Z';
+  await tick(opts(dir), worldDeps(dir, over));
+  await tick(opts(dir), worldDeps(dir, over));
+  const rows = measured(logs, 'T1');
+  assert.ok(seen(rows).includes('milestone:merged'), String(seen(rows)));
+  const delivery = rows.filter((r) => r.name === 'stage' && r.metrics.stage === 'delivery');
+  assert.equal(delivery.length, 1);
+  assert.equal(delivery[0].duration_ms, journal(dir).report.T1.merged_at - Date.parse(ready));
+});
+
+test('ASTF-170 (real engine join): delivery is measured from the SHIP_READY the real engine logged, as the supervisor reads it', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = realWave(t);
+  await w.run((J) => Object.values(J.ops).some((o) => o.op === 'drive' && o.state === 'recorded'));
+  const cand = w.fx.candidate();
+  const primary = primaryReview(cand), second = secondOpinion(cand);
+  w.art('primary-original', primary); w.art('second-original', second);
+  w.art('reconcile-original', { kind: 'original', review_execution: 'rx-1', primary: { ...primary, reviewer_identity: 'claude:claude-strong-x' },
+    second_opinion: { ...second, route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' }, reconciliation: { dispositions: [] } });
+  await w.run((J) => Boolean(J.handed_off?.['T-1']));
+  // the merge itself is a stand-in (no GitHub here): the journal record an observed owner merge leaves
+  const file = join(w.o.stateDir, 'W-R', 'journal.json'), J = w.J();
+  J.ship_ready['T-1'] = { merge: 'merged', observed: 'owner_merge', merge_commit_sha: 'c'.repeat(40) };
+  writeFileSync(file, JSON.stringify(J));
+  await (await w.fx.runModule('supervisor.mjs')).tick(w.o, w.deps);
+  const rows = measured(commonLogDir(w.fx.repo), 'T-1');
+  const engine = rows.find((r) => r.name === 'milestone' && r.metrics.at === 'ship_ready'), delivery = rows.find((r) => r.name === 'stage' && r.metrics.stage === 'delivery');
+  assert.ok(delivery, String(seen(rows)));
+  assert.equal(Date.parse(delivery.timestamp) - delivery.duration_ms, Date.parse(engine.timestamp));
 });

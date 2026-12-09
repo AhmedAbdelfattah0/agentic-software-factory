@@ -18,6 +18,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, openSync, closeSync, fstatSync, readSync, constants as FS } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -40,7 +41,7 @@ export const skillDirOf = (moduleUrl) => resolve(dirname(fileURLToPath(moduleUrl
 /** The runtime store of the repository at `repoRoot`. */
 export function runtimeRoot(repoRoot) {
   // ASTF-189: the store is the repository's at `repoRoot`; an ambient GIT_* (GIT_DIR, GIT_COMMON_DIR ...) must not point it elsewhere
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+  const env = scrubbedGitEnv();
   const r = spawnSync('git', ['rev-parse', '--git-common-dir'], { cwd: repoRoot, env, encoding: 'utf8', timeout: 15000 });
   if (r.status !== 0) throw coded('not_a_repo', `${repoRoot} is not a git work tree`);
   return join(resolve(repoRoot, r.stdout.trim()), 'ai-skills', 'ship-ticket', 'runtime');
@@ -168,7 +169,7 @@ function isLink(p) { try { return lstatSync(p).isSymbolicLink(); } catch { retur
 
 /** Whether the skill source has no uncommitted change git can see (null outside a git checkout or when git fails). */
 function sourceClean(skillDir) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+  const env = scrubbedGitEnv();
   const r = spawnSync('git', ['status', '--porcelain', '--untracked-files=normal', '--', '.'], { cwd: skillDir, env, encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] });
   return r.status === 0 ? r.stdout.trim() === '' : null;
 }
@@ -235,7 +236,7 @@ export function retainCatalog(repoRoot, ticket, skillDir, dagFile) {
   const pinned = names.map((n) => join(root, n, 'vapt', 'controls.json')).find((f) => holds(f, want));
   if (pinned) bytes = readFileSync(pinned);
   else {
-    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+    const env = scrubbedGitEnv();
     const git = (...args) => spawnSync('git', args, { cwd: vapt, env, timeout: 15000, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
     const log = git('log', '--format=%H', '--', 'controls.json');
     for (const commit of log.status === 0 ? log.stdout.toString().split('\n').filter(Boolean) : []) {
@@ -476,7 +477,7 @@ export function runLocator(argvIn, { wrapped = false } = {}) {
   const plan = flag('--plan') ?? flag('--run-state');
   const m = plan === null ? null : /(?:^|[\\/])\.specs?[\\/]plans[\\/]([A-Za-z0-9][A-Za-z0-9._-]{0,127})\.md$/.exec(resolve(plan));
   if (!m) return null;
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+  const env = scrubbedGitEnv();
   const r = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: dirname(resolve(plan)), env, encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] });
   // a plan path that names a ticket but whose repository cannot be read is not "no run": the caller refuses
   return r.status === 0 ? { repo: r.stdout.trim(), ticket: m[1] } : { unresolved: `the repository of ${plan} cannot be read` };

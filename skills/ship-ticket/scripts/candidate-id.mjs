@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import { resolve, relative, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 
 /** Print a candidate-id error and exit non-zero. */
 function fail(message) {
@@ -14,6 +15,7 @@ function fail(message) {
 /** Run git in `repo`; return stdout (Buffer when encoding is null) or fail with git's stderr. */
 function git(repo, args, encoding = 'utf8') {
   const result = spawnSync('git', ['-C', repo, ...args], {
+    env: scrubbedGitEnv(), // ASTF-192 (an underHardenedGit caller's replace-object and graft switches stay)
     encoding: encoding === null ? undefined : encoding,
     maxBuffer: 64 * 1024 * 1024,
   });
@@ -44,7 +46,7 @@ function storedAsIs(root, repoPath, oid) {
   const attrs = git(root, ['check-attr', '-z', 'filter', 'ident', 'working-tree-encoding', '--', repoPath]).split('\0');
   const inactive = (name, value) => (value === 'unspecified' || value === 'unset')
     // check-attr prints a filter literally NAMED `unset` or `unspecified` like the state: a configured one is active
-    && (name !== 'filter' || ['smudge', 'process'].every((key) => spawnSync('git', ['-C', root, 'config', '--get', `filter.${value}.${key}`]).status === 1));
+    && (name !== 'filter' || ['smudge', 'process'].every((key) => spawnSync('git', ['-C', root, 'config', '--get', `filter.${value}.${key}`], { env: scrubbedGitEnv() }).status === 1));
   return attrs.every((value, i) => i % 3 !== 2 || inactive(attrs[i - 1], value)) ? raw : null;
 }
 
@@ -123,7 +125,7 @@ for (const pathBuffer of [...tracked, ...untracked]) {
 
 const entries = [...pathMap.entries()]
   .sort((left, right) => Buffer.compare(left[1], right[1]));
-const fileModeHonoured = spawnSync('git', ['-C', root, 'config', '--bool', 'core.fileMode'], { encoding: 'utf8' }).stdout.trim() !== 'false';
+const fileModeHonoured = spawnSync('git', ['-C', root, 'config', '--bool', 'core.fileMode'], { encoding: 'utf8', env: scrubbedGitEnv() }).stdout.trim() !== 'false';
 const hash = createHash('sha256');
 hash.update('ship-ticket-candidate-v1\0');
 

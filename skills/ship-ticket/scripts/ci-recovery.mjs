@@ -40,6 +40,7 @@
 import { mkdirSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { createHash } from 'node:crypto';
 import { opId } from './supervisor-journal.mjs';
 import { under, overlap } from './engine-dag.mjs';
@@ -172,7 +173,7 @@ export function correctionShape(S, paths, { exists = () => false } = {}) {
  */
 export function headPaths(worktree, head, paths) {
   if (!paths.length) return new Set();
-  const r = spawnSync('git', ['-C', worktree, 'ls-tree', '-r', '-z', '--name-only', head], { encoding: 'utf8', timeout: 30000, maxBuffer: 256 * 1024 * 1024 });
+  const r = spawnSync('git', ['-C', worktree, 'ls-tree', '-r', '-z', '--name-only', head], { encoding: 'utf8', timeout: 30000, maxBuffer: 256 * 1024 * 1024, env: scrubbedGitEnv() });
   if (r.status !== 0 || r.error) return null;
   const fold = (p) => String(p).normalize('NFC').toLowerCase().toUpperCase().toLowerCase(); // full folding: ς/σ and ẞ/ss are one name to a case-folding checkout
   const tree = new Set(r.stdout.split('\0').filter(Boolean).map(fold));

@@ -13,6 +13,7 @@
  * run is durable (S1, every new run: lib/run-placement.mjs places them in <git-common-dir>/ai-skills/ship-ticket/runs/).
  */
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './git-env.mjs';
 import { accessSync, closeSync, constants as fsConstants, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
@@ -34,7 +35,7 @@ export function isReservedTicket(ticket) {
 const coded = (code, message) => Object.assign(new Error(message), { code });
 
 function revParse(repo, args) {
-  const r = spawnSync('git', ['-C', repo, 'rev-parse', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000 });
+  const r = spawnSync('git', ['-C', repo, 'rev-parse', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000, env: scrubbedGitEnv() });
   return r.status === 0 ? r.stdout.trim() : null;
 }
 

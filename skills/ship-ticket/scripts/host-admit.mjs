@@ -11,7 +11,8 @@
  *     group is gone (and no container with the given labels remains, and, for an engine run, every attempt in the run's
  *     existing attempt records is settled or its detached group gone), persisting the post-admission peak. A release the
  *     store refuses leaves the claim charged (`release_deferred`): any later claim reclaims it on proof. JSON lines go to
- *     stderr; the command's stdout/stderr are inherited and its exit code is mirrored.
+ *     stderr; the command's stdout/stderr are inherited and its exit code is mirrored. A HOLD (nothing started) also prints
+ *     its line on stdout, so a caller that keeps only stdout can read the hold's `reason` (ASTF-185).
  *     ENGINE COMMANDS (`node .../run-engine.mjs <cmd> ...`): class, weight and run binding are DERIVED
  *     (engine-host-claim.mjs: drive = min(config.width, DAG nodes), gate red|prove|ship-ready = 1, the rest light), so
  *     --class/--weight are refused for them; the command finds its claim through AI_SKILLS_HOST_CLAIM_OP and the run-engine
@@ -132,6 +133,9 @@ async function runClaimed(argv, deps, platform, usage) {
 if (isEntrypoint(import.meta.url, { wrapped: true })) { // ASTF-131: a wrapped engine command of a pinned run: its copy's host-admit
   const argv = process.argv.slice(2);
   const toStderr = argv[0] === 'run';
-  run(argv).then(({ line, code }) => { if (!toStderr) process.stdout.write(JSON.stringify(line) + '\n'); process.exitCode = code; },
+  // ASTF-185: a HELD run started nothing, so its stdout is free: the hold line (its `reason`) goes there too, for a caller that
+  // keeps only stdout (the supervisor's durable launcher discards stderr) and must record why it was held.
+  const held = (line, code) => code === ADMISSION_HELD_EXIT && line.claimed === false;
+  run(argv).then(({ line, code }) => { if (!toStderr || held(line, code)) process.stdout.write(JSON.stringify(line) + '\n'); process.exitCode = code; },
     (e) => { (toStderr ? process.stderr : process.stdout).write(JSON.stringify({ admit: false, reason: 'error', message: String(e.message) }) + '\n'); process.exitCode = 2; });
 }

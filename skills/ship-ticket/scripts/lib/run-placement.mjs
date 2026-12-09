@@ -16,6 +16,7 @@
  * run yet, and only `init` (which knows the DAG) chooses. In the main checkout both live under `.git`, at different names.
  */
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './git-env.mjs';
 import { readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 
@@ -26,7 +27,7 @@ export const RUNS_SUBDIR = 'runs';
 
 // ASTF-189: an ambient GIT_* variable (GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR ...) would point placement at another repository than
 // the one `repoRoot` names, so every engine file would be read or written there; the resolver is defined by the directory alone
-const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))); // Windows names are case-insensitive
+const gitEnv = () => scrubbedGitEnv(); // ASTF-192: every GIT_* that selects a repository, case-insensitively
 
 function rev(repoRoot, args) {
   const r = spawnSync('git', ['rev-parse', ...args], { cwd: repoRoot, encoding: 'utf8', timeout: 15000, env: gitEnv() });

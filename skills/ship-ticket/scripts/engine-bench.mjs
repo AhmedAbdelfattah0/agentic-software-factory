@@ -17,6 +17,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { planNarrativeDigest } from './run-engine.mjs';
@@ -52,7 +53,7 @@ export function buildNodes(n) {
 function sandbox(root, label, nodes) {
   const dir = join(root, label), repo = join(dir, 'repo'), bin = join(dir, 'bin');
   for (const d of [join(repo, '.specs', 'plans'), join(repo, 'src'), bin]) mkdirSync(d, { recursive: true });
-  spawnSync('git', ['init', '-q'], { cwd: repo });
+  spawnSync('git', ['init', '-q'], { cwd: repo, env: scrubbedGitEnv() });
   writeFileSync(join(bin, 'fake.mjs'), FAKE_CLI);
   if (POSIX) { writeFileSync(join(bin, 'claude'), `#!/bin/sh\nexec node "${join(bin, 'fake.mjs')}" "$@"\n`); chmodSync(join(bin, 'claude'), 0o755); }
   else writeFileSync(join(bin, 'claude.cmd'), `@node "%~dp0fake.mjs" %*\r\n`);

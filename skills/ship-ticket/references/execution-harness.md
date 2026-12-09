@@ -1173,7 +1173,7 @@ not list goes to the OWNER (fail closed).
 | any other security refusal ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned; none is waived (BRD 7.4), so one that cannot be met safely blocks only its ticket |
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |
 
-Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h. A nothing-ran outcome or a publication/merge launch failure is NOT paced like a hold: it is re-launched once per tick (no backoff), its count reported (`nothing_ran`, `failures`), and never a Block (D11; `retries_exhausted` appears only in an older journal). A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
+Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h. The supervisor claims each ticket's manifest `resources` for writing (`--resource <name>:W`) on its heavy engine commands, so two tickets that declare one resource never run heavy work on it at once; the hold's `reason` is recorded as its cause. A hold recorded with no cause (written before ASTF-185, possibly a host pressure hold, which no longer exists) is rechecked once at once, not paced (ASTF-185). A nothing-ran outcome or a publication/merge launch failure is NOT paced like a hold: it is re-launched once per tick (no backoff), its count reported (`nothing_ran`, `failures`), and never a Block (D11; `retries_exhausted` appears only in an older journal). A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
 
 **`deviate`** (ASTF-133, BRD 7.1-7.3) records a necessary technical deviation inside the approved objective in engine
 state (never a RUN-STATE line; `engine-deviation.mjs`): `{ id, objective (= status's bound plan digest), authorized_by
@@ -1410,8 +1410,13 @@ provider facts, not token budgets.
   an unreadable file, including the first executable of that name on PATH) does not stop a fresh proof
   from binding, it is only never reused (so on Windows every `gate ship-ready` runs the proof). A resolved
   executable is found by walking PATH as the OS does (no PATH: unresolved) and fingerprinted by its path, physical
-  path and whole content, whatever its size; the default path runs the declared command (argv[0] unchanged), which
-  that lookup resolves to the same file (a change between fingerprint and exec is the stated limit).
+  path and whole content, whatever its size (never its mtime), plus, for a `#!` script, its interpreter one level deep
+  (`env name` and `env -S name` resolved on PATH; an env assignment, any other option or a quoted name leaves it
+  unresolved); the default path runs the declared command (argv[0] unchanged), which
+  that lookup resolves to the same file (a change between fingerprint and exec is the stated limit). With
+  `config.earlyChecks` each early check records its executable's fingerprint as it runs; a changed or missing one makes
+  REVIEW refuse `prove_required`, ship-ready proves again itself for a changed, missing or unresolved one (never reused),
+  and the post-run binding of prove and ship-ready covers them too (ASTF-191).
   The proof and the early checks run WITHOUT, and the digest excludes, the variables that only identify one
   invocation, shell, terminal or agent session (`PWD`, `OLDPWD`, `_`, `SHLVL`, `WINDOWID`, `TMUX_PANE`,
   `SECURITYSESSIONID`, `CLAUDECODE`, `CLAUDE_EFFORT`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_MESSAGING_TOKEN`,
