@@ -9,7 +9,7 @@ PLAN or REVIEW, or after a compaction). [codex-cli.md](codex-cli.md) owns Codex 
 Use the current orchestrator's known identity, not installed binaries or folder
 names. Record the selection once:
 
-| Orchestrator | PLAN counterpart (every plan owed a debate) | REVIEW second opinion (mandatory, every ticket) |
+| Orchestrator | PLAN counterpart (every plan owed a debate) | REVIEW second opinion (mandatory, every ticket owed two reviews) |
 |---|---|---|
 | Claude | Codex, else Fable (`carrier.degraded: true`) | fresh Codex session, else fresh Fable session |
 | Codex | Claude | fresh Codex session, else fresh Fable session (both differ from the Opus primary) |
@@ -23,7 +23,7 @@ primary REVIEW workflow stays independent of all builders, even if it uses the
 host's family. Never reuse a PLAN or BUILD session for REVIEW.
 
 Record `host_agent`, `counterpart_agent`, CLI version, carrier and exact session
-ID. The PLAN debate is the default for every plan except a recorded explicit low complexity with STANDARD severity (BRD 4.4, 5.7; ASTF-139); any other classification keeps it. `SKIPPED` is valid only with an explicit owner-approved exception frozen in
+ID. The PLAN debate is the default for every plan except a recorded explicit low complexity with STANDARD severity and no sensitivity fact (risk label, high-complexity node, security pair) (BRD 4.4, 5.7; ASTF-139); any other classification keeps it. `SKIPPED` is valid only with an explicit owner-approved exception frozen in
 the plan (the `debate-dispositions-v1:` line, below), and the
 exception covers this ticket only. The debate requires actual counterpart
 participation. If Codex is unavailable or fails after bounded recovery, hold the

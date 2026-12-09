@@ -518,8 +518,8 @@ developing:
 |---|---|
 | REVIEW accepts at most one consolidated repair batch and one targeted confirmation; a failed confirmation is the result | §12.8–12.12: per underlying finding, at most two repair rounds with the same approach; the third occurrence triggers root cause analysis and a changed approach; genuinely new findings continue to be fixed |
 | PROVE returns to the owner after two rounds with no progress, or when a fix would change security guarantees | §7.5, §17.4, §17.10: change the approach or escalate the model; involve the owner only for a genuine external blocker |
-| An Integration Contract drift is a recorded technical deviation, never a re-approval; an explicitly authorized retry gets a new REVIEW execution ID. ASTF-133's recorded deviations cover a write set, an approach and corrective work; the engine does not yet record a change of the pinned Integration Contract artifact (whose digest the BUILD join verifies) as a deviation, which is remaining implementation scope | §7.1, §7.2, §18.7: technical adjustments, security remediation and recovery need no routine approval |
-| Reciprocal PLAN debate is the default, skipped only with an owner exception or for an explicit low + STANDARD task | §4.4, §5.7: debate depends on task classification. The Engine now treats only a recorded explicit low complexity with STANDARD severity as light (no planning debate, one independent review); everything else, including a missing or unreadable record, keeps the debate (ASTF-139) |
+| An Integration Contract drift is a recorded technical deviation, never a re-approval; an explicitly authorized retry gets a new REVIEW execution ID. ASTF-133's recorded deviations cover a write set, an approach and corrective work; a contract change is recorded over the artifact path with the new digest in its reason, and the BUILD join still verifies the digest and both conformance checks | §7.1, §7.2, §18.7: technical adjustments, security remediation and recovery need no routine approval |
+| Reciprocal PLAN debate is the default, skipped for an explicit low + STANDARD task with no sensitivity fact (risk label, high-complexity node, security pair); an owner exception cannot skip a classification-required debate (BRD 4.4, 7.4), and whether the engine refuses one is remaining implementation scope | §4.4, §5.7: debate depends on task classification. The Engine now treats only a recorded explicit low complexity with STANDARD severity as light (no planning debate, one independent review); everything else, including a missing or unreadable record, keeps the debate (ASTF-139) |
 | The user may waive cross-model planning; `code-quality` records user waivers of `[NN]` rules (the engine's security and test-kind waivers and its unit clear were removed in ASTF-133; their legacy lines authorize nothing) | §7.4, §25 item 32: no waiver may bypass a mandatory requirement |
 | The loss of a concurrency capability serializes work (in the "progress never yields" note) | §6.3, §6.5, §8.2: wait only for a genuine dependency or conflict, never for host load or memory; losing a capability is a declared degradation of parallelism, not a requirement |
 | Orchestrator checks outside the engine, a hand-written `SHIP_READY`, and headless fallbacks | §9.1, §21.1: every task runs under the Engine with no engine-less or degraded route (Jira ASTF-182) |
@@ -575,7 +575,7 @@ counterpart debate the whole plan (every plan owed a debate). Human approval pin
 artifact, then frontend and backend workers depend on the same contract ID—not on
 each other's implementation—and run concurrently. The join verifies the digest,
 ownership, generated output, provider conformance and consumer conformance before
-real integration. Contract drift is a recorded technical deviation, never a re-approval.
+real integration. Contract drift is a recorded technical deviation, never a re-approval; the join still verifies the digest and both conformance checks.
 
 **Three rules the bounded workflow exists to protect.** *Coverage and redundancy
 are different decisions*: every applicable rule, owned screen, trust boundary and
@@ -677,7 +677,7 @@ detectors, the command selection, and any wave partitioning all derive from the
 repository — they must never harden into fixed globs or an assumed runner.
 
 **`ship-ticket` selects the opposite-model counterpart from the host.** Claude
-uses Codex; Codex uses Claude. The reciprocal PLAN debate is the default for every plan except a recorded explicit low + STANDARD one (ASTF-139)
+uses Codex; Codex uses Claude. The reciprocal PLAN debate is the default for every plan except a recorded explicit low + STANDARD one with no sensitivity fact (risk label, high-complexity node, security pair; ASTF-139)
 (`SKIPPED` only with an explicit owner exception frozen in the plan; Fable stands
 in as the declared substitute carrier, `carrier.degraded: true`, when Codex is
 unavailable): the host drafts and responds, the counterpart challenges and checks

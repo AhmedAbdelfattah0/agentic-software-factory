@@ -705,8 +705,7 @@ only) a carried-out remedy releases the unit it answered once, without a generat
 
 Owner approval is required when two consecutive rounds
 show no progress, when the fix would change requirements,
-scope, security guarantees or an owner-reserved decision (a revised plan returns to the owner), and for a
-`RETRY` that serves a moved base (until ASTF-135). In-scope security remediation is the Factory's (ASTF-134): a FAIL
+scope, security guarantees or an owner-reserved decision (a revised plan returns to the owner). In-scope security remediation is the Factory's (ASTF-134): a FAIL
 carrying a security finding is repaired, confirmed and, after a failed confirmation, re-reviewed on changed work under
 a factory `RETRY`; a waiver of a security finding or control is never accepted (BRD 7.4). A path outside the
 approved writes is stopped by the existing downstream scope gates, not by an owner RETRY. An overflow FAIL (`review_terminal`) is routine: change the work, then a factory RETRY. An
@@ -773,7 +772,7 @@ as every model of that provider: a reviewer of that provider is `reviewer_is_bui
 finding-bound repair, records it, and the confirmation reviews the repaired candidate.
 Any other accepted FAIL (an overflow FAIL, or one with no finding to fix) opens no
 repair. A new original review after a FAIL needs
-a RUN-STATE `RETRY` event (the Factory's under the progress rule above, in-scope drift included; in-scope security remediation included; the owner's for a moved base until ASTF-135) naming its predecessor execution, appended while nothing
+a RUN-STATE `RETRY` event (the Factory's under the progress rule above, in-scope drift included; in-scope security remediation and a moved base included) naming its predecessor execution, appended while nothing
 dispatched is live (a line that appears while a worker or runner could run is never honoured). Details: [execution-harness.md](execution-harness.md).
 
 - Clean primary PASS, with a usable second opinion whose findings are all

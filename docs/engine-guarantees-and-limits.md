@@ -110,7 +110,7 @@ root-cause assessment after a failed confirmation is an agent and owner procedur
 
 - Plan Mode has one writable file, so per-ticket drafts are staged outside it (or one Plan Mode cycle runs per ticket).
 - The host may need one owner sentence before the Factory writes a START.
-- A base move after the review freeze needs an owner `RETRY`; the engine refuses the old review.
+- A base move after the review freeze needs a factory `RETRY`; the engine refuses the old review.
 - Several engine messages still say "owner RETRY"; the judgment-code table in `execution-harness.md` governs.
 
 ## Telemetry
