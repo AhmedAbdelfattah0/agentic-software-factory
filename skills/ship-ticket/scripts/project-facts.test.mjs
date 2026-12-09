@@ -54,6 +54,8 @@ test('ASTF-162: discovery is stored outside the work tree and reused from any wo
   assert.deepEqual([ids(r), r.stale], [['branching', 'ci', 'commands', 'deployment'], []]);
   assert.deepEqual(r.facts.commands.value, { test: 'npm test' });
   assert.equal(git(second, 'status', '--porcelain', '--untracked-files=all'), '');
+  write(second, 'package.json', readFileSync(join(second, 'package.json'), 'utf8').replace(/\r?\n/g, '\r\n'));
+  assert.deepEqual(getFacts(second).stale, [], 'a CRLF checkout of the same content is the same source');
 });
 
 test('ASTF-162: a changed, removed, appeared or newly added source makes only the facts citing it stale', async (t) => {

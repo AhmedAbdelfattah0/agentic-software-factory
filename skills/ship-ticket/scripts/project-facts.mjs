@@ -5,7 +5,7 @@
  *
  * Each fact records the repository-relative paths it was read from and what they held when it was read (`capture`,
  * read-only, taken before reading them; `put` does not store a fact whose paths changed since):
- *   a file       its blob id (the work tree's bytes, unfiltered);
+ *   a file       a digest of its bytes with CRLF read as LF (the same content in a work tree checked out with either);
  *   a directory  the names directly in it (tracked or not ignored), so an added or removed file is seen;
  *   nothing      `absent`, so a path that appears is seen.
  * `get` returns only the facts whose sources still hold that; the others are `stale`, without their value.
@@ -51,7 +51,8 @@ function stateOf(root, path) {
     try { st = lstatSync(join(root, ...parts.slice(0, i + 1))); } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return 'absent'; throw e; }
     if (st.isSymbolicLink()) throw new Error(`source ${path} goes through a symbolic link: cite the target`);
   }
-  if (st?.isFile()) return `file:${git(root, ['hash-object', '--no-filters', '--', path]).trim()}`;
+  // CRLF as LF, in this process: `core.autocrlf` checks the same commit out either way, and no configured filter is ever run
+  if (st?.isFile()) return `file:${createHash('sha256').update(readFileSync(join(root, path)).toString('latin1').replaceAll('\r\n', '\n'), 'latin1').digest('hex')}`;
   if (st && !st.isDirectory()) throw new Error(`source ${path} is neither a file nor a directory`);
   const prefix = path === '.' ? '' : `${path}/`;
   const names = new Set();
