@@ -22,7 +22,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, existsSync, rmSync, mkdirSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, mkdtempSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview, primaryReview, runStateEvents, waitUntil, asLegacyRun } from './engine-test-fixture.mjs';
@@ -31,7 +31,7 @@ import * as SP from './security-plan.mjs';
 import { parseWorkerReport } from './worker-report.mjs';
 import { securityEvents } from './engine-authority.mjs';
 import { validateEngineDag } from './engine-dag.mjs';
-import { preserve, refusedInput, startStep } from './supervisor.mjs';
+import { preserve, refusedInput, startStep, repoStart } from './supervisor.mjs';
 import { tmpdir } from 'node:os';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment (known limit N7)';
@@ -1008,4 +1008,18 @@ test('U6 the retries of a command that cannot start are the reruns the superviso
   assert.equal((await step()).parked, 'proof_command_unavailable', 'three runs in all');
   assert.ok((await step(true)).launched, 'an operator run tries once more');
   assert.equal((await step()).parked, 'proof_command_unavailable');
+});
+
+test('U9 a missing worktree-relative tool is worktree-owned when the worktree is reached through a symlink; an escaping or bare path is not', { skip: WIN_SKIP }, (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'astf211-link-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'real', 'wt'), { recursive: true });
+  symlinkSync(join(root, 'real'), join(root, 'link'));
+  const wt = { worktree: join(root, 'link', 'wt') };
+  const x = { name: 'scan', class: 'infrastructure', error: 'command failed to start (ENOENT)' };
+  const owned = (cmd) => repoStart(wt, { config: { testCommands: { scan: { cmd } } } }, x);
+  assert.equal(owned('./node_modules/.bin/astf211'), true, 'missing target under a symlinked worktree path');
+  assert.equal(owned('../outside/scan'), false);
+  assert.equal(owned(join(root, 'real', 'wt', 'x/y')), false, 'absolute');
+  assert.equal(owned('astf211-scan'), false, 'bare PATH tool');
 });

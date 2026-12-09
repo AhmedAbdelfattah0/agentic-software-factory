@@ -1456,11 +1456,12 @@ const neverStarted = (x) => x.class === 'infrastructure';
 const startCode = (x) => x.spawn_error ?? /^command failed to start \((\w+)\)/.exec(x.error ?? '')?.[1] ?? null;
 /** The path the runner resolves (a path with a separator is relative to the worktree) lies inside the worktree, symlinks that stay inside included. */
 function inWorktree(t, cmd) {
-  const real = (p) => { try { return realpathSync(p); } catch { return p; } };
+  // the nearest existing ancestor is resolved and the missing remainder re-appended, so a missing target under a symlinked worktree path stays inside
+  const real = (p) => { try { return realpathSync(p); } catch { const up = dirname(p); return up === p ? p : join(real(up), basename(p)); } };
   const rel = relative(real(t.worktree), real(resolve(t.worktree, cmd)));
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
 }
-function repoStart(t, S, x) {
+export function repoStart(t, S, x) {
   const cmd = S.config.testCommands?.[x.name]?.cmd;
   return neverStarted(x) && ['ENOENT', 'ENOTDIR', 'EACCES', 'ENOEXEC'].includes(startCode(x)) && typeof cmd === 'string'
     && (process.platform === 'win32' ? /[\\/]/ : /\//).test(cmd) && !isAbsolute(cmd) && inWorktree(t, cmd);
@@ -1502,7 +1503,7 @@ async function proofCorrectionStep(J, ctx, t, S, key, rerun) {
   // followed by ONE fresh gate run (an operator run adds one): a run that still cannot start is parked with the blocker named, never Blocked.
   const prep = f.failed.every((x) => repoStart(t, S, x)), sid = `${t.key}:${key.candidate_id}`, fixed = J.doc.start_fixes?.[sid] ?? 0;
   const mark = async (n) => { (J.doc.start_fixes ??= {})[sid] = n; await J.commit(); };
-  if (prep && fixed >= 1) {
+  if (prep && fixed >= 1 && failures.some((r) => r.candidate_id === key.candidate_id && (S.deviations ?? []).some((d) => d.id.startsWith(`${r.id}-`)))) { // a correction of this candidate is recorded: it has completed
     if (fixed === 1 || ctx.deps.newRun) { const r = await rerun(`gate ${key.gate}`, {}); if (r?.launched) await mark(2); return r; }
     return unavailable(S, f, fixed);
   }
