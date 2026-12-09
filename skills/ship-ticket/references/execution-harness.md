@@ -1491,6 +1491,24 @@ the intended environment's. If none matches, start a new labelled container;
 never attach to the first ID returned. Images, volumes and networks are never removed, and there
 is no prune.
 
+### A service several tickets share (ASTF-179, BRD 8.5, 8.6, 15.8)
+
+Compatible tickets share one instance; nothing new is built for it, only the claim, label and removal rules above are used
+in a fixed convention for a service `<key>` (a safe id such as `pg16`, naming the image and its configuration):
+
+| What | Convention |
+|---|---|
+| The instance | one container labelled owner + run `svc-<key>` (`docker-lifecycle.mjs labels <owner> svc-<key>`); `reuse <owner> svc-<key>` finds it before a second one is started |
+| A ticket using it | `--resource docker:<key>:R` on its claim; readers share, so compatible tickets share the instance |
+| Its test data | its own namespace `db:<key>/<ticket>:W`: isolated per ticket, never shared with a second runner of the same ticket |
+| A migration | `db:<key>:W`; tickets touching the schema hold `db:<key>:R`, so the migration waits for them and they wait for it |
+| An incompatible need | a different `<key>` (another image or configuration) is a separate instance |
+
+Release of a ticket's claim leaves the service running for the others. A ticket's own `cleanup <owner> <run-id>` matches its
+own labels only and refuses an `svc-` run. The service is removed with `host-admit.mjs service-cleanup <owner> <key> [--apply]`,
+which takes the exclusive claim on `docker:<key>` first: a live or unknown user holds it (exit 75, the users named, nothing
+removed), a dead user's claim is reclaimed on proof as for any claim, and a ticket starting to use the service meanwhile waits.
+
 ## Take-over of a run executed without the supervisor (ASTF-173)
 
 An approved run that was initialized and driven by hand has no `wave:` line in its plan. It is taken over IN PLACE through the

@@ -18,6 +18,8 @@
  *     --class/--weight are refused for them; the command finds its claim through AI_SKILLS_HOST_CLAIM_OP and the run-engine
  *     CLI entry refuses a heavy command of a config.hostClaimRequired run without one (host_claim_required).
  *     A standalone heavy suite: `run --class heavy -- npm test`.
+ *   node scripts/host-admit.mjs service-cleanup <owner> <key> [--apply]   (ASTF-179) remove the shared service labelled
+ *     owner + run `svc-<key>` only when no ticket holds an R claim on `docker:<key>`; held: exit 75, users named, nothing removed.
  *
  * PR-2 replaces `--running N` (caller-supplied occupancy, default 0: frozen host-admit.mjs:14-16,34-42): occupancy is the
  * Σ weights of the live and unknown claims in ~/.ai-skills-state/host-resources/ (env AI_SKILLS_HOST_RESOURCES_DIR).
@@ -26,7 +28,7 @@ import { spawn } from 'node:child_process';
 import { basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isEntrypoint } from './harness.mjs';
-import { claim, bindClaim, releaseClaim, storeDir, groupAlive, peakSampler, boundedOpId, STORE_ENV } from './host-claims.mjs';
+import { claim, bindClaim, releaseClaim, cleanupSharedService, storeDir, groupAlive, peakSampler, boundedOpId, STORE_ENV } from './host-claims.mjs';
 import { engineClaimSpec, CLAIM_OP_ENV } from './engine-host-claim.mjs';
 import { launcherArgs, RELEASE_BYTE } from './launcher.mjs';
 import { leaderStart } from './engine-quiesce.mjs';
@@ -67,6 +69,11 @@ export async function run(argv, deps = {}) {
   const platform = deps.platform ?? process.platform;
   const usage = (extra = {}) => ({ line: { admit: false, reason: 'usage', usage: USAGE, ...extra }, code: 2 });
   if (argv[0] === 'run') return runClaimed(argv.slice(1), deps, platform, usage);
+  if (argv[0] === 'service-cleanup' && (argv.length === 3 || (argv.length === 4 && argv[3] === '--apply'))) { // ASTF-179
+    const dir = deps.dir ?? storeDir(deps.env ?? process.env);
+    const line = await cleanupSharedService({ dir, owner: argv[1], key: argv[2], dryRun: argv[3] === undefined, spawn: deps.docker });
+    return { line, code: line.kept ? ADMISSION_HELD_EXIT : 0 };
+  }
   return usage(argv.includes('--class') || argv.includes('--running') ? { note: CHECK_REMOVED } : {});
 }
 
