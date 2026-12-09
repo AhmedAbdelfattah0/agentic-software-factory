@@ -14,7 +14,7 @@ import { isAbsolute, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { scrubbedGitEnv } from './lib/git-env.mjs';
-import { gateRed, gateReview, gateShipReady, specResults, redOwed, findingRecurrence, reviewRecordsOf, answeredGenerations } from './gate.mjs';
+import { gateRed, gateReview, gateShipReady, specResults, redOwed, reviewRecordsOf, answeredGenerations, rcaCandidates } from './gate.mjs';
 import * as io from './engine-io.mjs';
 import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
@@ -80,9 +80,12 @@ function finalReviewRefusal(S, input) {
 /** ASTF-137: the latest RCA generation has not had its review accepted yet (a base or correction generation recorded in between does not close it). */
 // ASTF-156: and a deviation carrying an RCA (a CI correction of a recurring failure) owes it too, until an accepted original covers it
 const rcaReviewOwed = (S) => openDeviations(S).some(d => d.rca) || rcaGenOwed(S);
-const rcaGenOwed = (S) => { const gens = S.succession?.generations ?? [], g = gens.filter(x => x.rca).at(-1); return Boolean(g) && !gens.some(x => x.g >= g.g && x.renewed?.review)
-  // (a RETRY or another route may have run that first review: an accepted original that recorded the verdict closes it too)
-  && !(S.review_chain ?? []).some(r => r.kind === 'original' && r.rca_verdict && (r.generation ?? 0) >= g.g); };
+// ASTF-215: only a POSITIVE verdict closes it (a review that rejected the remedy leaves the RCA owed: rca_required)
+const positive = (r) => r?.rca_verdict?.remedy_carried_out === true && r.rca_verdict.approach_changed === true;
+const rcaGenOwed = (S) => { const gens = S.succession?.generations ?? [], g = gens.filter(x => x.rca).at(-1), chain = S.review_chain ?? [];
+  return Boolean(g) && !gens.some(x => x.g >= g.g && x.renewed?.review && chain.some(r => r.kind === 'original' && r.review_execution === x.renewed.review && !(r.rca_verdict && !positive(r))))
+  // (a RETRY or another route may have run that first review: an accepted original that recorded a positive verdict closes it too)
+  && !chain.some(r => r.kind === 'original' && positive(r) && (r.generation ?? 0) >= g.g); };
 
 /** `units_consumed_stale` unless `list` names every unit exactly once with its current verified evidence id (else null). */
 function consumedRefusal(S, list, who) {
@@ -263,7 +266,7 @@ async function reviewGate(E, given, candidate) {
     const owed = classedAuthority(S) ? S.repairs.filter(r => ['pending', 'running', 'failed'].includes(r.state) && (r.kind === 'deviation' || r.review_execution === predecessor)) : [];
     if (owed.length) return gateNo('repair_owed', [`repair(s) ${owed.map(r => `${r.id} (${r.state})`).join(', ')} are owed: a RETRY would cancel them; finish them, or record a deviation that replaces a failed one, first`]);
     // ASTF-136 (BRD 12.8, 12.9): a RETRY never lets a finding past its third occurrence: the RCA (a succession generation) comes first
-    const recurring = retry ? findingRecurrence(reviewRecordsOf(S), answeredGenerations(S)).needs_rca : [];
+    const recurring = retry ? rcaCandidates(S).due : []; // ASTF-215: the third occurrence, and a finding whose RCA remedy a review rejected
     if (recurring.length) return gateNo('rca_required', [`finding ${recurring.map(k => k.key).join(', ')} failed review ${recurring[0].since_rca} times: a RETRY cannot repeat the same approach; record the RCA as a succession generation first`]);
     // ASTF-137 (BRD 12.8, 12.9): nor does a RETRY while a recorded RCA's remedy is open (pending, running, failed or done and not yet recorded as a generation)
     const openR = openRemedy(S);

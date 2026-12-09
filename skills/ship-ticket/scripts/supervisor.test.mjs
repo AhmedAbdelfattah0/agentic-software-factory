@@ -2025,6 +2025,30 @@ test('real gate: FAIL -> supervisor repair brief -> repair_owed -> repair -> con
   assert.equal(Object.values(w.J().ops).filter((x) => x.op === 'review.primary' || x.op === 'confirmation.primary').length, 3, 'one review and two targeted confirmations, never a new full review');
 });
 
+test('real gate (ASTF-215): a confirmation every reviewer PASSes but the gate turns into a FAIL (a reopened rejection) still reaches the next repair: every final confirmation carries its brief', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = realWave(t, {}, { a: { write: { 'src/a.txt': 'a1' } }, 'repair-rx-1': { write: { 'src/a.txt': 'fixed' } }, 'repair-rx-1-2': { write: { 'src/a.txt': 'fixed, R1 too' } } });
+  await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive'));
+  const c1 = w.fx.candidate();
+  const p1 = primaryReview(c1, { outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', path: 'src/a.txt' }, { id: 'R1', severity: 'minor', path: 'src/a.txt' }], acceptance_criteria: [{ criterion: 'AC1', outcome: 'FAIL', evidence: 'src/a.txt' }] });
+  const s1 = secondOpinion(c1);
+  w.art('primary-original', p1);
+  w.art('second-original', s1);
+  w.art('reconcile-original', { kind: 'original', review_execution: 'rx-1', primary: { ...p1, reviewer_identity: 'claude:claude-strong-x' }, second_opinion: { ...s1, route: 'codex:codex-strong-5', reviewer_identity: 'codex:codex-strong-5' },
+    reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', approach: 'fix it' }, { finding_id: 'R1', source: 'primary', disposition: 'reject — factually wrong', evidence: 'the guard exists' }] } });
+  await w.run(() => w.S().review_chain.some((r) => r.kind === 'repair'));
+  const c2 = w.fx.candidate();
+  // both confirming reviewers PASS; the primary says the rejection of R1 no longer holds, so the gate records a FAIL (reopened rejection)
+  w.art('primary-confirmation', { reviewer_identity: 'opus:review', candidate_id: c2, checked_findings: ['F1'], outcome: 'PASS', evidence: 'F1 fixed',
+    revalidated_rejections: [{ finding_id: 'R1', source: 'primary', holds: false, evidence: 'the repair removed the guard: R1 is real now' }] });
+  w.art('second-confirmation', { route: 'codex', reviewer_identity: 'codex:gpt', candidate_id: c2, checked_findings: ['F1'], outcome: 'PASS', evidence: 'x' });
+  await w.run(() => w.S().review_chain.filter((r) => r.kind === 'repair').length === 2 || Boolean(w.J().blocked['T-1']));
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  const conf = w.S().review_chain.find((r) => r.kind === 'confirmation');
+  assert.deepEqual([conf.outcome, conf.repair_opened, conf.reopened_rejections.map((o) => o.key)], ['FAIL', true, ['primary:R1']]);
+  assert.equal(w.S().events.filter((e) => e.type === 'GATE' && e.gate === 'review' && e.code === 'repair_prompt_missing').length, 0, 'never refused for a missing brief');
+  assert.equal(readFileSync(join(w.fx.repo, 'src', 'a.txt'), 'utf8'), 'fixed, R1 too', 'the next repair ran from the supervisor brief');
+});
+
 // ------------------------------------------------------------------------------------------------- PR-5b: second-opinion routes (S7 Option A)
 
 const routesOf = (dir) => JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).review_routes;

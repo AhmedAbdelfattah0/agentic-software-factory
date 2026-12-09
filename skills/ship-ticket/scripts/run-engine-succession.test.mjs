@@ -27,7 +27,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { POSIX, fixture, withOrigin, passReview, failReview, confirmReview, asLegacyRun } from './engine-test-fixture.mjs';
-import { findingRecurrence } from './gate.mjs';
+import { findingRecurrence, rcaCandidates } from './gate.mjs';
 import { validateEngineDag } from './engine-dag.mjs';
 import { tmpDir } from './lib/test-tmp.test-helper.mjs';
 
@@ -454,6 +454,32 @@ test('ASTF-137 (engine): a failed confirmation -> gate rca (substance checked) -
   assert.equal(stateOf(fx).review_chain.filter(r => r.outcome === 'FAIL').length, 3, 'the failure history is kept');
 });
 
+test('ASTF-215 (engine): a generation review that rejects the RCA remedy and FAILs opens no repair; neither an owner nor a factory RETRY passes the RCA it requires', { skip: SKIP }, (t) => {
+  const { fx } = run(t, { behaviour: { r: { write: { 'spec/red.test.mjs': spec() } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } }, fix: { write: { 'src/impl.mjs': IMPL_V2 + '// fix 1\n' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.gate('red', { node: 'r', command: 'unit' })); ok(fx.cli('drive'));
+  ok(fx.gate('review', judged(failReview('rx1', candidate(fx, stateOf(fx)), 'src/impl.mjs', fx.prompt('fix')), { approach: 'patch the formatter' })), 'round 1 FAIL');
+  ok(fx.cli('drive'), 'the repair');
+  ok(fx.gate('review', failConfirm('rx1', candidate(fx, stateOf(fx)), fx.prompt('repair-rx1-2'))));
+  secondRound(fx);
+  const rec = gateRca(fx, RCA());
+  ok(rec, rec.stdout);
+  writeFileSync(stateOf(fx).repairs.find(r => r.id === rec.out.record.id).promptFile, 'NODE=remedy\n');
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')), remedy: { write: { 'src/impl.mjs': IMPL_V2 + '// a restated patch\n' } } });
+  ok(fx.cli('drive'), 'the remedy');
+  ok(succeed(fx, { kind: 'correction', reason: 'RCA remedy', paths: ['src/impl.mjs'] }), 'the generation');
+  const c = candidate(fx, stateOf(fx));
+  // the bypass: the reviewer finds the remedy restates the old approach and FAILs the finding with a fix row; no ordinary repair may open
+  const denied = fx.gate('review', { ...verdict(judged(failReview('rx-g1', c, 'src/impl.mjs', fx.prompt('fix-g1')), { repeats: 'rx1:F1', same_approach: true, evidence: 'the same formatter patch' }), { approach_changed: false }), generation: 1 });
+  ok(denied, denied.stdout);
+  assert.deepEqual(denied.out.rca_required, ['rx1:F1'], denied.stdout);
+  assert.equal(stateOf(fx).repairs.filter(r => r.review_execution === 'rx-g1').length, 0, 'no repair of the rejected approach');
+  assert.deepEqual(rcaCandidates(stateOf(fx)).due.map(k => k.key), ['rx1:F1'], 'the RCA is due again');
+  for (const [rx, by] of [['rx-o', 'owner'], ['rx-f', 'factory:bounded-retry']]) {
+    fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: rx, predecessor: 'rx-g1', authorized_by: by });
+    refused(fx.gate('review', verdict(passReview(rx, c))), 'rca_required');
+  }
+});
+
 test('ASTF-137 (engine): a remedy that changes nothing fails; a new RCA supersedes it (one tier up); the generation records exactly the remedy\'s outcome', { skip: SKIP }, (t) => {
   const { fx } = run(t, { config: { ...SUCCESSION, modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' } }, behaviour: { r: { write: { 'spec/red.test.mjs': spec() } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } }, fix: { write: { 'src/impl.mjs': IMPL_V2 + '// fix 1\n' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.gate('red', { node: 'r', command: 'unit' })); ok(fx.cli('drive'));
@@ -778,7 +804,9 @@ test('P4-11b unit reviews (config.unitReview): after a base move each rebound un
   assert.equal(ship.out.code, 'ship_ready');
 });
 
-test('ASTF-137 (unit-only): a unit whose confirmation failed -> gate rca -> remedy -> a generation with no final review -> the unit gets its ONE fresh review without a RETRY', { skip: SKIP }, (t) => {
+test('ASTF-137 (unit-only): a unit whose confirmation failed -> gate rca -> remedy -> a generation with no final review -> the unit gets its ONE fresh review without a RETRY', { skip: SKIP }, (t) => unitOnly(t, {}));
+test('ASTF-215 (unit-only): a release review that judges the RCA remedy negatively and FAILs records rca_required and opens no repair', { skip: SKIP }, (t) => unitOnly(t, { deny: true }));
+function unitOnly(t, { deny }) {
   const { fx } = run(t, { config: { ...SUCCESSION, unitReview: true, unitRecheckCeiling: 1, acceptanceIds: ['AC1'] }, testCommands: { unit: TAP, ok: PASS },
     nodes: [{ id: 'r', unit: 'u-r', checks: ['ok'], acceptance: ['AC1'], writes: ['spec/red.test.mjs'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] },
       { id: 'impl', deps: ['r'], unit: 'u-impl', checks: ['ok'], writes: ['src/impl.mjs'] }],
@@ -815,6 +843,16 @@ test('ASTF-137 (unit-only): a unit whose confirmation failed -> gate rca -> reme
   refused(unitGate('u-impl', (eid) => passReview('urx-2', eid)), 'rca_verdict_missing');
   refused(unitGate('u-impl', (eid) => verdict(passReview('urx-2', eid), { approach_changed: false })), 'rca_verdict_negative');
   refused(unitGate('u-impl', (eid) => verdict(passReview('urx-2', eid), { remedy_carried_out: false })), 'rca_verdict_negative');
+  if (deny) { // ASTF-215 (BRD 12.10): the reviewer rejects the remedy and FAILs the finding: no ordinary repair of the rejected approach, the RCA again
+    const d = unitGate('u-impl', (eid) => verdict(judged(failReview('urx-2', eid, 'src/impl.mjs', fx.prompt('fix')), { distinct: true, approach: 'reseed the fixture' }), { approach_changed: false }));
+    assert.equal(d.out?.code, 'unit_review_terminal', d.stdout);
+    assert.deepEqual(stateOf(fx).unit_reviews['u-impl'].chain.at(-1).rca_required, ['urx-2:F1']);
+    assert.match(d.out.reasons.join(' '), /rejected its RCA remedy/);
+    assert.ok(!d.out.reasons.join(' ').includes('a third time'), 'never named a third occurrence');
+    assert.equal(stateOf(fx).repairs.filter(r => r.kind === 'unit-review' && r.review_execution === 'urx-2').length, 0, 'no repair opens');
+    assert.deepEqual(rcaCandidates(stateOf(fx)).due.map(k => k.key), ['urx-2:F1'], 'the RCA is due again');
+    return;
+  }
   const fresh = unitGate('u-impl', (eid) => verdict(passReview('urx-2', eid)));
   ok(fresh, 'the unit is re-reviewed once without a RETRY: ' + fresh.stdout);
   assert.equal(stateOf(fx).unit_reviews['u-impl'].chain.find(r => r.kind === 'retry').rca_repair, id, 'the release is on the record, bound to the remedy');
@@ -825,7 +863,7 @@ test('ASTF-137 (unit-only): a unit whose confirmation failed -> gate rca -> reme
   assert.equal(gateRca(fx, RCA()).out.code, 'rca_not_due', 'the remedy is not open again once a review has frozen the work');
   assert.equal(stateOf(fx).repairs.find(r => r.id === id).consumed, 'pre-review', 'consumed when it completed (no review had frozen the work)');
   assert.equal(units()['u-impl'].review.state, 'pass');
-});
+}
 
 // ------------------------------------------------------------------ review round 1 regressions (REVIEW-PR4b-OPUS MAJOR-1..3, Codex 4/5, m1)
 

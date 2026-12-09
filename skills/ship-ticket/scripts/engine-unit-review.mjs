@@ -264,6 +264,8 @@ function original(E, input, u, rv, v, bind, candidate) {
   if (record.outcome === 'FAIL' && !opensNow) {
     return { ok: true, code: 'unit_review_terminal', judgment_point: true, record, reasons: [v.record.overflow ? 'overflow FAIL: no repair opens'
       : S.freeze ? 'a unit FAIL after the REVIEW freeze opens no repair'
+      : v.rca_required && v.record.rca_verdict && !(v.record.rca_verdict.remedy_carried_out && v.record.rca_verdict.approach_changed) // ASTF-215
+        ? `finding ${v.rca_required.join(', ')}: the reviewer rejected its RCA remedy: no repair opens, a new RCA and a changed approach (a succession generation) come first`
       : v.rca_required ? `finding ${v.rca_required.join(', ')} failed review a third time: no repair opens, the RCA and a changed approach (a succession generation) come first`
       : 'FAIL with no finding to fix: no repair opens', v.rca_required ? 'then an owner or factory RETRY linked to this execution' : 'continuing needs an owner RETRY linked to this execution'] };
   }

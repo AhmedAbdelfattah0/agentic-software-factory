@@ -2187,12 +2187,13 @@ async function collect(J, ctx, t, { prefix, kind, rx, opx = rx, input, provenanc
       if (!existsSync(brief)) writeFileSync(brief, repairBrief(t, rx, findings, list(input.adversarial_rows).filter((r) => r?.outcome === 'FAIL' && r.probe).map((r) => r.probe)), { mode: 0o600 });
       full = { ...input, repair_prompt_file: brief };
     }
-  } else if (kind === 'confirmation' && !unit && [input.primary, input.second_opinion].some((c) => c?.outcome === 'FAIL')) {
-    // ASTF-215: a failed confirmation may open the next finding-bound repair (the engine decides from the recurrence); its brief is
-    // written here like an original's: the original's fix findings and what the confirming reviewers found, one JSON line each
+  } else if (kind === 'confirmation' && !unit) {
+    // ASTF-215: a failed confirmation may open the next finding-bound repair (the engine decides from the recurrence, and may turn a
+    // reviewer PASS into a FAIL: a still-shown probe, a reopened rejection), so every final confirmation carries the brief, unused when no
+    // repair opens. Written like an original's: the original's fix findings and what the confirming reviewers said, one JSON line each
     const S = ctx.deps.readState(t), mine = (S?.review_chain ?? []).filter((r) => r.review_execution === rx);
     const findings = [...(mine.find((r) => r.kind === 'original')?.findings ?? []).filter((f) => f.disposition === 'fix'),
-      ...[input.primary, input.second_opinion].filter((c) => c?.outcome === 'FAIL').map((c) => ({ source: 'confirmation', id: c.reviewer_identity, evidence: c.evidence, failed_findings: c.failed_findings }))];
+      ...[input.primary, input.second_opinion].filter(Boolean).map((c) => ({ source: 'confirmation', id: c.reviewer_identity, outcome: c.outcome, evidence: c.evidence, failed_findings: c.failed_findings, revalidated_rejections: c.revalidated_rejections }))];
     const brief = opFiles(ctx.deps.runDir(t), opId(repo, t.key, prefix, opx)).brief;
     mkdirSync(dirname(brief), { recursive: true });
     if (!existsSync(brief)) writeFileSync(brief, repairBrief(t, rx, findings, [], `repair-${rx}-${mine.filter((r) => r.kind === 'repair').length + 1}`), { mode: 0o600 });
