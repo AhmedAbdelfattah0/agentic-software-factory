@@ -1459,9 +1459,12 @@ async function shippedOnGreenCi(t, tick) {
   const hr = await wave(t, [{ key: 'T9' }], { strategy: 'owner' });
   const redDeps = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code: 'ci_failed', kind: 'hard', detail: 'test' }, { code: 'rules_unreadable', kind: 'pending', detail: 'exit 1' }] } : HELD));
   redDeps.now = () => (clock += 60 * 60_000);
-  await runUntil(hr.dir, redDeps, () => Object.values(journal(hr.dir).ops).some((o) => o.ticket === 'T9' && /^ci\./.test(o.op)) || journal(hr.dir).blocked?.T9);
-  assert.notEqual(journal(hr.dir).ci_recovery?.T9?.code, 'provider_read_failed', 'a red head is CI recovery\'s, not the read wait');
-  assert.ok(Object.values(journal(hr.dir).ops).some((o) => o.ticket === 'T9' && /^ci\./.test(o.op)) || journal(hr.dir).blocked?.T9, 'routed to CI recovery');
+  const diagnoses = () => Object.values(journal(hr.dir).ops).filter((o) => o.ticket === 'T9' && o.op === 'ci.diagnose');
+  await runUntil(hr.dir, redDeps, () => diagnoses().length > 0);
+  // the diagnosis op's intent is the proof (this fake launcher serves merge children only, so the agent launch itself is not exercised here)
+  assert.deepEqual([diagnoses().length, journal(hr.dir).ci_recovery?.T9?.code ?? null, journal(hr.dir).ship_ready.T9],
+    [1, null, undefined], 'a red head beside a failed read reaches CI recovery\'s diagnosis of the red, never the read wait');
+  assert.equal(diagnoses()[0].evidence_op, Object.values(journal(hr.dir).ops).filter((o) => o.ticket === 'T9' && o.op === 'merge.validate').at(-1).op_id, 'diagnosing the red validation');
   const auth = await wave(t, [{ key: 'T10' }], { strategy: 'owner' });
   const authDeps = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code: 'deploy_coupling_undetermined', kind: 'authority', detail: 'x' }, { code: 'rules_unreadable', kind: 'pending', detail: 'exit 1' }] } : HELD));
   await runUntil(auth.dir, authDeps, () => journal(auth.dir).ship_ready.T10);

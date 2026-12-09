@@ -1311,7 +1311,8 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     const notRun = v.state === 'recorded' && v.result?.outcome === 'nothing_ran';
     if (notRun || (v.state === 'recorded' && reads.length && rest.every((f) => f?.kind === 'pending') && (!corrected || reads.some((f) => !CI_PENDING.has(f.code)))))
       return pacedRecheck(J, ctx, key, pub.head_sha, { code: 'provider_read_failed', parked: 'ci_external',
-        reason: `${notRun ? `the validation of head ${pub.head_sha} did not run` : `the provider reads of head ${pub.head_sha} failed (${[...new Set(reads.map((f) => f.code))].sort().join(', ')}); waiting on ${[...new Set(rest.map((f) => f.code))].sort().join(', ')}`}; read again with back-off (the raw answers are in the latest validation record)` },
+        reason: notRun ? `the validation of head ${pub.head_sha} did not run (no result recorded); run again with back-off`
+          : `the provider reads of head ${pub.head_sha} failed (${[...new Set(reads.map((f) => f.code))].sort().join(', ')}); waiting on ${[...new Set(rest.map((f) => f.code))].sort().join(', ')}; read again with back-off (the raw answers are in the latest validation record)` },
         async () => ({ validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate') }));
     if (v.state === 'recorded' && failures?.some((f) => f?.code === 'ci_runs_in_progress'))
       // ASTF-198: re-read with back-off (never a new validation every tick), short-capped so a green run is seen within minutes
