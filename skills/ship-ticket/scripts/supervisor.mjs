@@ -3894,10 +3894,9 @@ export async function main(argv, deps = {}, { jobsHost = null } = {}) {
     flags[k] = rest[i + 1];
   }
   if (cmd === 'owner-decision' && flags.wave && flags.ticket && flags.decision) return recordOwnerDecision({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket, decision: flags.decision }, deps);
-  if (cmd === 'stop' && flags.wave && !flags.ticket && !flags.write && !flags.format && !flags.decision) return recordWaveStop({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR() }, deps); // ASTF-218
   if (cmd === 'tracker-done' && flags.wave && flags.ticket) return trackerDone({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket }, deps);
-  if (!['run', 'status', 'tick', 'sweep', 'install', 'uninstall'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true') || (flags.format !== undefined && (cmd !== 'status' || flags.format !== 'text')))
-    throw Object.assign(new Error('usage: supervisor.mjs run|status|tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true] [--format text (status)] | stop --wave <manifest> [--state-dir <dir>] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>] | owner-decision --wave <manifest> --ticket <KEY> --decision release|revoke [--state-dir <dir>]'), { usage: true });
+  if (!['run', 'status', 'tick', 'sweep', 'install', 'uninstall', 'stop'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true') || (flags.format !== undefined && (cmd !== 'status' || flags.format !== 'text')))
+    throw Object.assign(new Error('usage: supervisor.mjs run|status|tick|sweep|install|uninstall|stop --wave <manifest> [--state-dir <dir>] [--write true] [--format text (status)] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>] | owner-decision --wave <manifest> --ticket <KEY> --decision release|revoke [--state-dir <dir>]'), { usage: true });
   const manifestPath = resolve(flags.wave);
   const stateDir = flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR();
   if (!isAbsolute(stateDir)) throw Object.assign(new Error('--state-dir must resolve to an absolute path'), { usage: true });
@@ -3905,6 +3904,7 @@ export async function main(argv, deps = {}, { jobsHost = null } = {}) {
     const J = START_JITTER_MS[cmd];
     await (deps.sleep ?? delay)(J.base + Math.floor((deps.random ?? Math.random)() * J.spread));
   }
+  if (cmd === 'stop') return recordWaveStop({ manifestPath, stateDir }, deps); // ASTF-218: the only owner stop
   const jobs = jobsHost ? resumeJobs({ manifestPath, stateDir, ...jobsHost }, deps) : null; // ASTF-218
   if (cmd === 'run') return run({ manifestPath, stateDir, jobs }, deps); // ASTF-152: the unified entry (ticks until SHIPPED, Blocked or stalled)
   if (cmd === 'status') { // ASTF-153: the operator view, read-only; `--format text` is its plain-language report alone
