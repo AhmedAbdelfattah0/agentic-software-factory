@@ -66,7 +66,7 @@ also not through unit-less nodes.
   unit's nodes; the unit's nodes return to `done` unchanged, the failed evidence stays bound, and
   `unit_check_failed` is not reported while that work is owed; the drive runs it and re-checks the
   changed unit. A correction that changes nothing the check can re-run leaves `unit_check_failed` standing (no second correction of the same
-  evidence); the same failing checks after 2 + (the unit's nodes) corrections stop the ticket (`unit_correction_no_progress`). After the freeze the nodes stay `done`
+  evidence); the same failing checks after 2 + (the unit's nodes) corrections park the ticket (`unit_correction_no_progress`). After the freeze the nodes stay `done`
   and `unit_check_failed` stands (a hand edit is `post_freeze_drift`): the next original review
   (a RETRY) that FAILs with findings to fix is accepted past the failed unit and the units that
   wait behind it, and its finding-bound repair changes the bound work, which the drive re-checks

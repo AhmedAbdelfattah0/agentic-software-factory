@@ -61,11 +61,12 @@ async function settleAll(dir, over = {}, max = 40, tickFn = tick) { // ASTF-131:
   let last = '';
   for (let i = 0; i < max; i++) {
     await waitLive(dir);
-    await tickFn(opts(dir), worldDeps(dir, over));
+    const r = await tickFn(opts(dir), worldDeps(dir, over));
     await waitLive(dir);
     const J = journal(dir);
     const sig = JSON.stringify([J?.ops && Object.values(J.ops).map((o) => [o.op_id, o.state, o.probes]), J?.blocked, J?.ship_ready, effects(dir).length]);
-    if (sig === last) return J;
+    // ASTF-215: what each ticket is parked on in the last tick (a park is the tick's result, never a journal record); not serialized
+    if (sig === last) return Object.defineProperty(J, 'parked', { value: Object.fromEntries(Object.entries(r?.out?.tickets ?? {}).filter(([, v]) => typeof v?.parked === 'string').map(([k, v]) => [k, { code: v.parked, reason: v.reason ?? null }])) });
     last = sig;
   }
   throw new Error('world did not settle');
@@ -193,13 +194,13 @@ test('routing: every review leg and the RCA run on modelMap[tier] of their route
     assert.ok(a.args.includes('dontAsk') || a.args.includes('read-only'), 'read-only agent task');
   }
   for (const d of effects(dir).filter((e) => e.kind === 'drive')) assert.ok(!d.argv.includes('--model') && !d.argv.includes('-m'), 'build/correction/resume are routed inside the engine (carrier), never by the supervisor');
-  // an unresolved strong tier is refused, as the carrier always does: the ticket alone is Blocked, nothing launched
+  // an unresolved strong tier is refused, as the carrier always does: the ticket alone parks (ASTF-215), nothing launched
   const dir2 = world(t, [{ key: 'T1', phase: 'review_owed' }]);
   const S = readState(dir2, 'T1'); S.config.modelMap = {}; writeState(dir2, 'T1', S);
   const J = await settleAll(dir2);
   assert.equal(count(dir2, (e) => e.kind === 'agent'), 0, 'every route is resolved before any leg is launched');
-  assert.equal(J.blocked.T1.code, 'review_route_refused');
-  assert.match(J.blocked.T1.reason, /strong tier requires modelMap.strong/);
+  assert.deepEqual([J.parked.T1?.code, J.blocked.T1], ['review_route_refused', undefined]);
+  assert.match(J.parked.T1.reason, /strong tier requires modelMap.strong/);
 });
 
 // ------------------------------------------------------------------------------------------------- crash recovery
@@ -549,10 +550,12 @@ test('a finding failing review a third time -> RCA -> the engine records it (gat
   assert.equal(J2.blocked.T1, undefined);
   assert.equal(count(dir2, (e) => e.kind === 'agent' && e.leg === 'rca'), 1, 'recorded once: a later tick does not repeat the RCA');
   const dir3 = world(t, [{ key: 'T1', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: { cause: 'h', evidence: [], remedy: 'retry the same patch', path: 'succession' } } }]);
-  assert.equal((await settleAll(dir3)).blocked.T1.code, 'recovery_no_different_path');
+  const J3 = await settleAll(dir3);
+  assert.deepEqual([J3.parked.T1?.code, J3.blocked.T1], ['recovery_no_different_path', undefined], 'a park naming it, never a Block');
+  assert.ok(Object.values((await settleAll(dir3, { newRun: true }, 1).catch(() => journal(dir3))).ops).filter((o) => o.op === 'rca').length >= 2, 'the next operator run asks a fresh RCA agent');
 });
 
-test('ASTF-137: an RCA the engine refuses for its substance is given back ONCE to a second RCA agent with the engine\'s reasons; a second refusal Blocks the ticket alone', { skip: SKIP }, async (t) => {
+test('ASTF-137, ASTF-215: an RCA the engine refuses for its substance is given back to the next RCA agent with the engine\'s reasons; the same refusal twice in a row parks the ticket alone (never a Block)', { skip: SKIP }, async (t) => {
   const refuse = (code) => Object.assign(new Error(`${code}: the remedy restates the earlier approach`), { code });
   const dir = world(t, [{ key: 'T1', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: RCA_REPLY } }]);
   let calls = 0;
@@ -562,8 +565,19 @@ test('ASTF-137: an RCA the engine refuses for its substance is given back ONCE t
   assert.equal(J.blocked.T1, undefined);
   const dir2 = world(t, [{ key: 'T1', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: RCA_REPLY } }]);
   const J2 = await settleAll(dir2, { rca: async () => { throw refuse('rca_not_substantive'); } });
-  assert.equal(J2.blocked.T1.code, 'rca_not_substantive', 'a second refusal Blocks that ticket only');
+  assert.deepEqual([J2.parked.T1?.code, J2.blocked.T1], ['rca_not_substantive', undefined], 'the same refusal twice in a row parks that ticket only');
   assert.equal(count(dir2, (e) => e.kind === 'agent' && e.leg === 'rca'), 2);
+  // a refusal for another reason is progress: a third agent is asked
+  const dir4 = world(t, [{ key: 'T1', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: RCA_REPLY } }]);
+  let n4 = 0;
+  const J4 = await settleAll(dir4, { rca: async () => { n4 += 1; if (n4 === 1) throw refuse('rca_not_substantive'); if (n4 === 2) throw refuse('rca_out_of_scope'); return { repair: 'rca-x' }; } });
+  assert.deepEqual([n4, count(dir4, (e) => e.kind === 'agent' && e.leg === 'rca'), J4.blocked.T1], [3, 3, undefined], 'no attempt count: a different refusal gets the next agent');
+  // oscillation is not progress: A, B, A parks on the third, naming A
+  const dir5 = world(t, [{ key: 'T1', phase: 'confirmation_fail', chain: THIRD_A, behaviour: { rca: RCA_REPLY } }]);
+  const seq5 = ['rca_not_substantive', 'rca_out_of_scope', 'rca_not_substantive'];
+  let n5 = 0;
+  const J5 = await settleAll(dir5, { rca: async () => { throw refuse(seq5[Math.min(n5++, 2)]); } });
+  assert.deepEqual([J5.parked.T1?.code, J5.blocked.T1, count(dir5, (e) => e.kind === 'agent' && e.leg === 'rca')], ['rca_not_substantive', undefined, 3]);
 });
 
 test('ASTF-137: a gate rca call that TIMED OUT is an unknown outcome, never recorded as a refusal (settle() reads the engine state)', { skip: SKIP }, async (t) => {
@@ -720,27 +734,27 @@ test('ASTF-137 e2e (real engine): a unit review is dispatched by the supervisor,
   assert.equal(Object.values(w.J().ops).filter((o) => /:ureview\.u1\.primary:/.test(o.op_id)).length, 1);
 });
 
-test('ASTF-200 (BRD 17.4, real engine): a primary reviewer that keeps answering with no artifact is told why, asked three times, then the ticket is Blocked', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-200 (BRD 17.4, real engine): a primary reviewer that keeps answering with no artifact is told why, asked three times, then the ticket parks (ASTF-215: never a Block)', { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = unitWave(t);
   let now = Date.now(); w.deps.now = () => (now += 60_000);
   await w.run(() => Boolean(w.evidence()), 12);
   w.art('primary-original', 'I reviewed it and it looks fine.');
-  await w.run((J) => Boolean(J.blocked['T-1']), 30);
-  assert.equal(w.J().blocked['T-1'].code, 'review_leg_unreadable', JSON.stringify(w.J().blocked));
+  const r = await w.run((J, r) => Boolean(J.blocked['T-1']) || r?.out?.tickets?.['T-1']?.parked === 'review_leg_unreadable', 30);
+  assert.deepEqual([r.out.tickets['T-1']?.parked, w.J().blocked['T-1']], ['review_leg_unreadable', undefined], JSON.stringify(w.J().blocked));
   const legs = Object.values(w.J().ops).filter((o) => /:ureview\.u1\.primary:/.test(o.op_id));
   assert.equal(legs.length, 3);
   assert.deepEqual(legs.map((o) => /previous reply could not be read/.test(readFileSync(o.files.prompt, 'utf8'))), [false, true, true]);
 });
 
-test('ASTF-200 (BRD 17.4, real engine): a second reviewer that keeps answering with no artifact is asked three times, then the ticket is Blocked with no review accepted', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-200 (BRD 17.4, real engine): a second reviewer that keeps answering with no artifact is asked three times, then the ticket parks with no review accepted (ASTF-215: never a Block)', { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = unitWave(t);
   let now = Date.now(); w.deps.now = () => (now += 60_000);
   await w.run(() => Boolean(w.evidence()), 12);
   w.art('primary-original', unitPrimary(w.evidence()));
   await w.run(() => w.chain().some((r) => r.kind === 'original'), 12);
   w.art('primary-original', primaryReview(w.fx.candidate())); w.art('second-original', 'Looks good to me.');
-  await w.run((J) => Boolean(J.blocked['T-1']), 40);
-  assert.equal(w.J().blocked['T-1'].code, 'second_opinion_unavailable', JSON.stringify(w.J().blocked));
+  const r = await w.run((J, r) => Boolean(J.blocked['T-1']) || r?.out?.tickets?.['T-1']?.parked === 'second_opinion_unavailable', 40);
+  assert.deepEqual([r.out.tickets['T-1']?.parked, w.J().blocked['T-1']], ['second_opinion_unavailable', undefined], JSON.stringify(w.J().blocked));
   assert.equal(w.launches().filter((l) => l.startsWith('second ')).length, 3);
   assert.equal(w.S().review_chain.length, 0, 'nothing was accepted without the second review');
 });
@@ -755,14 +769,14 @@ test('ASTF-200 (real engine): an error envelope printed with exit 0 is a provide
   assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
 });
 
-test('ASTF-200 (BRD 17.4, real engine): a reconciler that keeps answering with no artifact is asked three times, then the ticket is Blocked', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-200 (BRD 17.4, real engine): a reconciler that keeps answering with no artifact is asked three times, then the ticket parks (ASTF-215: never a Block)', { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = unitWave(t);
   let now = Date.now(); w.deps.now = () => (now += 60_000);
   await w.run(() => Boolean(w.evidence()), 12);
   w.art('primary-original', stampedFail(w.evidence()).primary);
   w.art('reconcile-original', 'I agree with the finding.');
-  await w.run((J) => Boolean(J.blocked['T-1']), 30);
-  assert.equal(w.J().blocked['T-1'].code, 'review_leg_unreadable', JSON.stringify(w.J().blocked));
+  const r = await w.run((J, r) => Boolean(J.blocked['T-1']) || r?.out?.tickets?.['T-1']?.parked === 'review_leg_unreadable', 30);
+  assert.deepEqual([r.out.tickets['T-1']?.parked, w.J().blocked['T-1']], ['review_leg_unreadable', undefined], JSON.stringify(w.J().blocked));
   assert.equal(w.launches().filter((l) => l.startsWith('reconcile ')).length, 3);
 });
 
@@ -949,9 +963,9 @@ test('ASTF-137 e2e (real engine): a RISKY unit is reviewed by the primary AND a 
 
 test('ASTF-141: a node-risky unit built on the review tier with no second strong route is reported exhausted BEFORE any reviewer runs, naming the route', { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = unitWave(t, {}, {}, { risk: ['shared-contract'] });
-  await w.run((J) => Boolean(J.blocked['T-1']), 12);
-  assert.equal(w.J().blocked['T-1'].code, 'reviewer_is_builder');
-  assert.match(w.J().blocked['T-1'].reason, /claude:claude-strong-x: built this run/);
+  const r = await w.run((J, r) => Boolean(J.blocked['T-1']) || r?.out?.tickets?.['T-1']?.parked === 'reviewer_is_builder', 12);
+  assert.deepEqual([r.out.tickets['T-1']?.parked, w.J().blocked['T-1']], ['reviewer_is_builder', undefined]);
+  assert.match(r.out.tickets['T-1'].reason, /claude:claude-strong-x: built this run/);
   assert.equal(Object.values(w.J().ops).filter((o) => /ureview/.test(o.op_id)).length, 0, 'no reviewer agent was launched');
 });
 
@@ -1040,16 +1054,7 @@ const driveCount = (dir, key) => count(dir, (e) => e.kind === 'drive' && e.ticke
 const killAll = (dir) => { for (const o of Object.values(journal(dir)?.ops ?? {})) if (o.pgid) try { process.kill(-o.pgid, 'SIGKILL'); } catch { /* gone */ } };
 /** Tick `n` times, `step` ms apart on the injected clock (an observation gap over half the window restarts it). */
 async function silentTicks(dir, clock, over, n, step) { for (let i = 0; i < n; i++) { clock.now += step; await tick(opts(dir), worldDeps(dir, over)); } }
-/**
- * Tick every `step` ms of the injected clock until op `id` is recorded. The REAL CPU signal of freshly started node processes keeps moving
- * for a while (a loaded runner: much longer), which is progress by design and restarts the quiet window; so the number of ticks a cancel needs
- * is not fixed. Each tick waits in real time, so the processes get to settle. The cancel itself is proven complete before it is recorded
- * (every stopped group verified gone), which is what the assertions after this call rely on.
- */
-const tickUntilRecorded = (dir, clock, over, id, what, step = 25_000) =>
-  waitFor(async () => { clock.now += step; await tick(opts(dir), worldDeps(dir, over)); return journal(dir).ops[id].state === 'recorded'; }, what, { every: 250 });
-
-test('ASTF-148: a hung drive whose every signal stays silent is cancelled after the quiet window; the retry is paced, a second identical stall parks, and an independent ticket ships meanwhile', { skip: SKIP }, async (t) => {
+test('ASTF-215 (D10): a hung drive whose every signal stays silent far past the old quiet window is never signalled or relaunched, never Blocked; an independent ticket ships meanwhile', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'A', behaviour: { drive: 'hang' } }, { key: 'B' }], { slots: 2 });
   t.after(() => killAll(dir));
   const clock = { now: 5_000_000 };
@@ -1058,33 +1063,12 @@ test('ASTF-148: a hung drive whose every signal stays silent is cancelled after 
   assert.ok(journal(dir).ship_ready.B, 'the independent ticket shipped while A hangs');
   await waitFor(() => driveCount(dir, 'A') === 1, 'A drive started');
   const [a1] = driveOps(dir, 'A');
-  await silentTicks(dir, clock, over, 2, 25_000);
-  assert.ok(alive(a1.pgid), 'silent but inside the quiet window: never cancelled');
-  await silentTicks(dir, clock, over, 1, 25_000);
-  assert.ok(dead(a1.pgid), 'a confirmed stall: its verified group is cancelled');
-  const rec = journal(dir).ops[a1.op_id];
-  assert.equal(rec.state, 'recorded');
-  assert.deepEqual([rec.result.outcome, rec.result.cause], ['held', 'no_progress']);
+  await silentTicks(dir, clock, over, 12, 25_000); // five times the old window, every signal flat
+  assert.ok(alive(a1.pgid), 'a silent drive is never signalled');
+  assert.equal(journal(dir).ops[a1.op_id].state, 'acted', 'still the same live op');
+  assert.equal(driveCount(dir, 'A'), 1, 'never relaunched beside it');
   assert.equal(journal(dir).blocked.A, undefined, 'never a Block');
-  const paced = (await tick(opts(dir), worldDeps(dir, over))).out.tickets.A;
-  assert.equal(paced.held, 'admission', JSON.stringify(paced));
-  assert.equal(paced.cause, 'no_progress');
-  assert.equal(driveCount(dir, 'A'), 1, 'paced: not relaunched inside the back-off');
-  clock.now += 61_000; await tick(opts(dir), worldDeps(dir, over));
-  await waitFor(() => driveCount(dir, 'A') === 2, 'the first paced retry ran');
-  await silentTicks(dir, clock, over, 4, 25_000); // observed, then cancelled again
-  const second = driveOps(dir, 'A').find((o) => o.op_id !== a1.op_id);
-  await waitFor(() => journal(dir).ops[second.op_id].state === 'recorded', 'the second stall cancelled');
-  // a stall of a drive that had already dispatched moved the engine's seq and is recorded `ran`: the next drive starts a NEW state chain, and the
-  // evidence must still be seen across it
-  const J = journal(dir); for (const o of Object.values(J.ops)) if (o.ticket === 'A' && o.op === 'drive') o.result = { ...o.result, outcome: 'ran' }; writeFileSync(journalFile(dir), JSON.stringify(J));
-  const S = readState(dir, 'A'); S.seq += 5; writeState(dir, 'A', S);
-  clock.now += 3_600_000; // the back-off is long over: the evidence, not the clock, decides now
-  const parked = (await tick(opts(dir), worldDeps(dir, over))).out.tickets.A;
-  assert.equal(parked.parked, 'no_progress', JSON.stringify(parked));
-  assert.equal(driveCount(dir, 'A'), 2, 'an equivalent third launch is not made');
-  const changed = await tick(opts(dir), worldDeps(dir, { ...over, fingerprint: () => 'fp-after-owner-change' }));
-  assert.notEqual(changed.out.tickets.A?.parked, 'no_progress', 'a changed input state launches again');
+  assert.ok(!a1.argv.includes('--after-stall'), 'no stall declaration exists any more');
 });
 
 test('ASTF-148: a drive that makes progress (CPU time, or an owned path) is never cancelled, however long; an unidentifiable group is never signalled whatever its silence', { skip: SKIP }, async (t) => {
@@ -1124,35 +1108,21 @@ test('ASTF-148: the REAL CPU signal of a live durable launch is flat while its w
   assert.notEqual([...readings][0], null);
 });
 
-test('ASTF-148: cancelling a stalled wrapped drive also cancels the detached group it started (nothing survives holding the run lock); the cancel is reconciled before any relaunch', { skip: SKIP }, async (t) => {
-  const dir = world(t, [{ key: 'A', behaviour: { drive: 'hang_detached' } }]);
+test('ASTF-215 (D10): a silent wrapped drive and the detached group it started both keep running; a silent review leg too, never failed or Blocked', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'A', behaviour: { drive: 'hang_detached' } }, { key: 'T1', phase: 'review_owed', behaviour: { slow: { primary: 'hang' } } }], { slots: 2 });
   const detachedPid = () => { try { return Number(readFileSync(join(dir, 'detached-A.pid'), 'utf8')); } catch { return null; } };
-  let child0 = null;
-  t.after(() => { killAll(dir); try { process.kill(child0 ?? detachedPid(), 'SIGKILL'); } catch { /* gone */ } });
-  const clock = { now: 5_000_000 };
-  const over = { now: () => clock.now, stallQuietMs: 60_000, fingerprint: () => 'fp' };
-  await tick(opts(dir), worldDeps(dir, over));
-  await waitFor(() => existsSync(join(dir, 'detached-A.pid')), 'detached child started');
-  const child = child0 = Number(readFileSync(join(dir, 'detached-A.pid'), 'utf8'));
-  const [a1] = driveOps(dir, 'A');
-  await tickUntilRecorded(dir, clock, over, a1.op_id, 'the silent drive was cancelled and recorded');
-  assert.ok(dead(a1.pgid), 'the cancelled drive group is gone (or only zombies) by the time it is recorded');
-  assert.ok(dead(child), 'so is the detached group it started (its own group: pgid = pid)');
-  assert.equal(journal(dir).ops[a1.op_id].result.cause, 'no_progress');
-});
-
-test('ASTF-148: a hung review leg is cancelled on its silence and retried on the provider pacing, never Blocked', { skip: SKIP }, async (t) => {
-  const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { slow: { primary: 'hang' } } }]);
-  t.after(() => killAll(dir));
+  t.after(() => { killAll(dir); try { process.kill(detachedPid(), 'SIGKILL'); } catch { /* gone */ } });
   const clock = { now: 5_000_000 };
   const over = { now: () => clock.now, stallQuietMs: 60_000, groupCpu: () => '1:0.01', fingerprint: () => 'fp' };
   await tick(opts(dir), worldDeps(dir, over));
+  await waitFor(() => existsSync(join(dir, 'detached-A.pid')), 'detached child started');
   await waitFor(() => count(dir, (e) => e.kind === 'agent' && e.leg === 'primary') >= 1, 'primary leg started');
+  const [a1] = driveOps(dir, 'A');
   const o1 = Object.values(journal(dir).ops).find((o) => o.spec_kind === 'agent' && /primary/.test(o.op_id));
-  await tickUntilRecorded(dir, clock, over, o1.op_id, 'the silent review leg was cancelled and recorded');
-  assert.ok(dead(o1.pgid), 'the cancelled review leg group is gone (or only zombies) by the time it is recorded');
-  const rec = journal(dir).ops[o1.op_id];
-  assert.deepEqual([rec.result.outcome, rec.result.cause], ['failed', 'no_progress']);
+  await silentTicks(dir, clock, over, 12, 25_000);
+  assert.ok(alive(a1.pgid) && alive(detachedPid()), 'the drive and its detached group are never signalled');
+  assert.ok(alive(o1.pgid), 'the review leg is never signalled');
+  assert.equal(journal(dir).ops[o1.op_id].state, 'acted', 'never recorded failed for silence');
   assert.equal(journal(dir).blocked.T1, undefined);
 });
 
@@ -2214,11 +2184,11 @@ test('wave validation: an unknown provider is refused before any effect; a missi
     assert.equal(effects(dir).length, 0);
     assert.equal((await sweep(opts(dir), worldDeps(dir))).code, 0, 'the sweep never stops enforcing on a route problem');
   }
-  // no second_opinion route: a task owed two reviews is Blocked before any reviewer launches; an explicit low + STANDARD task ships on one
+  // no second_opinion route: a task owed two reviews parks before any reviewer launches (ASTF-215); an explicit low + STANDARD task ships on one
   for (const routes of [[{ role: 'primary', provider: 'claude', model: 'claude-primary-5' }], null]) {
     const full = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes });
     const J = await settleAll(full);
-    assert.equal(J.blocked.T1?.code, 'second_opinion_route_missing', JSON.stringify(J.blocked));
+    assert.deepEqual([J.parked.T1?.code, J.blocked.T1], ['second_opinion_route_missing', undefined], JSON.stringify(J.blocked));
     assert.equal(agentLegs(full).length, 0, 'no reviewer launched');
     const l = classedWorld(t, { routes: routes ?? [{ role: 'primary', provider: 'claude', model: 'claude-primary-5' }] });
     assert.ok((await settleAll(l.dir)).ship_ready.T1, 'light ships with no second_opinion route');
@@ -2453,12 +2423,12 @@ test('ASTF-141: a usable second opinion never pins the review to an unavailable 
   assert.deepEqual(legs.sort(), ['primary claude', 'primary codex', 'second claude', 'second codex']);
 });
 
-test('an unmapped builder tier (provider-default) of a reviewer provider Blocks the ticket before any review leg, naming the fix', { skip: SKIP }, async (t) => {
+test('an unmapped builder tier (provider-default) of a reviewer provider parks the ticket before any review leg, naming the fix (ASTF-215: never a Block)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'review_owed' }, { key: 'T2', phase: 'review_owed' }, { key: 'T3' }], { routes: [CODEX_ROUTE, FABLE_ROUTE] });
   for (const [k, b] of [['T1', 'claude:provider-default'], ['T2', 'codex:provider-default']]) { const S = readState(dir, k); S.builders = [b]; writeState(dir, k, S); }
   const J = await settleAll(dir);
-  assert.equal(J.blocked.T1?.code, 'reviewer_independence_unmapped_builder');
-  assert.match(J.blocked.T1.reason, /modelMap/);
+  assert.deepEqual([J.parked.T1?.code, J.blocked.T1], ['reviewer_independence_unmapped_builder', undefined]);
+  assert.match(J.parked.T1.reason, /modelMap/);
   assert.equal(count(dir, (e) => e.ticket === 'T1' && e.kind === 'agent'), 0, 'T1: no review leg ran');
   // ASTF-141: an eligible configured alternate takes the ineligible first route's place
   assert.ok(J.ship_ready.T2, 'T2 is reviewed by the eligible alternate');
@@ -2466,7 +2436,7 @@ test('an unmapped builder tier (provider-default) of a reviewer provider Blocks 
   assert.ok(J.ship_ready.T3);
   const only = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [CODEX_ROUTE] });
   const So = readState(only, 'T1'); So.builders = ['codex:provider-default']; writeState(only, 'T1', So);
-  assert.equal((await settleAll(only)).blocked.T1?.code, 'reviewer_independence_unmapped_builder', 'no eligible second route at all');
+  assert.equal((await settleAll(only)).parked.T1?.code, 'reviewer_independence_unmapped_builder', 'no eligible second route at all');
   assert.equal(count(only, (e) => e.kind === 'agent'), 0);
   // only the reviewers ACTUALLY launched count: an unused Codex fallback never Blocks a ticket whose reviewers are independent
   const dir2 = world(t, [{ key: 'T1', phase: 'review_owed' }], { routes: [FABLE_ROUTE, CODEX_ROUTE] });
@@ -2487,11 +2457,12 @@ test('an unmapped builder tier (provider-default) of a reviewer provider Blocks 
   assert.equal(count(dir3, (e) => e.kind === 'agent' && e.provider === 'codex'), 0);
 });
 
-test('a fallback second opinion the gate refuses Blocks the ticket second_opinion_unavailable (never a permanent gate_refused park)', { skip: SKIP }, async (t) => {
+test('a fallback second opinion the gate refuses for independence parks second_opinion_unavailable naming the gate code and reasons (ASTF-215: never a Block, never fresh legs a new review could not change)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { second_provider: { codex: 'fail' }, 'gate review': 'refuse_claude_second' } }, { key: 'T2' }], { routes: [CODEX_ROUTE, FABLE_ROUTE] });
   const J = await settleAll(dir);
-  assert.equal(J.blocked.T1?.code, 'second_opinion_unavailable', JSON.stringify(J.blocked.T1));
-  assert.match(J.blocked.T1.reason, /reviewer_is_builder/);
+  assert.deepEqual([J.parked.T1?.code, J.blocked.T1], ['second_opinion_unavailable', undefined], JSON.stringify(J.blocked.T1));
+  assert.match(J.parked.T1.reason, /reviewer_is_builder/);
+  assert.equal(Object.values(J.ops).filter((o) => o.ticket === 'T1' && o.op === 'review' && o.result?.outcome === 'refused').length, 1, 'no fresh submission');
   assert.ok(J.ship_ready.T2);
 });
 
@@ -2859,13 +2830,13 @@ test('ASTF-139 supervised: a duplicate reviewer model is refused before ANY laun
   const same = [{ role: 'second_opinion', provider: 'claude', model: 'claude-strong-x' }]; // the primary runs claude:claude-strong-x
   const full = classedWorld(t, { cx: 'medium', routes: same });
   const J = await settleAll(full.dir);
-  assert.ok(J.blocked.T1, 'the ticket is blocked, not shipped');
+  assert.ok(J.parked.T1 && !J.blocked.T1, 'the ticket parks, not shipped');
   assert.equal(J.ship_ready.T1, undefined);
   assert.deepEqual(agentLegs(full.dir), [], 'no reviewer was launched');
   // the gate's own predicate: the same provider and model with a different suffix is the same reviewer, refused before any launch
   const suffixed = classedWorld(t, { cx: 'medium', routes: [{ role: 'second_opinion', provider: 'claude', model: 'claude-strong-x:relay' }] });
   const Js = await settleAll(suffixed.dir);
-  assert.equal(Js.blocked.T1?.code, 'second_opinion_not_distinct', JSON.stringify(Js.blocked));
+  assert.deepEqual([Js.parked.T1?.code, Js.blocked.T1], ['second_opinion_not_distinct', undefined], JSON.stringify(Js.blocked));
   assert.deepEqual(agentLegs(suffixed.dir), [], 'no reviewer was launched');
   const light = classedWorld(t, { routes: same });
   assert.ok((await settleAll(light.dir)).ship_ready.T1, 'one reviewer has no second to duplicate');
@@ -2881,7 +2852,7 @@ test('ASTF-139 supervised: a light task with findings goes through the existing 
 
 // ------------------------------------------------------------------------------------------------- ASTF-148 (follow-up): INIT, recurrence, per-node attribution
 
-test('ASTF-148: a hung INIT (no engine state exists yet) is cancelled on its silence, never Blocked, and re-initialized on the pacing', { skip: SKIP, timeout: 300000 }, async (t) => {
+test('ASTF-215 (D10): a hung INIT (no engine state exists yet) is never signalled for its silence, never Blocked; it stays the one live init op', { skip: SKIP, timeout: 300000 }, async (t) => {
   const { fx, deps, o, J } = initWorld(t);
   const clock = { now: 5_000_000 };
   const over = { ...deps, now: () => clock.now, stallQuietMs: 60_000, groupCpu: () => '1:0.01',
@@ -2892,68 +2863,11 @@ test('ASTF-148: a hung INIT (no engine state exists yet) is cancelled on its sil
   const first = await sup.tick(o, over);
   await waitFor(() => initOps(J).length === 1 && initOps(J)[0].pgid, `the init op was launched: ${JSON.stringify(first.out)}`);
   const i1 = initOps(J)[0];
-  await waitFor(async () => { clock.now += 25_000; await sup.tick(o, over); return J().ops[i1.op_id].state === 'recorded'; }, 'the silent init was cancelled and recorded', { every: 250 });
-  const rec = J().ops[i1.op_id];
-  assert.ok(dead(i1.pgid), 'its verified group is gone');
-  assert.deepEqual([rec.result.outcome, rec.result.cause], ['held', 'no_progress']);
+  for (let i = 0; i < 12; i++) { clock.now += 25_000; await sup.tick(o, over); }
+  assert.ok(alive(i1.pgid), 'never signalled');
+  assert.equal(J().ops[i1.op_id].state, 'acted');
+  assert.equal(initOps(J).length, 1, 'never a second init beside it');
   assert.deepEqual(J().blocked, {}, 'never a Block');
-  assert.equal(hasState(fx), false, 'nothing was initialized');
-  await sup.tick(o, over);
-  assert.equal(initOps(J).length, 1, 'paced: not re-initialized inside the back-off');
-  clock.now += 61_000;
-  await sup.tick(o, over);
-  await waitFor(() => initOps(J).length === 2, 'the paced re-init ran');
-});
-
-test('ASTF-148: a stall attributed to a worker node is not parked: the next drive declares the cancel to the engine (--after-stall), which counts it against that node and escalates; a stall with no node still parks', { skip: SKIP }, async (t) => {
-  const dir = world(t, [{ key: 'A', behaviour: { drive: 'hang' } }]);
-  t.after(() => killAll(dir));
-  const clock = { now: 5_000_000 };
-  const over = { now: () => clock.now, stallQuietMs: 60_000, groupCpu: () => '1:0.01', fingerprint: () => 'fp' };
-  await tick(opts(dir), worldDeps(dir, over));
-  await waitFor(() => driveCount(dir, 'A') === 1, 'A drive started');
-  const worker = (node) => { const S = readState(dir, 'A'); S.attempts = [{ attempt_id: 'att-1', kind: 'node', node, status: 'launched', pgid: driveOps(dir, 'A').at(-1).pgid, leader_start: driveOps(dir, 'A').at(-1).leader_start, out_file: join(dir, 'att.out') }]; writeState(dir, 'A', S); };
-  worker('x'); // the engine's own record: the live worker of the hung drive is node x (unverified here, so never signalled itself)
-  const stall = async (n) => {
-    const op = driveOps(dir, 'A').at(-1);
-    await tickUntilRecorded(dir, clock, over, op.op_id, `stall ${n} cancelled`);
-    assert.ok(dead(op.pgid)); return journal(dir).ops[op.op_id];
-  };
-  const first = await stall(1);
-  assert.deepEqual(first.result.no_progress.nodes, ['x'], 'the stall is attributed to its node');
-  clock.now += 61_000; await tick(opts(dir), worldDeps(dir, over));
-  await waitFor(() => driveCount(dir, 'A') === 2, 'the paced retry ran');
-  assert.ok(driveOps(dir, 'A').at(-1).argv.includes('--after-stall'), 'declared to the engine, which counts it against the node and routes the retry up');
-  assert.ok(!driveOps(dir, 'A')[0].argv.includes('--after-stall'), 'the first drive made no such declaration');
-  worker('x');
-  await stall(2);
-  clock.now += 3_600_000; // the back-off is long over: only the evidence decides
-  const again = (await tick(opts(dir), worldDeps(dir, over))).out.tickets.A;
-  assert.notEqual(again.parked, 'no_progress', `an equivalent stall of a worker node is the engine's to escalate and fail visibly, not the supervisor's to park: ${JSON.stringify(again)}`);
-  await waitFor(() => driveCount(dir, 'A') === 3, 'the third drive ran: the engine decides (a node that stalled at the top tier fails with node_failed)');
-  // a stall of a DIFFERENT node is not an equivalent one either, and a stall with no node at all (the engine itself, a runner) still parks
-  const third = driveOps(dir, 'A').at(-1);
-  await tickUntilRecorded(dir, clock, over, third.op_id, 'stall 3 cancelled'); // no live worker recorded this time: unattributed
-  const fourth = (await (async () => { clock.now += 3_600_000; await tick(opts(dir), worldDeps(dir, over)); await waitFor(() => driveCount(dir, 'A') === 4, 'fourth drive'); return driveOps(dir, 'A').at(-1); })());
-  await tickUntilRecorded(dir, clock, over, fourth.op_id, 'stall 4 cancelled'); // unattributed again, same input
-  clock.now += 3_600_000;
-  assert.equal((await tick(opts(dir), worldDeps(dir, over))).out.tickets.A.parked, 'no_progress', 'two equivalent unattributed stalls park');
-});
-
-test('ASTF-148: a descendant group that exits between the scan that found it and its stop does not abort the cancel (gone is not an unreadable process table)', { skip: SKIP }, async (t) => {
-  const dir = world(t, [{ key: 'A', behaviour: { drive: 'hang' } }]);
-  t.after(() => killAll(dir));
-  const clock = { now: 5_000_000 };
-  let root = null;
-  const ghost = 4_194_000; // a group that no longer exists
-  const over = { now: () => clock.now, stallQuietMs: 60_000, groupCpu: () => '1:0.01', fingerprint: () => 'fp',
-    descendantGroups: (g) => (g === root ? [ghost] : null) }; // the table lists the root's child group once; reading the vanished group afterwards finds no member
-  await tick(opts(dir), worldDeps(dir, over));
-  await waitFor(() => driveCount(dir, 'A') === 1, 'A drive started');
-  const [a1] = driveOps(dir, 'A'); root = a1.pgid;
-  await tickUntilRecorded(dir, clock, over, a1.op_id, 'the cancel completed despite the vanished descendant group');
-  assert.ok(dead(a1.pgid));
-  assert.equal(journal(dir).ops[a1.op_id].result.cause, 'no_progress');
 });
 
 test('ASTF-171: a crashed RCA call is made again; a repeat is a recorded Factory defect, never an unresolved op', { skip: SKIP }, async (t) => {

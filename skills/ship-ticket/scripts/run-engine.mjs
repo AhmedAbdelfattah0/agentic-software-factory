@@ -901,7 +901,7 @@ export async function drive(ctx) {
     const transient = verifyBinding(E);
     if (transient.length) return { ...view(E, transient), outcome: 'judgment' };
     await deliver(E);
-    const live = await reconcile(E, 0, { afterStall: ctx.afterStall ?? null });
+    const live = await reconcile(E, 0);
     transient.push(...drift(E));
     unitDrift(E);
     reconcileReviews(E); // idempotent: also recovers a crash between a unit re-check and its binding
@@ -1429,13 +1429,12 @@ export async function main(argv) {
     if (extra.length || !flags.repo || !flags.ticket || !flags.dag) throw new Error('Usage: run-engine.mjs preflight --repo <dir> --ticket <key> --dag <file> [--plan <file>]');
     return preflight({ repoRoot: resolve(flags.repo), ticket: flags.ticket, dagFile: resolve(flags.dag), ...(flags.plan ? { planFile: resolve(flags.plan) } : {}) });
   }
-  const allowed = ['repo', 'ticket', 'run-id', 'dag', 'until', 'node', 'transition', 'reason', 'input', 'unit', 'retire', 'from', 'deadlines', 'after-stall', 'review-routes', 'head'];
+  const allowed = ['repo', 'ticket', 'run-id', 'dag', 'until', 'node', 'transition', 'reason', 'input', 'unit', 'retire', 'from', 'deadlines', 'review-routes', 'head'];
   const unknown = Object.keys(flags).filter(k => !allowed.includes(k));
   if (unknown.length || !flags.repo || !flags.ticket || !flags['run-id'] || (cmd === 'gate') !== Boolean(flags.input)) throw new Error('Usage: run-engine.mjs init|status|drive|resume|mark|rebind|archive|adopt --repo <dir> --ticket <key> --run-id <id> [--dag <file>] [--until <node>] [--node <id> --transition <t> --reason <text>]\n       run-engine.mjs rebind --repo <dir> --ticket <key> --run-id <id> --reason <text>\n       run-engine.mjs archive ... [--retire true] | adopt ... --from <archive dir>\n       run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]');
   const ctx = { repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'],
     ...(flags.dag ? { dagFile: resolve(flags.dag) } : {}), ...(flags.until ? { until: flags.until } : {}),
-    ...(flags['review-routes'] && cmd === 'drive' ? { reviewRoutes: String(flags['review-routes']).split(',').filter(Boolean) } : {}),
-    ...(flags['after-stall'] && cmd === 'drive' ? { afterStall: new Set(String(flags['after-stall']).split(',').filter(Boolean)) } : {}) }; // ASTF-148: the supervisor cancelled this run's last drive as a confirmed stall
+    ...(flags['review-routes'] && cmd === 'drive' ? { reviewRoutes: String(flags['review-routes']).split(',').filter(Boolean) } : {}) };
   // ASTF-152: a state-changing command of a run a supervisor manages is refused unless the supervisor issued it (typed, names the holder)
   const held = supervisedRefusal({ repoRoot: ctx.repoRoot, ticket: ctx.ticket, runId: ctx.runId, cmd });
   if (held) {

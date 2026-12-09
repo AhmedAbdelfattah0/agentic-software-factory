@@ -196,7 +196,7 @@ test('execution rules: dependency trigger, blocked tickets, base drift, extended
   has(plan, 'Its state is `waiting` until the dependency holds for its `dep_mode` (merged into the required base, with its branch brought onto it by the supervisor; SHIP_READY or an unmerged SHIPPED never satisfies it)');
   has(sprint, 'Park the ticket and only the tickets that genuinely depend on it; continue independent tickets and waves whose prerequisites hold; never stop the whole sprint for one ticket.');
   has(sprint, 'Before execution, revalidate each affected ticket against the current base; routine rebasing and base synchronization are Factory-owned');
-  has(sprint, 'The second reviewer is unavailable only on an actual failure (non-zero exit, refusal, provenance mismatch, provider unavailability including a real 429 or quota reply, launch failure); once every approved route is unusable, the affected ticket alone is Blocked `second_opinion_unavailable`. Preserve progress, never bypass review, and continue independent permitted work.');
+  has(sprint, 'The second reviewer is unavailable only on an actual failure (non-zero exit, refusal, provenance mismatch, provider unavailability including a real 429 or quota reply, launch failure); once every approved route is unusable, the affected ticket alone parks `second_opinion_unavailable`. Preserve progress, never bypass review, and continue independent permitted work.');
 });
 
 test('extended-run preflight and cold resume', () => {

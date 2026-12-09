@@ -11,8 +11,8 @@
  * - reassess records what is owed (S.security.pending): an unclassified signal -> the supervisor records a factory deviation whose
  *   corrective work lists the signals (the builder classifies or declares a surface); ADD_CONTROLS -> a spec-writing deviation, then a
  *   deviation carrying `controls` (the addendum, fed into the same add-only securityEvents loop) and the implementation brief; the
- *   addendum's RED runs before the implementation. The same request recorded once with no progress Blocks the ticket
- *   (security_no_progress), never a routine owner line.
+ *   addendum's RED runs before the implementation. The same request recorded once with no progress parks the ticket
+ *   (security_no_progress, ASTF-215: never a Block), never a routine owner line.
  * - The original review of a policy-2 run with declarations or detected signals carries security_rows: one per declared surface,
  *   one per declared classification it used, and an `omissions` row on the implementation itself. A FAIL row needs a fix finding;
  *   it rejects that classification, or records an omission that ship-ready refuses (security_omission_open) until a later
@@ -514,7 +514,8 @@ async function supervise(t, fx) {
   };
   const until = async (done, max = 80) => { for (let i = 0; i < max && !done() && !Object.keys(Jd()?.blocked ?? {}).length; i++) await tick(); return done(); };
   const trail = () => J({ last: outs.slice(-4), blocked: Jd()?.blocked, ops: Object.values(Jd()?.ops ?? {}).map(o => [o.op, o.gen, o.state, o.result?.outcome, o.result?.code]).slice(-25) });
-  return { tick, until, Jd, trail };
+  const parked = () => outs.at(-1)?.tickets?.['T-1']?.parked ?? null; // ASTF-215: a no-progress stop is a park the tick names
+  return { tick, until, Jd, trail, parked };
 }
 const shipped = (fx) => runStateEvents(fx.planFile).some(e => e.event === 'SHIP_READY');
 
@@ -573,13 +574,13 @@ test('S2 supervised: the builder under-declares, the independent reviewer finds 
   rmSync(join(fx.root, 'fake-reviewer.cjs'), { force: true });
 });
 
-test('S3 supervised: a correction that changes nothing Blocks the ticket with evidence (security_no_progress), never a routine owner line', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+test('S3 supervised: a correction that changes nothing parks the ticket with evidence (security_no_progress, never a Block), never a routine owner line', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
   const fx = secRun(t);
   fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')), 'sec-classify-impl': {} });
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const { until, Jd, trail } = await supervise(t, fx);
-  assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 40), `blocked: ${trail()}`);
-  assert.equal(Jd().blocked['T-1'].code, 'security_no_progress', trail());
+  const { until, Jd, trail, parked } = await supervise(t, fx);
+  assert.ok(await until(() => parked() === 'security_no_progress', 40), `parked: ${trail()}`);
+  assert.deepEqual(Jd().blocked, {}, trail());
   assert.equal(fx.readState().deviations.filter(d => d.id.startsWith('sec-')).length, 1, 'the correction was recorded once');
 });
 
@@ -649,12 +650,12 @@ test('C1 supervised: a repository with no audit job gets composition and static 
   assert.deepEqual(Jd().blocked, {});
 });
 
-test('C2 supervised: a missing check nothing adds never ships; the ticket is Blocked with the evidence', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+test('C2 supervised: a missing check nothing adds never ships; the ticket parks with the evidence (never a Block)', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
   const fx = secRun(t, quiet, { runners: [], checks: ONLY_SECRETS });
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const { until, Jd, trail } = await supervise(t, fx);
-  assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 40), `blocked: ${trail()}`);
-  assert.equal(Jd().blocked['T-1'].code, 'security_no_progress', trail());
+  const { until, Jd, trail, parked } = await supervise(t, fx);
+  assert.ok(await until(() => parked() === 'security_no_progress', 40), `parked: ${trail()}`);
+  assert.deepEqual(Jd().blocked, {}, trail());
   assert.ok(!shipped(fx));
 });
 
@@ -869,12 +870,12 @@ test('C16 a mandatory verification that is missing is Not Verified and does not 
   assert.ok(!shipped(fx));
 });
 
-test('C15 supervised: a control correction that changes nothing Blocks the ticket with the evidence, never ships and never loops', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
+test('C15 supervised: a control correction that changes nothing parks the ticket with the evidence (ASTF-215: never a Block), never ships and never loops', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
   const fx = secRun(t, broken, { runners: [], checks: ALL_UNIT });
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const { until, Jd, trail } = await supervise(t, fx);
-  assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 80), `blocked: ${trail()}`);
-  assert.match(Jd().blocked['T-1'].code, /^proof_correction_no_/, trail());
+  const { until, Jd, trail, parked } = await supervise(t, fx);
+  assert.ok(await until(() => /^proof_correction_no_/.test(parked() ?? ''), 80), `parked: ${trail()}`);
+  assert.deepEqual(Jd().blocked, {}, trail());
   assert.ok(!shipped(fx));
 });
 

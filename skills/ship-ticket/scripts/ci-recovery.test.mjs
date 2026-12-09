@@ -240,7 +240,7 @@ function unit(t, { nodes = { a: { writes: ['a.txt'] } } } = {}) {
   const answer = (reply, extra = {}) => Object.assign(live(), { state: 'recorded', result: { outcome: 'ran', at: 0 }, reply, ...extra });
   /** One red head through to its outcome: diagnosis launched, answered with `reply`, then the correction (or a refusal). */
   const correct = async (head, log, reply, failed) => { const ev = red(head, log, failed); const first = await step(head, ev); if (!first.ci_diagnosis) return { first }; answer(reply); return { first, out: await step(head, ev), diag: live() }; };
-  return { doc, deviated, routed, red, step, answer, live, correct };
+  return { doc, deviated, routed, red, step, answer, live, correct, set newRun(v) { ctx.deps.newRun = v; } };
 }
 const H = (k) => String(k).repeat(40).slice(0, 40);
 const fix = (over = {}) => ({ class: 'implementation', cause: 'the adder is off by one', evidence: ['e'], paths: ['a.txt'], brief: 'make add() count the second item', ...over });
@@ -248,7 +248,7 @@ const RCA = { why_earlier_failed: 'both patched the symptom', changed_approach: 
 const LOG = 'not ok 1 - adds the second item\n  AssertionError: expected 2, got 1\n';
 const rep = (identity, same_approach, over = {}) => fix({ repeats: identity, same_approach, ...over });
 
-test('recurrence by identity (the engine\'s repeats/distinct convention): the candidates are all earlier CORRECTED attempts; a repeat keeps the identity whatever the log now shows, a distinct answer starts at 1 even on the same log; the 3rd occurrence of one approach needs the RCA; a changed approach starts a new run; a repeat after the RCA correction Blocks', async (t) => {
+test('recurrence by identity (the engine\'s repeats/distinct convention): the candidates are all earlier CORRECTED attempts; a repeat keeps the identity whatever the log now shows, a distinct answer starts at 1 even on the same log; the 3rd occurrence of one approach needs the RCA; a changed approach starts a new run; a repeat after the RCA correction parks (ASTF-215: never a Block)', async (t) => {
   const u = unit(t);
   const a = await u.correct(H(1), LOG, fix());
   assert.deepEqual([a.diag.identity, a.diag.occurrence, a.diag.run, a.out.ci_corrected], ['ci-111111111111', 1, 1, 'ci-111111111111']);
@@ -261,7 +261,7 @@ test('recurrence by identity (the engine\'s repeats/distinct convention): the ca
   const c1 = u.red(H(3), LOG);
   await u.step(H(3), c1);
   u.answer(rep('ci-111111111111', true));
-  assert.deepEqual([(await u.step(H(3), c1)).blocked?.code, u.live().run], ['ci_recovery_no_progress', 3], 'the 3rd without a changed approach Blocks');
+  assert.deepEqual([(await u.step(H(3), c1)).parked, u.live().run, u.doc.blocked.T1], ['ci_recovery_no_progress', 3, undefined], 'the 3rd without a changed approach parks, never a journal Block');
   // the same 3rd with an RCA is corrected, and the RCA rides in the deviation
   const v = unit(t);
   await v.correct(H(1), LOG, fix());
@@ -271,13 +271,17 @@ test('recurrence by identity (the engine\'s repeats/distinct convention): the ca
   // the same log but judged a DISTINCT failure: a new identity from occurrence 1, no RCA carried
   const d = await v.correct(H(4), LOG, fix({ distinct: true, rca: RCA }));
   assert.deepEqual([d.diag.identity, d.diag.occurrence, d.out.ci_corrected, v.deviated[3].rca], ['ci-444444444444', 1, 'ci-444444444444', undefined]);
-  // a repeat of the identity whose RCA correction was made: Blocked, whatever the approach
+  // a repeat of the identity whose RCA correction was made: parked, whatever the approach
   const e1 = v.red(H(5), LOG);
   await v.step(H(5), e1);
   v.answer(rep('ci-111111111111', false));
   const e = await v.step(H(5), e1);
-  assert.equal(e.blocked?.code, 'ci_recovery_no_progress');
-  assert.match(e.blocked.reason, /ci-111111111111 recurred after its root-cause correction/);
+  assert.deepEqual([e.parked, v.doc.blocked.T1], ['ci_recovery_no_progress', undefined]);
+  assert.match(e.reason, /ci-111111111111 recurred after its root-cause correction/);
+  v.newRun = true; // the operator's entry: the exact head's CI is read again, never decided from the cached red evidence
+  assert.deepEqual(await v.step(H(5), e1), { ci_recheck: 'resume', rechecked: true });
+  v.newRun = false;
+  assert.equal((await v.step(H(5), e1)).parked, 'ci_recovery_no_progress', 'a later tick parks on the same evidence again');
   // a changed approach (same_approach: false) starts a new run of one approach (the engine's findingRecurrence), the identity keeps counting
   const w = unit(t);
   await w.correct(H(1), LOG, fix());
@@ -290,7 +294,7 @@ test('recurrence by identity (the engine\'s repeats/distinct convention): the ca
   assert.deepEqual([g.diag.identity, g.diag.occurrence, g.diag.run, w.deviated.at(-1).rca?.remedy], ['ci-111111111111', 5, 3, RCA.changed_approach]);
 });
 
-test('diagnosis replies: a provider error envelope (exit 0) is a provider failure (the route cools, an alternate is launched), never an unreadable reply; an unreadable reply is retried; the same FIELD defect twice Blocks whatever its wording, different fields keep being retried; replies without a recorded field code never compare equal', async (t) => {
+test('diagnosis replies: a provider error envelope (exit 0) is a provider failure (the route cools, an alternate is launched), never an unreadable reply; an unreadable reply is retried; the same FIELD defect twice parks (never a Block; the next operator run asks again) whatever its wording, different fields keep being retried; replies without a recorded field code never compare equal', async (t) => {
   const u = unit(t);
   await u.correct(H(9), LOG, fix()); // a corrected earlier attempt: the next red of `test` must answer the identity judgment
   const ev = u.red(H(1), LOG);
@@ -308,7 +312,9 @@ test('diagnosis replies: a provider error envelope (exit 0) is a provider failur
   assert.deepEqual(u.doc.blocked, {});
   u.answer(rep('ci-unknown', true)); // the identity field again, in other words
   const b = await u.step(H(1), ev);
-  assert.equal(b.blocked?.code, 'ci_diagnosis_unreadable');
+  assert.deepEqual([b.parked, u.doc.blocked], ['ci_diagnosis_unreadable', {}]);
+  u.newRun = true; // ASTF-215: the operator's entry (`run`) asks once more
+  assert.ok((await u.step(H(1), ev)).ci_diagnosis, 'asked again on the next run');
   // older records: an unreadable reply recorded without a field code, twice, beside a provider failure, is retried, never Blocked
   const o = unit(t);
   const ev2 = o.red(H(2), LOG);

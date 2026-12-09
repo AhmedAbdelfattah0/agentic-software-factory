@@ -503,7 +503,7 @@ it writes itself: an unclassified signal or a format-3 inventory gap gets correc
 under `controls`), then a deviation carrying `controls` (an addendum applied by the same add-only rules as
 `SECURITY_ADDENDUM`, accepted only for pairs the reassessment of the current candidate owes: `addendum_not_owed`) with the
 implementation brief; an open omission no declared surface covers gets corrective work that declares the boundary. The addendum's RED runs before the implementation, then reassess, proof and review. The same
-request after a reassessment that saw its work is no progress: the ticket is Blocked with the evidence
+request after a reassessment that saw its work is no progress: the ticket parks with the evidence
 (`security_no_progress`). A declared surface outside the Design Contract is still a REAPPROVAL basis, the owner's.
 
 ### 7b. Mandatory checks beyond the control pairs (ASTF-165)
@@ -518,7 +518,7 @@ A run initialized with this rule (policy 2) owes a source for all three:
 - A category with no source is `security_check_missing` at `gate reassess`. So is a not-applicable `sca` once a dependency
   manifest changed. The supervisor records a factory deviation: the builder writes a test that runs the project's tool and
   declares it as `security.checks: [{ category, specs: [{ file, name }] }]`. A formatted test command must run that file.
-  A correction that adds nothing Blocks the ticket (`security_no_progress`). No owner line is needed.
+  A correction that adds nothing parks the ticket (`security_no_progress`). No owner line is needed.
 - Every review judges `check:sca`, `check:secrets` and `check:sast`: does what runs really perform that verification, or is
   the reason true? A rejected source never answers again.
 - `gate ship-ready` refuses `security_check_unproven` unless each category is `verified` in the candidate's own proof or

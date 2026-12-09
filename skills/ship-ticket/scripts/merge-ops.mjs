@@ -157,7 +157,6 @@ export const INPUT_SCHEMA = 'ship-ticket-merge-input-v2'; // v2 (ASTF-154): no `
 export const RESULT_SCHEMA = 'ship-ticket-merge-result-v1';
 export const ORIGIN = 'https://api.github.com';
 export const GH_READ_TIMEOUT_MS = 60 * 1000;
-export const MERGE_CALL_TIMEOUT_MS = 120 * 1000;
 /** Engine risk labels (harness.mjs RISK_EVIDENCE keys) that imply an AC1 sensitive class. Exact table; any other label maps to none. */
 export const RISK_LABEL_CLASSES = Object.freeze({ payments: 'payments', migration: 'migrations', schema: 'migrations', tenancy: 'rls' });
 const SHA40 = /^[0-9a-f]{40}$/;
@@ -1021,7 +1020,9 @@ export async function runMerge(input, inputFile, io = {}) {
   // every condition holds now: the ONE merge command, once, after the durable marker
   writeMarker(markerOf(inputFile));
   const [owner, name] = input.repo.split('/');
-  const r = gh(mergeArgv({ number: input.number, repo: input.repo, method, head: input.head_sha }), MERGE_CALL_TIMEOUT_MS);
+  // ASTF-215 (D10): the merge MUTATION has no wall-clock ceiling (0: never killed for elapsed time); a slow one runs in this detached child
+  // (never under the journal lock), its claim keeps a same-base sibling waiting visibly, and reconcileMerge decides any uncertain outcome
+  const r = gh(mergeArgv({ number: input.number, repo: input.repo, method, head: input.head_sha }), 0);
   const sha = await reconcileMerge(ghClient(gh), owner, name, input.number, input.head_sha, logger);
   if (sha) return res({ acted: true, outcome: 'merged', merge_commit_sha: sha, method, exit: r.status, failures: [] });
   const after = readValidated(gh, 'pull', `repos/${input.repo}/pulls/${input.number}`);

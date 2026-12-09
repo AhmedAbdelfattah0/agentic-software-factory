@@ -1106,7 +1106,7 @@ test('ASTF-135 C3: a planning challenge answered on the old base is never record
   assert.ok(used && used.seq_at >= w.S().succession.generations.at(-1).at_seq, 'the recorded answer was asked after the move, of the candidate on the new base');
 });
 
-for (const [what, reply, told] of [['is prose', 'I agree with the plan.', /previous reply could not be read/], ['misses the contract', { verdict: 'AGREE' }, /previous reply did not answer the contract/]]) test(`ASTF-200 (BRD 17.4): a planning challenger whose reply ${what} is told why, asked three times, then the ticket is Blocked`, { skip: SKIP, timeout: 900000 }, async (t) => {
+for (const [what, reply, told] of [['is prose', 'I agree with the plan.', /previous reply could not be read/], ['misses the contract', { verdict: 'AGREE' }, /previous reply did not answer the contract/]]) test(`ASTF-200 (BRD 17.4): a planning challenger whose reply ${what} is told why, asked three times, then the ticket parks (ASTF-215: never a Block) and the next operator run asks again`, { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = driftWave(t);
   let now = Date.now(); w.deps.now = () => (now += 60_000);
   await w.run(() => w.S().nodes.a.state === 'done', 12);
@@ -1114,11 +1114,15 @@ for (const [what, reply, told] of [['is prose', 'I agree with the plan.', /previ
   const line = `risk-floor: floor=STANDARD; classes=none; claimed=STANDARD; ai=STANDARD; final=STANDARD; paths=1; matched=0; base=${at}; head=planned; declaration=none`;
   writeFileSync(w.fx.stateFile(), JSON.stringify({ ...w.S(), classification: { complexity: 'medium', severity: 'STANDARD', base: at, line, debate_attested: false } }));
   w.art('rca-rca', reply);
-  await w.run((J) => Boolean(J.blocked['T-1']), 30);
-  assert.equal(w.J().blocked['T-1'].code, 'planning_challenge_unreadable', JSON.stringify(w.J().blocked));
-  const legs = Object.values(w.J().ops).filter((x) => x.op === 'challenge');
-  assert.deepEqual(legs.map((o) => told.test(readFileSync(o.files.prompt, 'utf8'))), [false, true, true]);
+  await w.run((J, out) => Boolean(J.blocked['T-1']) || out?.tickets?.['T-1']?.parked === 'planning_challenge_unreadable', 30);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  const legs = () => Object.values(w.J().ops).filter((x) => x.op === 'challenge');
+  assert.deepEqual(legs().map((o) => told.test(readFileSync(o.files.prompt, 'utf8'))), [false, true, true]);
   assert.equal(w.S().challenges, undefined);
+  w.deps.newRun = true; // an operator `run`
+  await w.run(() => true, 1);
+  delete w.deps.newRun;
+  assert.equal(legs().length, 4, 'asked once more on the next run');
 });
 
 
