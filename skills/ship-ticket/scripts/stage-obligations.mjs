@@ -323,7 +323,7 @@ function isCheck(check, name, matrix) {
  * pull-request (or merge-queue) workflow job names, or its check is such a job's id or name. A job conditioned onto a branch,
  * tag or non-pull-request event is a later stage. What those workflows cannot show (a remote reusable workflow, a computed
  * environment, unreadable jobs) is `stage_availability_unknown`, never absent. Returns { code, message } or null.
- * An environment those workflows run that the plan's `stages` omit is `stage_omitted`, deferral or not. Bound: workflow files only
+ * An environment those workflows run that the plan's `stages` omit is `stage_omitted`, deferral or not; a computed, aliased or remote-workflow environment is not shown, so it is not detected as omitted. Bound: workflow files only
  * (no other CI system), and a plan name that matches no workflow name is taken as declared (CI still gates the merge on every check).
  */
 export function availabilityRefusal(policy, repoRoot, base = null) {
@@ -339,8 +339,8 @@ export function availabilityRefusal(policy, repoRoot, base = null) {
   const present = policy.deferred.filter(d => has(seen.environments, d.stage) || has(seen.environments, d.environment) || [...seen.checks].some(n => isCheck(policy.rows.find(r => r.id === d.row).check.trim().toLowerCase(), n, seen.matrices.has(n))));
   if (present.length) return { code: 'stage_deferral_invalid', message: `row(s) ${present.map(d => `${d.row} (${d.stage})`).join(', ')}: the project's pull-request workflows run this stage or check, so it is verified before merge, never deferred` };
   // ASTF-151: an environment a pull-request job runs is a stage that exists in this run, so the plan must name it (omitting it blocks)
-  const omitted = [...seen.environments].filter(e => !/^[*&]|\$\{\{/.test(e) && !policy.stages.some(s => s.trim().toLowerCase() === e));
-  if (omitted.length) return { code: 'stage_omitted', message: `the project's pull-request workflows run the stage(s) ${omitted.join(', ')}, which the plan's stages leave out: declare them in stages (CI verifies them before the merge)` };
+  const omitted = [...seen.environments].filter(e => !/^[*&]/.test(e) && !policy.stages.some(s => s.trim().toLowerCase() === e));
+  if (omitted.length) return { code: 'stage_omitted', message: `the project's pull-request workflows run the stage(s) ${omitted.join(', ')}, which the plan's stages leave out: declare them in the plan's stages (CI verifies them before the merge; a change to the approved line needs re-approval)` };
   if (policy.deferred.length && seen.unknown.length) return { code: 'stage_availability_unknown', message: `cannot tell which stages the pull-request workflows run: ${[...new Set(seen.unknown)].join('; ')}` };
   return null;
 }
