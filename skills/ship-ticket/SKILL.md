@@ -1018,18 +1018,23 @@ message look like completion.
 
 ## Resume
 
-- **Reopened session** (BRD 18.3): the earlier session ended and the user has not
-  said to resume. First run `run-engine.mjs list --repo <repo>` (read-only; for a
-  plan approved but never started by any `run`, read its RUN-STATE). Tell the user in plain language what
-  is unfinished, then **WAIT_FOR_USER** for an explicit resume. Start no `run`, edit
-  nothing and change nothing outside until then. A request that itself says to
-  resume or continue that work is the resume. Never ask them to repeat the task or
+- **Reopened session** (BRD 18.3, ASTF-218): a reopened session reports the state.
+  First run `run-engine.mjs list --repo <repo>` and `supervisor.mjs status --wave <manifest>`
+  (both read-only; for a plan approved but never started by any `run`, read its RUN-STATE)
+  and tell the user in plain language what is unfinished. If an owner stop is recorded
+  (`owner_stop` in the status: the owner ran `supervisor.mjs stop` or pressed Ctrl-C in
+  `run`), **WAIT_FOR_USER**: start no `run`, edit nothing and change nothing outside until
+  the owner asks to resume. Otherwise the work is already resuming: report, never wait. A
+  crash, an interrupted process or a reboot is no stop: the wave's LaunchAgents (registered
+  by `run`, macOS) tick it at the next interval, or at login after a reboot. Where `run`
+  reported `auto_resume` other than `registered` or `already_registered` (another OS, a
+  launchctl failure), run the wave again yourself. Never ask the user to repeat the task or
   to approve an approved plan again.
 - **Active execution** (BRD 18.4): a lost notification, a context compaction, an
   interrupted subagent or process inside the session that is already executing is
   recovered at once, with no question.
 - To resume: run `supervisor.mjs run --wave <manifest>` again (the command `list`
-  prints). It reconciles the journal, the engine state, Git, the PR, CI and delivery,
+  prints); it also clears a recorded owner stop. It reconciles the journal, the engine state, Git, the PR, CI and delivery,
   reuses approvals and completed work, never starts a second writer, repeats no
   stage and reports every ticket's state ([references/sprint.md](references/sprint.md)
   "Operator view").

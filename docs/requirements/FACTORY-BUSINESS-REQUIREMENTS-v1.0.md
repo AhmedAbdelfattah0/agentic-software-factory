@@ -1781,7 +1781,9 @@ When the user reopens the Factory after a previous session ended, the Factory mu
 
 It must display a readable summary of the previous state.
 
-The Factory must wait for a simple explicit resume instruction before continuing that previous execution.
+Previously authorized work interrupted by an unexpected crash, a process interruption or a machine reboot must resume automatically, without waiting for the user (Product Owner decision, ASTF-218).
+
+The Factory must wait for a simple explicit resume instruction only when the owner intentionally stopped that execution; the stop is respected until the owner requests resumption.
 
 The user must not be required to repeat the original task descriptions or approve already approved plans again.
 
