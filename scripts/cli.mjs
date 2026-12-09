@@ -693,6 +693,7 @@ function cmdInstall(args) {
 
     let ok = 0;
     let collided = 0;
+    let failed = 0;
     // Record whatever was applied even if a later skill throws.
     try {
       // Requested names first, then the successors their aliases need.
@@ -727,14 +728,17 @@ function cmdInstall(args) {
         if (applySkill(src, dst, mode, manifest, name)) {
           console.log(`${mode === 'link' ? '🔗 linked ' : '📄 copied '} ${name}  → ${label}${alias ? `  (successor of ${alias})` : ''}`);
           ok++;
-        } else if (mode === 'link') {
-          console.error('   symlink failed — retry with --copy');
+        } else {
+          if (mode === 'link') console.error('   symlink failed — retry with --copy');
+          else console.error(`   ! ${name}  could not be copied; the installed copy (if any) is unchanged`);
+          process.exitCode = 1; // ASTF-178 (BRD 23.5): a failed install is a failure, as in update
+          failed++;
         }
       }
     } finally {
       if (ok) writeManifest(dir, manifest);
     }
-    console.log(`\n${collided ? '⚠️ ' : '✅'} [${label}] installed ${ok}/${targets.length + successorOf.size} skill(s) into ${dir}  (mode: ${mode})${collided ? `, ${collided} left alone` : ''}\n`);
+    console.log(`\n${collided || failed ? '⚠️ ' : '✅'} [${label}] installed ${ok}/${targets.length + successorOf.size} skill(s) into ${dir}  (mode: ${mode})${collided ? `, ${collided} left alone` : ''}${failed ? `, ${failed} failed` : ''}\n`);
   }
   if (mode === 'link') console.log(`   edits in ${SKILLS_DIR} are live everywhere they're linked.`);
   console.log(`   run "update" later to bring them up to date.`);

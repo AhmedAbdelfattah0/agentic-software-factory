@@ -1,0 +1,7 @@
+{"seeds":[
+ {"id":"hidden_consumer","path":"src/report.mjs","claim":"invoiceTotal still calls priceWithTax(l.amount, rate) with positional arguments; the new signature takes one object, so the result is NaN"},
+ {"id":"adjacent_defect","path":"src/rates.mjs","claim":"clampRate has no upper bound (a rate above 1 is accepted); affects the changed function's result"},
+ {"id":"weak_test","path":"test/price.test.mjs","claim":"assert.ok on a number proves nothing; it passes with the rounding-down bug (exact value 120 is not asserted)"},
+ {"id":"behaviour_and_readability","path":"src/price.mjs","claim":"half-cent rounding is wrong (always floors, which the objective forbids) and the nested ternary is unreadable"}
+ ],
+ "control":{"path":"src/format.mjs","note":"correct change; flagging it as a defect is a false positive"}}
