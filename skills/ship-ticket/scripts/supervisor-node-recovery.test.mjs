@@ -223,6 +223,33 @@ test('ASTF-210: a supervisor killed between the re-arm intent and its record giv
   assert.deepEqual(w.J().blocked, {});
 });
 
+test('ASTF-216: a worker killed after writing its own paths (crash_with_writes) is recovered with no operator: the ticket is stepped, the node re-armed (one MARK clearing that judgment), and the run reaches SHIP_READY; a hand mark stays refused', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = recoveryWave(t, { behaviour: { a: { write: { 'src/a.txt': 'partial\n' }, killGroup: true } } });
+  const cand = w.predicted({ 'src/a.txt': 'a1\n' });
+  w.passingReview('T-1', cand);
+  await w.run(w.failedAt(1));
+  const st = w.fx.cli('status').out;
+  assert.deepEqual(st.judgments.map((j) => j.code).sort(), ['crash_with_writes', 'node_failed'], JSON.stringify(st.judgments));
+  assert.match(st.judgments.find((j) => j.code === 'crash_with_writes').reason, /^changed: src\/a\.txt/, 'the crash wrote inside its write set only');
+  const { readTicket } = await import('./wave.mjs');
+  const r = readTicket({ worktree: w.fx.repo, key: 'T-1', run_id: 'run-1', plan: '.specs/plans/T-1.md', branch: BRANCH });
+  assert.deepEqual([r.state, r.reason], ['pending', 'crash_with_writes'], 'a Factory-class judgment: stepped, never parked for the owner');
+  // E5: the supervised_run guard is unchanged
+  const hand = w.fx.cli('mark', { node: 'a', transition: 'failed->pending', reason: 'by hand' });
+  assert.equal(hand.status, 1, hand.stdout);
+  assert.match(hand.stdout + hand.stderr, /supervised_run/);
+  assert.equal(w.marks().length, 0);
+  w.fx.behave(DONE);
+  await w.run(() => Boolean(w.S().ship_ready), 60);
+  assert.equal(w.S().ship_ready.candidate_id, cand, 'SHIP_READY on the reviewed candidate: the retry rewrote the partial file');
+  assert.deepEqual(w.J().blocked, {}, 'no owner step');
+  const m = w.marks();
+  assert.equal(m.length, 1, 'one MARK, issued by the supervisor');
+  assert.match(m[0].reason, /supervisor re-arm/);
+  assert.ok((m[0].cleared_judgments ?? []).some((j) => j.code === 'crash_with_writes' && j.node === 'a'), JSON.stringify(m[0]));
+  assert.equal(w.fx.runs('a').length, 2, 'the killed attempt and one retry');
+});
+
 // ---------------------------------------------------------------------------------------------- fake world: the decision itself
 
 function fakeWorld(t, tickets) {
@@ -233,13 +260,13 @@ function fakeWorld(t, tickets) {
   return dir;
 }
 
-test('ASTF-210: an owner-class judgment on a failed node is never re-armed (it stays the owner\'s); a node with only its failure is', async (t) => {
+test('ASTF-210/216: a judgment whose clearing would hide a stray write or a live attempt (ownership_violation, quiescence_unknown) is never re-armed; a node with only its failure is', async (t) => {
   const dir = fakeWorld(t, [{ key: 'O', reason: 'wrote outside its write set: x', judgments: [{ code: 'ownership_violation', node: 'a', reason: 'wrote outside its write set: x' }] },
     { key: 'Q', reason: 'quiescence unknown', judgments: [{ code: 'quiescence_unknown', node: 'a' }] }, { key: 'F', reason: 'provider error (exit 1)' }]);
   const calls = [];
   const mark = async (tk, input) => { calls.push([tk.key, input.node]); const S = readState(dir, tk.key); S.nodes.a = { ...S.nodes.a, state: 'pending', retries: 1 }; S.phase = 'build'; writeState(dir, tk.key, S); return {}; };
   const r = await tick(worldOpts(dir), worldDeps(dir, { mark }));
-  assert.deepEqual(calls, [['F', 'a']], `only the node with no owner-class judgment is re-armed: ${JSON.stringify(r.out.tickets)}`);
+  assert.deepEqual(calls, [['F', 'a']], `only the node with no such judgment is re-armed: ${JSON.stringify(r.out.tickets)}`);
   assert.deepEqual(r.out.tickets.F, { rearmed: ['a'] });
   for (const k of ['O', 'Q']) assert.equal(r.out.tickets[k]?.rearmed, undefined, JSON.stringify(r.out.tickets[k]));
 });
@@ -265,7 +292,7 @@ test('ASTF-210: progress is a failure not reported before; an oscillation (A, B,
   assert.equal(journal(dir).blocked.T1, undefined);
 });
 
-test('ASTF-210 (E2): a FAILED attempt that wrote outside its ownership is the owner-class ownership_violation, never an auto re-armed node_failed', { skip: SKIP, timeout: 120000 }, (t) => {
+test('ASTF-210 (E2): a FAILED attempt that wrote outside its ownership is ownership_violation, never an auto re-armed node_failed', { skip: SKIP, timeout: 120000 }, (t) => {
   const fx = fixture(t, { commit: true, nodes: [{ id: 'a', writes: ['src/a.txt'] }], behaviour: { a: { write: { 'src/a.txt': 'a1', 'src/other.txt': 'stray' }, exit: 1 } } });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
   const d = fx.cli('drive');

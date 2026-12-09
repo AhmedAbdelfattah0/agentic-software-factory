@@ -109,7 +109,7 @@ import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
-import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap, releasedTickets, DEFAULT_STATE_DIR } from './wave.mjs';
+import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap, releasedTickets, DEFAULT_STATE_DIR, ownerJudgment } from './wave.mjs';
 import { readRun, nextStep, ARTIFACT_REFUSALS, PROOF_RED } from './engine-accepted.mjs';
 import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
@@ -382,6 +382,14 @@ export function markViaEngine(t, { node, reason }, { run = spawnSync, timeout = 
   throw coded(out.code, out.message ?? `run-engine mark exited ${r.status}`);
 }
 const REARM_OP = 'rearm';
+/**
+ * ASTF-216 (BRD 17.3, 18.4): the Factory-class judgments a re-arm resolves (the engine's `mark` clears the node's judgments). Only a
+ * worker that died after writing INSIDE its write set (engine-attempts.mjs: `crash_with_writes` with `ownership: 'inside'`, judged by `owns`): its
+ * partial writes are its own paths, which the retry owns. Never one whose clearing would hide something: a crash that wrote outside
+ * its write set, an `ownership_violation` or an `ownership_unavailable` (the retry's pre-snapshot would take the stray writes for the
+ * existing tree), or a `quiescence_unknown` (the attempt may still run). Those stay judged: the ticket is stepped and parks on them.
+ */
+const rearmable = (j) => j?.code === 'crash_with_writes' && j.ownership === 'inside'; // the engine's structured verdict; an older record without one stays parked
 const REARM_TRANSIENT = new Set(['lock_held', 'lock_timeout', 'mark_interrupted']);
 /** ASTF-210: a re-arm whose MARK the engine committed (the node left `failed`, or was marked since: its retries moved) is recorded, never made again. */
 function rearmTookEffect(S, o) {
@@ -389,8 +397,8 @@ function rearmTookEffect(S, o) {
   return Boolean(n) && (n.state !== 'failed' || (n.retries ?? 0) > o.retries);
 }
 /**
- * ASTF-210 (BRD 17.3, 17.4, 21.6): a node that ended `failed` with no owner-class judgment on it (an environment not prepared, a
- * provider error, a blocker the worker reported) is re-armed by the supervisor with the engine's own `mark failed->pending`, under the
+ * ASTF-210 (BRD 17.3, 17.4, 21.6): a node that ended `failed` with no judgment on it but its failure (an environment not prepared, a
+ * provider error, a blocker the worker reported) or only a `rearmable` one (ASTF-216: a worker killed after writing its own paths) is re-armed by the supervisor with the engine's own `mark failed->pending`, under the
  * supervisor's authority (a journaled call, reconciled from the engine state, so a crash gives exactly one MARK). The retry is routed
  * up a tier by the engine (`unsuccessful`) and is told how the previous attempt ended. Progress is the proof correction's rule: a
  * failure this node has not reported before is progress; a reason seen before (a repeat, or an oscillation) is not. After two
@@ -399,7 +407,8 @@ function rearmTookEffect(S, o) {
  */
 async function rearmStep(J, ctx, t, S) {
   if ((S.authority?.untrusted ?? []).length) return null; // E5: an untrusted authority line is the owner's stop, never re-armed past
-  const judged = new Set((S.judgments ?? []).map((j) => j?.node));
+  if ((S.judgments ?? []).some((j) => ownerJudgment(j?.code))) return null; // E5 (ASTF-216): nor any owner-class judgment of the run
+  const judged = new Set((S.judgments ?? []).filter((j) => !rearmable(j)).map((j) => j?.node));
   const failed = Object.entries(S.nodes ?? {}).filter(([id, n]) => n?.state === 'failed' && !judged.has(id) && !n.unit_check_failed && !n.deviation_request).map(([id]) => id).sort();
   // an operator `run` allows one more re-arm of this ticket's parked nodes (J.doc.rearm_allow, kept until this step uses it)
   const allow = J.doc.rearm_allow?.[t.key] === true;
