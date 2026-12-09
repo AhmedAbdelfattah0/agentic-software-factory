@@ -1454,9 +1454,16 @@ async function factoryDeviation(J, ctx, t, S, id, node, text, reason) {
  */
 const neverStarted = (x) => x.class === 'infrastructure';
 const startCode = (x) => x.spawn_error ?? /^command failed to start \((\w+)\)/.exec(x.error ?? '')?.[1] ?? null;
-function repoStart(S, x) {
+/** The path the runner resolves (a path with a separator is relative to the worktree) lies inside the worktree, symlinks that stay inside included. */
+function inWorktree(t, cmd) {
+  const real = (p) => { try { return realpathSync(p); } catch { return p; } };
+  const rel = relative(real(t.worktree), real(resolve(t.worktree, cmd)));
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+function repoStart(t, S, x) {
   const cmd = S.config.testCommands?.[x.name]?.cmd;
-  return neverStarted(x) && ['ENOENT', 'ENOTDIR', 'EACCES', 'ENOEXEC'].includes(startCode(x)) && typeof cmd === 'string' && /[\\/]/.test(cmd) && !isAbsolute(cmd);
+  return neverStarted(x) && ['ENOENT', 'ENOTDIR', 'EACCES', 'ENOEXEC'].includes(startCode(x)) && typeof cmd === 'string'
+    && (process.platform === 'win32' ? /[\\/]/ : /\//).test(cmd) && !isAbsolute(cmd) && inWorktree(t, cmd);
 }
 /**
  * ASTF-205: a start failure no code change answers, retried like any environmental failure, then held until an operator `run`, the
@@ -1472,22 +1479,33 @@ export async function startStep(J, ctx, t, S, key, rerun) {
     if (r?.launched) { (J.doc.start_reruns ??= {})[id] = done + 1; await J.commit(); }
     return r;
   }
-  const what = f.failed.map((x) => `${x.name} ${JSON.stringify(S.config.testCommands?.[x.name]?.cmd ?? null)}: ${x.error ?? x.spawn_error ?? x.error_code}`).join('; ');
-  return { parked: 'proof_command_unavailable', reruns: done, reason: `a mandatory check cannot start (${what}). Make that command executable on this host, then run again. Delivery stays blocked until it has run and passed.` };
+  return unavailable(S, f, done);
 }
+const unavailable = (S, f, reruns) => {
+  const what = f.failed.map((x) => `${x.name} ${JSON.stringify(S.config.testCommands?.[x.name]?.cmd ?? null)}: ${x.error ?? x.spawn_error ?? x.error_code}`).join('; ');
+  return { parked: 'proof_command_unavailable', reruns, reason: `a mandatory check cannot start (${what}). Make that command executable on this host, then run again. Delivery stays blocked until it has run and passed.` };
+};
 /**
  * ASTF-126 (BRD 9.5, 11.1, 17.10): a pre-review proof that RAN and failed is corrected by the Factory before any reviewer is
  * dispatched, through the same technical deviation; the changed candidate is proved again. A correction that changed nothing leaves
  * the same failure of the same code, so the ticket Blocks with it (a transient failure takes a proof_diagnosis, never a blind re-run).
  * Null when no verification failure of this code stands (the engine's own stop applies).
  */
-async function proofCorrectionStep(J, ctx, t, S, key) {
+async function proofCorrectionStep(J, ctx, t, S, key, rerun) {
   const failures = S?.proof_failures ?? [];
   if (!PROOF_RED.has(key.code)) return null; // a binding or identity refusal is not a defect of the code
-  const owed = (x) => x.class === 'verification' || repoStart(S, x);
+  const owed = (x) => x.class === 'verification' || repoStart(t, S, x);
   const f = failures.findLast((r) => r.candidate_id === key.candidate_id && !r.superseded_by && !r.rerun && r.failed.some(owed));
   if (!f) return null;
   const names = [...new Set(f.failed.filter(owed).map((x) => x.name))].sort();
+  // ASTF-211: only commands that never started. Preparing an ignored dependency leaves the candidate bytes unchanged, so the repair is
+  // followed by ONE fresh gate run (an operator run adds one): a run that still cannot start is parked with the blocker named, never Blocked.
+  const prep = f.failed.every((x) => repoStart(t, S, x)), sid = `${t.key}:${key.candidate_id}`, fixed = J.doc.start_fixes?.[sid] ?? 0;
+  const mark = async (n) => { (J.doc.start_fixes ??= {})[sid] = n; await J.commit(); };
+  if (prep && fixed >= 1) {
+    if (fixed === 1 || ctx.deps.newRun) { const r = await rerun(`gate ${key.gate}`, {}); if (r?.launched) await mark(2); return r; }
+    return unavailable(S, f, fixed);
+  }
   // each node's own write set in turn, least-corrected first across every failure: a correction that changes bytes yields a NEW
   // failure, and the defect may lie in any node
   const tried = (n) => (S.deviations ?? []).filter((d) => d.id.replace(/^proof-failure-\d+-[0-9a-f]{8}-/, '') === n).length;
@@ -1512,9 +1530,11 @@ async function proofCorrectionStep(J, ctx, t, S, key) {
   }
   // a first addition is new information: it gets its own root-cause round and never alone establishes that recovery is exhausted
   if (stalled >= 2 + Object.keys(S.nodes).length && (repeat || added >= 2)) return { blocked: await J.block(t.key, 'proof_correction_no_progress', `${names.join(', ')}: the last ${stalled} corrections, a root-cause correction of every node included, produced no failure report not already seen (proof failure ${f.id}). The checks need a diagnosis the Factory could not reach.`) };
-  const unstarted = f.failed.filter((x) => repoStart(S, x)).map((x) => `${x.name}: ${x.error ?? x.spawn_error}`);
-  const start = unstarted.length ? `These could not even start (${unstarted.join('; ')}): make the command itself runnable from the repository, installing the project dependencies or preparing the environment with the project's own commands when that is what is missing, running the real tool; never replace it with a stub or a command that checks nothing. If it needs something only the owner can provide, change nothing.\n` : '';
-  return factoryDeviation(J, ctx, t, S, id, node, checksBrief(J, t, S, names, Math.max(again, stalled), start), `pre-review proof failed: ${names.join(', ')}`);
+  const unstarted = f.failed.filter((x) => repoStart(t, S, x)).map((x) => `${x.name}: ${x.error ?? x.spawn_error}`);
+  const start = unstarted.length ? `These could not even start (${unstarted.join('; ')}): make the command itself runnable from the repository, installing the project's dependencies with its own locked install (no lockfile or tracked-file change outside your write set) or preparing the environment with its own commands when that is what is missing, running the real tool; never replace it with a stub or a command that checks nothing. If it needs something only the owner can provide, change nothing.\n` : '';
+  const r = await factoryDeviation(J, ctx, t, S, id, node, checksBrief(J, t, S, names, Math.max(again, stalled), start), `pre-review proof failed: ${names.join(', ')}`);
+  if (prep && r.deviated) await mark(1);
+  return r;
 }
 /** The brief of a correction of the repository's own failed checks `names` (failed `rounds` times before), shared by both corrections. */
 function checksBrief(J, t, S, names, rounds, start = '') {
@@ -2726,7 +2746,7 @@ async function stepTicket(J, ctx, t) {
   const gate = ['gate_refused', 'no_progress'].includes(n.code) ? n.facts?.key?.gate : null;
   if (gate === 'prove' || gate === 'ship-ready') {
     // ship-ready is corrected only where its own re-proof is the pre-review one; a command that cannot start is named on every run
-    const r = (gate === 'prove' || S?.config?.earlyChecks ? await proofCorrectionStep(J, ctx, t, S, n.facts.key) : null) ?? await startStep(J, ctx, t, S, n.facts.key, engineRun);
+    const r = (gate === 'prove' || S?.config?.earlyChecks ? await proofCorrectionStep(J, ctx, t, S, n.facts.key, engineRun) : null) ?? await startStep(J, ctx, t, S, n.facts.key, engineRun);
     if (r) return r;
   }
   // Every other stop is the engine's own state (owner, judgment, unknown, refused, no_progress): PARKED, not journal-Blocked.
