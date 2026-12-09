@@ -22,6 +22,7 @@ import { EVIDENCE_MARK, keptBody, evidenceOf, authorOf, factoryEvidence, publish
 import { mutationTest, importMutant, runMutantAsync, classify } from './lib/mutation.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+const GH_HELPER_URL = pathToFileURL(join(HERE, 'merge-ops.test-helper.mjs')).href; // the fake gh's read-only `gh api` world (ASTF-175)
 const POSIX = process.platform !== 'win32';
 const SKIP = POSIX ? false : 'process groups and the durable launcher are POSIX here';
 const BRANCH = 'feature/T-1';
@@ -53,7 +54,26 @@ if (a[0] === 'pr' && a[1] === 'create') {
   save(); process.stdout.write('https://github.com/' + owner + '/' + name + '/pull/' + n + '\\n'); process.exit(0);
 }
 if (a[0] === 'pr' && a[1] === 'edit') { const p = st.prs.find((x) => x.number === Number(a[2])); p.body = fs.readFileSync(flag('body-file'), 'utf8'); save(); process.exit(0); }
+// ASTF-175: read-only \`gh api\` calls are answered by merge-ops.test-helper.mjs's fakeGh (as publish-ops.test.mjs wires it) over a world built per
+// call from greenWorld with the live head of the PR the call names, the base tip and their merge base. Its CI is EMPTY (never green), so the Owner
+// Merge validation settles for real as the owner's hand-off (never SHIPPED): a failed read would instead be the parked re-read wait.
+if (a[0] === 'api') {
+  const p = a[a.length - 1], prsNow = st.prs.map((x) => ({ ...x, live: head(x.headRefName) }));
+  const n = /\\/pulls\\/(\\d+)/.exec(p), shas = p.match(/[0-9a-f]{40}/g) || [];
+  const pr = (n && prsNow.find((x) => x.number === Number(n[1]))) || prsNow.find((x) => x.live && shas.includes(x.live)) || prsNow[0];
+  const base = head('main'), hd = (pr && pr.live) || base, mb = (spawnSync(${JSON.stringify(git)}, ['--git-dir', ${JSON.stringify(bare)}, 'merge-base', base, hd], { encoding: 'utf8' }).stdout || '').trim();
+  import(${JSON.stringify(GH_HELPER_URL)}).then(({ greenWorld, fakeGh, HEAD, BASE, MB, REPO }) => {
+    let Wd = greenWorld({ check_runs: [], runs: [], jobs: {} });
+    Wd = JSON.parse(JSON.stringify(Wd).split(HEAD).join(hd).split(BASE).join(base).split(MB).join(mb).split(REPO).join('acme/widget'));
+    Wd.pr.number = pr ? pr.number : 0; Wd.pr.head.ref = pr ? pr.headRefName : 'none';
+    if (pr) { Wd.pr.state = pr.state === 'OPEN' ? 'open' : 'closed'; Wd.pr.merged = pr.state === 'MERGED'; Wd.pr.base.ref = pr.baseRefName || Wd.pr.base.ref; }
+    const lw = ${JSON.stringify(store)} + '.gh-api-world.' + process.pid + '.json'; fs.writeFileSync(lw, JSON.stringify(Wd));
+    const r = fakeGh(lw)(a); fs.rmSync(lw, { force: true }); fs.rmSync(lw + '.calls.jsonl', { force: true });
+    process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exitCode = r.status ?? 1;
+  });
+} else {
 save(); process.stderr.write('fake gh: not served'); process.exit(1);
+}
 `;
 
 /**
