@@ -189,10 +189,13 @@ process.stdin.on('end', () => {
     if (invent) { fs.rmSync(unsupported); bad = true; }
     const bare = path.join(root, 'bare-once'), noProbe = fs.existsSync(bare);
     if (noProbe) fs.rmSync(bare);
+    const qOnce = path.join(root, 'quality-once'), noQuality = fs.existsSync(qOnce); // ASTF-167: the first primary leaves the quality rows out
+    if (noQuality) fs.rmSync(qOnce);
     const probe = invent ? { file: 'test/invented.test.mjs', name: 'x', source: "import test from 'node:test';\ntest('x', () => {});\n" } : ${JSON.stringify(PROBE)};
     out = { reviewer_identity: 'x', candidate_id: cand, reviewed_paths: ['src/ledger.mjs'], reasoned_exclusions: [],
       coverage_partitions: [{ identity: 'x', owned: ['src/'], outcome: bad ? 'FAIL' : 'PASS' }], acceptance_criteria: [{ criterion: 'AC1', outcome: bad ? 'FAIL' : 'PASS', evidence: 'ran it' }],
-      rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/ledger.mjs:1' }], parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED', security_outcome: 'PASS',
+      // ASTF-167: the quality rows exactly as the supervisor's brief names them (none when the brief does not ask)
+      rule_rows: [{ subject_id: 'no-catch-all', outcome: 'PASS', evidence: 'src/ledger.mjs:1' }, ...(!noQuality && /Quality rows \(BRD 13\)/.test(prompt) ? ['UNIVERSAL', 'AI-FM', 'TEST', 'DOC'].filter((x) => prompt.includes('"' + x + '"')).map((subject_id) => ({ subject_id, outcome: 'PASS', evidence: 'walked ' + subject_id })) : [])], parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED', security_outcome: 'PASS',
       findings: bad ? [{ id: 'F1', severity: 'major', path: 'src/ledger.mjs' }] : [], overflow: false, outcome: bad ? 'FAIL' : 'PASS',
       adversarial_rows: subjects.map((s) => (s === 'partial-failure' && noProbe ? { subject: s, outcome: 'FAIL', evidence: 'a claim with no probe' }
         : s === 'repeat-concurrency' && bad ? { subject: s, outcome: 'FAIL', evidence: 'a repeated operation is added twice', probe }
@@ -235,12 +238,14 @@ async function supervise(t, fx) {
   return { until, trail, Jd };
 }
 
-for (const unsupported of [false, true]) {
-  test(`A7 supervised end to end${unsupported ? ', after a row with no probe and an unsupported finding are refused' : ''}: BUILD with a hidden defect -> examination fails it -> autonomous fix -> SHIP_READY`, { skip: SKIP, timeout: 900000 }, async (t) => {
+for (const variant of ['plain', 'unsupported', 'quality']) {
+  const unsupported = variant === 'unsupported';
+  test(`A7 supervised end to end${unsupported ? ', after a row with no probe and an unsupported finding are refused' : variant === 'quality' ? ', after a primary without the quality rows is refused and re-asked (ASTF-167)' : ''}: BUILD with a hidden defect -> examination fails it -> autonomous fix -> SHIP_READY`, { skip: SKIP, timeout: 900000 }, async (t) => {
     const fx = fixture(t, { commit: true, config: { testCommands: { unit: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', 'test/ledger.test.mjs'], format: 'tap' } },
       modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } }, nodes: [{ id: 'impl', writes: ['src', 'test'] }],
       behaviour: { impl: { write: { 'src/ledger.mjs': DEFECT, 'test/ledger.test.mjs': ORDINARY } }, 'repair-rx-1': { write: { 'src/ledger.mjs': FIXED, [PROBE.file]: PROBE.source } } } });
     if (unsupported) for (const f of ['unsupported-once', 'bare-once']) writeFileSync(join(fx.root, f), '');
+    if (variant === 'quality') writeFileSync(join(fx.root, 'quality-once'), '');
     ok(fx.cli('init', { dag: fx.dagFile }));
     const { until, trail, Jd } = await supervise(t, fx);
     assert.ok(await until(), `ships: ${trail()}`);
@@ -252,6 +257,9 @@ for (const unsupported of [false, true]) {
     assert.ok(briefs.some((p) => readFileSync(p, 'utf8').includes(PROBE.source)), 'the repair writer is given the failing test');
     assert.ok(first.first_failure.attempt_id);
     assert.ok(!existsSync(join(fx.repo, 'test/invented.test.mjs')));
+    if (variant === 'quality') {
+      assert.ok(!existsSync(join(fx.root, 'quality-once')), 'the first primary left the quality rows out');
+      assert.ok(fx.readState().events.some((e) => e.type === 'GATE' && e.gate === 'review' && e.ok === false && e.code === 'incomplete_contract'), `refused first: ${trail()}`);    }
   });
 }
 

@@ -533,6 +533,7 @@ const ENTRY_POINTS = Object.freeze({
   'load-record.mjs': 'no run: a measurement record of the skill',
   'engine-bench.mjs': 'no run: a benchmark in temporary repositories',
   'test-kinds.mjs': '--plan path: entry rule',
+  'project-facts.mjs': 'no run: ASTF-162 repository discovery cache under the git common dir, reads and writes no engine state',
   'workspace.mjs': 'no run: creates or adopts a task workspace before any run exists (native git worktree), reads and writes no engine state',
   'legacy-golden.mjs': 'no run: captures the legacy golden from a git archive of the base',
 });

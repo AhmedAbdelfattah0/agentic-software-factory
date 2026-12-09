@@ -21,7 +21,7 @@ guard runs on the change, not the whole repo.
 Read `ai-failure-modes.md` and `universal-principles.md`,
 then walk against the diff: the 15 modes + The Floor + refactoring discipline,
 and the classic layer — naming/function-size/comments, the SOLID smells table,
-DRY's knowledge-not-text test, the complexity ceilings, and the ranked YAGNI
+DRY's knowledge-not-text test, the complexity signals, and the ranked YAGNI
 over-engineering list. With a constitution loaded, also walk its Always/Never
 lists and Self-Check. **If the diff contains test files**, hand the test
 portion to the `test-quality` skill's guard pass (TEST-01..12) — test code has

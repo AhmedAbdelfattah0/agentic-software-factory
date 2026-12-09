@@ -274,9 +274,9 @@ switch to Azure DevOps if the user says so or the project is AZ.
   (Summary, Issue Type, Priority, Labels, Description, and Epic Link / Parent if
   part of an epic).
 
-**The CSV is the lossy path — say so.** Downstream, `ship-ticket` reads the ticket
-**from the tracker**, not from `tickets/*.md`. So whatever lands in the tracker
-description is all the implementer gets. Two routes, and they are not equivalent:
+**The CSV is the lossy path — say so.** Downstream, `ship-ticket` implements a ticket
+from the tracker or from its `.md` file. Given the tracker item, whatever landed in
+its description is all the implementer gets. Two routes, and they are not equivalent:
 
 - **MCP creation (preferred)** — the Atlassian/AZ create call has no CSV cell
   limits, so the creation step should push the **full `.md` body** into the

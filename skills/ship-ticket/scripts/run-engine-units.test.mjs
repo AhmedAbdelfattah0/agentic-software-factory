@@ -138,7 +138,7 @@ function goldenRun(t, { legacy = false } = {}) {
   const outs = [];
   const step = (name, r) => { outs.push({ name, status: r.status, out: r.out }); return r; };
   step('init', fx.cli('init', { dag: fx.dagFile }));
-  fx.editState((st) => { assert.equal(st.adversarial, 1, 'ASTF-166'); delete st.adversarial; }); // the golden predates the examination
+  fx.editState((st) => { assert.equal(st.adversarial, 1, 'ASTF-166'); delete st.adversarial; assert.equal(st.quality_rows, 1, 'ASTF-167'); delete st.quality_rows; }); // the golden predates the examination
   asLegacyRun(fx); // the frozen golden predates ASTF-126: a run recorded without config.earlyChecks
   // S-27-min legacy: a state written before the policy fields existed (both keys absent from the first command on).
   if (legacy) fx.editState((st) => { delete st.policy_version; delete st.skill_commit; delete st.runtime; delete st.authority_model; }); // ASTF-131: nor the runtime pin; ASTF-133: nor the classed authority

@@ -363,7 +363,7 @@ test('[AC6] inactive differential: a run that declares nothing gives the same st
     const gate = (kind, input) => { const f = join(fx.root, `in-${++n}.json`); writeFileSync(f, J(input)); return run(`gate ${kind}`, { input: f }); };
     // ASTF-126: both engines run it as a run recorded without config.earlyChecks (the base engine may predate the default)
     const init = () => { const r = run('init', { dag: fx.dagFile }); if (r.status !== 0) return r;
-      fx.editState((s) => { delete s.adversarial; }); // the replay predates the examination (ASTF-166)
+      fx.editState((s) => { delete s.adversarial; delete s.quality_rows; }); // the replay predates the examination (ASTF-166)
       if (fx.readState().config.earlyChecks) asLegacyRun(fx); return r; };
     for (const r of [init(), run('drive'), gate('review', passReview('rx-1', fx.candidate())), gate('ship-ready', {}), run('status')]) {
       assert.ok([0, 2].includes(r.status), r.stdout + r.stderr); outs.push(JSON.parse(r.stdout));

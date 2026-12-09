@@ -38,11 +38,24 @@ fix + a severity band.**
 
 ## Scope discipline
 
-**Review the diff, not the repo.** Pre-existing violations in files the change
-didn't touch are flagged only in an explicit audit — and then marked
-`pre-existing`, so they're never billed to the current author. (Deliberate
-exception: `security-audit` is an audit by definition and scans whole
-surfaces.)
+**Review the diff and its affected call paths, not the whole repo** (BRD
+13.12, 14.5, 14.6). In scope: the changed code, the code it calls or that calls
+it on the changed behavior, and the existing controls (authorization, tenancy,
+validation, error handling) of every boundary the change touches — not only the
+added lines.
+
+- A pre-existing problem there that affects the task's correctness or required
+  quality, makes delivery unsafe, or prevents a mandatory check is a finding of
+  this review under the usual rules, fixed in the same change (under
+  ship-ticket: the repair, or a recorded technical deviation when the fix lies
+  outside the planned paths). A blocker or major finding is never shipped around.
+- A pre-existing problem unrelated to the task that safe delivery does not need
+  fixed is not a finding against the change: it is marked `pre-existing` and
+  reported separately for its own follow-up (under ship-ticket: the primary's
+  `reasoned_exclusions` entry with `pre_existing: true`, which the pull request
+  body lists), so it is never billed to the current author.
+- No whole-project audit on every change. (Deliberate exception:
+  `security-audit` is an audit by definition and scans whole surfaces.)
 
 ## Contested-review protocol
 

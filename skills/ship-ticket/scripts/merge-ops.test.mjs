@@ -647,6 +647,7 @@ async function wave(t, tickets, { strategy = 'automatic', world = {}, publicatio
   makeWorld(dir, tickets.map((x) => ({ key: x.key, deps: x.deps })), { merge_strategy: strategy, publication: publication ?? undefined, deployment });
   const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
   for (const [i, x] of tickets.entries()) if (x.merge_class !== null) manifest.tickets[i].merge_class = x.merge_class ?? STD;
+  for (const [i, x] of tickets.entries()) if (x.tracker_sync !== undefined) manifest.tickets[i].tracker_sync = x.tracker_sync;
   writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
   const bin = installFakeGh(dir);
   const heads = {}, cands = {};
@@ -1938,6 +1939,19 @@ test('ASTF-158 (end to end): with the orchestrator\'s tracker integration given,
   assert.deepEqual(closed, ['T1']);
   assert.ok(sleeps >= 12, 'the run waited for the in-flight deployment');
   assert.deepEqual([journal(dir).ship_ready.T1.tracker, journal(dir).ship_ready.T1.cleanup?.outcome, posts(dir).length], ['closed', 'cleaned', 1]);
+});
+
+test('ASTF-161: a ticket whose source has no item (tracker_sync false) is delivered and ends settled: no closure is asked for, and tracker-done cannot record one', { skip: SKIP, timeout: 300000 }, async (t) => {
+  const { dir } = await wave(t, [{ key: 'md-export', tracker_sync: false }], { linked: true });
+  const r = await run({ manifestPath: join(dir, 'manifest.json'), stateDir: join(dir, 'journal') }, deployTick(dir, { ...NOSLEEP(dir), closeTracker: async () => assert.fail('there is no item to close') }));
+  assert.deepEqual([r.code, r.out.outcome, r.out.tickets], [0, 'settled', { 'md-export': 'shipped' }], JSON.stringify(r.out));
+  assert.equal(journal(dir).ship_ready['md-export'].tracker, 'not_applicable');
+  const text = r.out.final_outcomes['md-export'];
+  assert.match(text, /^DONE & SHIPPED/);
+  assert.match(text, /Tracker: not applicable/);
+  assert.doesNotMatch(text, /delivered and closed/);
+  const done = await (await import('./supervisor.mjs')).trackerDone({ ...opts(dir), ticket: 'md-export' }, deployTick(dir));
+  assert.deepEqual([done.code, journal(dir).ship_ready['md-export'].tracker], [2, 'not_applicable'], JSON.stringify(done.out));
 });
 
 test('ASTF-158 (end to end): a green workflow exit never substitutes for the project\'s deployment record: a failed record stays failed, never closed or cleaned, and the run ends for the owner', { skip: SKIP, timeout: 300000 }, async (t) => {

@@ -1,22 +1,26 @@
 ---
 name: ship-ticket
 description: |
-  Implement a Jira or Azure DevOps ticket end-to-end on the stack already present
-  in the repository. Fetch and triage the tracker specification, obtain human
+  Implement a Jira, Azure DevOps, GitHub, Markdown or directly requested ticket end-to-end on the stack already present
+  in the repository. Fetch and triage the task specification, obtain human
   approval for a repo-grounded plan, build on a ticket branch, run the repository's
   own checks and applicable security/UI proof, perform a bounded independent
   review, then create one commit and PR, and close the ticket only after its PR
-  is merged and any required deployment is verified, never on green CI alone.
+  is merged and any required deployment is verified, never on green CI alone. A
+  Markdown document or direct request has no ticket to close.
 
-  Takes one ticket key, work item ID, or URL. Trigger for /ship-ticket,
+  Takes one ticket key, work item ID, issue number or URL, a Markdown task
+  document, or a direct request. Trigger for /ship-ticket,
   /ship.ticket, "ship ticket", "implement ticket", "build ticket", "ship work
-  item", or an implementation request containing a Jira key or Azure DevOps work
-  item identifier.
+  item", or an implementation request containing a Jira key, an Azure DevOps work
+  item or GitHub issue identifier.
 ---
 
-# /ship-ticket — implement one tracker ticket end-to-end
+# /ship-ticket — implement one ticket end-to-end
 
-The argument is a ticket key, work item ID, or URL. Resolve the tracker and
+The argument is a ticket key, work item ID, issue number or URL, a Markdown
+document, or a direct request ([references/understand.md](references/understand.md)
+"Task sources"). Resolve the source and
 repository from the user's environment; never hardcode a cloud ID, site,
 organization, project, host, framework, test runner or migration tool.
 
@@ -278,7 +282,8 @@ the turn still ends only in the states of the continuation table.
 
 ## Invariants
 
-- The specification comes from the tracker, including acceptance criteria,
+- The specification comes from the task's source (tracker, Markdown document or
+  the user's request), including acceptance criteria,
   comments, parents and attachments. Never reconstruct it from code.
 - A human approves the plan before implementation. A model critique is advice,
   not approval.

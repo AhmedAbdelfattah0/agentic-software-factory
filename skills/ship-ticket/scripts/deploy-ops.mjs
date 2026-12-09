@@ -352,8 +352,10 @@ export async function settleDelivery(J, ctx, key) {
   if (Array.isArray(rec.deploy_obligations) && rec.deploy_obligations.length === 0 && rec.deployment?.state !== 'not_required') rec.deployment = { state: 'not_required' };
   const complete = !deploymentOwed(rec);
   const unpaid = rec.obligations_open?.length > 0; // ASTF-151: a deferred stage obligation is open: the tracker is never announced due
-  if (complete && !unpaid && !rec.tracker) rec.tracker = 'due';
-  else if (!complete && rec.tracker === 'due') delete rec.tracker; // an obligation arrived after the closure was announced: it is not due until the delivery is complete again
+  // ASTF-161: a source with no item (approved manifest `tracker_sync: false`) owes no closure
+  const closure = ctx.manifest?.tickets?.find((t) => t.key === key)?.tracker_sync === false ? 'not_applicable' : 'due';
+  if (complete && !unpaid && !rec.tracker) rec.tracker = closure;
+  else if (!complete && (rec.tracker === 'due' || rec.tracker === 'not_applicable')) delete rec.tracker; // an obligation arrived after the closure was announced: it is not due until the delivery is complete again
   if (JSON.stringify([rec.deploy_obligations, rec.deployment, rec.tracker]) !== before) await J.commit();
   return { delivery: complete && unpaid ? 'obligation_open' : complete ? (rec.deployment?.state === 'not_required' ? 'complete_no_deployment' : 'complete_verified') : 'deployment_open', tracker: rec.tracker ?? null };
 }

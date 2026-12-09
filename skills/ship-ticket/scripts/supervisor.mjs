@@ -96,6 +96,7 @@
  * HOLD_RETRY_MAX_MS per held op; after HOLD_LONG_MS the tick output flags `long_hold` for the owner, the retries continue.
  */
 import { examSubjects, probeRunner, owedProbes } from './engine-adversarial.mjs';
+import { qualityRowsOn, QUALITY_BRIEF } from './engine-quality.mjs'; // ASTF-167
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, unlinkSync, mkdtempSync, lstatSync, openSync, closeSync, fstatSync, statSync, constants as FS } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { scrubbedGitEnv, strictGitEnv } from './lib/git-env.mjs';
@@ -1324,7 +1325,27 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
 
 const LEGS = ['primary', 'second', 'reconcile'];
 
-function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], rcaNote = null, asm = null, reval = []) {
+/**
+ * ASTF-180 (BRD 13.12, 14.5, 14.6): what a reviewer's scope is. Not only the added lines: the call paths the change reaches and the
+ * existing controls of each boundary it touches. A related pre-existing defect, or one that makes delivery unsafe, is a finding of this run
+ * (fixed by the repair or a recorded technical deviation, ASTF-133) under today's rules. An unrelated one that safe delivery does not need
+ * fixed is not a finding: the primary reports it in reasoned_exclusions with pre_existing: true, which the review record keeps and the PR
+ * body lists (gate.mjs reportedSeparately, publish-ops publishBody). No gate changes.
+ */
+const SCOPE_COMMON = 'Scope (BRD 13.12, 14.5, 14.6): review the change, the call paths it reaches and the existing controls of every trust boundary it touches '
+  + '(authorization, tenancy, validation, error handling), not only the added lines; no project-wide audit. A pre-existing defect there that affects the approved '
+  + 'objective, makes delivery unsafe or prevents a mandatory check is a finding of this review under the usual rules: it is fixed in this run, by the repair or a '
+  + 'recorded technical deviation, and a blocker or major finding is never shipped around. A pre-existing problem unrelated to the objective that safe delivery '
+  + 'does not need fixed is NOT a finding against this candidate: ';
+export const SCOPE_BRIEF = SCOPE_COMMON + 'report it separately in "reasoned_exclusions" as { "path", "reason" (what the problem is), "pre_existing": true }; '
+  + 'the Factory lists it in the pull request for its own follow-up item. The pull request may be public: for a security vulnerability the reason names '
+  + 'only its class (for example "authorization weakness, needs a private follow-up"), never how to exploit it.';
+// ASTF-180: the second opinion reports such problems the same way (its artifact may carry "reasoned_exclusions"); the gate merges both reviewers' entries
+const SCOPE_BRIEF_SECOND = SCOPE_COMMON + 'leave it out of your findings and report it separately: add "reasoned_exclusions" to your artifact, one '
+  + '{ "path", "reason" (what the problem is), "pre_existing": true } each; the Factory lists it in the pull request for its own follow-up item. The pull '
+  + 'request may be public: for a security vulnerability the reason names only its class, never how to exploit it.';
+
+export function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], rcaNote = null, asm = null, reval = []) {
   // UNQUALIFIED: the reviewer brief text. The gate (gate review) validates every field of what comes back.
   const unitLine = facts.unit ? ` This is the review of UNIT ${facts.unit} only (its evidence is the candidate above; its writes: ${JSON.stringify(facts.writes ?? [])}): review that unit, and keep every repair write set inside those writes.` : '';
   const consumedLine = facts.units_consumed ? ` This final review consumes the verified unit evidence ${JSON.stringify(facts.units_consumed)}.` : '';
@@ -1336,6 +1357,8 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
     leg === 'reconcile'
       // ASTF-140: a targeted exchange. Only the disputed findings are decided here; the agreed ones already carry their deterministic disposition.
       ? `Decide ONLY the disputed findings below (BRD 12.4, 12.5), from source-code evidence, the approved requirements, existing behaviour, tests or reproduction; the other findings are settled and must not be repeated. Reply with ONLY JSON { "reconciliation": { "dispositions": [one row per disputed finding: { "finding_id", "source" ("primary" or the second opinion's route), "disposition" ("fix" | "reject — factually wrong" | "reject — out of scope" | "not applicable"), "evidence" (required for every disposition but fix; the file, line or test that settles it) }], "summary": "<one line>" } }.`
+        // ASTF-180 (BRD 13.12, 14.6): a pre-existing finding is decided by whether it affects the approved objective, never by who wrote it
+        + (kind === 'original' ? ' A finding about a PRE-EXISTING problem: "fix" when it affects the approved objective, makes delivery unsafe or prevents a mandatory check (it is corrected in this run); when it is unrelated and safe delivery does not need it fixed, "reject — out of scope" only if it is not a blocker or major, with evidence saying it is pre-existing and unrelated and naming the follow-up tracker item opened for it (references/review.md, Reconcile once). A blocker or major finding is fixed or refuted, never put out of scope.' : '')
         + (kind === 'original' ? ` On every "fix" row give "approach" (the planned repair, in a few words). Earlier fix findings of this run: ${JSON.stringify(earlier)}. A fix finding whose paths intersect one of them MUST say "repeats": "<its identity>" (the same underlying finding, however it is worded) or "distinct": true (another defect). The same underlying defect as an earlier one says "repeats" even when the code moved to another path. An earlier finding with no approach is a reopened rejection that was never repaired. A repeated finding ALSO says "same_approach": true|false: is your planned repair the SAME approach as the earlier repair(s) of that finding listed above (a rewording of the same fix is the same), or a materially different one? Give the reason in "evidence".` : '')
         + `\nDisputed findings: ${JSON.stringify((asm?.disputed ?? []).map((x) => ({ ...x.finding, source: x.source })))}`
         + `\nEach reviewer's coverage of the disputed places (outcome, reviewed_paths, reasoned_exclusions): ${JSON.stringify(Object.fromEntries(Object.entries(artifacts ?? {}).map(([k, a]) => [k, { reviewer: a.reviewer_identity, outcome: a.outcome, reviewed_paths: a.reviewed_paths ?? null, reasoned_exclusions: a.reasoned_exclusions ?? null }])))}`
@@ -1349,6 +1372,9 @@ function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], r
     // ASTF-134: every review (original or confirmation) judges the code of its own candidate, never only the builder's declarations
     ...(leg === 'primary' && facts.security_subjects?.length ? ['Security rows: (in a confirmation, a FAIL on any surface: subject means the confirmation outcome must be FAIL) examine the code of this candidate yourself (the whole diff; for a confirmation the repair\'s changes in full context), whatever the builder declared. Judge each subject below against the code: each declared surface (is it a real boundary, correctly placed?), each declared classification (does it still hold for the code as it is now, e.g. the dependency actually in the manifest? A classification of a new-route, auth-or-middleware-change or migration-or-rls-change signal claims the file is no trust boundary: PASS only if you checked its content, who imports or registers it and its production behaviour; FAIL when it serves or changes a boundary or you cannot tell, whatever its name or folder. For a new-dependency classification, find the existing code that uses the dependency: FAIL "omissions" if it handles requests, parsing or authorization and is no approved or declared surface), "omissions" (any trust boundary nobody declared, including a second, distinct boundary in a file that already has a declared surface: a route, input, auth path or data store of its own), each "check:<sca|secrets|sast>" (read the approved config.securityChecks entry or the declared check spec: does what it runs really perform that verification on this change, or is the not-applicable reason true? A stub, a named CI job or a skipped tool is a FAIL), and each "omission:<id>" (is that earlier omission now declared and controlled in the code?). Add security_rows [{ subject, outcome: PASS | FAIL, evidence, paths? }] to your artifact, exactly one row per subject; a FAIL "omissions" row lists the undeclared boundary paths in paths. In an original review every FAIL row needs a finding to fix; the control is then added, implemented and proven before delivery.',
       `security_rows subjects: ${JSON.stringify(facts.security_subjects)}`, ...(facts.security_claims?.length ? [`No-boundary claims to verify (reason and cited code): ${JSON.stringify(facts.security_claims)}`] : []), ...(facts.security_checks?.length ? [`Security check sources: ${JSON.stringify(facts.security_checks)}`] : [])] : []),
+    ...(leg !== 'reconcile' && kind === 'original' ? [leg === 'primary' ? SCOPE_BRIEF : SCOPE_BRIEF_SECOND] : []), // ASTF-180: both reviewers of an original are told its scope (a confirmation stays targeted)
+    // ASTF-167 (BRD 13): the quality rows the engine requires of an original primary (engine-quality.mjs), spelled exactly
+    ...(leg === 'primary' && kind === 'original' && facts.quality_rows ? [QUALITY_BRIEF] : []),
     // ASTF-166 (BRD 10): the post-BUILD adversarial examination, by the independent primary reviewer on the built candidate
     ...(leg === 'primary' && kind === 'original' && facts.adversarial_subjects?.length ? [`Adversarial examination (BRD 10): try to break the BUILT behaviour of this candidate; do not repeat the existing tests. Add "adversarial_rows" to your artifact, one { "subject", "outcome": "PASS" | "FAIL" | "NOT_APPLICABLE", "evidence", "probe"? } per subject ${JSON.stringify(facts.adversarial_subjects)}: inputs-boundaries (invalid, boundary and negative inputs), repeat-concurrency (duplicate requests, races), partial-failure (a failure part way through, recovery, integration errors), authority-integrity (authorization, tenancy, data integrity, abuse), behaviour (all of these, proportionally), test-effectiveness (tests that pass despite wrong behaviour: weak assertions, excessive mocking, missing scenarios). Evidence says what you examined. Report only defects you can show; never invent one. A FAIL needs your FAIL outcome and a finding to fix; a FAIL row without a probe names that finding's id in "finding".`
       + (facts.adversarial_runner ? ` A FAIL scenario row carries "probe": { "file": "<new test file>", "name": "<test name>", "source": "<complete file text>" } in the format of the test command ${JSON.stringify(facts.adversarial_runner)}: the engine runs it on this candidate and it must fail by assertion. It is committed as the regression test, so assert the required behaviour, using no network, production system or destructive operation. It is also re-run under another file name, so it must not depend on its own.` : '')
@@ -2591,6 +2617,7 @@ async function stepTicket(J, ctx, t) {
     if (drift) return drift;
     return review(J, ctx, t, S, { kind, rx, facts: { ...(n.facts ?? {}), deviations: unit ? [] : (S?.deviations ?? []).map((d) => d.id), security_subjects: !unit && S ? securitySubjects(S, kind) : null, security_checks: !unit && S ? checkResults(S, S.local_proof) : [], security_claims: !unit && S ? S.security?.reassessed?.declared?.claims ?? [] : [],
       adversarial_subjects: !unit && S && kind === 'original' ? examSubjects(S) : null, // ASTF-166
+      quality_rows: !unit && kind === 'original' && qualityRowsOn(S), // ASTF-167
       adversarial_owed: !unit && S && kind === 'original' && examSubjects(S) ? owedProbes(S).map((r) => ({ subject: r.subject, ...r.probe })) : [],
       adversarial_runner: S && probeRunner(S.config) ? (({ name, cmd, args }) => ({ name, cmd, args }))(probeRunner(S.config)) : null,
       ...(!unit && OID_RE.test(String(S?.base?.merge_base)) ? { review_base: S.base.merge_base } : {}) }, generation, unit }); // ASTF-135: the verified pin, never a local base branch
@@ -3109,7 +3136,7 @@ export function deliveryOf(r, obs) {
   // ASTF-151: the Factory never verifies a deferred obligation, so the tracker item stays open for its follow-up to close
   if (r.obligations_open?.length) return r.cleanup?.outcome === 'cleaned' ? { end: 'owner', why: { obligations: r.obligations_open } } : { wait: 'cleanup', why: { cleanup: r.cleanup?.reason ?? null } };
   if (r.tracker === 'due') return { end: 'tracker_due', why: { tracker: 'due' } };
-  if (r.tracker !== 'closed') return { wait: 'tracker' };
+  if (r.tracker !== 'closed' && r.tracker !== 'not_applicable') return { wait: 'tracker' };
   return r.cleanup?.outcome === 'cleaned' ? { end: 'shipped' } : { wait: 'cleanup', why: { cleanup: r.cleanup?.reason ?? null } };
 }
 
@@ -3575,7 +3602,7 @@ export async function trackerDone({ manifestPath, stateDir = DEFAULT_STATE_DIR()
   const paths = journalPaths(stateDir, w.manifest.wave_id);
   return withJournal(paths, w.manifest.wave_id, async (J) => {
     const rec = J.doc.ship_ready[ticket];
-    if (!rec?.tracker) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', reason: 'no tracker closure is due for this ticket' } };
+    if (!rec?.tracker || rec.tracker === 'not_applicable') return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', reason: 'no tracker closure is due for this ticket' } };
     if (rec.tracker !== 'closed') { rec.tracker = 'closed'; await J.commit(); }
     return { code: 0, out: { schema: SUPERVISOR_SCHEMA, outcome: 'tracker_closed', ticket } };
   }, { hooks: deps.hooks });
