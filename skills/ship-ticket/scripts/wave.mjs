@@ -911,7 +911,9 @@ export function waveStatus(manifestPath, opts = {}) {
   const v = verifyWave(manifestPath);
   if (!v.ok) return { ...v, states: {}, decisions: {}, ready: [], verdict: 'INCOMPLETE', release: 'manual, pending owner' };
   const manifestText = readRegular(manifestPath, { follow: true }), manifest = JSON.parse(manifestText);
-  if (manifestDigest(manifestText) !== v.digest) return { ok: false, code: 'wave_manifest_moved', problems: [], states: {}, decisions: {}, ready: [], verdict: 'INCOMPLETE', release: 'manual, pending owner' }; // only what was verified is projected
+  let projected = null; // manifestDigest throws on a CRLF rewrite: that is a moved manifest too
+  try { projected = manifestDigest(manifestText); } catch { /* moved */ }
+  if (projected !== v.digest) return { ok: false, code: 'wave_manifest_moved', problems: [], states: {}, decisions: {}, ready: [], verdict: 'INCOMPLETE', release: 'manual, pending owner' }; // only what was verified is projected
   const states = {};
   for (const t of manifest.tickets) { const { plan_text: _p, ...s } = readTicket(t, opts); states[t.key] = s; }
   let released = new Set(), dispatched = () => null; // ASTF-146: the owner's recorded releases (a journal that cannot be read releases nothing)
