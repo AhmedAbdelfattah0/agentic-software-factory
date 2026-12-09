@@ -488,7 +488,8 @@ export function validateEngineDag(doc, { ticket } = {}) {
     bad('config.pinnedBase needs config.base to be absent, HEAD or a branch name');
   if (c.repoIdentity !== undefined && !(c.repoIdentity === true && c.pinnedBase !== undefined)) bad('config.repoIdentity must be exactly true and needs config.pinnedBase');
   return { schema: DAG_SCHEMA, nodes,
-    config: { billing: 'subscription', modelMap: {}, riskLabels: [], testCommands: {}, ...c, candidateExclusions: [...(ex ?? pinned ?? [])] } };
+    // ASTF-212: no default width; a declared one keeps its pre-ASTF-212 key position (the recorded config's bytes do not move)
+    config: { billing: 'subscription', ...(c.width !== undefined ? { width: c.width } : {}), modelMap: {}, riskLabels: [], testCommands: {}, ...c, candidateExclusions: [...(ex ?? pinned ?? [])] } };
 }
 
 /**
