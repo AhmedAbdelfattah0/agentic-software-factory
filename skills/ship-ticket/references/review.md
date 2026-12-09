@@ -365,7 +365,8 @@ event or metric exists for this.
 ## Output contract
 
 The primary workflow returns the complete schema below. The second-opinion counterpart
-(given the §3a security plan in its prompt) returns identity, candidate ID, findings, overflow and an outcome; its free-form
+(given the §3a security plan in its prompt) returns identity, candidate ID, findings, overflow and an outcome (and may add
+`reasoned_exclusions` entries with `pre_existing: true`, see "Pre-existing problems"); its free-form
 opinion does not claim the primary workflow's checklist coverage.
 
 ```text
@@ -391,8 +392,9 @@ approved objective, makes delivery unsafe or prevents a mandatory check is a fin
 usual rules: fixed in this run (the repair, or a recorded technical deviation when the fix lies
 outside the planned paths), and a blocker or major is never shipped around. A pre-existing problem
 unrelated to the objective that safe delivery does not need fixed is not a finding against the
-candidate: the primary reports it in `reasoned_exclusions` as `{ path, reason, pre_existing: true }`.
-The review record keeps it (`reported_separately`) and the PR body lists it under "Pre-existing
+candidate: either reviewer (the primary or the second opinion) reports it in `reasoned_exclusions`
+as `{ path, reason, pre_existing: true }`. The review record keeps both reviewers' entries,
+de-duplicated and bounded (`reported_separately`), and the PR body lists it under "Pre-existing
 problems reported separately", defused like the rest of the body; each needs its own follow-up
 item. The body may be public: a security vulnerability's reason names only its class, never how
 to exploit it (vapt rule 5). When such a problem was instead raised as a finding, the reconciler's

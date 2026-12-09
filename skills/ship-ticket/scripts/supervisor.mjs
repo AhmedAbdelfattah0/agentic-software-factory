@@ -1340,7 +1340,10 @@ const SCOPE_COMMON = 'Scope (BRD 13.12, 14.5, 14.6): review the change, the call
 export const SCOPE_BRIEF = SCOPE_COMMON + 'report it separately in "reasoned_exclusions" as { "path", "reason" (what the problem is), "pre_existing": true }; '
   + 'the Factory lists it in the pull request for its own follow-up item. The pull request may be public: for a security vulnerability the reason names '
   + 'only its class (for example "authorization weakness, needs a private follow-up"), never how to exploit it.';
-const SCOPE_BRIEF_SECOND = SCOPE_COMMON + 'leave it out of your findings (the primary reviewer reports such problems separately).';
+// ASTF-180: the second opinion reports such problems the same way (its artifact may carry "reasoned_exclusions"); the gate merges both reviewers' entries
+const SCOPE_BRIEF_SECOND = SCOPE_COMMON + 'leave it out of your findings and report it separately: add "reasoned_exclusions" to your artifact, one '
+  + '{ "path", "reason" (what the problem is), "pre_existing": true } each; the Factory lists it in the pull request for its own follow-up item. The pull '
+  + 'request may be public: for a security vulnerability the reason names only its class, never how to exploit it.';
 
 export function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], rcaNote = null, asm = null, reval = []) {
   // UNQUALIFIED: the reviewer brief text. The gate (gate review) validates every field of what comes back.

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { POSIX, fixture, passReview, primaryReview } from './engine-test-fixture.mjs';
+import { POSIX, fixture, passReview, primaryReview, secondOpinion } from './engine-test-fixture.mjs';
 import { publishBody } from './publish-ops.mjs';
 
 const SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown (known limit N7)';
@@ -52,13 +52,18 @@ test('P1 a seeded pre-existing defect on an unplanned path of the touched featur
   assert.equal(fx.gate('review', asFinding).out?.code, 'invalid_disposition', 'an unrelated major finding is never shipped around');
   // the unrelated pre-existing debt is reported separately, not as a finding against the candidate (BRD 14.6)
   const separate = { path: 'src/legacy.mjs', reason: 'pre-existing, unrelated: an exported constant nothing reads Fixes #12', pre_existing: true };
-  ok(fx.gate('review', { ...passReview('rx-1', cand, { primary: primaryReview(cand, { reasoned_exclusions: [separate, { path: 'package.json', reason: 'unchanged manifest' }] }) }), ...devRow }));
+  // the second opinion reports the same entry (merged once) and one only it saw (BRD 14.5: nothing it sees is lost)
+  const secondOnly = { path: 'src/report.mjs', reason: 'pre-existing, unrelated: a date is formatted in local time', pre_existing: true };
+  const so = secondOpinion(cand, { reasoned_exclusions: [separate, secondOnly] });
+  ok(fx.gate('review', { ...passReview('rx-1', cand, { primary: primaryReview(cand, { reasoned_exclusions: [separate, { path: 'package.json', reason: 'unchanged manifest' }] }), second_opinion: so }), ...devRow }));
   ok(fx.gate('ship-ready', {}));
   const S2 = fx.readState(), rec = S2.review_chain.find((r) => r.kind === 'original');
   assert.deepEqual(rec.findings, [], 'not a finding against the candidate');
-  assert.deepEqual(rec.reported_separately, [{ path: 'src/legacy.mjs', reason: separate.reason }], 'only the pre_existing entry is kept');
+  assert.deepEqual(rec.reported_separately, [{ path: 'src/legacy.mjs', reason: separate.reason }, { path: 'src/report.mjs', reason: secondOnly.reason }],
+    'only pre_existing entries are kept, both reviewers\' merged without a duplicate');
   const body = publishBody({ key: 'T-1', run_id: 'run-1', plan: '.specs/plans/T-1.md' }, { candidate: rec.candidate_id }, { branch: 'b', base: 'main', identity: 'o/r' }, S2, '');
   assert.match(body, /Pre-existing problems reported separately[^\n]*\n- `src\/legacy\.mjs`: pre-existing, unrelated: an exported constant nothing reads/, body);
+  assert.match(body, /\n- `src\/report\.mjs`: pre-existing, unrelated: a date is formatted in local time/, 'the second-opinion-only entry reaches the PR body');
   assert.doesNotMatch(body, /Fixes #12/, 'redacted like the rest of the body: no closing reference');
   assert.doesNotMatch(body, /unchanged manifest/, 'an ordinary exclusion is not listed');
 });
@@ -73,6 +78,7 @@ test('P2 both reviewer briefs of an original (primary and second opinion) put af
     assert.match(text, /recorded technical deviation/, `${leg} ${kind}`);
     assert.match(text, /blocker or major finding is never shipped around/, `${leg} ${kind}`);
     assert.match(text, /NOT a finding against this candidate/, `${leg} ${kind}`);
+    assert.match(text, /\{ "path", "reason" \(what the problem is\), "pre_existing": true \}/, `${leg}: both reviewers report it separately`);
   }
   assert.match(reviewPrompt(t, 'primary', 'original', 'rx-1', { candidate_id: 'c1' }), /"reasoned_exclusions" as \{ "path", "reason" \(what the problem is\), "pre_existing": true \}/);
   assert.doesNotMatch(reviewPrompt(t, 'reconcile', 'original', 'rx-1', { candidate_id: 'c1' }), /call paths it reaches/, 'the reconciler decides disputes only');
