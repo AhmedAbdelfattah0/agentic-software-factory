@@ -643,7 +643,7 @@ fact); a requirement that cannot be met safely blocks only its ticket. The engin
 writes no authority line itself. `authority_model` is a state flag, not a policy version: a state without
 it (a run initialized before ASTF-133) keeps the earlier rule (any non-empty label), and a new run's rules
 are those of the engine copy it pinned at init (ASTF-131). In-scope security remediation and additive
-controls are the Factory's since ASTF-134; the owner stop for a moved base (the table below) moves to the Factory in ASTF-135.
+controls are the Factory's since ASTF-134; a moved base is the Factory's (ASTF-135).
 
 **Policy version (S-27 minimum).** `init` records two more state fields. `policy_version` is
 the run's semantics version: `1` for the engine as it was before the field existed, `2` with
@@ -951,7 +951,7 @@ New codes: `identity_changed` (the remote names another repository, another host
 `base_unverified`, `base_remote_unavailable`, `base_moved_remote` (a rewind below the freeze sha)
 and `base_moved_local`. Every refusal is a judgment point and none latches. The gate records only
 its `GATE` line: no freeze, SHIP_READY, review record, proof or security record. To recover,
-restore the URL and retry. A `base_moved_remote` after the freeze needs an owner RETRY (the new
+restore the URL and retry. A `base_moved_remote` after the freeze needs a factory RETRY (the new
 original review freezes the head as it is then). A moved merge base needs a new run.
 
 The load invariant `identity_state_missing` is one-way. The policy flag and `config.repoIdentity`
@@ -1180,7 +1180,7 @@ when its only judgment is its failure or a `crash_with_writes` inside its write 
 | `repair_owed`, `mark_obligation_owed`, `deviation_review_missing`, `deviation_unreviewed`, `deviation_work_owed`, `deviation_work_failed`, `deviation_candidate_mismatch`, `prove_owed`, `deviation_attempts_live`, `deviation_conflict`, `deviation_replace_after_freeze`, `deviation_invalid` | Factory | ASTF-133 (ASTF-134: a deviation may also carry `controls`, an add-only addendum judged by the same rules as `SECURITY_ADDENDUM`): finish or replace the owed repair, keep the obligation, add the deviation rows, run the fresh original review the deviation authorizes (`rx-dev-<id>`, named by `next`; no RETRY), wait for the attempt, use a new id or corrective work; `deviation_candidate_mismatch`: record the later change as a deviation of its own (or revert the drift); `prove_owed`: run `gate prove` of the candidate (on an earlyChecks run `next` names it before every review, and the supervisor launches it) |
 | `rca_required` (also from a deviation's fresh original) | Factory | the RCA comes first (ASTF-137: `gate rca`, its remedy, the succession generation), then the review |
 | `deviation_outside_objective`, `objective_mismatch`, `actor_untrusted`, `deviation_path_protected`, `deviation_unsupported` | Owner | on a supervised run `deviation_outside_objective` is the same authority hand-off as every owner RETRY (a Block that releases the supervision marker; the owner's RETRY on changed work opens the next original); the deviation's purpose is outside the approved objective (BRD 7.3), it is not bound to the approved objective or a trusted actor class, it would write a protected resource, or the run predates recorded deviations |
-| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit`, `post_freeze_drift` (probe P4) | Factory | a bounded new review: write the root-cause assessment, then a `RETRY` recorded `factory:bounded-retry` under the progress rule. An in-scope security finding is the Factory's too (ASTF-134); the owner when the base moved (until ASTF-135), or when the business objective must change. A path outside every node's writes that the objective needs is a recorded technical deviation (`deviate`), after which reassess and the PR scope check treat it as in-contract. A failed security review stays with the owner regardless of the ELEVATED tier |
+| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit`, `post_freeze_drift` (probe P4) | Factory | a bounded new review: write the root-cause assessment, then a `RETRY` recorded `factory:bounded-retry` under the progress rule. An in-scope security finding is the Factory's too (ASTF-134); the owner only when the business objective must change. A path outside every node's writes that the objective needs is a recorded technical deviation (`deviate`), after which reassess and the PR scope check treat it as in-contract. A failed security review stays with the owner regardless of the ELEVATED tier |
 | `review_terminal` (an overflow FAIL) | Factory (a security finding included, ASTF-134) | routine recovery (PO 2026-12-03): change the work, then a factory RETRY; the engine never accepts a factory re-review of the candidate that FAILed |
 | `stale_candidate`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
 | `run_mismatch`, `approval_mismatch`, `dag_mismatch` | Owner | the approved plan or DAG changed, which is a material change |

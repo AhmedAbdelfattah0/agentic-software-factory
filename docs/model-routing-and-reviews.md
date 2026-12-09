@@ -11,7 +11,7 @@ dispatch is refused. Escalation is static, by label, decided before dispatch; a 
 
 ## Planning debate
 
-By default every implementation plan is debated with the opposite model: a Claude host uses Codex and
+By default every plan is debated (except a recorded explicit low + STANDARD task with no sensitivity fact) with the opposite model: a Claude host uses Codex and
 a Codex host uses Claude. The host drafts, the counterpart challenges, and the same counterpart
 session defends or concedes. `CONVERGED` needs the counterpart's agreement on the exact final plan
 digest as a schema-validated object; anything else, including a provider failure, is `UNRESOLVED`
