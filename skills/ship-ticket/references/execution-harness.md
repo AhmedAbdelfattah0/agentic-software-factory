@@ -1225,7 +1225,9 @@ automatic re-attempt is bounded within one command (one infra retry) and paced a
 holds 60 s doubling to 30 min); G5 a finding's third failed review, or its confirmation failing a second time, leads to the RCA (`gate rca`: a recorded, digest-bound remedy the carrier carries out, then a generation that owes its one fresh review), then a Block only if the RCA is refused; a finding's identity is the reconciler's recorded `repeats`/`distinct`, so an unrelated finding never shares its count, and its `same_approach` judgment (with the successor review's `rca_verdict`) decides whether an approach changed (ASTF-137); a remedy that failed, even after editing, is recovered by a new RCA that keeps the partial work (no owner decision); every unit review is dispatched and collected by the same supervisor path (`gate unit-review`); G6 every
 stop is visible with its cause. An engine stop is PARKED in the supervisor and recomputed every tick: the supervising
 agent reads `status` (judgments, node `reason`, counters) and decides; an agent never runs
-`mark` by hand on a supervised run (`supervised_run`), and a failed node stays parked with its reason. It continues with `resume` (spent judgments) or hands the decision to the owner. A
+`mark` by hand on a supervised run (`supervised_run`): the supervisor re-arms a failed node with no owner-class judgment itself
+(`mark failed->pending`, journaled) under its progress rule, and parks it `node_failed_no_progress`, naming its reason, after two
+consecutive retries that report no failure not seen before (ASTF-210). It continues with `resume` (spent judgments) or hands the decision to the owner. A
 journal Block is the owner's (a new wave journal).
 
 **Factory defects** (BRD 22). The supervisor tells three failures apart:
