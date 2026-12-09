@@ -590,13 +590,17 @@ async function runAttempt(E, job) {
   // ASTF-197 (BRD 7.1): the approved brief lists the node's approved ownership, so the paths recorded deviations added are told to
   // the worker here, from state, on a private copy (the brief's own bytes are never changed)
   const added = S.nodes[item.id] === item ? (S.deviations ?? []).filter(d => d.node === item.id && d.added?.length) : [];
-  if (added.length) {
+  // ASTF-210 (BRD 17.4): a node run again after an attempt that failed is told how that attempt ended (the blockers its worker reported
+  // included), so the retry starts from that diagnosis; a cooling route or an automatic infra retry is no diagnosis
+  const prior = S.nodes[item.id] === item && item.unsuccessful === true && typeof item.reason === 'string'
+    && !/^(automatic retry after |route \S+ unavailable$|every eligible route is unavailable$)/.test(item.reason) ? item.reason : null;
+  if (added.length || prior) {
     let bytes = null;
     try { bytes = readFileSync(job.promptFile); } catch { bytes = null; } // an unreadable brief is the dispatch's own refusal below
     if (bytes) try {
       mkdirSync(P.attempts, { recursive: true });
       const copy = join(P.attempts, `${item.id}-${randomUUID()}.brief`);
-      writeFileSync(copy, `${bytes}\n\n## Also owned: recorded technical deviations\n\nThese exact paths are now part of your ownership, in addition to the list above. Do the work the approved plan needs in them.\n\n${added.map(d => `- ${d.added.map(p => `\`${p}\``).join(', ')} (${d.id}): ${d.reason}`).join('\n')}\n`, { mode: 0o600 });
+      writeFileSync(copy, `${bytes}${prior ? `\n\n## Your previous attempt\n\nThe previous attempt of this node ended without finishing: ${prior}\nStart from that diagnosis and change what did not work. If you learn nothing new, report the same blocker in the same words.\n` : ''}${added.length ? `\n\n## Also owned: recorded technical deviations\n\nThese exact paths are now part of your ownership, in addition to the list above. Do the work the approved plan needs in them.\n\n${added.map(d => `- ${d.added.map(p => `\`${p}\``).join(', ')} (${d.id}): ${d.reason}`).join('\n')}\n` : ''}`, { mode: 0o600 });
       if (briefCopy) rmSync(briefCopy, { force: true });
       briefCopy = copy;
       job = { ...job, promptFile: briefCopy };
