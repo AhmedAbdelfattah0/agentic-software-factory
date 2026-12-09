@@ -1,9 +1,10 @@
 /**
  * ASTF-218 (owner decision, BRD 18.3): work the owner authorized resumes by itself after a crash, an interrupted process or a reboot;
  * an INTENTIONAL owner stop is respected until the owner runs the wave again.
- *  - a recorded owner stop (`stop`, or Ctrl-C in `run`): tick and sweep settle what already ran and launch nothing; `run` clears it;
- *  - the wave's two LaunchAgents are registered on the first tick of `run` and removed when the wave is finished, through an
- *    injected launchctl and a temporary home only (no test reaches the real launchctl or ~/Library/LaunchAgents);
+ *  - the owner's stop is `stop` only (a signal is an interruption): tick and sweep settle what already ran and launch nothing; `run` clears it;
+ *  - a job's tick launches nothing while a live `run` of the wave (another process) steps it;
+ *  - the wave's two LaunchAgents are registered before the first tick of `run` and removed when the wave is finished or refused,
+ *    through an injected launchctl and a temporary home only (`jobsHost`: no test reaches the real launchctl or ~/Library/LaunchAgents);
  *  - a crash never duplicates an operation, and a drive lost at an unchanged engine seq is retried, never parked forever.
  */
 import test from 'node:test';
@@ -36,7 +37,7 @@ function world(t, tickets, o) {
 const drives = (dir, key = 'T1') => Object.values(journal(dir).ops).filter((o) => o.ticket === key && o.op === 'drive');
 const ended = (dir, o) => { const x = journal(dir).ops[o.op_id]; return !x.pgid || !alive(x.pgid); };
 
-test('ASTF-218 (4): a drive lost at an unchanged engine seq (crashed with no envelope, settled while its state read failed) is retried under a new op id, never parked no_progress', { skip: SKIP, timeout: 120000 }, async (t) => {
+test('ASTF-218 (4): a drive that crashed with no envelope, settled while the engine state could not be read, is not taken for progress: it is retried under a new op id, never parked no_progress', { skip: SKIP, timeout: 120000 }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
   await SUP.tick(opts(dir), worldDeps(dir)); // launches the drive at s1; it hangs
   const [d] = drives(dir);
@@ -44,11 +45,12 @@ test('ASTF-218 (4): a drive lost at an unchanged engine seq (crashed with no env
   await waitFor(() => d.pgid && alive(d.pgid), 'the drive runs', { ms: 10000 }).catch(() => {});
   process.kill(-journal(dir).ops[d.op_id].pgid, 'SIGKILL'); // the crash: the whole group dies, no envelope
   await waitFor(() => ended(dir, d), 'the group is gone', { ms: 10000 });
-  // the settle happens while the engine state cannot be read (a reboot mid-write): the op is recorded `lost`
-  // (only that read fails: once the op is recorded the state reads again, and this tick steps the ticket as the next one would)
-  const r = await SUP.tick(opts(dir), worldDeps(dir, { readState: (x) => (journal(dir).ops[d.op_id].state === 'recorded' ? readState(dir, x.key) : null) }));
-  assert.equal(journal(dir).ops[d.op_id].result?.outcome, 'lost', JSON.stringify(journal(dir).ops[d.op_id]));
+  // the next tick settles it while the engine state cannot be read (the default readState answers null on any read error: a reboot
+  // mid-write); the ticket is not ready in that tick, so only the settle reads the state
+  await SUP.tick(opts(dir), worldDeps(dir, { readState: () => null, readTicket: () => ({ state: 'waiting_owner', reason: 'unreadable' }) }));
+  assert.notEqual(journal(dir).ops[d.op_id].result?.outcome, 'lost', 'an unreadable state is no evidence the engine moved');
   assert.equal(readState(dir, 'T1').seq, 1, 'precondition: the engine seq did not move');
+  const r = await SUP.tick(opts(dir), worldDeps(dir));
   assert.notEqual(r.out.tickets.T1?.parked, 'no_progress', JSON.stringify(r.out.tickets.T1));
   assert.deepEqual(drives(dir).map((o) => o.op_id).sort(), ['rtest:T1:drive:s1', 'rtest:T1:drive:s1.r1'], 'relaunched once, under a fixed new id');
 });
@@ -76,10 +78,10 @@ test('ASTF-218: a recorded owner stop: tick and sweep settle what already ran an
   const s = await stopCmd(dir);
   assert.deepEqual([s.code, s.out.outcome], [0, 'owner_stopped'], JSON.stringify(s.out));
   assert.match(s.out.note, /Nothing already running was signalled or killed/);
-  const at = journal(dir).owner_stop?.at;
+  const at = journal(dir).wave_stop?.at;
   assert.ok(Number.isFinite(at), 'recorded in the journal');
-  assert.equal((await stopCmd(dir)).out.owner_stop.at, at, 'idempotent: the first stop keeps its time');
-  assert.equal(SUP.status(opts(dir), worldDeps(dir)).out.owner_stop?.at, at, 'a reopened session reads it in `status`');
+  assert.equal((await stopCmd(dir)).out.wave_stop.at, at, 'idempotent: the first stop keeps its time');
+  assert.equal(SUP.status(opts(dir), worldDeps(dir)).out.wave_stop?.at, at, 'a reopened session reads it in `status`');
   const before = launches(dir);
   for (let i = 0; i < 3; i++) {
     const r = await SUP.tick(opts(dir), worldDeps(dir));
@@ -87,12 +89,12 @@ test('ASTF-218: a recorded owner stop: tick and sweep settle what already ran an
   }
   assert.equal(journal(dir).ops[d.op_id].state, 'recorded', 'the finished drive was settled (bookkeeping)');
   const sw = await SUP.sweep(opts(dir), worldDeps(dir));
-  assert.equal(sw.out.owner_stop?.at, at, 'the sweep reports the stop');
+  assert.equal(sw.out.wave_stop?.at, at, 'the sweep reports the stop');
   assert.equal(launches(dir), before, 'nothing new was launched while the stop is recorded');
-  assert.equal(journal(dir).owner_stop?.at, at, 'tick and sweep never clear it');
+  assert.equal(journal(dir).wave_stop?.at, at, 'tick and sweep never clear it');
   const { deps } = bounded(dir);
   const r = await SUP.run(opts(dir), deps);
-  assert.equal(journal(dir).owner_stop, undefined, '`run` cleared it');
+  assert.equal(journal(dir).wave_stop, undefined, '`run` cleared it');
   assert.equal(r.out.tickets.T1, 'owner', JSON.stringify(r.out));
   assert.equal(effects(dir).filter((e) => e.kind === 'drive').length, 1, 'the drive that already ran was not repeated');
   assert.equal(effects(dir).filter((e) => e.kind === 'gate ship-ready').length, 1, 'the work went on after the resume');
@@ -114,7 +116,7 @@ test('ASTF-218: `stop` kills nothing already running; the stopped wave\'s ticks 
   const { deps } = bounded(dir, { sleep: async () => { if (++n === 2) await stopCmd(dir); if (n > 20) throw new Error('RUN_NEVER_ENDED'); } });
   const r = await SUP.run(opts(dir), deps);
   assert.deepEqual([r.code, r.out.outcome], [2, 'owner_stopped'], JSON.stringify(r.out));
-  assert.ok(Number.isFinite(journal(dir).owner_stop?.at), 'the stop stays recorded');
+  assert.ok(Number.isFinite(journal(dir).wave_stop?.at), 'the stop stays recorded');
   assert.ok(alive(pgid), 'still not signalled');
 });
 
@@ -131,30 +133,28 @@ function childRun(dir) {
   return { p, closed };
 }
 
-for (const [sig, stops] of [['SIGINT', true], ['SIGTERM', false], ['SIGHUP', false]]) test(`ASTF-218: ${sig} to \`run\` ${stops ? 'is the owner\'s stop: recorded before `run` ends, and the job\'s next tick launches nothing' : 'is no owner stop (a logout or shutdown): nothing is recorded and the job resumes the work'}`, { skip: SKIP, timeout: 120000 }, async (t) => {
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) test(`ASTF-218: while \`run\` lives a job's tick launches nothing; ${sig} to \`run\` is an interruption, never a stop: nothing is recorded and the job's tick resumes the work`, { skip: SKIP, timeout: 120000 }, async (t) => {
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
   const { p, closed } = childRun(dir);
   t.after(() => { try { p.kill('SIGKILL'); } catch { /* gone */ } });
   // released (acted): a launcher whose parent dies before the release byte runs nothing by design, which is not what is tested here
   await waitFor(() => drives(dir).some((o) => o.state === 'acted' && o.pgid && alive(o.pgid)), 'the run launched its work', { ms: 30000 });
+  const tickNotBusy = async () => { for (let i = 0; i < 300; i++) { const r = await SUP.tick(opts(dir), worldDeps(dir)); if (r.out.outcome !== 'busy') return r; await new Promise((res) => setTimeout(res, 100)); } throw new Error('the journal stayed busy'); };
+  // a job's tick (another process) while the `run` lives: it settles and launches nothing
+  assert.equal(journal(dir).run_process?.pid, p.pid, 'the live run is recorded');
+  await waitFor(() => launches(dir) === 1, 'the drive logged its start', { ms: 10000 });
+  const before = launches(dir);
+  const held = await tickNotBusy();
+  assert.equal(held.out.outcome, 'run_active', JSON.stringify(held.out));
+  assert.equal(launches(dir), before, 'nothing launched beside the live run');
   p.kill(sig);
-  const { code, signal, stdout } = await closed;
-  if (stops) {
-    assert.equal(code, 130, stdout);
-    assert.equal(JSON.parse(stdout).outcome, 'owner_stopped', stdout);
-    assert.ok(Number.isFinite(journal(dir).owner_stop?.at), 'recorded');
-    const before = launches(dir);
-    assert.equal((await SUP.tick(opts(dir), worldDeps(dir))).out.outcome, 'owner_stopped');
-    assert.equal(launches(dir), before);
-  } else {
-    assert.equal(signal, sig, `ended by the signal (${code})`);
-    assert.equal(journal(dir).owner_stop, undefined, 'no stop recorded');
-    const n = drives(dir).length;
-    let r;
-    await waitFor(async () => { r = await SUP.tick(opts(dir), worldDeps(dir)); return r.out.outcome !== 'busy'; }, 'the killed run\'s lock is reclaimed', { ms: 30000 });
-    assert.equal(r.out.outcome, 'ticked', JSON.stringify(r.out));
-    assert.equal(drives(dir).length, n, 'the running work is not launched again');
-  }
+  const { code, signal } = await closed;
+  assert.equal(signal, sig, `ended by the signal (${code})`);
+  assert.equal(journal(dir).wave_stop, undefined, 'no stop recorded');
+  const n = drives(dir).length;
+  const r = await tickNotBusy();
+  assert.equal(r.out.outcome, 'ticked', JSON.stringify(r.out));
+  assert.equal(drives(dir).length, n, 'the running work is not launched again');
   assert.ok(drives(dir).every((o) => !o.pgid || alive(o.pgid)), 'the launched work was not signalled');
 });
 
@@ -181,8 +181,8 @@ function fakeLaunchctl({ fail = null } = {}) {
   const launchctl = (args) => {
     calls.push(args);
     const [verb, a, b] = args;
-    if (verb === 'print') return { status: loaded.has(a.split('/').pop()) ? 0 : 113, stdout: '', stderr: '' };
     if (verb === fail) return { status: 5, stdout: '', stderr: `${verb}: Input/output error` };
+    if (verb === 'print') return { status: loaded.has(a.split('/').pop()) ? 0 : 113, stdout: '', stderr: '' }; // 113: no such service
     if (verb === 'bootstrap') { assert.ok(existsSync(b), 'bootstrapped from a written plist'); loaded.add(b.split('/').pop().replace(/\.plist$/, '')); return { status: 0 }; }
     if (verb === 'bootout') { loaded.delete(a.split('/').pop()); return { status: 0 }; }
     return { status: 64, stderr: 'unexpected' };
@@ -216,6 +216,20 @@ test('ASTF-218: resumeJobs writes and bootstraps the wave\'s two jobs (idempoten
   assert.deepEqual(listAgents(home), []);
   assert.deepEqual(verbs(f.calls, 'bootout').map((c) => c[1]), [`gui/501/${labels[1]}`, `gui/501/${labels[0]}`], 'its own job (tick) is booted out last');
   assert.equal(jobs.remove().auto_resume, 'removed', 'removing nothing is fine');
+  // a loaded job whose plist changed (another node binary, copy or state dir) is reloaded: bootout, then bootstrap from the new file
+  jobs.register();
+  writeFileSync(join(agentsDir(home), `${labels[0]}.plist`), '<!-- the job an older run wrote -->');
+  const f0 = f.calls.length;
+  assert.equal(jobs.register().auto_resume, 'registered');
+  assert.deepEqual(f.calls.slice(f0).filter((c) => c[0] !== 'print').map((c) => [c[0], (c[0] === 'bootout' ? c[1] : c[2]).split('/').pop()]),
+    [['bootout', labels[0]], ['bootstrap', `${labels[0]}.plist`]], 'only the changed job, reloaded');
+  assert.doesNotMatch(readFileSync(join(agentsDir(home), `${labels[0]}.plist`), 'utf8'), /older run/);
+  // a print that fails is not "absent": remove reports it (the plists are still removed)
+  const pf = fakeLaunchctl({ fail: 'print' });
+  const unsure = SUP.resumeJobs({ ...opts(dir), home, launchctl: pf.launchctl, platform: 'darwin', uid: 501 }, worldDeps(dir)).remove();
+  assert.equal(unsure.auto_resume, 'failed');
+  assert.match(unsure.reason, /could not be checked.*print unknown: print: Input\/output error/);
+  assert.deepEqual([verbs(pf.calls, 'bootout'), listAgents(home)], [[], []]);
   // a launchctl failure is returned, never thrown
   const bad = fakeLaunchctl({ fail: 'bootstrap' });
   const failed = SUP.resumeJobs({ ...opts(dir), home, launchctl: bad.launchctl, platform: 'darwin', uid: 501 }, worldDeps(dir)).register();
@@ -230,33 +244,38 @@ test('ASTF-218: resumeJobs writes and bootstraps the wave\'s two jobs (idempoten
   assert.deepEqual([linux.calls, listAgents(home)], [[], []]);
 });
 
-test('ASTF-218: `run` registers the jobs on its first tick only, and removes them when every ticket has ended; a later job tick of a finished wave removes them too, its own label last', { skip: SKIP, timeout: 120000 }, async (t) => {
+test('ASTF-218: `run` registers the jobs once, before its first tick, and removes them when every ticket has ended; a later job tick of a finished wave removes them too, its own label last', { skip: SKIP, timeout: 120000 }, async (t) => {
   const dir = world(t, [{ key: 'T1' }]), home = tempHome(t);
   const f = fakeLaunchctl();
   const { deps } = bounded(dir);
   const notices = [];
-  const r = await SUP.main(['run', '--wave', opts(dir).manifestPath, '--state-dir', opts(dir).stateDir], { ...deps, warn: (l) => notices.push(JSON.parse(l)), launchctl: f.launchctl, home, platform: 'darwin', uid: 501 });
+  const host = { jobsHost: { launchctl: f.launchctl, home, platform: 'darwin', uid: 501 } };
+  const r = await SUP.main(['run', '--wave', opts(dir).manifestPath, '--state-dir', opts(dir).stateDir], { ...deps, warn: (l) => notices.push(JSON.parse(l)) }, host);
   assert.equal(r.out.tickets.T1, 'owner', JSON.stringify(r.out));
   assert.ok(r.out.ticks > 2, 'several ticks ran');
-  assert.equal(verbs(f.calls, 'bootstrap').length, 2, 'registered once, on the first tick');
+  assert.equal(verbs(f.calls, 'bootstrap').length, 2, 'registered once');
+  assert.ok(f.calls.findIndex((c) => c[0] === 'bootstrap') < f.calls.findIndex((c) => c[0] === 'bootout'));
   assert.deepEqual(notices.filter((n) => n.notice === 'auto_resume').map((n) => n.auto_resume), ['registered']);
   assert.equal(r.out.auto_resume?.auto_resume, 'removed', JSON.stringify(r.out.auto_resume));
   assert.deepEqual([listAgents(home), [...f.loaded]], [[], []], 'no stale agent remains');
   // the job's own tick on a finished wave (an agent left from an earlier run)
   SUP.resumeJobs({ ...opts(dir), home, launchctl: f.launchctl, platform: 'darwin', uid: 501 }, worldDeps(dir)).register();
   const n = f.calls.length;
-  const tk = await SUP.main(['tick', '--wave', opts(dir).manifestPath, '--state-dir', opts(dir).stateDir], { ...worldDeps(dir), sleep: async () => {}, launchctl: f.launchctl, home, platform: 'darwin', uid: 501 });
+  const tk = await SUP.main(['tick', '--wave', opts(dir).manifestPath, '--state-dir', opts(dir).stateDir], { ...worldDeps(dir), sleep: async () => {} }, host);
   assert.equal(tk.out.auto_resume?.auto_resume, 'removed', JSON.stringify(tk.out));
   assert.deepEqual(verbs(f.calls.slice(n), 'bootout').map((c) => c[1].split('.').pop()), ['sweep', 'tick']);
   assert.deepEqual(listAgents(home), []);
-  // a library call with injected dependencies but no launchctl never touches the jobs
-  const quiet = await SUP.main(['tick', '--wave', opts(dir).manifestPath, '--state-dir', opts(dir).stateDir], { ...worldDeps(dir), sleep: async () => {} });
+  // without the entrypoint's authority (jobsHost) main never touches the jobs, whatever its dependencies say
+  SUP.resumeJobs({ ...opts(dir), home, launchctl: f.launchctl, platform: 'darwin', uid: 501 }, worldDeps(dir)).register();
+  const m = f.calls.length;
+  const quiet = await SUP.main(['tick', '--wave', opts(dir).manifestPath, '--state-dir', opts(dir).stateDir], { ...worldDeps(dir), sleep: async () => {}, launchctl: f.launchctl, home, platform: 'darwin', uid: 501 });
   assert.equal(quiet.out.auto_resume, undefined);
+  assert.equal(f.calls.length, m, 'no launchctl call');
+  assert.equal(listAgents(home).length, 2, 'nothing removed');
 });
 
-test('ASTF-218: Ctrl-C to the installed CLI\'s `run` that handed over to a pinned copy: the parent tries to record the stop FIRST, then forwards the signal; the pinned child ends', { skip: SKIP, timeout: 120000 }, async (t) => {
-  // as supervisor-run-handover.test.mjs builds a pinned wave (a CLI `init` pins the run to a copy); the wave is not approved here,
-  // so the parent's record is refused, and the forward must happen all the same
+test('ASTF-218: Ctrl-C to the installed CLI\'s `run` that handed over to a pinned copy is forwarded as an interruption: the pinned child ends, no stop is recorded', { skip: SKIP, timeout: 120000 }, async (t) => {
+  // as supervisor-run-handover.test.mjs builds a pinned wave (a CLI `init` pins the run to a copy)
   const fx = fixture(t, { commit: true, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } } });
   assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
   for (const args of [['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'T-1 base']]) assert.equal(spawnSync('git', args, { cwd: fx.repo }).status, 0);
@@ -284,5 +303,22 @@ if (/runtime.*supervisor\\.mjs$/.test(process.argv[1] ?? '')) { writeFileSync(${
   await waitFor(() => { try { process.kill(child, 0); return false; } catch { return true; } }, 'the pinned child is gone', { ms: 40000 });
   await exited;
   assert.equal(readFileSync(pidFile + '.sig', 'utf8'), 'INT\n', 'the child received the forwarded SIGINT');
-  assert.match(stderr, /the stop was NOT recorded/, 'the parent tried to record the stop first and said it could not');
+  assert.doesNotMatch(stderr, /stop/i, 'the parent records no stop');
+  const jf = join(o.stateDir, 'W-H', 'journal.json');
+  assert.equal(existsSync(jf) ? JSON.parse(readFileSync(jf, 'utf8')).wave_stop : undefined, undefined);
+});
+
+test('ASTF-218: a wave `run` registered jobs for and whose tick then refuses (a changed plan) has them removed: no stale agent', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }]), home = tempHome(t);
+  const f = fakeLaunchctl();
+  const host = { jobsHost: { launchctl: f.launchctl, home, platform: 'darwin', uid: 501 } };
+  await SUP.tick(opts(dir), worldDeps(dir)); // binds the journal to this manifest
+  const m = JSON.parse(readFileSync(opts(dir).manifestPath, 'utf8'));
+  writeFileSync(opts(dir).manifestPath, JSON.stringify({ ...m, review_routes: [] })); // the plan changed since the wave started
+  const { deps } = bounded(dir);
+  const r = await SUP.main(['run', '--wave', opts(dir).manifestPath, '--state-dir', opts(dir).stateDir], { ...deps, ...worldDeps(dir, { now: deps.now, fingerprint: () => 'f' }), warn: () => {} }, host);
+  assert.deepEqual([r.out.outcome, r.out.code], ['refused', 'wave_plan_changed'], JSON.stringify(r.out));
+  assert.equal(verbs(f.calls, 'bootstrap').length, 2, 'registered before the first tick');
+  assert.equal(r.out.auto_resume?.auto_resume, 'removed');
+  assert.deepEqual([listAgents(home), [...f.loaded]], [[], []]);
 });

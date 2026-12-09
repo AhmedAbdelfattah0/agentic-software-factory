@@ -12,9 +12,10 @@
  * CLI (exit 0 done, 2 refused or stalled, 3 `run`: a tracker closure is due, 1 usage):
  *   supervisor.mjs run    --wave <manifest> [--state-dir <dir>]   ASTF-152: THE entry of every approved task (a batch of one or N): `tick` repeated
  *                          (and `sweep` now and then) until every ticket is SHIPPED (an Automatic merge: delivered, ASTF-158), Blocked or the batch stalls.
- *                          ASTF-218: its first tick registers the wave's two LaunchAgents (macOS) so a crash or a reboot resumes the work by
- *                          itself; they are removed once every ticket has ended. Ctrl-C records an owner stop first; `run` again clears it
- *   supervisor.mjs stop   --wave <manifest> [--state-dir <dir>]   ASTF-218: record an intentional owner stop: ticks settle, nothing new starts; kills nothing
+ *                          ASTF-218: before its first tick it registers the wave's two LaunchAgents (macOS) so a crash, an interrupted
+ *                          process or a reboot resumes the work by itself; they are removed once every ticket has ended. A signal (Ctrl-C
+ *                          included) is an interruption, never a stop. `run` clears a recorded stop
+ *   supervisor.mjs stop   --wave <manifest> [--state-dir <dir>]   ASTF-218: the ONLY owner stop: ticks settle, nothing new starts; kills nothing
  *   supervisor.mjs tick   --wave <manifest> [--state-dir <dir>]   one-shot, under the journal lock (a held lock is a no-op)
  *   supervisor.mjs status --wave <manifest> [--state-dir <dir>] [--format text]   read-only: the operator view; `text` is the plain-language report (ASTF-169)
  *   supervisor.mjs sweep  --wave <manifest> [--state-dir <dir>]   recovery and duration telemetry, never under the journal lock
@@ -22,7 +23,7 @@
  *     prints the two LaunchAgent plists (tick, sweep) and their paths; only `--write true` writes (or removes) them, and only
  *     under ~/Library/LaunchAgents. `install` itself never runs launchctl. H3 ("the supervisor never runs launchctl") is superseded
  *     for ONE action by owner decision 3 (ASTF-218, user domain, reversible): `run` bootstraps the wave's own two jobs and a finished
- *     wave boots them out (resumeJobs), and only from the CLI (a library call or a test injects its launchctl and home).
+ *     wave boots them out (resumeJobs), and only with the authority main's entrypoint block gives (`jobsHost`; a test injects its own).
  *
  * TICK (one-shot; launchd StartInterval, no KeepAlive): take the journal lock (busy -> exit, no overlap), record its own
  * identity and duration record (D10: telemetry, never a bound), bind the wave (manifest digest + merge strategy, fixed at the first tick; a later change is refused as
@@ -899,9 +900,6 @@ function launchGen(J, repo, key, op, base) {
     const out = o?.result?.outcome;
     // D9: a drive whose output ended ONLY in an older engine's token judgment did nothing: take the next generation
     if (out === 'ran' && op === 'drive' && (tokenOnly(o.result.out) || waitOf(o.result.out) !== null)) { prev = last; last = o; continue; } // (ASTF-141: a route wait did nothing; its pacing is checked before)
-    // ASTF-218: a drive LOST (its group died with no envelope: a crash, a kill, a reboot) at this same engine seq recorded nothing the
-    // engine keeps, so it is retried like nothing_ran, never parked no_progress for good (`base` is the current seq)
-    if (out === 'lost' && op === 'drive') { nothing += 1; held = 0; firstHeld = null; prev = last; last = o; continue; }
     if (!RETRYABLE.has(out)) return { gen, last, prev, held, firstHeld, nothing };
     if (out === 'held' && legacyHold(o)) { held = 0; firstHeld = null; } // ASTF-185: a pre-upgrade hold does not lengthen the pacing of later holds
     else if (out === 'held') { held += 1; firstHeld ??= o; } else { nothing += 1; held = 0; firstHeld = null; }
@@ -1120,7 +1118,8 @@ function classifyOutcome(ctx, o, env) {
     if (refusal) return { outcome: 'refused', code: refusal.code ?? null, seq: refusal.seq };
     return { outcome: 'nothing_ran', cause, ...(env.exit_code === 0 && out?.ok === true ? { unrecorded: true } : {}) };
   }
-  const moved = seqOf(S) !== (o.seq_at ?? seqOf(S));
+  // ASTF-218 (as ASTF-143): an unreadable state (null) is no evidence that the engine moved: seqOf(null) is 0, never progress
+  const moved = S != null && seqOf(S) !== (o.seq_at ?? seqOf(S));
   const gate = o.op.startsWith('gate.') ? o.op.slice('gate.'.length) : null;
   if (o.op === 'init') { // ASTF-144: the state's existence is init's record; a refusal wrote nothing
     if (S?.run_id === t?.run_id) return { outcome: 'ran', exit_code: env.exit_code, out: o.files.out };
@@ -1271,13 +1270,14 @@ async function noteSilence(J, ctx, o, probesBefore) {
   if (silent !== Boolean(o.silent)) await J.update(o.op_id, { silent });
 }
 
-/** Settle one unsettled op (every tick, before any new effect). */
 /**
- * ASTF-218: what a tick under a recorded owner stop leaves for later: an op never released (settling it would launch it), and every
- * publication, merge and deployment op (their settle may launch a probe child). Engine and agent ops already launched are settled.
+ * ASTF-218: what a tick that may launch nothing (a recorded stop, a live `run` elsewhere) leaves for later: an op never released
+ * (settling it would launch it), and every publication, merge and deployment op (their settle may launch a probe child). Engine
+ * and agent ops already launched are settled.
  */
-const stopDefers = (o) => (o.state === 'intent' && !o.pid) || o.spec_kind === 'publish' || isMergeOp(o) || isDeployOp(o);
+const holdDefers = (o) => (o.state === 'intent' && !o.pid) || o.spec_kind === 'publish' || isMergeOp(o) || isDeployOp(o);
 
+/** Settle one unsettled op (every tick, before any new effect). */
 async function settle(J, ctx, o, { gateChecked = false } = {}) {
   const { deps } = ctx;
   if (o.spec_kind === 'publish') return settlePublish(J, ctx, o, SUP); // PR-6a: its own classifier (act marker + direct-object probe)
@@ -1346,7 +1346,7 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
     return J.move(o.op_id, 'recorded', { result });
   }
   if (id === 'verified') { // still running, however long: elapsed time never ends it (D10); only a CONFIRMED stall does (ASTF-148)
-    if (ctx.ownerStop) return J.op(o.op_id); // ASTF-218: an owner stop signals nothing already running
+    if (ctx.hold) return J.op(o.op_id); // ASTF-218: a stop signals nothing already running (and a live `run` handles its own stalls)
     if (!(await stalledOp(J, ctx, o))) return J.op(o.op_id);
     return cancelStalled(J, ctx, o, reprobe);
   }
@@ -2820,7 +2820,7 @@ const SUP = Object.freeze({ launch, opFiles });
 // ---------------------------------------------------------------------------------------------------- tick
 
 /** One tick. Returns { code, out }. */
-export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR(), resume = false }, depsIn = {}) {
+export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
   const pinnedRun = waveRuntime('tick', manifestPath, stateDir, depsIn); // ASTF-131: before the wave is read or the journal touched
   if (pinnedRun) return pinnedRun;
   const deps = withDefaults(depsIn);
@@ -2874,13 +2874,16 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR(), resum
         return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_plan_changed', reason: 'the manifest (its merge strategy, review routes or publication) changed since this wave started: a plan change is the owner\'s' } };
       }
       J.doc.manifest_path = resolve(manifestPath); // ASTF-168: `list` names the command that resumes this wave (never part of the binding)
-      // ASTF-218: `run` is the owner's explicit resume, so its first tick clears a recorded owner stop; a job's tick never does (a reboot is no new evidence)
-      if (resume && J.doc.owner_stop) delete J.doc.owner_stop;
-      ctx.ownerStop = J.doc.owner_stop ?? null;
+      // ASTF-218: `run` is the owner's explicit resume (newRun: its first tick that ran), so it clears a recorded stop and records itself as the
+      // wave's live `run`; a job's tick never does either (a reboot is no new evidence). While another live `run` holds the wave, or a stop
+      // is recorded, this tick settles and launches nothing (a job's tick runs with launchd's PATH and HOME only)
+      if (deps.newRun) { delete J.doc.wave_stop; J.doc.run_process = { pid: process.pid, start_identity: info.startTime ?? null }; }
+      const rp = J.doc.run_process, rpInfo = rp && rp.pid !== process.pid ? processInfo(rp.pid) : null;
+      ctx.hold = J.doc.wave_stop ? 'owner_stopped' : rpInfo?.alive && (rp.start_identity == null || rpInfo.startTime === rp.start_identity) ? 'run_active' : null;
       await J.commit('after-tick-start');
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, publication: w.publication, settled: [], tickets: {} };
       for (const o of Object.values(J.doc.ops).filter(live).filter((x) => !orphans.has(x.ticket))) {
-        if (ctx.ownerStop && stopDefers(o)) continue; // ASTF-218: settled after the owner resumes
+        if (ctx.hold && holdDefers(o)) continue; // ASTF-218: settled once nothing holds the wave
         const held = await environmentHold(J, ctx, o.op_id); // ASTF-172: a settle that failed on the environment is held the same way
         if (held) { out.tickets[o.ticket] = held; continue; } // named even when the ticket is not stepped (its slot went to a peer)
         try {
@@ -2894,10 +2897,11 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR(), resum
       let cleared = false;
       for (const t of w.manifest.tickets) { try { if (clearPredecessorBlock(J, t.key, deps.readState(t), t.run_id)) cleared = true; } catch { /* the state is read again below */ } }
       if (cleared) await J.commit('after-predecessor-block-cleared');
-      // ASTF-218: an intentional owner stop. What already ran was settled above (bookkeeping); nothing is stepped, admitted, moved,
-      // published, merged, deployed or cleaned until the owner runs the wave again
-      if (ctx.ownerStop) {
-        Object.assign(out, { outcome: 'owner_stopped', owner_stop: ctx.ownerStop, reason: 'the owner stopped this wave: work already running finishes and is recorded, nothing new starts; run the wave again to resume' });
+      // ASTF-218: an intentional owner stop, or a live `run` of this wave in another process (that `run` steps it). What already ran was
+      // settled above (bookkeeping); nothing is stepped, admitted, moved, published, merged, deployed or cleaned here
+      if (ctx.hold) {
+        Object.assign(out, { outcome: ctx.hold, ...(ctx.hold === 'owner_stopped' ? { wave_stop: J.doc.wave_stop, reason: 'the owner stopped this wave: work already running finishes and is recorded, nothing new starts; run the wave again to resume' }
+          : { run_process: J.doc.run_process, reason: `a live \`run\` of this wave (pid ${J.doc.run_process.pid}) steps it; this tick only settled what already ran` }) });
         J.doc.tick = null;
         await J.commit();
         return { code: 0, out };
@@ -3185,7 +3189,7 @@ export async function sweep({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, de
   const paths = journalPaths(stateDir, w.manifest.wave_id);
   const doc = readJournal(paths, w.manifest.wave_id);
   // ASTF-218: a sweep launches nothing anyway (the engine's reconcile settles dead attempts: bookkeeping), so an owner stop only shows here
-  const out = { schema: SUPERVISOR_SCHEMA, outcome: 'swept', reconcile: {}, ops: {}, tick: null, measurement: 'measured', ...(doc.owner_stop ? { owner_stop: doc.owner_stop } : {}) };
+  const out = { schema: SUPERVISOR_SCHEMA, outcome: 'swept', reconcile: {}, ops: {}, tick: null, measurement: 'measured', ...(doc.wave_stop ? { wave_stop: doc.wave_stop } : {}) };
   for (const t of w.manifest.tickets) {
     if (!deps.readState(t)?.durable) { out.reconcile[t.key] = 'no_durable_run'; continue; }
     const r = deps.reconcile(t);
@@ -3273,23 +3277,22 @@ export function waveFinished(doc, out) {
 export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR(), jobs = null }, depsIn = {}) {
   const pinnedRun = await waveRuntimeRun(manifestPath, stateDir, depsIn); // ASTF-213: the whole command goes to the pinned copy, as tick and sweep do (before run adds its own newRun)
   if (pinnedRun) return pinnedRun;
-  // ASTF-218: Ctrl-C is the owner's intentional stop: it is recorded in the journal FIRST (so the wave's job resumes nothing), then
-  // `run` ends. Only SIGINT: SIGTERM and SIGHUP (logout, shutdown) and SIGKILL (a crash) are no stop, and the job resumes that work.
-  // A terminal Ctrl-C under a handover reaches this process twice (its group and the parent's forward): one stop
-  let stopping = false;
-  const onSigint = () => {
-    if (stopping) return;
-    stopping = true;
-    recordOwnerStop({ manifestPath, stateDir }, depsIn).then((x) => x, (e) => ({ out: { outcome: 'refused', code: 'stop_unrecorded', reason: e.message } })).then((x) => {
-      try { process.stdout.write(`${JSON.stringify(x.out, null, 2)}\n`); } catch { /* a closed reader */ }
-      process.exit(130);
-    });
-  };
-  process.on('SIGINT', onSigint);
-  try { return await runTicks({ manifestPath, stateDir, jobs }, depsIn); } finally { process.removeListener('SIGINT', onSigint); }
+  try { return await runTicks({ manifestPath, stateDir, jobs }, depsIn); } finally { await releaseRun(manifestPath, stateDir, depsIn); }
+}
+/** ASTF-218: a `run` that returned (its process may live on: a library caller) is no longer the wave's live `run`. Best effort: a pid that is gone holds nothing anyway. */
+async function releaseRun(manifestPath, stateDir, depsIn) {
+  let m;
+  try { m = withDefaults(depsIn).readManifest(manifestPath); } catch { return; }
+  if (!m?.ok) return;
+  const paths = journalPaths(stateDir, m.manifest.wave_id);
+  if (!existsSync(paths.file)) return;
+  for (let left = 25; left > 0; left -= 1) {
+    try { await withJournal(paths, m.manifest.wave_id, async (J) => { if (J.doc.run_process?.pid === process.pid) { delete J.doc.run_process; await J.commit(); } }); return; }
+    catch (e) { if (e?.code !== 'journal_busy') return; await delay(200); }
+  }
 }
 
-/** The tick loop of `run` (above: its handover and its owner-stop signal). `jobs`: the wave's LaunchAgents (resumeJobs), or null. */
+/** The tick loop of `run` (above: its handover, and the release of its `run_process` record). `jobs`: the wave's LaunchAgents (resumeJobs), or null. */
 async function runTicks({ manifestPath, stateDir, jobs }, depsIn) {
   const sleep = depsIn.sleep ?? delay, pace = Number.isFinite(depsIn.runPaceMs) ? depsIn.runPaceMs : RUN_PACE_MS;
   const callDeps = { ...depsIn }; delete callDeps.sleep; delete callDeps.runPaceMs; delete callDeps.closeTracker; delete callDeps.warn; delete callDeps.report; delete callDeps.reportIntervalMs;
@@ -3351,15 +3354,23 @@ async function runTicks({ manifestPath, stateDir, jobs }, depsIn) {
     const { schema, outcome, ...rest } = out;
     return { code, out: { schema, outcome, final_outcomes: Object.fromEntries(reports.items.map((x) => [x.key, renderOutcome(x)])), new_outcomes: Object.keys(out.tickets ?? {}).filter((k) => newOutcomes.has(k)), ...(reports.items.length > 1 ? { summary: reports.summary, summary_new: newSummary } : {}), ...rest } };
   };
-  let last = null, same = 0, ticks = 0, busy = 0, resumed = false, autoResume = null;
+  // ASTF-218: the wave's LaunchAgents resume this work after a crash or a reboot. Registered once, before the first tick, for a wave
+  // that loads (a failure is reported, never a reason to stop `run`); removed when the wave is refused or once every ticket has ended
+  let autoResume = null;
+  if (jobs && loadWave(manifestPath, withDefaults(callDeps)).ok) {
+    autoResume = jobs.register();
+    warn(JSON.stringify({ schema: SUPERVISOR_SCHEMA, notice: 'auto_resume', ...autoResume }));
+  }
+  let last = null, same = 0, ticks = 0, busy = 0, resumed = false;
   for (;;) {
-    // the explicit resume (an owner stop cleared, environmental holds re-tried) is the first tick that actually RAN: a busy one did not
-    const r = await tick({ manifestPath, stateDir, resume: !resumed }, resumed ? callDeps : { ...callDeps, newRun: true });
+    // the explicit resume (a recorded stop cleared, environmental holds re-tried: newRun) is the first tick that actually RAN: a busy one did not
+    const r = await tick({ manifestPath, stateDir }, resumed ? callDeps : { ...callDeps, newRun: true });
     ticks += 1;
-    if (r.out.outcome === 'refused') return r;
+    if (r.out.outcome === 'refused') return autoResume ? { ...r, out: { ...r.out, auto_resume: jobs.remove() } } : r;
     if (r.out.outcome !== 'busy') resumed = true;
-    // ASTF-218: the owner stopped the wave while this `run` went on (`stop`): it ends here, the stop stays recorded
-    if (r.out.outcome === 'owner_stopped') return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'owner_stopped', wave_id: r.out.wave_id, owner_stop: r.out.owner_stop, ticks, ...(autoResume ? { auto_resume: autoResume } : {}), reason: r.out.reason } };
+    // ASTF-218: the owner ran `stop` while this `run` went on, or another `run` of this wave took it over: this one ends here
+    if (r.out.outcome === 'owner_stopped' || r.out.outcome === 'run_active') return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: r.out.outcome, wave_id: r.out.wave_id,
+      ...(r.out.wave_stop ? { wave_stop: r.out.wave_stop } : {}), ...(r.out.run_process ? { run_process: r.out.run_process } : {}), ticks, ...(autoResume ? { auto_resume: autoResume } : {}), reason: r.out.reason } };
     if (r.out.outcome === 'busy') {
       if (++busy >= RUN_BUSY_TICKS) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'busy', ticks, reason: `another process has held the wave journal for ${busy} ticks: ${r.out.reason}; nothing was signalled, run again once it ends` } };
       await sleep(pace);
@@ -3421,10 +3432,7 @@ async function runTicks({ manifestPath, stateDir, jobs }, depsIn) {
     // ASTF-168: a process a finished operation left behind is named, so "nothing is stuck" is never reported blind (it is not signalled: D10)
     const leftovers = Object.values(doc?.ops ?? {}).filter((o) => o.result?.leftover_process && (depsIn.isAlive ?? groupAlive)(o.result.leftover_process.pgid) !== false)
       .map((o) => ({ ticket: o.ticket, op: o.op_id, pgid: o.result.leftover_process.pgid }));
-    // ASTF-218: the wave's LaunchAgents resume this work after a crash or a reboot: registered on the first tick that ran, removed
-    // once every ticket has ended (a failure is reported, never a reason to stop `run`)
-    if (jobs && waveFinished(doc, r.out)) { if (autoResume?.auto_resume !== 'removed') autoResume = jobs.remove(); }
-    else if (jobs && !autoResume) { autoResume = jobs.register(); warn(JSON.stringify({ schema: SUPERVISOR_SCHEMA, notice: 'auto_resume', wave_id: r.out.wave_id, ...autoResume })); }
+    if (jobs && waveFinished(doc, r.out) && autoResume?.auto_resume !== 'removed') autoResume = jobs.remove(); // ASTF-218: no stale agent remains
     const notes = { ...(autoResume ? { auto_resume: autoResume } : {}), ...(r.out.persistent_waits ? { persistent_waits: r.out.persistent_waits } : {}), ...(r.out.factory_defects ? { factory_defects: r.out.factory_defects } : {}), ...(leftovers.length ? { leftover_processes: leftovers } : {}) };
     const due = keys.filter((k) => per[k] === 'tracker_due');
     if (due.length && typeof depsIn.closeTracker === 'function') { // the orchestrator's tracker integration, called in-line: closed, then acknowledged (idempotent)
@@ -3469,7 +3477,7 @@ export function operatorView(manifest, doc) {
       ...(bl ? { blocked: { code: bl.code, reason: bl.reason } } : {}), ...(!bl && doc?.waits?.[t.key]?.report ? { persistent_wait: doc.waits[t.key].report } : {}) }];
   }));
   return { schema: SUPERVISOR_SCHEMA, wave_id: manifest.wave_id, publication: manifest.publication ?? null, slots: manifest.heavy_slots ?? null,
-    in_slots: Array.isArray(doc?.slots) ? doc.slots.length : 0, ...(doc?.owner_stop ? { owner_stop: doc.owner_stop } : {}), tickets: rows }; // ASTF-218: a reopened session waits only on this
+    in_slots: Array.isArray(doc?.slots) ? doc.slots.length : 0, ...(doc?.wave_stop ? { wave_stop: doc.wave_stop } : {}), tickets: rows }; // ASTF-218: a reopened session waits only on this
 }
 
 /** `status`: the operator view of the wave journal as it stands (a lock-free read: it never starts, signals or records anything). */
@@ -3553,6 +3561,7 @@ export function installPlan({ manifestPath, stateDir, home = homedir(), remove =
       : 'nothing was written or bootstrapped: writing (--write true) activates the jobs at the next login (RunAtLoad); `run` writes and bootstraps them itself (ASTF-218). LaunchAgents run only while the owner is logged in (Option A)' } };
 }
 
+const LAUNCHCTL_ABSENT = 113;
 const realLaunchctl = (args) => spawnSync('launchctl', args, { encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
 /**
  * ASTF-218 (owner decision 3, supersedes H3 for this one action): the wave's two LaunchAgents as the automatic resume of its
@@ -3560,21 +3569,30 @@ const realLaunchctl = (args) => spawnSync('launchctl', args, { encoding: 'utf8',
  * unlinks both and boots them out, `self` (the job this process runs as) last, since launchd ends the process of a job it boots
  * out. Every failure is returned, never thrown: it is reported and never stops `run`. Not macOS: a declared degradation.
  * Native limits: a LaunchAgent runs only while the owner is logged in, so nothing resumes before login (nor anything needing the
- * login keychain); after a reboot the work resumes at login (RunAtLoad), then every StartInterval.
+ * login keychain); after a reboot the work resumes at login (RunAtLoad), then every StartInterval. The job runs with launchd's PATH
+ * and HOME only, and with the node binary that ran `run` (process.execPath): after node moves (an upgrade, another nvm version) the
+ * job fails until the next `run` rewrites and reloads it. The jobs of a wave that never finishes stay until `uninstall --write true`
+ * plus `launchctl bootout gui/<uid>/<label>` (the owner's way out). Only a pinned copy at or after ASTF-218 registers them.
  */
 export function resumeJobs({ manifestPath, stateDir, home = homedir(), launchctl = realLaunchctl, platform = process.platform, uid = process.getuid?.() }, deps = {}) {
   const domain = `gui/${uid}`;
   const unavailable = { auto_resume: 'unavailable', reason: `automatic resume is unavailable on this OS (${platform}: no launchd): after a crash or a reboot, run the wave again` };
-  const loaded = (l) => launchctl(['print', `${domain}/${l}`])?.status === 0;
   const said = (r) => String(r?.stderr || r?.error?.message || `exit ${r?.status}`).trim().split('\n')[0].slice(0, 200);
+  // `launchctl print` exits 113 for a service it does not know (absent); anything else non-zero (a timeout, an error) is not "absent"
+  const state = (l) => { const r = launchctl(['print', `${domain}/${l}`]); return r?.status === 0 ? 'loaded' : r?.status === LAUNCHCTL_ABSENT ? 'absent' : `unknown: ${said(r)}`; };
+  const onDisk = (f) => { try { return readFileSync(f, 'utf8'); } catch { return null; } };
   const attempt = (fn) => { try { return fn(); } catch (e) { return { auto_resume: 'failed', reason: e.message }; } };
   return {
     register: () => (platform !== 'darwin' ? unavailable : attempt(() => {
+      const dry = installPlan({ manifestPath, stateDir, home }, deps);
+      if (dry.code !== 0) return { auto_resume: 'failed', reason: `the jobs could not be written: ${dry.out.code}` };
+      const before = new Map(dry.out.jobs.map((j) => [j.path, onDisk(j.path)])); // what launchd loaded from, if it is loaded
       const plan = installPlan({ manifestPath, stateDir, home, write: true }, deps);
-      if (plan.code !== 0) return { auto_resume: 'failed', reason: `the jobs could not be written: ${plan.out.code}` };
       const failed = [], already = [];
       for (const j of plan.out.jobs) {
-        if (loaded(j.label)) { already.push(j.label); continue; }
+        const st = state(j.label);
+        if (st === 'loaded' && before.get(j.path) === j.xml) { already.push(j.label); continue; }
+        if (st === 'loaded') { const out = launchctl(['bootout', `${domain}/${j.label}`]); if (out?.status !== 0) { failed.push(`${j.label} (changed, reload): ${said(out)}`); continue; } } // a changed job (another node, copy or state dir) is reloaded
         const r = launchctl(['bootstrap', domain, j.path]);
         if (r?.status !== 0) failed.push(`${j.label}: ${said(r)}`);
       }
@@ -3586,11 +3604,13 @@ export function resumeJobs({ manifestPath, stateDir, home = homedir(), launchctl
       if (plan.code !== 0) return { auto_resume: 'failed', reason: `the jobs could not be removed: ${plan.out.code}` };
       const failed = [];
       for (const j of [...plan.out.jobs].sort((a, b) => (a.job === self) - (b.job === self))) {
-        if (!loaded(j.label)) continue;
+        const st = state(j.label);
+        if (st === 'absent') continue;
+        if (st !== 'loaded') { failed.push(`${j.label}: launchctl print ${st}`); continue; }
         const r = launchctl(['bootout', `${domain}/${j.label}`]);
         if (r?.status !== 0) failed.push(`${j.label}: ${said(r)}`);
       }
-      return failed.length ? { auto_resume: 'failed', reason: `launchctl bootout failed (${failed.join('; ')}); the plists are removed` } : { auto_resume: 'removed' };
+      return failed.length ? { auto_resume: 'failed', reason: `launchctl bootout failed or could not be checked (${failed.join('; ')}); the plists are removed` } : { auto_resume: 'removed' };
     })),
   };
 }
@@ -3629,7 +3649,8 @@ function handoverResult(stdout, status, signal, found, cmd) {
   let out = null;
   try { out = JSON.parse(stdout); } catch { /* reported below */ }
   return out ? { code: typeof status === 'number' ? status : 2, out }
-    : { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'handover_failed', reason: `the pinned supervisor at ${found.dir} gave no result (exit ${status ?? signal})${cmd === 'run' ? '; a run pinned to a copy older than this command cannot take it over' : ''}` } };
+    : { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'handover_failed', reason: `the pinned supervisor at ${found.dir} gave no result (exit ${status ?? signal})${cmd === 'run' ? '; a run pinned to a copy older than this command cannot take it over'
+      : cmd === 'stop' ? '; a pinned copy older than ASTF-218 cannot honor stop: this wave was NOT stopped' : ''}` } };
 }
 /**
  * ASTF-213: `run` lasts as long as the wave, so its handover keeps the process lifetime: the pinned copy runs asynchronously and
@@ -3643,17 +3664,10 @@ async function waveRuntimeRun(manifestPath, stateDir, deps = {}) {
   let stdout = '';
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (d) => { if (stdout.length < OUTPUT_CAP * 16) stdout += d; });
-  // ASTF-218: SIGINT is the owner's stop: this process records it in the journal FIRST (a pinned copy older than ASTF-218 would not),
-  // then forwards it. A terminal Ctrl-C also reaches the child directly (its process group): the child's own handler takes one stop
+  // a terminal Ctrl-C reaches the child twice (its process group and this forward): harmless, the supervisor installs no SIGINT handler
+  // (ASTF-218: a signal is an interruption, never the owner's stop; `stop` is)
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'], forward = (sig) => { try { child.kill(sig); } catch { /* already gone */ } };
-  let stopping = false;
-  const onSignal = (sig) => {
-    if (sig !== 'SIGINT') return forward(sig);
-    if (stopping) return;
-    stopping = true;
-    recordOwnerStop({ manifestPath, stateDir }).catch(() => null).then((x) => { if (x && x.code !== 0) process.stderr.write(`supervisor: ${x.out.reason ?? x.out.code}\n`); forward(sig); });
-  };
-  const handlers = signals.map((sig) => { const f = () => onSignal(sig); process.on(sig, f); return [sig, f]; });
+  const handlers = signals.map((sig) => { const f = () => forward(sig); process.on(sig, f); return [sig, f]; });
   try {
     const [status, signal] = await new Promise((resolveExit) => { child.once('error', () => resolveExit([null, 'spawn_error'])); child.once('close', (c, sg) => resolveExit([c, sg])); });
     return handoverResult(stdout, status, signal, h.found, 'run');
@@ -3818,11 +3832,14 @@ export function clearPredecessorBlock(J, key, S, runId) {
 /** ASTF-218: how long a stop waits for a tick that holds the journal (a tick holds it briefly; one attempt fails `journal_busy`). */
 export const STOP_WAIT_MS = 30000;
 /**
- * ASTF-218: record the owner's intentional stop of the wave (`stop`, or Ctrl-C in `run`): `owner_stop = { at }` in the journal, under
- * its lock. While it is recorded, tick and sweep (the LaunchAgents) only settle what already ran and launch nothing; `run` (the
- * owner's explicit resume) clears it. Kills nothing. Idempotent: an existing stop keeps its time.
+ * ASTF-218: record the owner's intentional stop of the wave, the ONLY stop (`supervisor.mjs stop`; a signal is an interruption, which
+ * the jobs resume): `wave_stop = { at }` in the journal, under its lock. While it is recorded, tick (the LaunchAgent) only settles what
+ * already ran and launches nothing; `run` (the owner's explicit resume) clears it. Kills nothing. Idempotent: an existing stop keeps its
+ * time. Handed to the wave's pinned copy as tick and sweep are; a copy older than ASTF-218 cannot honor it and says so.
  */
-export async function recordOwnerStop({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}, { waitMs = STOP_WAIT_MS } = {}) {
+export async function recordWaveStop({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}, { waitMs = STOP_WAIT_MS } = {}) {
+  const pinned = waveRuntime('stop', manifestPath, stateDir, depsIn);
+  if (pinned) return pinned;
   const deps = withDefaults(depsIn);
   const w = loadWave(manifestPath, deps, { routes: false });
   if (!w.ok) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: w.code, reason: `the stop was NOT recorded (${w.code})` } };
@@ -3831,8 +3848,8 @@ export async function recordOwnerStop({ manifestPath, stateDir = DEFAULT_STATE_D
   for (const until = Date.now() + waitMs; ;) {
     try {
       return await withJournal(paths, w.manifest.wave_id, async (J) => {
-        if (!J.doc.owner_stop) { J.doc.owner_stop = { at: deps.now() }; await J.commit(); }
-        return { code: 0, out: { schema: SUPERVISOR_SCHEMA, outcome: 'owner_stopped', wave_id: w.manifest.wave_id, owner_stop: J.doc.owner_stop,
+        if (!J.doc.wave_stop) { J.doc.wave_stop = { at: deps.now() }; await J.commit(); }
+        return { code: 0, out: { schema: SUPERVISOR_SCHEMA, outcome: 'owner_stopped', wave_id: w.manifest.wave_id, wave_stop: J.doc.wave_stop,
           note: 'recorded: nothing new starts until you run the wave again (`supervisor.mjs run`). Nothing already running was signalled or killed: it finishes and is recorded.' } };
       }, { hooks: deps.hooks });
     } catch (e) {
@@ -3885,7 +3902,11 @@ export async function recordOwnerDecision({ manifestPath, stateDir = DEFAULT_STA
   }, { hooks: deps.hooks });
 }
 
-export async function main(argv, deps = {}) {
+/**
+ * `jobsHost` (ASTF-218): the authority to touch the wave's LaunchAgents, given ONLY by the entrypoint block below (the real CLI) or by
+ * a test that injects its own launchctl, home, platform and uid; never inferred from the dependencies.
+ */
+export async function main(argv, deps = {}, { jobsHost = null } = {}) {
   const [cmd, ...rest] = argv;
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) {
@@ -3894,7 +3915,7 @@ export async function main(argv, deps = {}) {
     flags[k] = rest[i + 1];
   }
   if (cmd === 'owner-decision' && flags.wave && flags.ticket && flags.decision) return recordOwnerDecision({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket, decision: flags.decision }, deps);
-  if (cmd === 'stop' && flags.wave && !flags.ticket && !flags.write && !flags.format && !flags.decision) return recordOwnerStop({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR() }, deps); // ASTF-218
+  if (cmd === 'stop' && flags.wave && !flags.ticket && !flags.write && !flags.format && !flags.decision) return recordWaveStop({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR() }, deps); // ASTF-218
   if (cmd === 'tracker-done' && flags.wave && flags.ticket) return trackerDone({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket }, deps);
   if (!['run', 'status', 'tick', 'sweep', 'install', 'uninstall'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true') || (flags.format !== undefined && (cmd !== 'status' || flags.format !== 'text')))
     throw Object.assign(new Error('usage: supervisor.mjs run|status|tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true] [--format text (status)] | stop --wave <manifest> [--state-dir <dir>] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>] | owner-decision --wave <manifest> --ticket <KEY> --decision release|revoke [--state-dir <dir>]'), { usage: true });
@@ -3905,19 +3926,14 @@ export async function main(argv, deps = {}) {
     const J = START_JITTER_MS[cmd];
     await (deps.sleep ?? delay)(J.base + Math.floor((deps.random ?? Math.random)() * J.spread));
   }
-  // ASTF-218: the LaunchAgents are touched only from the CLI (no injected dependency) or through an injected launchctl (a test: with
-  // its own temporary home); a library call with other dependencies never reaches the real launchctl or ~/Library/LaunchAgents
-  const { launchctl, platform, uid, ...libDeps } = deps;
-  const jobs = Object.keys(deps).length === 0 || typeof launchctl === 'function'
-    ? resumeJobs({ manifestPath, stateDir, home: deps.home ?? homedir(), ...(launchctl ? { launchctl } : {}), ...(platform ? { platform } : {}), ...(uid !== undefined ? { uid } : {}) }, libDeps) : null;
-  if (launchctl) delete libDeps.home;
-  if (cmd === 'run') return run({ manifestPath, stateDir, jobs }, libDeps); // ASTF-152: the unified entry (ticks until SHIPPED, Blocked or stalled)
+  const jobs = jobsHost ? resumeJobs({ manifestPath, stateDir, ...jobsHost }, deps) : null; // ASTF-218
+  if (cmd === 'run') return run({ manifestPath, stateDir, jobs }, deps); // ASTF-152: the unified entry (ticks until SHIPPED, Blocked or stalled)
   if (cmd === 'status') { // ASTF-153: the operator view, read-only; `--format text` is its plain-language report alone
     const r = status({ manifestPath, stateDir }, deps);
     return flags.format === 'text' && r.code === 0 ? { code: 0, out: r.out.text } : r;
   }
   if (cmd === 'tick') { // D10: no in-process time bound
-    const r = await tick({ manifestPath, stateDir }, libDeps);
+    const r = await tick({ manifestPath, stateDir }, deps);
     // ASTF-218: the job's tick removes the wave's LaunchAgents once every ticket has ended (its own label last: launchd ends this process)
     if (jobs && r.out?.outcome === 'ticked' && typeof r.out.wave_id === 'string') {
       let doc = null;
@@ -3926,11 +3942,11 @@ export async function main(argv, deps = {}) {
     }
     return r;
   }
-  if (cmd === 'sweep') return sweep({ manifestPath, stateDir }, libDeps);
+  if (cmd === 'sweep') return sweep({ manifestPath, stateDir }, deps);
   return installPlan({ manifestPath, stateDir, remove: cmd === 'uninstall', write: flags.write === 'true', home: deps.home ?? homedir() }, deps);
 }
 
 if (isEntrypoint(import.meta.url)) {
-  main(process.argv.slice(2)).then(({ code, out }) => { process.stdout.write((typeof out === 'string' ? out : JSON.stringify(out, null, 2)) + '\n'); process.exitCode = code; },
+  main(process.argv.slice(2), {}, { jobsHost: {} }).then(({ code, out }) => { process.stdout.write((typeof out === 'string' ? out : JSON.stringify(out, null, 2)) + '\n'); process.exitCode = code; },
     (e) => { process.stderr.write(`supervisor: ${e.message}\n`); process.exitCode = e.usage ? 1 : 2; });
 }

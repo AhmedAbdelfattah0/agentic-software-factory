@@ -203,6 +203,7 @@ test('extended-run preflight and cold resume', () => {
   has(sprint, 'If either check fails, do not start.');
   has(sprint, 'Before acting on anything outside the run it RE-CHECKS the live tracker status, the PR states and the freshly fetched base; the artifacts win when they disagree.');
   has(sprint, 'A fresh session with no conversation context first lists what is unfinished (`run-engine.mjs list --repo <repo>` and `supervisor.mjs status`, read-only) and reports it; it waits for the user\'s explicit resume only when an owner stop is recorded'); // ASTF-218
+  has(sprint, 'The ONLY owner stop is `supervisor.mjs stop --wave <manifest>` (a signal, Ctrl-C included, is an interruption)');
 });
 
 test('SKILL.md additions', () => {
@@ -211,7 +212,9 @@ test('SKILL.md additions', () => {
   has(skill, 'on resume read the recorded choice and never ask again');
   has(skill, 'Before the first ticket of an extended run starts, verify that permissions are pre-granted and, when any task owes two reviews (everything except an explicit low-complexity STANDARD task, ASTF-139), that a second reviewer can run (Codex, else the owner-authorized Fable exception, counted in the cap); otherwise do not start.');
   has(skill, 'If an owner stop is recorded'); // ASTF-218: only an intentional owner stop waits
-  has(skill, 'Otherwise the work is already resuming: report, never wait.');
+  has(skill, 'Otherwise the work is already resuming:');
+  has(skill, 'report, never wait, and run `supervisor.mjs run --wave <manifest>` yourself');
+  has(skill, 'never run `run` again until the user asks to resume');
   has(skill, 'To resume: run `supervisor.mjs run --wave <manifest>` again');
 });
 

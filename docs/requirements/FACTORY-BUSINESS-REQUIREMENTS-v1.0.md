@@ -1781,9 +1781,9 @@ When the user reopens the Factory after a previous session ended, the Factory mu
 
 It must display a readable summary of the previous state.
 
-Previously authorized work interrupted by an unexpected crash, a process interruption or a machine reboot must resume automatically, without waiting for the user (Product Owner decision, ASTF-218).
+Previously authorized work interrupted by an unexpected crash, a process interruption or a machine reboot must resume without waiting for the user (Product Owner decision, ASTF-218): a reopened session resumes it itself, and between sessions the host's scheduler resumes it where the host provides one (on macOS a per-user LaunchAgent, which runs only after the owner logs in and only for a run on a Factory version that supports it).
 
-The Factory must wait for a simple explicit resume instruction only when the owner intentionally stopped that execution; the stop is respected until the owner requests resumption.
+The Factory must wait for a simple explicit resume instruction only when the owner intentionally stopped that execution with the Factory's stop command; the stop is respected until the owner requests resumption. A signal or an interruption is not a stop.
 
 The user must not be required to repeat the original task descriptions or approve already approved plans again.
 
