@@ -2304,9 +2304,11 @@ async function collect(J, ctx, t, { prefix, kind, rx, opx = rx, input, provenanc
     // ASTF-215: a failed confirmation may open the next finding-bound repair (the engine decides from the recurrence, and may turn a
     // reviewer PASS into a FAIL: a still-shown probe, a reopened rejection), so every final confirmation carries the brief, unused when no
     // repair opens. Written like an original's: the original's fix findings and what the confirming reviewers said, one JSON line each
+    // (the reviewer's evidence with the work tree and home prefixes redacted, as ASTF-210's diagnosis is; never truncated: JSON keeps it on its line)
     const S = ctx.deps.readState(t), mine = (S?.review_chain ?? []).filter((r) => r.review_execution === rx);
+    const redact = (e) => (typeof e === 'string' ? boundedDiagnosis(e, t.worktree, Infinity) : e);
     const findings = [...(mine.find((r) => r.kind === 'original')?.findings ?? []).filter((f) => f.disposition === 'fix'),
-      ...[input.primary, input.second_opinion].filter(Boolean).map((c) => ({ source: 'confirmation', id: c.reviewer_identity, outcome: c.outcome, evidence: c.evidence, failed_findings: c.failed_findings, revalidated_rejections: c.revalidated_rejections }))];
+      ...[input.primary, input.second_opinion].filter(Boolean).map((c) => ({ source: 'confirmation', id: c.reviewer_identity, outcome: c.outcome, evidence: redact(c.evidence), failed_findings: c.failed_findings, revalidated_rejections: c.revalidated_rejections }))];
     const brief = opFiles(ctx.deps.runDir(t), opId(repo, t.key, prefix, opx)).brief;
     mkdirSync(dirname(brief), { recursive: true });
     if (!existsSync(brief)) writeFileSync(brief, repairBrief(t, rx, findings, [], `repair-${rx}-${mine.filter((r) => r.kind === 'repair').length + 1}`), { mode: 0o600 });
