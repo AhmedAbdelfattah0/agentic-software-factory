@@ -116,7 +116,7 @@ node <SHIP_TICKET_SKILL>/scripts/harness.mjs schedule /abs/wave-input.json
   host-scoped `blocked.json`). Occupancy (the sum of the weights of the live and unknown claims) is reported, never
   compared with a limit. Each claim decision and each post-admission peak is appended to `samples.jsonl`. An
   engine command (`run -- node .../run-engine.mjs <cmd> ...`) derives its class and weight (`drive`:
-  min(`config.width`, DAG nodes); `gate red|prove|ship-ready`: 1; `gate review` of a `config.testKinds` run: 1, because it
+  min(`config.width`, DAG nodes), no width = node count; `gate red|prove|ship-ready`: 1; `gate review` of a `config.testKinds` run: 1, because it
   runs the evidence suite; every other command light), so `--class`/`--weight` are refused for it.
   A run-bound claim is judged on the state of ITS run, keyed on the run id and the run's creation time it recorded,
   never on the state file path alone (successive runs of a ticket share it): the live state if it is that run, else that
@@ -555,6 +555,12 @@ already handed over under Owner Merge is the owner's (its work tree is cleaned a
 **DAG** (`ship-ticket-engine-dag-v1`, `{schema, config, nodes}`). Unknown fields
 are refused, never dropped.
 
+- Concurrency bounds (ASTF-212): with no `config.width` the engine runs every ready, non-conflicting node. The bounds are the provider (a 429
+  or quota reply cools the route and the node goes to an eligible one, never a node failure), the OS (a spawn that fails with EMFILE or EAGAIN
+  returns no pid and is an infra retry), declared resource conflicts and write ownership; `config.width` is optional owner configuration for a
+  known native limit. `config.hostClaimRequired` still needs an explicit width. Known limit: attempt-level write ownership excludes live
+  siblings' declared write paths, so a stray write by one concurrent worker into a sibling's declared file is not attributed to the writer
+  (any width above 1; declared conflicts still serialize).
 - `config`: `provider`, `modelMap`, `permissionMode` (claude default `auto`; `bypassPermissions` and `plan` are refused), `billing`, `width`,
   `memoryBudgetMb` (legacy, accepted and ignored: no memory veto, ASTF-129), `timeoutMs` (optional duration estimate, recorded normalized to
   1 s..1 h; never a limit), `budget` (`{ticket_tokens, phase_tokens}`: token ESTIMATES, passive telemetry, see Token telemetry), `candidateExclusions` (exactly

@@ -382,3 +382,19 @@ test('no batch rebind: a bound claim whose group is gone is reclaimable even whi
   assert.equal(next.admit, true, `the live claimer (this process) does not keep it: ${next.reasons}`);
   assert.deepEqual(claimIds(dir), ['next']);
 });
+
+test('ASTF-212: a heavy claim of any positive safe-integer weight round-trips through the store; occupancy is clamped, never unsafe', { skip: SKIP }, async (t) => {
+  const { claim, listClaims, releaseClaim } = await store();
+  const dir = tmp(t);
+  const a = await claim({ dir, opId: 'w-big', cls: 'heavy', weight: 500 });
+  assert.equal(a.admit, true);
+  const b = await claim({ dir, opId: 'w-huge', cls: 'heavy', weight: Number.MAX_SAFE_INTEGER });
+  assert.equal(b.admit, true);
+  assert.equal(Number.isSafeInteger(b.occupancy), true, 'the occupancy sum is clamped to a safe integer');
+  const read = Object.fromEntries(listClaims(dir).map(c => [c.id, c.claim]));
+  assert.equal(read['w-big']?.weight, 500, 'validClaim reads a weight above 32 back');
+  assert.equal(read['w-huge']?.weight, Number.MAX_SAFE_INTEGER);
+  await assert.rejects(claim({ dir, opId: 'w-bad', cls: 'heavy', weight: Number.MAX_SAFE_INTEGER + 1 }), /host_claim_invalid/);
+  await assert.rejects(claim({ dir, opId: 'w-zero', cls: 'heavy', weight: 0 }), /host_claim_invalid/);
+  await releaseClaim({ dir, opId: 'w-big' }); await releaseClaim({ dir, opId: 'w-huge' });
+});

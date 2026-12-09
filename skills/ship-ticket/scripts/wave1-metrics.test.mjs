@@ -79,3 +79,9 @@ test('eval CLI: a crash-truncated trailing line in a usage JSONL file is skipped
   assert.equal(JSON.parse(r.stdout).skipped_usage_lines, 1);
   assert.match(r.stderr, /skipped 1 malformed usage line/);
 });
+
+test('ASTF-212: with no config.width the parallel-efficiency denominator is the DAG node count', () => {
+  const state = { config: {}, nodes: { a: {}, b: {} }, attempts: [att('a', 0, 10), att('b', 0, 10)] };
+  assert.equal(engineResources(state).parallel_efficiency, 1);
+  assert.equal(engineResources({ ...state, attempts: [att('a', 0, 10), att('b', 10, 20)] }).parallel_efficiency, 0.5);
+});

@@ -8,7 +8,7 @@
  *     nothing of the failed in-engine design (RCA-S2-ROUND2/3: hold vs budget, barrier and judgment ordering) returns.
  * The engine library (drive(), gate(), dispatch, units, gates) never imports this module.
  *
- * Weights: drive = min(config.width, DAG nodes) (every node counts as heavy: main has no per-node class); gate red, gate
+ * Weights: drive = min(config.width, DAG nodes), no width = node count (every node counts as heavy: main has no per-node class); gate red, gate
  * prove and gate ship-ready = 1 (one runner at a time); `gate review` = 1 in a config.testKinds run, because it runs the
  * evidence suite (engine-gates.mjs reviewGate -> ensureEvidence -> runEvidence; review round 1 MAJOR-1); every other engine
  * command is light (0): status, resume, a review gate without test kinds, mark, archive, ... LLM-only operations are light.

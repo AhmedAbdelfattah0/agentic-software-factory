@@ -193,3 +193,9 @@ test('ASTF-138: task severity routes independently of complexity; unknown severi
   assert.throws(() => routeModel('BUILD', { id: 'a', severity: 'HIGH' }), /severity must be/);
   assert.throws(() => run('BUILD', [node('a', { severity: 'HIGH' })]), /severity must be/);
 });
+
+test('ASTF-212: there is no node-count ceiling; a schedule above 100 nodes is valid', () => {
+  const many = Array.from({ length: 150 }, (_, i) => node('n' + i));
+  assert.deepEqual(schedule({ phase: 'BUILD', nodes: many }).waves.map(w => w.nodes.length), [150]);
+  assert.deepEqual(schedule({ phase: 'BUILD', nodes: many, maxConcurrency: 100 }).waves.map(w => w.nodes.length), [100, 50]);
+});

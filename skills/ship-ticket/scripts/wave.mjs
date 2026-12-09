@@ -9,7 +9,7 @@
  * are later units), and imports no engine/gate/carrier module: the CLI reads state only through `run-engine.mjs status`.
  *
  * MANIFEST `.specs/plans/<WAVE-ID>.wave.json`, schema `ship-ticket-wave-v2` (or `-v1`, Manual only: ASTF-154), closed keys:
- *   { schema, wave_id, endpoint:'SHIP_READY', release_mode?:'manual', heavy_slots:1..32 (agreed slots), merge_strategy?, width_reason?,
+ *   { schema, wave_id, endpoint:'SHIP_READY', release_mode?:'manual', heavy_slots:positive integer (agreed slots), merge_strategy?, width_reason?,
  *     tickets:[{ key, plan, run_id, worktree, branch, deps[], dep_mode:'merged', resources[],
  *                priority?:uint (higher first, default 0), owns?:[repo-relative path], owner_required?:boolean, wave?:label,
  *                dag?:path (ASTF-144: the bound DAG file the supervisor passes to the engine's own `init`, which refuses an unapproved or unbound one),
@@ -274,7 +274,7 @@ export function validateManifest(m) {
   if (cycle) add('wave_cycle', `dependency cycle: ${cycle.join(' -> ')}`);
   return { ok: problems.length === 0, problems };
 }
-export const MANIFEST_CODES = Object.freeze(['wave_manifest_crlf', 'wave_manifest_unreadable', 'wave_schema_invalid', 'wave_id_invalid', 'release_mode_unsupported', 'wave_heavy_slots_invalid',
+export const MANIFEST_CODES = Object.freeze(['wave_manifest_crlf', 'wave_manifest_unreadable', 'wave_schema_invalid', 'wave_id_invalid', 'release_mode_unsupported',
   'wave_empty', 'wave_ticket_duplicate', 'wave_key_invalid', 'wave_run_id_invalid', 'wave_path_unsafe', 'wave_branch_invalid', 'wave_resource_invalid', 'wave_dep_duplicate',
   'wave_cycle', 'wave_dep_unknown', 'wave_stack_unsupported', 'wave_merge_strategy_invalid', 'wave_width_reason_invalid', 'wave_review_routes_invalid', 'wave_deployment_invalid', 'wave_merge_class_invalid',
   'wave_publication_invalid', 'wave_delivery_reapproval', 'wave_label_invalid', 'wave_dep_mode_retired']);

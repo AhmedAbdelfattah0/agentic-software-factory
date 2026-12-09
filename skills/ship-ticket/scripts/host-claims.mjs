@@ -112,7 +112,7 @@ const claimFile = (dir, id) => join(paths(dir).claims, `${id}.json`);
 
 function validClaim(c, id) {
   return isObj(c) && c.schema === CLAIM_SCHEMA && c.op_id === id && SAFE_OP.test(id) && ['heavy', 'light'].includes(c.class)
-    && Number.isInteger(c.weight) && c.weight >= 0 && Array.isArray(c.resources)
+    && Number.isSafeInteger(c.weight) && c.weight >= 0 && Array.isArray(c.resources)
     && c.resources.every(x => isObj(x) && typeof x.resource === 'string' && ['R', 'W'].includes(x.mode))
     && (c.container_label === null || (isObj(c.container_label) && SAFE_LABEL.test(c.container_label.owner ?? '') && SAFE_LABEL.test(c.container_label.run ?? '')))
     && (c.pgid === null || (Number.isInteger(c.pgid) && c.pgid > 0)) && (c.leader_start === null || typeof c.leader_start === 'string')
@@ -331,7 +331,7 @@ export async function claim({ dir, opId, cls, weight, resources = [], containerL
   if (!SAFE_OP.test(opId ?? '')) throw coded('host_claim_invalid', `op_id ${JSON.stringify(opId)} must be a safe id`);
   if (cls !== 'heavy' && cls !== 'light') throw coded('host_claim_invalid', 'class must be heavy or light');
   const w = weight ?? (cls === 'heavy' ? 1 : 0);
-  if (!Number.isInteger(w) || (cls === 'heavy' ? w < 1 : w !== 0)) throw coded('host_claim_invalid', `weight ${w}: heavy a positive integer, light 0`);
+  if (!Number.isSafeInteger(w) || (cls === 'heavy' ? w < 1 : w !== 0)) throw coded('host_claim_invalid', `weight ${w}: heavy a positive integer, light 0`);
   if (containerLabel !== null && !(isObj(containerLabel) && SAFE_LABEL.test(containerLabel.owner ?? '') && SAFE_LABEL.test(containerLabel.run ?? '')))
     throw coded('host_claim_invalid', 'containerLabel must be { owner, run } safe ids');
   if (runState !== null && !(typeof runState === 'string' && isAbsolute(runState))) throw coded('host_claim_invalid', 'runState must be an absolute path or null');
@@ -348,7 +348,7 @@ export async function claim({ dir, opId, cls, weight, resources = [], containerL
     // F6: an unreadable holder is charged its (unknown) resources too: it conflicts with every resource claim.
     const conflicts = holders.filter(h => (h.claim ? h.claim.resources.some(x => mine.some(m => m.resource === x.resource && (m.mode === 'W' || x.mode === 'W'))) : mine.length > 0)).map(h => h.id);
     if (conflicts.length) reasons.push('held_resource');
-    const occupancy = holders.reduce((t, h) => t + (h.claim ? h.claim.weight : 1), 0);
+    const occupancy = holders.reduce((t, h) => Math.min(Number.MAX_SAFE_INTEGER, t + (h.claim ? h.claim.weight : 1)), 0); // clamped: never an unsafe or null sum
     const admit = reasons.length === 0;
     appendRow(dir, { kind: 'admission', op_id: opId, at: new Date().toISOString(), class: cls, weight: w, admit, reasons, occupancy,
       conflicts, unknown: rec.unknown.map(u => u.id) });

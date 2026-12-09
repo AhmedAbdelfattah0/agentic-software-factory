@@ -515,3 +515,14 @@ test('WIN32: `host-admit run` refuses cleanly on Windows (platform_unsupported, 
   assert.equal(existsSync(mark), false, 'nothing ran');
   assert.deepEqual(claimIds(dir), [], 'no claim written');
 });
+
+test('ASTF-212: a drive with no config.width claims every node (node count); an explicit width stays min(width, nodes); the CLI weight is any positive safe integer', async () => {
+  const { requiredWeight } = await import('./engine-host-claim.mjs');
+  const { parseRunArgs } = await import('./host-admit.mjs');
+  const nodes = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`n${i}`, {}]));
+  assert.equal(requiredWeight({ config: {}, nodes }, 'drive'), 40, 'no width: node count, above the old 32');
+  assert.equal(requiredWeight({ config: { width: 3 }, nodes }, 'drive'), 3);
+  assert.equal(requiredWeight({ config: { width: 100 }, nodes }, 'drive'), 40);
+  assert.equal(parseRunArgs(['--class', 'heavy', '--weight', '150', '--', 'x']).weight, 150);
+  assert.equal(parseRunArgs(['--class', 'heavy', '--weight', '9007199254740993', '--', 'x']), null, 'an unrepresentable weight is refused');
+});

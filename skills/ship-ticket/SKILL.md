@@ -786,9 +786,14 @@ governed by the agreed width, ownership and dependencies, never by token cost or
     ([references/cross-model.md](references/cross-model.md)).
 
   Never let a subagent inherit the main model by default.
-- **Concurrency.** Engine runs: the plan's `config.width` (a positive integer; absent means every ready,
-  non-conflicting node runs at once) and ownership conflicts; nothing else (no memory, CPU or host-pressure check).
-  Hand-run schedules and non-DAG subagents: `maxConcurrency`, absent means no limit (never the CPU count). A `host-admit.mjs run` hold (exit 75) is a resource conflict: wait for the other claim
+- **Concurrency.** Engine runs: with no `config.width` every ready, non-conflicting node runs at once; the real
+  bounds are the provider (429 or quota: the route cools, the node is retried elsewhere, never failed), the OS
+  (descriptors, processes: a failed spawn is an infra retry), declared resource conflicts and write ownership. An
+  operator may set `config.width` to a known native limit (a positive integer, no ceiling). No memory, CPU or
+  host-pressure check. Known limit: attempt-level write ownership excludes the live siblings' declared write paths,
+  so a stray write by one concurrent worker into a sibling's declared file is not attributed to the writer (at any
+  width above 1; declared conflicts still serialize). Hand-run schedules and non-DAG subagents: `maxConcurrency`,
+  absent means no limit (never the CPU count). A `host-admit.mjs run` hold (exit 75) is a resource conflict: wait for the other claim
   ([execution-harness.md](references/execution-harness.md)).
 - **Survey and planning.** Use one survey agent. The reciprocal Planning Debate
   is the default for every implementation plan, STANDARD and ELEVATED alike;

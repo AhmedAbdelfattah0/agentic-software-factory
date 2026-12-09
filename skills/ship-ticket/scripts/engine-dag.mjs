@@ -276,7 +276,7 @@ function validateHostClaimRequired(c, nodeCount, bad) {
   if (!(isObj(c.hostClaimRequired) && Object.keys(c.hostClaimRequired).join() === 'version' && c.hostClaimRequired.version === 1))
     bad('config.hostClaimRequired must be exactly { version: 1 }');
   if (c.durableRun === false) bad('config.hostClaimRequired needs the durable placement (config.durableRun false is the legacy one)');
-  if (!Number.isInteger(c.width)) bad('config.hostClaimRequired needs an explicit config.width (the drive claim weight is min(width, nodes))');
+  if (!Number.isInteger(c.width)) bad('config.hostClaimRequired needs an explicit config.width (the drive claim weight is min(width, nodes); without hostClaimRequired an absent width means node count)');
 }
 /**
  * PR-4b (S3-min, P4): `config.succession` (exactly { version: 1 }, bound by the DAG digest when declared) records in-run

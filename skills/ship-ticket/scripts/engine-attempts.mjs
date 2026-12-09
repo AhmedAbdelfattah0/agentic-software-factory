@@ -663,7 +663,7 @@ async function runAttempt(E, job) {
     const child = io.startLauncher({ spawnFn: ctx.spawn, spec, cwd: ctx.repoRoot, env, platform,
       files: { promptFile: plan.promptFile, outFile: a.out_file, envelopeFile: a.envelope_file, attemptId: id } });
     const exited = new Promise(r => { child.on('exit', r); child.on('error', r); });
-    child.stdin.on('error', () => {});
+    child.stdin?.on('error', () => {}); // a spawn that fails (EMFILE/EAGAIN) returns no pid and no stdin: settle it below
     await io.boundary(ctx.hooks, 'after-spawn', { attempt_id: id });
     if (!child.pid) { await exited; await settleSpawnFailure(E, a, item); return true; }
     a.pid = child.pid; a.pgid = platform === 'win32' ? null : child.pid; a.leader_start = leaderStart(a.pgid); a.status = 'launched';

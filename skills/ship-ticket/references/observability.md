@@ -215,7 +215,7 @@ Read-only; each prints `unknown` where its source lacks data, never 0, and none 
   counted. Windows (no process groups), a missing `ps` or a disabled sampler
   (`SHIP_TICKET_SAMPLER_OFF=1`) give `unknown`.
 - `parallel_efficiency`: sum of engine attempt durations (attempt start to envelope end) /
-  (wall x `config.width`), wall being first attempt start to last attempt end. 1 means every
+  (wall x `config.width`, or the DAG node count when no width is declared), wall being first attempt start to last attempt end. 1 means every
   slot was busy; overlap is not causal time saved. Needs the run's engine state.
 - `terminal_review_outcomes`: original reviews recorded with `overflow` (a terminal FAIL).
   `retries_authorized`: RETRY authorizations consumed by a new original review. Both come from
