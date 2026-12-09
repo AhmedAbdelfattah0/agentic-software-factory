@@ -629,6 +629,10 @@ test('ASTF-146 (BRD 7.5, 21.6): an owner_required ticket is released in `wave st
     assert.equal(real.waveNodes(JSON.parse(w.text), { G: { state: 'pending', reason: 'resumable' }, H: { state: 'pending', reason: 'not_started' } }).find((n) => n.id === 'G').owner_approved, true, 'a ticket already started is never re-gated (a revoke does not strand it)');
     const init = { G: { state: 'pending', reason: 'initialized' }, H: { state: 'pending', reason: 'not_started' } };
     assert.equal(real.waveNodes(JSON.parse(w.text), init).find((n) => n.id === 'G').owner_approved, false, 'an initialized run nobody acted on is still gated');
+    const ran = { ops: { a: { ticket: 'G', pid: 7, result: { outcome: 'ran' } } }, binding: { manifest_digest: w.digest } };
+    assert.equal(real.journalDispatch(ran, w.digest)('G'), true);
+    assert.equal(real.journalDispatch(ran, 'sha256:' + '9'.repeat(64))('G'), null, 'a journal bound to another manifest proves nothing about this one');
+    assert.equal(real.journalDispatch({ ops: ran.ops }, w.digest)('G'), null, 'an unbound journal proves nothing');
     assert.equal(real.waveNodes(JSON.parse(w.text), init, { dispatched: (k) => k === 'G' }).find((n) => n.id === 'G').owner_approved, true, 'the supervisor journal\'s dispatch evidence ends the gate, as in the tick');
     const file = join(stateDir, 'W-A', 'journal.json'), doc = JSON.parse(readFileSync(file, 'utf8'));
     for (const foreign of [{ G: { ...doc.owner_release.G, digest: 'sha256:' + '0'.repeat(64) } }, { H: doc.owner_release.G }, { G: { ...doc.owner_release.G, decision: 'grant' } }]) {

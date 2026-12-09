@@ -776,6 +776,12 @@ export const DEFAULT_STATE_DIR = () => join(homedir(), '.ai-skills-state', 'supe
  * against THIS manifest's digest (another wave, another plan or a foreign key never matches); a later `revoke` replaces it. Only a ticket
  * not yet started is gated (`baseGated`, as for the base check), so neither a revoke nor a missing record ever stops work already running.
  */
+/** Whether a ticket was started, by the supervisor's own journal ops, and only for the journal bound to THIS manifest's digest (another plan's ops prove nothing). null = no evidence. */
+export function journalDispatch(doc, digest) {
+  if (doc?.binding?.manifest_digest !== digest) return () => null;
+  return (k) => dispatchedOps(Object.values(doc.ops ?? {}).filter((o) => o?.ticket === k));
+}
+
 export function releasedTickets(doc, manifest, digest) {
   const gated = new Set(manifest.tickets.filter((t) => t.owner_required === true).map((t) => t.key));
   return new Set(Object.entries(doc?.owner_release ?? {}).filter(([k, r]) => gated.has(k) && r?.decision === 'release' && r.digest === digest).map(([k]) => k));
@@ -905,14 +911,15 @@ export function waveStatus(manifestPath, opts = {}) {
   const v = verifyWave(manifestPath);
   if (!v.ok) return { ...v, states: {}, decisions: {}, ready: [], verdict: 'INCOMPLETE', release: 'manual, pending owner' };
   const manifestText = readRegular(manifestPath, { follow: true }), manifest = JSON.parse(manifestText);
+  if (manifestDigest(manifestText) !== v.digest) return { ok: false, code: 'wave_manifest_moved', problems: [], states: {}, decisions: {}, ready: [], verdict: 'INCOMPLETE', release: 'manual, pending owner' }; // only what was verified is projected
   const states = {};
   for (const t of manifest.tickets) { const { plan_text: _p, ...s } = readTicket(t, opts); states[t.key] = s; }
   let released = new Set(), dispatched = () => null; // ASTF-146: the owner's recorded releases (a journal that cannot be read releases nothing)
   try { // the wave journal the supervisor writes, read-only; the verified manifest bytes only, and a journal that is not this wave's releases nothing
     const doc = JSON.parse(readRegular(join(opts.stateDir ?? DEFAULT_STATE_DIR(), manifest.wave_id, 'journal.json'), { follow: true }));
-    if (manifestDigest(manifestText) === v.digest && doc?.wave_id === manifest.wave_id && doc?.schema === 'ship-ticket-wave-journal-v1') { // the very bytes projected are the verified ones
+    if (doc?.wave_id === manifest.wave_id && doc?.schema === 'ship-ticket-wave-journal-v1') {
       released = releasedTickets(doc, manifest, v.digest);
-      dispatched = (k) => dispatchedOps(Object.values(doc.ops ?? {}).filter((o) => o?.ticket === k)); // the supervisor's own evidence that a ticket started
+      dispatched = journalDispatch(doc, v.digest);
     }
   } catch { /* no journal, or one that cannot be read, releases nothing */ }
   const nodes = waveNodes(manifest, states, { released, dispatched });
