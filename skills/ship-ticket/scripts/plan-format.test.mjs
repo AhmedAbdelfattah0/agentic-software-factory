@@ -16,7 +16,8 @@ const SCRIPT = fileURLToPath(new URL('./check-pr-scope.mjs', import.meta.url));
 const SKILL = fileURLToPath(new URL('..', import.meta.url));
 const flat = (p) => readFileSync(join(SKILL, p), 'utf8').replace(/\s+/g, ' ');
 const BEGIN = '<!-- RUN-STATE:BEGIN -->', END = '<!-- RUN-STATE:END -->';
-const BLOCK = S.contractFor({ mode: 'manual', dag: null, planned: ['src/a.ts'], supporting: ['tests'] }).block;
+const BLOCK = S.contractFor({ mode: 'engine', dag: `sha256:${'a'.repeat(64)}`, planned: ['src/a.ts'], supporting: ['tests'] }).block;
+const MANUAL_BLOCK = S.contractOutput(JSON.stringify({ v: 1, mode: 'manual', dag: null, planned: ['src/a.ts'], supporting: ['tests'] })).block;
 
 /** A plan in the approved shape: owner sections 1-6, then the technical Appendix (the scope block and the wave line live there). */
 function narrative(key, { wave = null, drop = [], replace = {}, appendixExtra = '' } = {}) {
@@ -47,6 +48,14 @@ test('a plan in the approved shape passes the plan-format lint, and the lint pri
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, `${BLOCK}\n`);
   assert.deepEqual(codes(narrative('T1')), []);
+});
+
+test('ASTF-181: a new plan carrying a manual-mode scope contract is refused by lint; the decoder still reads one', (t) => {
+  const r = lint(t, narrative('T1').replace(BLOCK, MANUAL_BLOCK));
+  assert.equal(r.status, 2, r.stdout);
+  assert.match(r.stderr, /manual_mode_retired/);
+  assert.equal(r.stdout, '');
+  assert.equal(S.validatePlanText(`\n${MANUAL_BLOCK}\n`).body.includes('"mode":"manual"'), true, 'an old manual contract still decodes');
 });
 
 test('a plan missing a required section, a scenario table or a typed test plan is flagged (fails on the baseline template, which has none of them)', (t) => {
