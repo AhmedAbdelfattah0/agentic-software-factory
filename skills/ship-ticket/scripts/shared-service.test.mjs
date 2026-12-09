@@ -182,7 +182,7 @@ test('the supervisor holds the ticket\'s read lease between its commands: a peer
   assert.deepEqual([held.kept, held.removed], [true, 0]);
   assert.equal(held.held_by.length, 1);
   let answer = { released: false, reason: 'record_changed' };
-  const flaky = { acquire: deps.lease.acquire, release: async (id) => (answer.released ? deps.lease.release(id) : answer) };
+  const flaky = { lease: { acquire: deps.lease.acquire, release: async (id) => (answer.released ? deps.lease.release(id) : answer) } };
   J.doc.handed_off = { T1: { at_seq: 1 } };
   await leasePass(J, manifest, flaky);
   assert.equal(readdirSync(join(dir, 'claims')).length, 1, 'a release the store refused leaves the claim, and it is retried');
