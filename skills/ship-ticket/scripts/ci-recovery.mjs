@@ -264,8 +264,9 @@ export async function ciRecover(J, ctx, t, S, pub, ev, io) {
   const H = pub.head_sha, key = t.key, repo = ctx.repo(t), devId = deviationIdOf(H);
   const failed = failedOf(ev), e = ev.result?.ci_evidence ?? {};
   const block = async (code, reason, extra = {}) => ({ blocked: await J.block(key, code, reason, { head: H, ...extra }) });
-  // ASTF-215: no progress is a PARK naming the blocker (recomputed every tick, so a new head or new evidence resumes it), never a Block
-  const stop = (code, reason, extra = {}) => ({ parked: code, reason, head: H, ...extra });
+  // ASTF-215: no progress is a PARK naming the blocker, never a Block. It is decided from this recorded red evidence, so what wakes it is a
+  // new head, or the operator's entry (`run`), which reads the exact head's CI AGAIN (a new validation op) instead of the cached red
+  const stop = async (code, reason, extra = {}) => (ctx.deps.newRun ? { ci_recheck: 'resume', ...(await io.recheck()) } : { parked: code, reason, head: H, ...extra });
   // the correction of this very head was carried out and reviewed, and the head did not change: nothing changed it
   if ((S?.deviations ?? []).some((d) => d.id === devId)) return stop('ci_recovery_no_progress', `the CI correction ${devId} was carried out and reviewed, and the same head ${H} is red again (${failed.join(', ')})`);
   const park = (code, reason) => pacedRecheck(J, ctx, key, H, { code, reason }, io.recheck);
@@ -285,14 +286,14 @@ export async function ciRecover(J, ctx, t, S, pub, ev, io) {
   // the RCA's route choice (ASTF-141): a diagnosis whose provider or process failed cools its route, an alternate is taken at once
   const launchDiag = async (gen) => {
     const pick = ctx.strongRoute(S, mine.filter((o) => o.state === 'recorded' && ctx.agentFailed(o)), ctx.deps.now());
-    if (pick.refused) return stop('review_route_refused', `ci diagnosis: ${pick.refused}`);
+    if (pick.refused) return { parked: 'review_route_refused', reason: `ci diagnosis: ${pick.refused}`, head: H }; // only an approved routing change wakes it
     if (!pick.route) return { parked: 'provider_failed', leg: 'ci-diagnose', retry_after_ms: pick.retry_after_ms };
     return { ci_diagnosis: await ctx.launch(J, ctx, t, { op: DIAGNOSE_OP, gen, bound: ctx.agentBound, nodeId: 'ci-diagnose', prompt: diagnosisPrompt(t, S, pub, ev, candidates, material),
       route: pick.route, ...(pick.requested ? { requested: pick.requested } : {}), record: { head: H, failing: failed, candidates: candidates.map((g) => g.identity), evidence_op: ev.op_id } }) };
   };
   if (!cur) return launchDiag(base);
   if (cur.state !== 'recorded') return { waiting: 'ci diagnosis live', op_id: cur.op_id };
-  const retry = async () => { const w = ctx.providerWait(ctx, mine.length, cur.result?.at, 'ci_diagnosis'); return w ?? launchDiag(`${base}.a${mine.length + 1}`); };
+  const retry = async () => { const w = ctx.providerWait(ctx, mine.length, cur.result?.at, 'ci_diagnosis'); if (w) return w; return launchDiag(`${base}.a${mine.length + 1}`); };
   // the provider or its process failed (a non-zero exit, or an error envelope printed with exit 0): the route cools, a derived generation (never a Block)
   if (ctx.agentFailed(cur)) return launchDiag(`${base}.a${mine.length + 1}`);
   let d = cur.diagnosis ?? null;

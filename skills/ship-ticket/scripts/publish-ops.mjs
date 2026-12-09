@@ -798,7 +798,10 @@ function pushChild(mode, s) {
   writeDurable(s.act_file, { op: 'push', oid: s.oid, ref: `refs/heads/${s.branch}`, remote: s.remote, from: before.oid ?? null });
   // ASTF-155 (Codex R2 #3): the push goes to the URL checkRemote validated and the probes read, never to the remote NAME (a
   // concurrent `remote set-url` between the check and the push cannot redirect it); same-user `insteadOf` stays the stated limit
-  const r = git(s.worktree, ['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no', rc.url, `${s.oid}:refs/heads/${s.branch}`], 300000);
+  // ASTF-215 (D10): the push MUTATION (the project's own pre-push hook included) has no wall-clock ceiling (0); only a stalled HTTP transfer
+  // ends it (git's own low-speed guard: under 1 byte/s for 5 minutes), and the remote ref read after it decides the outcome as before
+  const r = authGit(s.worktree, ['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no', rc.url, `${s.oid}:refs/heads/${s.branch}`],
+    { timeout: 0, env: { ...CHILD_ENV(), GIT_HTTP_LOW_SPEED_LIMIT: '1', GIT_HTTP_LOW_SPEED_TIME: '300' } });
   const after = remoteRef(s, rc.url);
   if (after.state === 'present' && after.oid === s.oid) return { outcome: 'done', facts: { oid: s.oid } };
   return { outcome: 'ambiguous', reason: `push exit ${r.status ?? r.signal ?? r.error?.code}; the remote ref reads ${after.state}${after.oid ? ` ${after.oid}` : ''}, not ${s.oid}`, facts: { remote: after } };

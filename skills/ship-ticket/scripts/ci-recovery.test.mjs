@@ -278,6 +278,10 @@ test('recurrence by identity (the engine\'s repeats/distinct convention): the ca
   const e = await v.step(H(5), e1);
   assert.deepEqual([e.parked, v.doc.blocked.T1], ['ci_recovery_no_progress', undefined]);
   assert.match(e.reason, /ci-111111111111 recurred after its root-cause correction/);
+  v.newRun = true; // the operator's entry: the exact head's CI is read again, never decided from the cached red evidence
+  assert.deepEqual(await v.step(H(5), e1), { ci_recheck: 'resume', rechecked: true });
+  v.newRun = false;
+  assert.equal((await v.step(H(5), e1)).parked, 'ci_recovery_no_progress', 'a later tick parks on the same evidence again');
   // a changed approach (same_approach: false) starts a new run of one approach (the engine's findingRecurrence), the identity keeps counting
   const w = unit(t);
   await w.correct(H(1), LOG, fix());
@@ -309,7 +313,7 @@ test('diagnosis replies: a provider error envelope (exit 0) is a provider failur
   u.answer(rep('ci-unknown', true)); // the identity field again, in other words
   const b = await u.step(H(1), ev);
   assert.deepEqual([b.parked, u.doc.blocked], ['ci_diagnosis_unreadable', {}]);
-  u.newRun = true; // ASTF-215: an operator `run` asks once more
+  u.newRun = true; // ASTF-215: the operator's entry (`run`) asks once more
   assert.ok((await u.step(H(1), ev)).ci_diagnosis, 'asked again on the next run');
   // older records: an unreadable reply recorded without a field code, twice, beside a provider failure, is retried, never Blocked
   const o = unit(t);

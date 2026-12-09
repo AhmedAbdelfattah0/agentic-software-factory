@@ -366,7 +366,7 @@ async function deviateStep(J, ctx, t, S, ask) {
   const o = opOf(k), sid = opId(repo, t.key, 'deviate', k ? `${id}.r${k}` : id);
   if (o?.state === 'recorded') return o.result?.outcome === 'recorded'
     ? { parked: 'deviation_no_progress', op_id: sid, reason: `the recorded deviation ${id} did not resolve node ${ask.node}'s request for ${ask.paths.join(', ')}` }
-    : { blocked: await J.block(t.key, o.result?.code ?? 'deviation_refused', `deviation ${id} was refused by the engine`, { op_id: sid }) };
+    : { blocked: o.result?.code ?? 'deviation_refused' };
   const held = ctx.reservedBy?.(t.key, ask.paths); // reservation first: nothing is recorded while another ticket holds a requested path
   if (held) return { parked: 'held_reservation', by: held, paths: ask.paths };
   if (!o && last) { const w = providerWait(ctx, k, last.result.at, 'deviate'); if (w) return w; } // ASTF-147 pacing of a transient refusal
@@ -1423,7 +1423,7 @@ async function proofCorrectionStep(J, ctx, t, S, key) {
     seen.push(now);
   }
   // a first addition is new information: it gets its own root-cause round and never alone establishes that recovery is exhausted
-  // ASTF-215: a park (never a Block): a new failure report resumes it, and each operator `run` gets one more correction round
+  // ASTF-215: a park (never a Block): a new failure report wakes it, and the operator's entry (`run`, as environmentHold) buys one more round
   if (stalled >= 2 + Object.keys(S.nodes).length && (repeat || added >= 2) && !ctx.deps.newRun) return { parked: 'proof_correction_no_progress', reason: `${names.join(', ')}: the last ${stalled} corrections, a root-cause correction of every node included, produced no failure report not already seen (proof failure ${f.id}). The checks need a diagnosis the Factory could not reach.` };
   const unstarted = f.failed.filter((x) => repoStart(t, S, x)).map((x) => `${x.name}: ${x.error ?? x.spawn_error}`);
   const start = unstarted.length ? `These could not even start (${unstarted.join('; ')}): make the command itself runnable from the repository, running the real tool; never replace it with a stub or a command that checks nothing. If it needs something only the owner can provide, change nothing.\n` : '';
@@ -1498,6 +1498,16 @@ async function raisedReviewStep(J, ctx, t, S, facts) {
  * (corrective work) and are challenged again. It parks (never Blocks) when no independent model exists or two rounds made no progress.
  * -> null when nothing is owed, else the tick's result.
  */
+/**
+ * ASTF-215 (BRD 12.8-12.12, the proof correction's progress rule): a challenge round is progress when it stands on a finding no earlier round
+ * stood on (standing: `maintained`, or `new` and not minor); a round with nothing standing is progress too. Two rounds in a row without
+ * progress are a stall; oscillating or recombined ids are not progress.
+ */
+export function challengeStalled(rounds) {
+  const standing = (c) => (c?.findings ?? []).filter((f) => f?.status === 'maintained' || ((f?.status ?? 'new') === 'new' && f?.severity !== 'minor')).map((f) => f.id);
+  const stale = (i) => { const now = standing(rounds[i]), seen = new Set(rounds.slice(0, i).flatMap(standing)); return now.length > 0 && now.every((id) => seen.has(id)); };
+  return rounds.length >= 3 && stale(rounds.length - 1) && stale(rounds.length - 2);
+}
 async function challengeStep(J, ctx, t, S, facts) {
   if (!challengeOwed({ S, ctx: { repoRoot: t.worktree } })) return null;
   const rounds = S.challenges ?? [], round = rounds.length + 1, last = rounds.at(-1);
@@ -1512,11 +1522,9 @@ async function challengeStep(J, ctx, t, S, facts) {
       let id = base, taken;
       for (let n = 2; (taken = (S.deviations ?? []).find((d) => d.id === id)) && !['pending', 'running', 'failed', 'done'].includes(correctionState(S, taken, last)); n++) id = `${base}-r${n}`;
       if (taken) continue;
-      // ASTF-215 (the progress rule): a round is progress when its standing findings were not seen in an earlier round (oscillation is not
-      // progress); two rounds in a row without that park the ticket naming them (each operator `run` tries one more round), never a Block
-      const said = (c) => JSON.stringify(c.findings.map((f) => f.id).sort());
-      const stale = (i) => rounds.slice(0, i).some((c) => said(c) === said(rounds[i]));
-      if (rounds.length >= 3 && stale(rounds.length - 1) && stale(rounds.length - 2) && !ctx.deps.newRun) return { parked: 'planning_challenge_unresolved', reason: `independent challengers request the same changes after ${rounds.length - 1} corrections: ${last.findings.map((f) => f.id).join(', ')}` };
+      // ASTF-215 (the progress rule, challengeStalled): two rounds in a row whose standing findings were all seen before park the ticket naming
+      // them; a new input (an answer that changes them) or the operator's entry (one more round) wakes it; never a Block
+      if (challengeStalled(rounds) && !ctx.deps.newRun) return { parked: 'planning_challenge_unresolved', reason: `independent challengers request the same changes after ${rounds.length - 1} corrections: ${last.findings.map((f) => f.id).join(', ')}` };
       return factoryDeviation(J, ctx, t, S, id, node, `Correct these findings of the independent planning challenge, inside the approved objective and plan (${t.plan}). Do not edit the plan.\n${JSON.stringify(last.findings, null, 1)}\n`, `planning challenge round ${last.round} requested changes within the approved objective`);
     }
   }
@@ -1524,7 +1532,7 @@ async function challengeStep(J, ctx, t, S, facts) {
   const pool = distinctRoutes([...reviewRoutesOf(ctx.manifest, 'plan_challenger'), ...(ctx.secondRoutes ?? []), ...strongOf(S)]).filter((c) => !builtBy(builders, routeId(c)));
   // the challenger that raised the findings defends or concedes them; another configured model only after a failure, or after two corrections did not settle them
   const at = Math.max(0, pool.findIndex((c) => routeId(c) === last?.challenger)) + (rounds.length > 2 ? 1 : 0); // after two corrections (this is round 4 on)
-  if (!pool.length) return { parked: 'planning_challenge_route_missing', reason: 'this run now owes a planning challenge and no configured model is independent of its builders: configure one' }; // ASTF-215: an external wait
+  if (!pool.length) return { parked: 'planning_challenge_route_missing', reason: 'this run now owes a planning challenge and no configured model is independent of its builders: the owner adds one to an approved plan or wave' }; // ASTF-215: an external wait
   const repo = ctx.repo(t);
   // the answer's content is what is verified: key order and whitespace of a model's reply are not content (as for reviewer artifacts); nothing else is repaired
   const answerOf = (o) => { const a = o.result?.outcome === 'ran' ? agentJson(o) : null; return isObj(a) ? JSON.stringify({ v: a.v, request_id: a.request_id, plan_version: a.plan_version, plan_digest: a.plan_digest, verdict: a.verdict,
@@ -1779,8 +1787,9 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const built = (c) => builtBy(builders, routeId(c));
   const pairs = (p, s) => reviewPair(routeId(p), routeId(s), Boolean(unit) && facts.risky === true);
   let strong;
-  // ASTF-215 (BRD 4.1): no usable independent route is an external wait: the ticket PARKS naming it (recomputed every tick, so configuring a
-  // route resumes it); no review is dispatched without one, so independence is never weakened
+  // ASTF-215 (BRD 4.1): no usable independent route is an external wait: the ticket PARKS naming it, recomputed every tick. The routes come
+  // from the approved DAG and wave manifest, so only the owner's re-approved plan or new wave wakes it (a changed manifest is refused as
+  // wave_plan_changed); no review is dispatched without one, so independence is never weakened
   const routePark = (code, reason) => ({ parked: code, reason });
   try { strong = routeCandidates('strong', S?.config ?? {}); } catch (e) { return routePark('review_route_refused', `primary: ${e.message}`); }
   // ASTF-173: the manifest's `primary` routes (host routing, like the second-opinion routes) follow the DAG's strong tier, so a run whose
@@ -1800,7 +1809,11 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const mapAll = ' (map every builder tier in the DAG modelMap, or configure an eligible alternate)';
   const started = [];
   // the primary attempt that is live or usable stands; otherwise the next eligible configured route (a failed one cools, then is preferred again)
-  const attemptsOf = (name) => { const failed = []; for (let k = 0; ; k++) { const o = leg(name, k); if (!legRetryable(o)) return { o, k, failed }; failed.push(o); } };
+  // ASTF-215 (ASTF-147's derived generation): a leg that ended for good (refused, timed out) is retried on the operator's entry; a later
+  // generation existing is what passes over it afterwards (it stays as evidence), and the route choice below applies as ever
+  const terminal = (o) => o?.state === 'recorded' && o.result?.outcome !== 'ran' && !legRetryable(o);
+  const attemptsOf = (name) => { const failed = []; for (let k = 0; ; k++) { const o = leg(name, k);
+    if (!legRetryable(o) && !(terminal(o) && (leg(name, k + 1) || ctx.deps.newRun))) return { o, k, failed }; failed.push(o); } };
   const pickPrimary = (name, pool) => {
     const { o, k, failed } = attemptsOf(name);
     if (o) return { o, k, failed, route: { provider: o.route.provider, model: o.route.modelMap.strong } };
@@ -1944,8 +1957,11 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
 const refusedReviews = (J, repo, t, prefix, opx) => {
   const head = opId(repo, t.key, prefix, opx);
   return opsOf(J, t.key).filter((o) => o.op_id.startsWith(head) && /^(\.b-[0-9a-f]{40}(?:[0-9a-f]{24})?)?(\.f\d+)?(\.r\d+)?$/.test(o.op_id.slice(head.length))
-    && o.state === 'recorded' && o.result?.outcome !== 'collected' && (ARTIFACT_REFUSALS.has(o.result?.code) || o.result?.code === 'prove_required')); // ASTF-126: re-proved, then collected afresh
+    && o.state === 'recorded' && o.result?.outcome !== 'collected' && (ARTIFACT_REFUSALS.has(o.result?.code) || o.result?.code === 'prove_required' // ASTF-126: re-proved, then collected afresh
+      || (o.result?.outcome === 'refused' && fallbackSecond(o, prefix)))); // ASTF-215: a refused FALLBACK second opinion gets fresh legs too (paced, findings carried)
 };
+/** The collect op used a fallback second opinion (not one of the approved `second` legs). */
+const fallbackSecond = (o, prefix) => Boolean(o.second_opinion_op) && !o.second_opinion_op.includes(`:${prefix}.second:`);
 const endedAt = (o) => { try { return statSync(o.files.out).mtimeMs; } catch { return NaN; } };
 const refusalReasons = (o) => { const r = readJsonFile(o.files.out)?.reasons; return Array.isArray(r) ? r.slice(0, 10) : []; };
 /** Anything negative in a review value: a FAIL, a finding, overflow, a negative verdict flag. */
@@ -2082,8 +2098,9 @@ async function collect(J, ctx, t, { prefix, kind, rx, opx = rx, input, provenanc
   const prior = J.op(opId(repo, t.key, prefix, g.gen));
   if (prior?.state === 'recorded') {
     if (prior.result?.outcome === 'collected') return { collected: prior.op_id };
-    // a FALLBACK second opinion the real gate refused: the approved routes are spent, so the ticket alone parks naming it (ASTF-215)
-    if (prior.second_opinion_op && !prior.second_opinion_op.includes(`:${prefix}.second:`))
+    // a FALLBACK second opinion the real gate refused: review() takes fresh legs under a derived generation (refusedReviews); this park is
+    // only the answer for the tick that recorded it (ASTF-215)
+    if (fallbackSecond(prior, prefix))
       return { parked: 'second_opinion_unavailable', op_id: prior.op_id, gate_code: prior.result?.code ?? null, reason: `the gate refused the fallback second opinion ${prior.second_opinion_op}: ${prior.result?.code ?? 'refused'}` }; // ASTF-215
     return { parked: 'gate_refused', op_id: prior.op_id, code: prior.result?.code ?? null };
   }
@@ -2788,6 +2805,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       J.doc.manifest_path = resolve(manifestPath); // ASTF-168: `list` names the command that resumes this wave (never part of the binding)
       await J.commit('after-tick-start');
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, publication: w.publication, settled: [], tickets: {} };
+      // ASTF-215: the operator's `run` re-evaluates Blocks BEFORE the settle pass, so a Block the settle raises now (an ambiguous op that
+      // reached its probes) is never the one cleared
+      let cleared = deps.newRun ? await reevaluateBlocks(J) : false;
       for (const o of Object.values(J.doc.ops).filter(live).filter((x) => !orphans.has(x.ticket))) {
         const held = await environmentHold(J, ctx, o.op_id); // ASTF-172: a settle that failed on the environment is held the same way
         if (held) { out.tickets[o.ticket] = held; continue; } // named even when the ticket is not stepped (its slot went to a peer)
@@ -2799,7 +2819,6 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         }
         catch (e) { const r = await caught(J, o.ticket, e, 'settle', 'settle_failed', { op_id: o.op_id }, ctx); if (r?.parked?.startsWith('environment_')) out.tickets[o.ticket] = r; }
       }
-      let cleared = deps.newRun ? await reevaluateBlocks(J) : false;
       for (const t of w.manifest.tickets) { try { if (clearPredecessorBlock(J, t.key, deps.readState(t), t.run_id)) cleared = true; } catch { /* the state is read again below */ } }
       if (cleared) await J.commit('after-predecessor-block-cleared');
       const nodeStates = {};
@@ -3215,10 +3234,12 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     const { schema, outcome, ...rest } = out;
     return { code, out: { schema, outcome, final_outcomes: Object.fromEntries(reports.items.map((x) => [x.key, renderOutcome(x)])), new_outcomes: Object.keys(out.tickets ?? {}).filter((k) => newOutcomes.has(k)), ...(reports.items.length > 1 ? { summary: reports.summary, summary_new: newSummary } : {}), ...rest } };
   };
-  let last = null, same = 0, ticks = 0, busy = 0;
+  let last = null, same = 0, ticks = 0, busy = 0, entered = false;
   for (;;) {
-    const r = await tick({ manifestPath, stateDir }, ticks ? callDeps : { ...callDeps, newRun: true });
+    // the operator's entry (`newRun`: Block re-evaluation, one more round for a park) is carried until a tick actually held the journal (ASTF-215)
+    const r = await tick({ manifestPath, stateDir }, entered ? callDeps : { ...callDeps, newRun: true });
     ticks += 1;
+    if (r.out.outcome !== 'busy') entered = true;
     if (r.out.outcome === 'refused') return r;
     if (r.out.outcome === 'busy') {
       if (++busy >= RUN_BUSY_TICKS) return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'busy', ticks, reason: `another process has held the wave journal for ${busy} ticks: ${r.out.reason}; nothing was signalled, run again once it ends` } };

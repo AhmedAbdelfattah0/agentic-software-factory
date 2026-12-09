@@ -2414,11 +2414,14 @@ test('an unmapped builder tier (provider-default) of a reviewer provider parks t
   assert.equal(count(dir3, (e) => e.kind === 'agent' && e.provider === 'codex'), 0);
 });
 
-test('a fallback second opinion the gate refuses parks the ticket second_opinion_unavailable (ASTF-215: never a Block, never a silent gate_refused park)', { skip: SKIP }, async (t) => {
+test('a fallback second opinion the gate refuses is retried under a derived generation (ASTF-147/165 fresh legs, paced, the refused op kept as evidence): never a Block and never the same recorded op again', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { second_provider: { codex: 'fail' }, 'gate review': 'refuse_claude_second' } }, { key: 'T2' }], { routes: [CODEX_ROUTE, FABLE_ROUTE] });
   const J = await settleAll(dir);
-  assert.deepEqual([J.parked.T1?.code, J.blocked.T1], ['second_opinion_unavailable', undefined], JSON.stringify(J.blocked.T1));
-  assert.match(J.parked.T1.reason, /reviewer_is_builder/);
+  const collects = Object.values(J.ops).filter((o) => o.ticket === 'T1' && o.op === 'review' && o.result?.outcome === 'refused');
+  assert.ok(collects.length >= 2, `a fresh submission after the refused one: ${JSON.stringify(collects.map((o) => [o.op_id, o.result?.code]))}`);
+  assert.equal(new Set(collects.map((o) => o.op_id)).size, collects.length, 'each refusal is its own op: the refused ones stay as evidence');
+  assert.equal(J.blocked.T1, undefined, JSON.stringify(J.blocked.T1));
+  assert.ok(J.parked.T1, 'paced: parked while the provider back-off runs');
   assert.ok(J.ship_ready.T2);
 });
 
