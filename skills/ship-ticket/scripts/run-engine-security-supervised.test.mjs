@@ -22,7 +22,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, existsSync, rmSync, mkdirSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, mkdtempSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview, primaryReview, runStateEvents, waitUntil, asLegacyRun } from './engine-test-fixture.mjs';
@@ -31,7 +31,7 @@ import * as SP from './security-plan.mjs';
 import { parseWorkerReport } from './worker-report.mjs';
 import { securityEvents } from './engine-authority.mjs';
 import { validateEngineDag } from './engine-dag.mjs';
-import { preserve, refusedInput, startStep } from './supervisor.mjs';
+import { preserve, refusedInput, startStep, repoStart } from './supervisor.mjs';
 import { tmpdir } from 'node:os';
 
 const WIN_SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown, so attempts end in a judgment (known limit N7)';
@@ -921,13 +921,32 @@ test('U4 supervised: a scanner installed afterwards that reports a finding is co
   assert.ok(!shipped(fx));
 });
 
-test('U5 supervised: a missing tool at an ignored repository path is an external prerequisite, not a code correction', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+test('U5 supervised: a missing tool at an ignored worktree-relative path is prepared by the Factory, proved again on a fresh run for the same candidate, and ships', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const bin = 'node_modules/.bin/astf205'; // the correction prepares the environment; the path stays ignored, so the candidate bytes do not change
+  const tool = '#!/bin/sh\necho ran > node_modules/astf205-ran\nexit 0\n';
+  const fx = scanRun(t, `./${bin}`, { unknown: { write: { [bin]: tool }, executable: [bin] } });
+  writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'node_modules/\n', { flag: 'a' });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  assert.ok(await until(() => shipped(fx)), `ships: ${trail()}`);
+  const S = fx.readState();
+  const d = S.deviations.find((x) => x.id.startsWith('proof-failure-'));
+  assert.ok(d, J(S.deviations));
+  assert.ok(S.review_chain.find((r) => r.kind === 'original').deviation_rows.some((r) => r.id === d.id), 'the reviewer judged the correction');
+  assert.ok(existsSync(join(fx.repo, 'node_modules', 'astf205-ran')), 'the prepared tool really ran in the proof');
+  assert.ok(proveRuns(S) >= 2, 'a fresh gate run followed the repair');
+  assert.equal(new Set(S.proof_failures.map((r) => r.candidate_id)).size, 1, 'the same candidate, bytes unchanged');
+  assert.deepEqual(Jd().blocked, {});
+});
+
+test('U8 supervised: an ignored tool the repair could not prepare still cannot start on the fresh run: parked with the blocker named, never Blocked, held', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
   const fx = scanRun(t, './node_modules/.bin/astf205');
   writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'node_modules/\n', { flag: 'a' });
   ok(fx.cli('init', { dag: fx.dagFile }));
   const { until, tick, Jd, trail } = await supervise(t, fx);
   assert.ok(await until(() => parkedOnTool(trail()), 30), trail());
-  assert.deepEqual([fx.readState().deviations ?? [], Jd().blocked], [[], {}]);
+  assert.match(trail(), /astf205/);
+  assert.deepEqual(Jd().blocked, {});
   // history carried over from an adopted run has its own sequence numbers, on this candidate or another
   const record = fx.readState().proof_failures.at(-1);
   fx.editState((S) => S.proof_failures.unshift({ ...record, id: 'proof-failure-0-same', seq: 99999 }, { ...record, id: 'proof-failure-0-other', candidate_id: 'adopted', seq: 99998 }));
@@ -936,6 +955,22 @@ test('U5 supervised: a missing tool at an ignored repository path is an external
   assert.equal(JSON.parse(trail()).last.at(-1).tickets['T-1'].parked, 'proof_command_unavailable', trail());
   await tick();
   assert.equal(proveRuns(fx.readState()), ran, 'still held, never relaunched');
+  assert.ok(!shipped(fx));
+});
+
+test('U7 supervised: a missing tool at an absolute path or one that escapes the worktree is a host prerequisite: the bounded runs, then parked and held, never corrected', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  for (const cmd of ['/nonexistent-astf211/scan', '../astf211-outside/scan']) {
+    const fx = scanRun(t, cmd);
+    ok(fx.cli('init', { dag: fx.dagFile }));
+    const { until, tick, Jd, trail } = await supervise(t, fx);
+    assert.ok(await until(() => parkedOnTool(trail()), 30), `${cmd}: ${trail()}`);
+    assert.deepEqual([fx.readState().deviations ?? [], Jd().blocked], [[], {}], cmd);
+    const ran = proveRuns(fx.readState());
+    assert.equal(ran, 3, `${cmd}: the bounded runs`);
+    await tick(); await tick();
+    assert.equal(proveRuns(fx.readState()), ran, `${cmd}: still held, never relaunched`);
+    assert.ok(!shipped(fx));
+  }
 });
 
 test('U2 supervised: a scanner script the repository lacks is corrected by the Factory, proved, and judged by the independent reviewer before SHIP_READY', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
@@ -949,12 +984,13 @@ test('U2 supervised: a scanner script the repository lacks is corrected by the F
   assert.ok(S.review_chain.find((r) => r.kind === 'original').deviation_rows.some((r) => r.id === d.id), 'the reviewer judged the correction');
 });
 
-test('U3 supervised: a repository scanner nothing makes runnable never ships; the ticket is Blocked with the evidence', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+test('U3 supervised: a repository scanner nothing makes runnable never ships; it is parked with the blocker named after the repair and a fresh run, never Blocked', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
   const fx = scanRun(t, './spec/tools/scan');
   ok(fx.cli('init', { dag: fx.dagFile }));
   const { until, Jd, trail } = await supervise(t, fx);
-  assert.ok(await until(() => Object.keys(Jd()?.blocked ?? {}).length > 0, 40), `blocked: ${trail()}`);
-  assert.match(Jd().blocked['T-1'].code, /^proof_correction_no_/, trail());
+  assert.ok(await until(() => parkedOnTool(trail()), 40), `parked: ${trail()}`);
+  assert.match(trail(), /spec\/tools\/scan/);
+  assert.deepEqual(Jd().blocked, {});
   assert.ok(!shipped(fx));
 });
 
@@ -972,4 +1008,18 @@ test('U6 the retries of a command that cannot start are the reruns the superviso
   assert.equal((await step()).parked, 'proof_command_unavailable', 'three runs in all');
   assert.ok((await step(true)).launched, 'an operator run tries once more');
   assert.equal((await step()).parked, 'proof_command_unavailable');
+});
+
+test('U9 a missing worktree-relative tool is worktree-owned when the worktree is reached through a symlink; an escaping or bare path is not', { skip: WIN_SKIP }, (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'astf211-link-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'real', 'wt'), { recursive: true });
+  symlinkSync(join(root, 'real'), join(root, 'link'));
+  const wt = { worktree: join(root, 'link', 'wt') };
+  const x = { name: 'scan', class: 'infrastructure', error: 'command failed to start (ENOENT)' };
+  const owned = (cmd) => repoStart(wt, { config: { testCommands: { scan: { cmd } } } }, x);
+  assert.equal(owned('./node_modules/.bin/astf211'), true, 'missing target under a symlinked worktree path');
+  assert.equal(owned('../outside/scan'), false);
+  assert.equal(owned(join(root, 'real', 'wt', 'x/y')), false, 'absolute');
+  assert.equal(owned('astf211-scan'), false, 'bare PATH tool');
 });
