@@ -15,6 +15,7 @@
  * silently re-interpreted.
  */
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 
 /** The version `init` records for a new run. */
 export const ENGINE_POLICY_VERSION = 1;
@@ -215,7 +216,7 @@ export function runPolicy(S, engine = null) {
 export function skillCommit(dir) {
   // Every inherited GIT_* variable is dropped: GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and the like would
   // otherwise point both calls at another repository, whatever `cwd` is, and record that repository's HEAD.
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+  const env = scrubbedGitEnv();
   const git = (args) => spawnSync('git', args, { cwd: dir, env, encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] });
   try {
     if (git(['ls-files', '--error-unmatch', '--', 'run-engine.mjs']).status !== 0) return 'unknown';

@@ -22,6 +22,7 @@
  */
 import { existsSync, readFileSync, writeFileSync, rmSync, openSync, closeSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
@@ -64,7 +65,7 @@ export async function runDeploy(input, inputFile, io = {}) {
     writeFileSync(markerOf(inputFile), String(Date.now()), { mode: 0o600 });
     return out({ acted: true, ...dispatchWorkflow(io.gh ?? ghRunner(process.env), input.repo, input.workflow, input.base) });
   }
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  const env = scrubbedGitEnv({ GIT_TERMINAL_PROMPT: '0' });
   const ref = `refs/ship-deploy/${input.trigger}`; // a private ref: a concurrent fetch can never replace what this run resolves
   if (git(input.common, ['fetch', '--quiet', input.remote, `+refs/heads/${input.base}:${ref}`], env).status !== 0) return out({ acted: false, outcome: 'not_sent', reason: `fetch ${input.remote} ${input.base} failed` });
   const tip = git(input.common, ['rev-parse', ref], env).stdout.trim();
@@ -162,9 +163,9 @@ function reap(J, tr) {
   if (tr.kind !== 'command' || tr.reaped || !tr.checkout || !tr.trigger_ref || (o && o.state !== 'recorded' && o.state !== 'ambiguous') || (o?.pgid && groupAlive(o.pgid))) return;
   try {
     // only this run's own checkout and ref: never a repository-wide prune (a stale registration of an already removed directory is harmless: git expires it)
-    spawnSync('git', ['-C', tr.common, 'worktree', 'remove', '--force', tr.checkout], { timeout: 60000 });
+    spawnSync('git', ['-C', tr.common, 'worktree', 'remove', '--force', tr.checkout], { timeout: 60000, env: scrubbedGitEnv() });
     rmSync(tr.checkout, { recursive: true, force: true });
-    const ref = spawnSync('git', ['-C', tr.common, 'update-ref', '-d', `refs/ship-deploy/${tr.trigger_ref}`], { timeout: 60000 });
+    const ref = spawnSync('git', ['-C', tr.common, 'update-ref', '-d', `refs/ship-deploy/${tr.trigger_ref}`], { timeout: 60000, env: scrubbedGitEnv() });
     if (!existsSync(tr.checkout) && ref.status === 0) tr.reaped = true; // otherwise retried next tick
   } catch { /* retried next tick */ }
 }

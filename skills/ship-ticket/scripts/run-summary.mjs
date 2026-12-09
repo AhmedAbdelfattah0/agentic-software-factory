@@ -184,6 +184,37 @@ export function buildRun(ticket, runId, rows, fileWarnings = []) {
   };
 }
 
+/** The event kinds the report readers use; the Engine records them itself (ASTF-170). */
+const MEASURED = new Set(['stage', 'review_verdict', 'repair_batch']);
+/**
+ * ASTF-170: `runs` of one ticket, with what the Engine measured (`events`: the log's S-04 end rows) filling ONLY what no logged
+ * interval covers: a BUILD or REVIEW duration without that phase, review counts without any review interval. Never added to a
+ * logged figure. A run that has only measured events gets a run of its own.
+ */
+export function withMeasured(ticket, runs, events) {
+  const used = events.filter((e) => MEASURED.has(e.name) && (e.name !== 'stage' || ['build', 'review'].includes(e.metrics.stage)));
+  const known = new Set(runs.map((r) => r.run_id));
+  const all = [...runs, ...[...new Set(used.map((e) => e.run_id))].filter((id) => !known.has(id)).map((id) => buildRun(ticket, id, []))];
+  return all.map((run) => {
+    const mine = used.filter((e) => e.run_id === run.run_id);
+    if (!mine.length) return run;
+    const logged = [...run.intervals, ...run.open_intervals];
+    const phases = {};
+    for (const [name, stage] of [['BUILD', 'build'], ['REVIEW', 'review']]) {
+      const found = mine.find((e) => e.name === 'stage' && e.metrics.stage === stage);
+      if (found && !logged.some((i) => i.kind === 'phase' && i.name === name)) phases[name] = found.duration_ms;
+    }
+    const review = mine.some((e) => e.name === 'review_verdict')
+      && !logged.some((i) => (i.kind === 'phase' && i.name === 'REVIEW') || ['review_repair', 'review_confirmation'].includes(i.name));
+    if (!review && !Object.keys(phases).length) return run; // every figure is logged: the run reads exactly as before
+    const observed = (counter, n) => ({ ...run.counters[counter], observed: n });
+    return { ...run, measured: { phases, review },
+      durations: { ...run.durations, build_ms: phases.BUILD ?? run.durations.build_ms, review_ms: phases.REVIEW ?? run.durations.review_ms },
+      ...(review ? { counters: { ...run.counters, repair_batches: observed('repair_batches', mine.filter((e) => e.name === 'repair_batch').length),
+        confirmations: observed('confirmations', mine.filter((e) => e.name === 'review_verdict' && e.metrics.scope === 'final' && e.metrics.round_kind === 'confirmation').length) } } : {}) };
+  });
+}
+
 export function aggregate(runs) {
   const groups = runs.flatMap((r) => r.parallel_groups);
   const ratio = (review, build) => median(runs.filter((r) => Number.isFinite(r.durations[review]) && r.durations[build] > 0).map((r) => r.durations[review] / r.durations[build]));

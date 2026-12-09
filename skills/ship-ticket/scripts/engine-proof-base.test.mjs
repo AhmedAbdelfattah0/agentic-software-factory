@@ -34,10 +34,19 @@
  *   B17 resolveExecutable (pure): no PATH leaves a bare name unresolved (exec searches nothing); a symlink is fingerprinted by
  *       its physical target (link/.. included), so retargeting it to byte-identical content elsewhere changes the identity; a
  *       symlink loop on PATH leaves the command unresolved (execvp stops there), never a later entry.
+ *   B18 (ASTF-191) a `#!` script's interpreter is part of its identity: one replaced behind a PATH symlink re-runs the proof, an
+ *       unchanged one reuses it; (pure) rewritten in place it changes the identity, a byte-identical reinstall does not, and one
+ *       that does not resolve leaves the script unresolved.
+ *   B19 (ASTF-191) config.earlyChecks: an early check's tool rewritten after prove is never reused at ship-ready, which proves
+ *       again itself (as for a moved merge base); a byte-identical reinstall reuses it; a check recorded without an identity
+ *       (before ASTF-191) is proved once more.
+ *   B20 (ASTF-191) a proof entry that rewrites an early check's tool while ship-ready runs the proof binds nothing.
+ *   B21 (ASTF-191) an early check whose tool cannot be fingerprinted binds its REVIEW and is proved again at each ship-ready.
+ *   B22 (ASTF-191) the same rewrite while gate prove runs binds nothing.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, copyFileSync, chmodSync, mkdirSync, statSync, utimesSync, openSync, writeSync, closeSync, symlinkSync, unlinkSync } from 'node:fs';
+import { writeFileSync, copyFileSync, chmodSync, mkdirSync, statSync, utimesSync, openSync, writeSync, closeSync, symlinkSync, unlinkSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview, asLegacyRun } from './engine-test-fixture.mjs';
@@ -429,7 +438,7 @@ test('B17 resolveExecutable: no PATH leaves a bare name unresolved; a symlink is
   const one = prove.resolveExecutable('./tool', {}, fx.repo, 'darwin');
   unlinkSync(link); symlinkSync(b, link);
   const two = prove.resolveExecutable('./tool', {}, fx.repo, 'darwin');
-  assert.deepEqual([one.sha256, one.size, one.mtime_ms, one.path], [two.sha256, two.size, two.mtime_ms, two.path], 'byte-identical targets, same lookup path');
+  assert.deepEqual([one.sha256, one.path, one.interpreter], [two.sha256, two.path, two.interpreter], 'byte-identical targets, same lookup path and interpreter');
   assert.notEqual(one.real, two.real, 'the physical target differs, so the command identity does');
   // link/..: the physical walk follows the symlink before `..` (realpath.native), as exec does
   mkdirSync(join(fx.root, 'd1')); mkdirSync(join(fx.root, 'd2')); mkdirSync(join(fx.root, 'd1', 'x')); mkdirSync(join(fx.root, 'd2', 'x'));
@@ -447,5 +456,123 @@ test('B17 resolveExecutable: no PATH leaves a bare name unresolved; a symlink is
   writeFileSync(join(later, 'cmdx'), '#!/bin/sh\nexit 0\n'); chmodSync(join(later, 'cmdx'), 0o755);
   assert.equal(prove.resolveExecutable('cmdx', { PATH: loop + ':' + later }, fx.repo, 'darwin'), null);
   assert.equal(prove.resolveExecutable('cmdx', { PATH: later }, fx.repo, 'darwin')?.path, later + '/cmdx', 'control');
+});
+
+test('B18 a #! script is bound to its interpreter: replaced behind a PATH symlink it re-runs the proof; an unchanged one reuses it', { skip: WIN_SKIP }, (t) => {
+  let link;
+  const { fx } = reviewedRun(t, { command: { cmd: './tool.sh' }, before: (fx) => {
+    const dir = join(fx.root, 'interp-bin');
+    mkdirSync(dir);
+    link = join(dir, 'xinterp');
+    symlinkSync('/bin/sh', link); // a system shell run in place (a copied system binary is killed on darwin)
+    fx.env.PATH = dir + ':' + fx.env.PATH;
+    writeFileSync(join(fx.repo, 'tool.sh'), '#!/usr/bin/env xinterp\nexit 0\n'); chmodSync(join(fx.repo, 'tool.sh'), 0o755);
+    writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'tool.sh\n');
+  } });
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  assert.ok(fx.readState().local_proof.inputs.unresolved.length === 0, 'the env interpreter resolved on PATH');
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  assert.equal(proofs(fx), 1, 'control: an unchanged interpreter reuses the proof');
+  const other = ['/bin/bash', '/bin/zsh', '/bin/dash', '/usr/bin/dash'].find(f => { try { return statSync(f).isFile() && realpathSync(f) !== realpathSync('/bin/sh'); } catch { return false; } });
+  if (!other) return t.skip('no second shell to swap in');
+  unlinkSync(link); symlinkSync(other, link); // the same PATH name and script bytes, another interpreter
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  assert.equal(proofs(fx), 2, 'the interpreter changed: the proof ran again');
+});
+
+test('B18 resolveExecutable (pure): an interpreter rewritten in place changes the identity; the same bytes with a new mtime do not; one that does not resolve leaves the script unresolved', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, {});
+  const interp = join(fx.root, 'interp'), script = join(fx.repo, 'tool.sh');
+  writeFileSync(interp, 'interpreter v1\n'); chmodSync(interp, 0o755); // never executed: only fingerprinted
+  writeFileSync(script, `#!${interp} -e\nexit 0\n`); chmodSync(script, 0o755);
+  const one = prove.resolveExecutable('./tool.sh', {}, fx.repo, 'darwin');
+  assert.equal(one?.interpreter?.path, interp);
+  writeFileSync(interp, 'interpreter v1\n'); utimesSync(interp, 1700000000, 1700000000);
+  assert.deepEqual(prove.resolveExecutable('./tool.sh', {}, fx.repo, 'darwin'), one, 'a byte-identical reinstall keeps the identity');
+  writeFileSync(interp, 'interpreter v2\n');
+  assert.notDeepEqual(prove.resolveExecutable('./tool.sh', {}, fx.repo, 'darwin'), one, 'rewritten in place: another identity');
+  unlinkSync(interp);
+  assert.equal(prove.resolveExecutable('./tool.sh', {}, fx.repo, 'darwin'), null, 'a missing interpreter: unresolved, never a bare script identity');
+  writeFileSync(script, '#!' + '/x'.repeat(200)); // no end of line within what the kernel reads
+  assert.equal(prove.resolveExecutable('./tool.sh', {}, fx.repo, 'darwin'), null);
+  writeFileSync(script, 'exit 0\n');
+  assert.equal(prove.resolveExecutable('./tool.sh', {}, fx.repo, 'darwin')?.interpreter, undefined, 'no #!: the file alone');
+});
+
+/** A run with config.earlyChecks whose T0 declaration names `tool` (fx.root/<name>, outside the repository) as its one early check. */
+function earlyRun(t, { name = 'lint.sh', testCommands = { unit: PROOF } } = {}) {
+  const fx = fixture(t, { commit: true, config: { earlyChecks: { version: 1 }, testCommands } });
+  const git = gitIn(fx.repo), tool = join(fx.root, name);
+  mkdirSync(join(fx.repo, '.ship-ticket'));
+  writeFileSync(join(fx.repo, '.ship-ticket', 't0.json'), JSON.stringify({ checks: [{ name: 'lint', kind: 'lint', cmd: [tool], files: false, timeout_ms: 30000 }] }));
+  git('add', '-A'); git('commit', '-qm', 'fixture base declares an early check');
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  assert.equal(fx.cli('drive').status, 0);
+  return { fx, tool };
+}
+const reinstall = (f, bytes) => { unlinkSync(f); writeFileSync(f, bytes); chmodSync(f, 0o755); utimesSync(f, 1700000000, 1700000000); };
+
+test('B19 config.earlyChecks: an early check rewritten after prove is never reused at ship-ready (proved again: the new tool fails it); a byte-identical reinstall reuses it', { skip: WIN_SKIP }, (t) => {
+  const { fx, tool } = earlyRun(t);
+  writeFileSync(tool, '#!/bin/sh\nexit 0\n'); chmodSync(tool, 0o755);
+  assert.equal(fx.gate('prove', {}).out?.ok, true);
+  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'review_accepted');
+  const proved = fx.readState().early_checks.generation;
+  reinstall(tool, '#!/bin/sh\nexit 0\n');
+  const same = fx.gate('ship-ready', {});
+  assert.equal(same.out?.code, 'ship_ready', JSON.stringify(same.out));
+  assert.equal(fx.readState().early_checks.generation, proved, 'a byte-identical reinstall (new mtime) reuses the early checks');
+  // a run proved before ASTF-191 (no recorded identity) is proved once more by ship-ready itself, then ships
+  fx.editState((S) => { S.early_checks.checks = S.early_checks.checks.map(({ exe, ...c }) => c); });
+  assert.equal(fx.gate('ship-ready', {}).out?.code, 'ship_ready');
+  assert.notEqual(fx.readState().early_checks.generation, proved, 'proved again');
+  assert.equal(typeof fx.readState().early_checks.checks[0].exe, 'string', 'and its identity recorded');
+  writeFileSync(tool, '#!/bin/sh\n# another version of the tool\nexit 1\n');
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'early_check_failed', JSON.stringify(r.out)); // the old pass was not reused: the new tool ran
+  assert.equal(fx.readState().events.filter(e => e.type === 'GATE' && e.gate === 'ship-ready').at(-1).ok, false);
+});
+
+test('B20 config.earlyChecks: a proof entry that rewrites an early check\'s tool while ship-ready runs it binds nothing', { skip: WIN_SKIP }, (t) => {
+  const { fx, tool } = earlyRun(t, { testCommands: { unit: { cmd: './unit.sh' } } });
+  writeFileSync(tool, '#!/bin/sh\nexit 0\n'); chmodSync(tool, 0o755);
+  const unit = join(fx.repo, 'unit.sh');
+  writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'unit.sh\n');
+  writeFileSync(unit, '#!/bin/sh\nexit 0\n'); chmodSync(unit, 0o755);
+  assert.equal(fx.gate('prove', {}).out?.ok, true);
+  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'review_accepted');
+  writeFileSync(unit, `#!/bin/sh\nprintf '#!/bin/sh\\n# rewritten\\nexit 0\\n' > '${tool}'\nexit 0\n`); // ship-ready re-runs it (its identity moved)
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'proof_inputs_changed', JSON.stringify(r.out));
+  assert.match(r.out.reasons.join(' '), /early check\(s\) lint changed while the proof ran/);
+  assert.equal(fx.readState().local_proof.candidate_id, null);
+});
+
+test('B21 config.earlyChecks: an early check whose tool cannot be fingerprinted binds its REVIEW and is proved again at each ship-ready (never reused, never stuck)', { skip: NOREAD_SKIP }, (t) => {
+  const { fx, tool } = earlyRun(t, { name: 'lint' });
+  copyFileSync('/usr/bin/true', tool); chmodSync(tool, 0o111); // execute-only: it runs, but cannot be fingerprinted
+  assert.equal(fx.gate('prove', {}).out?.ok, true);
+  assert.equal(fx.readState().early_checks.checks[0].exe, null, 'recorded unresolved');
+  assert.equal(fx.gate('review', passReview('rx-1', fx.candidate())).out?.code, 'review_accepted');
+  const before = fx.readState().early_checks.generation;
+  const r = fx.gate('ship-ready', {});
+  assert.equal(r.out?.code, 'ship_ready', JSON.stringify(r.out));
+  const after = fx.readState().early_checks.generation;
+  assert.notEqual(after, before, 'ship-ready proved it again rather than reusing it');
+  const again = fx.gate('ship-ready', {});
+  assert.equal(again.out?.code, 'ship_ready', JSON.stringify(again.out));
+  assert.notEqual(fx.readState().early_checks.generation, after, 'each ship-ready call proves it again (never reused), and ships');
+});
+
+test('B22 config.earlyChecks: a proof entry that rewrites an early check\'s tool while gate prove runs binds nothing', { skip: WIN_SKIP }, (t) => {
+  const { fx, tool } = earlyRun(t, { testCommands: { unit: { cmd: './unit.sh' } } });
+  writeFileSync(tool, '#!/bin/sh\nexit 0\n'); chmodSync(tool, 0o755);
+  writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'unit.sh\n');
+  writeFileSync(join(fx.repo, 'unit.sh'), `#!/bin/sh\nprintf '#!/bin/sh\\n# rewritten\\nexit 0\\n' > '${tool}'\nexit 0\n`); chmodSync(join(fx.repo, 'unit.sh'), 0o755);
+  const r = fx.gate('prove', {});
+  assert.equal(r.out?.code, 'proof_inputs_changed', JSON.stringify(r.out));
+  assert.match(r.out.reasons.join(' '), /early check\(s\) lint changed while prove ran/);
+  assert.equal(fx.readState().local_proof.candidate_id, null);
+  assert.equal(fx.readState().prove_generation.state, 'failed', 'nothing of this generation is eligible for REVIEW');
 });
 

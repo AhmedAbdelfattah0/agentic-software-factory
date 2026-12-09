@@ -87,17 +87,20 @@ skill in place.
 
 ## Update notifications
 
-`autoupdate --install` adds a daily job (launchd, systemd user timer or schtasks) and a Claude Code
-`SessionStart` hook. Both run `update --auto`, which only checks: it fetches at most once an hour,
+`autoupdate --install` adds a daily job (launchd, systemd user timer or schtasks) and two Claude Code
+`SessionStart` hooks. The job and one background hook run `update --auto`,
+which only checks: it fetches at most once an hour,
 prints one line when the branch your clone tracks has new commits, and logs to its own file. It never
 pulls, never copies or removes a skill and never writes the manifest, so the installed bytes do not
 change. A check that cannot run (offline, no upstream, a tag install, an unwritable state directory) is
 logged and never blocks a session. Installing the new version is your explicit `update`. Hooks and
 jobs installed by older versions run the same command, so once your clone holds this version they
-notify only too. Where to read the notice: a terminal or scheduled run prints it, and every check
-appends it to the log that `autoupdate` names. The Claude Code hook runs in the background, and
-Claude Code does not promise to show a background hook's plain output in the session, so read it in
-that log. `autoupdate --remove` takes both back out.
+notify only too. Where to read the notice: Claude Code shows it when a session starts, from the second
+hook, which only reads the result of the last check (no network, no git), so a newly published version
+appears from the session after a check has seen it. A terminal run of `update --auto` prints it, and
+every check appends it to the log that `autoupdate` names. If you turned notifications on before this
+hook existed, run `autoupdate --install` once more. `autoupdate --remove` takes the job and both hooks
+back out.
 
 ## Verify
 
@@ -118,5 +121,5 @@ flowchart LR
   CACHE -->|"copy"| SK
   SK --- MAN[".ai-skills-manifest.json<br/>records what was installed"]
   UP["update (explicit)"] --> CL
-  CHK["autoupdate check<br/>daily job + SessionStart hook"] -.->|"notify only"| CL
+  CHK["autoupdate check<br/>daily job + SessionStart hooks"] -.->|"notify only"| CL
 ```

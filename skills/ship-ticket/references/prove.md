@@ -303,10 +303,18 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   environment moved it proves again once and re-evaluates every ship-ready check.
 - **Executables.** Each entry's command is resolved once the way exec resolves it (a slash path or each PATH component
   relative to the repository, walked physically, the first regular file with the execute bit; no PATH: unresolved), that
-  file is fingerprinted (path, physical path, size, mtime and a hash of its whole content), and the engine runs that
-  resolved path. An unresolved command (missing, not executable, or Windows, where PATHEXT is not modelled)
-  is never reusable: a proof that just ran still binds its REVIEW, and ship-ready runs it again. Not fingerprinted: a script's interpreter and files reached
-  through its arguments; the file can still change between the fingerprint and the exec.
+  file is fingerprinted by content (path, physical path and a hash of its whole content; never size or mtime, so a
+  byte-identical reinstall reuses the proof), and the engine runs that resolved path. A `#!` script also carries its
+  interpreter's fingerprint, one level deep: `#!/bin/sh` is that file, `#!/usr/bin/env name` and `env -S name` resolve
+  `name` on PATH; an assignment, any other env option, a quoted name or an interpreter that does not resolve leaves the
+  script unresolved. An unresolved command (missing, not executable, or Windows, where PATHEXT is not modelled)
+  is never reusable: a proof that just ran still binds its REVIEW, and ship-ready runs it again. Not fingerprinted: files
+  reached through a command's arguments; the file can still change between the fingerprint and the exec.
+- **Early-check executables.** Each early check records its executable's fingerprint when it runs. REVIEW refuses
+  `prove_required` when it changed since, or when the check ran without one (a prove from before this record). Ship-ready
+  never reuses such an early check: it proves again itself, as for a moved merge base (`prove_required` only while a RED is
+  owed). An early check whose tool cannot be fingerprinted binds its REVIEW and is proved again at every ship-ready. A proof
+  that rewrites an early check's tool while it runs binds nothing (`proof_inputs_changed`).
 - **Reuse needs equal inputs.** A proof row is reused, at the next prove or at ship-ready, only while the candidate,
   the base commit, the environment identity and the entry's command identity are all unchanged. Anything else runs
   fresh. The environment identity is UNQUALIFIED: platform, architecture, Node version, the inherited environment minus

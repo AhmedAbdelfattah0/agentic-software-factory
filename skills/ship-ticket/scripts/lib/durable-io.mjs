@@ -52,6 +52,7 @@
  * holder (no reuse proof) and only a dead PID is recovered. Unchanged from engine-io.mjs.
  */
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './git-env.mjs';
 import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { setTimeout as timerSleep } from 'node:timers/promises';
@@ -70,7 +71,7 @@ export const boundary = async (hooks, name, info) => { if (hooks?.boundary) awai
 /** Absolute `git rev-parse --git-path <rel>` for the work tree at `repoRoot`. */
 export function gitPath(repoRoot, rel) {
   // ASTF-189: the repository at `repoRoot` (a legacy run's lock, its run log), never one an ambient GIT_* points at
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+  const env = scrubbedGitEnv();
   const r = spawnSync('git', ['rev-parse', '--git-path', rel], { cwd: repoRoot, env, encoding: 'utf8', timeout: 15000 });
   if (r.status !== 0) throw coded('not_a_repo', `${repoRoot} is not a git work tree`);
   return resolve(repoRoot, r.stdout.trim());

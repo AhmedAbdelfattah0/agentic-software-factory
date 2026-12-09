@@ -6,6 +6,7 @@
  */
 import { readdirSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { durablePaths, legacyPaths, exists } from './lib/run-placement.mjs';
@@ -31,7 +32,7 @@ function recorded(repoRoot) {
   const out = [];
   const runs = dirname(durablePaths(repoRoot, 'x').dir);
   for (const ticket of entries(runs).filter((n) => SAFE.test(n))) out.push({ ticket, state: join(runs, ticket, 'state.json'), marker: markerPath(join(runs, ticket), ticket) });
-  const git = spawnSync('git', ['worktree', 'list', '--porcelain', '-z'], { cwd: repoRoot, encoding: 'utf8', timeout: 15000 });
+  const git = spawnSync('git', ['worktree', 'list', '--porcelain', '-z'], { cwd: repoRoot, encoding: 'utf8', timeout: 15000, env: scrubbedGitEnv() });
   const trees = git.status === 0 ? git.stdout.split('\0').filter((l) => l.startsWith('worktree ')).map((l) => l.slice(9)) : [repoRoot];
   for (const tree of trees) {
     let dir;

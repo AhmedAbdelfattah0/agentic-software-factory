@@ -52,6 +52,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, existsSync, readdirSync, statSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validate } from './lib/shape.mjs';
@@ -193,6 +194,10 @@ export const mergeStrategyOf = (m) => m?.merge_strategy ?? DEFAULT_MERGE_STRATEG
 /** The manifest's publication authorization (absent = none). */
 export const publicationOf = (m) => m?.publication ?? DEFAULT_PUBLICATION;
 const safeResource = (r) => typeof r === 'string' && RESOURCE_PREFIXES.some((p) => r.startsWith(p) && /^[A-Za-z0-9._/-]{1,100}$/.test(r.slice(p.length)));
+
+/** A DAG resource name as a claimable one: the DAG admits characters and lengths a claim name does not (`cache:@scope/pkg`). The same
+ *  name always maps the same way, so two runs that declare it still exclude each other; two names mapping together only wait. */
+const claimName = (r) => String(r).replace(/^([a-z]+:)(.*)$/s, (_, prefix, name) => prefix + name.replace(/[^A-Za-z0-9._/-]/g, '_').slice(0, 100));
 
 // ---- manifest ---------------------------------------------------------------------------------------------------
 /** Digest of the manifest file text: `sha256:<hex>` over the bytes. Throws `wave_manifest_crlf` on a CR (no normalisation: the bytes are what was approved). */
@@ -534,9 +539,9 @@ export function waveVerdict(decisions) {
 
 // ---- IO (read-only) ----------------------------------------------------------------------------------------------------
 // ambient GIT_* variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE ...) would point a read at another repository; replace refs would rewrite ancestry
-const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))); // Windows names are case-insensitive
-const git = (cwd, args, { input } = {}) => spawnSync('git', ['--no-optional-locks', '--no-replace-objects', ...args], { cwd, encoding: 'utf8', timeout: 20000, env: gitEnv(),
-  maxBuffer: 64 * 1024 * 1024, ...(input !== undefined ? { input } : {}) });
+const gitEnv = () => scrubbedGitEnv(); // ASTF-192: case-insensitive on every OS
+const git = (cwd, args, { input } = {}) => spawnSync('git', ['--no-optional-locks', '--no-replace-objects', ...args], { cwd, encoding: 'utf8', timeout: 20000,
+  maxBuffer: 64 * 1024 * 1024, ...(input !== undefined ? { input } : {}), env: gitEnv() });
 
 /** Worktree precondition for a ticket with no engine state yet: exists, on `branch`, clean. Returns problem codes ([] = ok). */
 /** ASTF-189: `worktree_not_a_repo` (git cannot place `dir`, a transient failure included), `worktree_not_toplevel` (a directory
@@ -901,11 +906,11 @@ export function waveLabels(manifest) {
  * the `wave:` line in the plan narrative BEFORE the one plan approval, so the approval binds it exactly as for any wave.
  * `routes` = the owner's ordered second-opinion routes [{ provider, model }]. -> { ok, wave_id, file, text, digest, wave_line } | { ok: false, problems }
  */
-export function singleManifest({ ticket, runId, worktree, branch, dag, routes, mergeStrategy = DEFAULT_MERGE_STRATEGY, publication = 'pull_request' }) {
+export function singleManifest({ ticket, runId, worktree, branch, dag, routes, mergeStrategy = DEFAULT_MERGE_STRATEGY, publication = 'pull_request', resources = [] }) {
   const wave_id = `${ticket}-${runId}`.slice(0, 64);
   const manifest = { schema: WAVE_SCHEMA, wave_id, endpoint: ENDPOINT, heavy_slots: 1, ...(mergeStrategy !== DEFAULT_MERGE_STRATEGY ? { merge_strategy: mergeStrategy } : {}),
     review_routes: (routes ?? []).map((r) => ({ role: r.role ?? 'second_opinion', provider: r.provider, model: r.model })), publication,
-    tickets: [{ key: ticket, plan: `.specs/plans/${ticket}.md`, run_id: runId, worktree, branch, deps: [], dep_mode: 'merged', resources: [], ...(dag ? { dag } : {}) }] };
+    tickets: [{ key: ticket, plan: `.specs/plans/${ticket}.md`, run_id: runId, worktree, branch, deps: [], dep_mode: 'merged', resources, ...(dag ? { dag } : {}) }] };
   const text = JSON.stringify(manifest, null, 2) + '\n';
   const parsed = parseManifest(text);
   return parsed.ok ? { ok: true, wave_id, file: `${wave_id}.wave.json`, text, digest: parsed.digest, wave_line: `wave: ${wave_id} ${parsed.digest}` } : { ok: false, problems: parsed.problems };
@@ -941,7 +946,9 @@ export function main(argv) {
     }
     // ASTF-135 (BRD 6.6): the RED-environment rule of preflight and init (one predicate, declared or defaulted succession), before approval
     if (isObjLike(dag?.config) && redEnvironmentMissing(dag.config, Array.isArray(dag.nodes) ? dag.nodes : [])) return problem('red_environment_required', REDENV_ADVICE);
-    const out = singleManifest({ ticket: flags.ticket, runId: flags['run-id'], worktree: resolve(flags.repo), branch: flags.branch, dag: flags.dag, routes, mergeStrategy: flags.merge, publication: flags.publication });
+    const out = singleManifest({ ticket: flags.ticket, runId: flags['run-id'], worktree: resolve(flags.repo), branch: flags.branch, dag: flags.dag, routes, mergeStrategy: flags.merge, publication: flags.publication,
+      // ASTF-185: what the plan's DAG nodes declare exclusive is the ticket's claim too, bound by the one approval
+      resources: [...new Set((Array.isArray(dag?.nodes) ? dag.nodes : []).flatMap((n) => (Array.isArray(n?.resources) ? n.resources : [])).map(claimName))].sort() });
     process.stdout.write(JSON.stringify(out, null, 2) + '\n');
     return out.ok ? 0 : 2;
   }

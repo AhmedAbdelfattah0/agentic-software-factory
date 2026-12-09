@@ -641,7 +641,8 @@ test('wave: read-only vocabulary and import graph (B11)', () => {
   const specs = [...src.matchAll(/^import .* from '([^']+)'/gm)].map((x) => x[1]);
   // S1: lib/run-placement.mjs is the read-only placement resolver of engine state (a leaf: node built-ins only, no writes)
   // ASTF-135: lib/red-environment.mjs is the pure RED-environment predicate (no import at all), shared with the engine's preflight and init
-  assert.deepEqual(specs.sort(), ['./brief.mjs', './engine-runtime.mjs', './harness.mjs', './lib/red-environment.mjs', './lib/run-placement.mjs', './lib/shape.mjs', './run-state.mjs', './ship-ready-check.mjs', 'node:child_process', 'node:crypto', 'node:fs', 'node:path', 'node:url'].sort());
+  // ASTF-192: lib/git-env.mjs is the one scrubbed environment of every git child (pure: no fs, no spawn)
+  assert.deepEqual(specs.sort(), ['./brief.mjs', './engine-runtime.mjs', './harness.mjs', './lib/git-env.mjs', './lib/red-environment.mjs', './lib/run-placement.mjs', './lib/shape.mjs', './run-state.mjs', './ship-ready-check.mjs', 'node:child_process', 'node:crypto', 'node:fs', 'node:path', 'node:url'].sort());
   // ASTF-131: engine-runtime.mjs is the pinned-version resolver; wave calls it with rebuild: false, so it reads only
   assert.ok(!specs.some((s) => s !== './engine-runtime.mjs' && /gate|carrier|engine-|run-engine|durable-io/.test(s)), 'no gate/carrier/engine internals are imported');
   assert.ok(/rebuild: false/.test(src), 'the resolver is read-only here');
@@ -1038,6 +1039,16 @@ test('ASTF-152: a single task is a batch of one: singleManifest is a valid one-t
   assert.equal(r.wave_line, `wave: T-1-run-1 ${parsed.digest}`);
   assert.deepEqual(real.waveLines(`# plan\n${r.wave_line}\n`).lines, [{ wave_id: 'T-1-run-1', digest: parsed.digest }], 'the plan line is the one the binding check reads');
   assert.equal(real.singleManifest({ ticket: 'T-1', runId: 'run-1', worktree: 'relative/path', branch: 'feat/T-1-a', routes: [] }).ok, false, 'the same validation as any manifest');
+});
+
+test('ASTF-185: the one-ticket manifest declares what the plan\'s DAG nodes declare exclusive, so two single-ticket runs exclude each other', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'wave-one-'));
+  try {
+    writeFileSync(join(repo, 'dag.json'), JSON.stringify({ config: {}, nodes: [{ id: 'a', resources: ['db:integration', 'port:3000'] }, { id: 'b', resources: ['db:integration'] }, { id: 'c', resources: ['cache:@acme/ui'] }] }));
+    const r = spawnSync(process.execPath, [join(HERE, 'wave.mjs'), 'one', '--ticket', 'T-1', '--run-id', 'run-1', '--repo', repo, '--branch', 'feat/T-1-a', '--dag', 'dag.json', '--publication', 'none'], { encoding: 'utf8', timeout: 60000 });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.deepEqual(JSON.parse(JSON.parse(r.stdout).text).tickets[0].resources, ['cache:_acme/ui', 'db:integration', 'port:3000']);
+  } finally { rmSync(repo, { recursive: true, force: true }); }
 });
 
 // ASTF-139 (BRD 4.4, 5.7): the supervised path verifies every ticket's START through the existing brief.mjs start-check, so the planning

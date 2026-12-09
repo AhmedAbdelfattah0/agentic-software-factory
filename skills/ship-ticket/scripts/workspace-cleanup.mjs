@@ -18,11 +18,12 @@
 import { existsSync, realpathSync, lstatSync, readdirSync, readlinkSync, symlinkSync, mkdirSync, copyFileSync, openSync, readSync, closeSync, constants as fsConstants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { resolve, join, dirname, sep } from 'node:path';
 
 const GIT_MS = 60 * 1000;
 // the caller's GIT_* variables must not redirect these reads to another repository, and nothing may prompt
-const env = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))), GIT_TERMINAL_PROMPT: '0' });
+const env = () => scrubbedGitEnv({ GIT_TERMINAL_PROMPT: '0' });
 const git = (common, args, cwd) => {
   const r = spawnSync('git', ['--git-dir', common, ...args], { cwd: cwd ?? undefined, encoding: 'utf8', timeout: GIT_MS, env: env() });
   return { status: r.status, out: String(r.stdout ?? '').trim(), err: String(r.stderr ?? '').trim() };

@@ -59,7 +59,7 @@ const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const digest = (data) => 'sha256:' + createHash('sha256').update(data).digest('hex');
 const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;
 const no = (code, reasons, extra = {}) => ({ ok: false, code, judgment_point: true, reasons, ...extra });
-const git = (root, args, opts) => underHardenedGit(() => authGit(root, args, opts));
+const git = (root, args, { maxBuffer } = {}) => underHardenedGit(() => authGit(root, args, { maxBuffer, env: hardenedGitEnv() }));
 
 // ---------------------------------------------------------------------------
 // Delta manifests
@@ -183,7 +183,7 @@ export function candidateReader(root, commit, exclusions = []) {
   if (idx.status !== 0) throw coded('candidate_unavailable', `git ls-files: ${idx.stderr.trim()}`);
   const index = new Set(idx.stdout.split('\0').filter(Boolean).map(p => p.normalize('NFC')));
   const outside = list.filter(e => e.kind === 'file' && !index.has(canonPath(e.path) ?? e.path)).map(e => e.path);
-  const ign = outside.length ? underHardenedGit(() => spawnSync('git', ['-C', root, 'check-ignore', '-z', '--stdin'], { input: outside.join('\0') + '\0', encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })) : null;
+  const ign = outside.length ? underHardenedGit(() => spawnSync('git', ['-C', root, 'check-ignore', '-z', '--stdin'], { input: outside.join('\0') + '\0', encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: hardenedGitEnv() })) : null;
   if (ign && ign.status !== 0 && ign.status !== 1) throw coded('candidate_unavailable', `git check-ignore: ${String(ign.stderr).trim()}`);
   const ignored = new Set((ign?.status === 0 ? ign.stdout.split('\0').filter(Boolean) : []).map(p => canonPath(p) ?? p));
   const read = (rel) => {
@@ -340,7 +340,7 @@ const ISOLATED = ['-c', `core.hooksPath=${devNull}`, '-c', `core.attributesFile=
  * Gitlinks become empty directories. Throws red_base_unavailable / red_base_unverified.
  */
 export function exportBaseTree(root, commit, dir) {
-  const env = exportEnv(), run = (args, opts = {}) => authGit(root, [...ISOLATED, ...args], { env, maxBuffer: 1024 * 1024 * 1024, ...opts });
+  const env = exportEnv(), run = (args, opts = {}) => authGit(root, [...ISOLATED, ...args], { maxBuffer: 1024 * 1024 * 1024, ...opts, env });
   const ls = run(['ls-tree', '-r', '-z', '--full-tree', commit]);
   if (ls.status !== 0) throw coded('red_base_unavailable', `git ls-tree ${commit}: ${ls.stderr.trim()}`);
   const entries = ls.stdout.split('\0').filter(Boolean).map(l => { const m = l.match(/^(\d{6}) (\w+) ([0-9a-f]+)\t([\s\S]+)$/); if (!m) throw coded('red_base_unavailable', `unparseable ls-tree entry ${JSON.stringify(l)}`); return { mode: m[1], type: m[2], oid: m[3], path: m[4] }; });

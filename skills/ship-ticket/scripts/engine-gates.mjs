@@ -12,6 +12,7 @@ import { existsSync, statSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { gateRed, gateReview, gateShipReady, specResults, redOwed, findingRecurrence, reviewRecordsOf, answeredGenerations } from './gate.mjs';
 import * as io from './engine-io.mjs';
 import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
@@ -31,7 +32,7 @@ import { rcaGate, openRemedy } from './engine-rca.mjs'; // ASTF-137
 import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
 import { shipStage, retainedStagePolicy, requiredArtifacts, availabilityRefusal } from './stage-obligations.mjs';
 import { earlyChecksOn } from './engine-dag.mjs';
-import { mergeBase, proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proveMoved, proofInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure, recordResult, consumeRerun } from './engine-prove.mjs'; // S5, B02, B59
+import { mergeBase, proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proveMoved, earlyExe, proofInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure, recordResult, consumeRerun } from './engine-prove.mjs'; // S5, B02, B59
 import { successionOn, parserOf, prepareRedTree, removeRedTree, forgetRedTree, redRunEnv, generationReview, successionShipRefusal, recordReviewed, recordRenewal } from './engine-succession.mjs'; // PR-4b
 import { spawnSpec } from './carrier.mjs';
 import { reclassify, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
@@ -597,6 +598,11 @@ async function shipReadyGate(E, input, candidate) {
       S.local_proof = { candidate_id: null, commands, seq: S.seq, dropped: ['proof_inputs_changed'] };
       return gateNo('proof_inputs_changed', ['the proof inputs (base, environment or a command identity) changed while the proof ran']);
     }
+    const toolMoved = earlyChecksOn(S) ? earlyExe(E, S.early_checks).changed : []; // ASTF-191: ...and the early-check tools too
+    if (toolMoved.length) {
+      S.local_proof = { candidate_id: null, commands, seq: S.seq, dropped: ['proof_inputs_changed'] };
+      return gateNo('proof_inputs_changed', [`the executable of early check(s) ${toolMoved.join(', ')} changed while the proof ran`]);
+    }
     // S-28a Round 1: ...and the identity and the base must still hold: a proof command can re-point the remote or move the local
     // base, and no gate follows ship-ready, so they are read again before SHIP_READY binds them
     const idProof = idShip && identityStage(E, 'ship-ready');
@@ -1052,7 +1058,7 @@ const MAX_ADDED_BYTES = 1024 * 1024;
 function changedFiles(E, paths) {
   const root = E.ctx.repoRoot, added = new Map();
   const r = onBase(E.S, () => spawnSync('git', ['-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', '-U0', baseRef(E.S), '--'],
-    { cwd: root, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 60000 }));
+    { cwd: root, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 60000, env: scrubbedGitEnv() }));
   if (r.status === 0) for (const [p, lines] of addedLinesByFile(r.stdout)) added.set(p, lines);
   return paths.map(p => {
     if (added.has(p)) return { path: p, added: added.get(p) };

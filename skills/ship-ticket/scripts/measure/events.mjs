@@ -70,6 +70,16 @@ export const EVENTS = Object.freeze({
     metrics: { ...LABEL, through: 'ts', final: 'boolean', emitter: E(['engine', 'orchestrator']),
       count_source: E(['engine_state', 'orchestrator_tally', 'posthoc']), state_sha256: '?string', state_seq: '?uint' },
     detail: { counts } },
+  // ASTF-170 (BRD 20.5): emitted only by the engine and the supervisor from their recorded facts (measure/derive.mjs), never typed
+  // in (cli: false). Ids, enums and numbers only. A token counter a provider did not report is absent, never zero.
+  model_call: { kind: 'activity', cli: false, id: (m) => `model_call-${m.call_id}`, pattern: { call_id: FINGERPRINT },
+    metrics: { ...LABEL, source: E(['engine', 'supervisor']), call_id: 'string', provider: 'string', role: 'string', attempt: 'posint', duration_known: 'boolean',
+      input_tokens: '?uint', output_tokens: '?uint', cache_read_tokens: '?uint', cache_write_tokens: '?uint', reasoning_tokens: '?uint' } },
+  gate_call: { kind: 'activity', point: true, cli: false, id: (m) => `gate_call-${m.n}`,
+    metrics: { ...LABEL, n: 'posint', gate: 'string', ok: 'boolean', code: '?string' } },
+  review_verdict: { kind: 'activity', point: true, cli: false, id: (m) => `review_verdict-${m.scope}-${m.n}`, pattern: { scope: FINGERPRINT },
+    metrics: { ...LABEL, scope: 'string', n: 'posint', round_kind: E(['original', 'confirmation']), verdict: E(['PASS', 'FAIL']), second_verdict: E(['PASS', 'FAIL'], true) } },
+  stage: { kind: 'activity', cli: false, id: (m) => `stage-${m.stage}`, metrics: { ...LABEL, stage: E(['build', 'review', 'delivery', 'closure']) } },
   // I2: bytes moved out of the log (to `<log>.lost-<offset>-<sha12>[-<layout8>].json`; `layout8` only for a multi-piece quarantine); written only by run-log's writer (cli: false).
   // The id carries no layout: two multi-piece quarantines with equal first offset and equal removed bytes but different layouts share
   // this id (their sidecars differ). Existing ids must not change, so the layout is not added.

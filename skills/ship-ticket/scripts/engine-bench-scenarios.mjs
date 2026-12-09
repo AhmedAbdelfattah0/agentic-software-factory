@@ -26,6 +26,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { readdirSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { fixture, POSIX, codes, waitUntil, primaryReview, secondOpinion, passReview, failReview, confirmReview } from './engine-test-fixture.mjs';
@@ -380,7 +381,7 @@ async function s9(meter) {
   // (1) The base moves mid-run: pre-flight with base-drift.mjs, then what the engine does today.
   const w = world(meter, { config: { width: 1, base: 'target' }, nodes: [node('a'), node('b', { deps: ['a'] })] });
   w.fx.behave(plain('a', 'b'));
-  const git = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: w.fx.repo, encoding: 'utf8' });
+  const git = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: w.fx.repo, encoding: 'utf8', env: scrubbedGitEnv() });
   git('branch', 'target'); // the plan's base is a branch the target repository can move
   const pinned = git('rev-parse', 'target').stdout.trim();
   w.init();
@@ -399,14 +400,14 @@ async function s9(meter) {
   // (2) RED provenance across runs: the archive copies state, engine log and usage, and (S1, a durable run) the attempts directory.
   const r = world(meter, { red: true, config: { base: 'target' }, nodes: [node('spec', { redSpecs: [{ file: 'spec/red.test.mjs', name: SPEC_NAME }] })] });
   r.fx.behave(plain('spec'));
-  spawnSync('git', ['branch', 'target'], { cwd: r.fx.repo });
+  spawnSync('git', ['branch', 'target'], { cwd: r.fx.repo, env: scrubbedGitEnv() });
   r.init();
   const red = r.gate('red', { node: 'spec', command: 'unit' });
   const attemptsDir = r.fx.attemptsDir();
   const live = existsSync(attemptsDir) ? readdirSync(attemptsDir).sort() : [];
   const redEvidence = r.fx.readState().gates?.red?.spec ?? null;
   // The base moves after RED was accepted. The engine's redValid/refreshRed invalidate RED only when a dependent of the RED node is checked or dispatched; this world has one RED node and no dependent, so that check never runs.
-  const gitR = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: r.fx.repo, encoding: 'utf8' });
+  const gitR = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: r.fx.repo, encoding: 'utf8', env: scrubbedGitEnv() });
   writeFileSync(join(r.fx.repo, 'upstream.txt'), 'unrelated upstream change');
   gitR('add', 'upstream.txt'); gitR('commit', '-q', '-m', 'upstream'); gitR('branch', '-f', 'target', 'HEAD');
   const afterMove = r.cli('drive');
@@ -437,7 +438,7 @@ async function s10(meter) {
   // The "target" moves by a commit on that same HEAD that touches a file node b owns.
   const w = world(meter, { config: { width: 1, base: undefined }, nodes: [node('a'), node('b', { deps: ['a'] })] });
   w.fx.behave(plain('a', 'b'));
-  const git = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: w.fx.repo, encoding: 'utf8' });
+  const git = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: w.fx.repo, encoding: 'utf8', env: scrubbedGitEnv() });
   w.init();
   const configHasBase = 'base' in (w.fx.readState().config ?? {});
   const half = w.cli('drive', { until: 'a' });

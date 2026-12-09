@@ -127,7 +127,8 @@ Recovery and schema correction remain in this execution and its original budget.
 A `RETRY` gets a new ID with its predecessor under the same workflow
 run; a new ID is not permission to retry or reset limits.
 
-Time the round with `run-log.mjs` as [observability.md](observability.md) lists: a
+A round the supervisor runs is measured automatically; log nothing for it. Time a round
+you run yourself with `run-log.mjs` as [observability.md](observability.md) lists: a
 `start`/`end` pair per primary reviewer, second opinion, repair, confirmation and
 `review_reconcile`, each at the real start and end, never backfilled. A missing estimate or
 revision is recorded `unknown` and never blocks the round or its repair. `summary` flags
