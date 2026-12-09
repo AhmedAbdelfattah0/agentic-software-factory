@@ -3228,6 +3228,8 @@ export function deliveryOf(r, obs) {
  * -> { code: 0 every ticket delivered | 3 a tracker closure is due | 2 any other end, out: { outcome: 'settled' | 'tracker_due' | 'stalled' | 'busy' | 'refused', tickets, reasons } }
  */
 export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, depsIn = {}) {
+  const pinnedRun = waveRuntime('run', manifestPath, stateDir, depsIn); // ASTF-213: the whole command goes to the pinned copy, as tick and sweep do (before run adds its own newRun)
+  if (pinnedRun) return pinnedRun;
   const sleep = depsIn.sleep ?? delay, pace = Number.isFinite(depsIn.runPaceMs) ? depsIn.runPaceMs : RUN_PACE_MS;
   const callDeps = { ...depsIn }; delete callDeps.sleep; delete callDeps.runPaceMs; delete callDeps.closeTracker; delete callDeps.warn; delete callDeps.report; delete callDeps.reportIntervalMs;
   // ASTF-168: a day-long hold never ends `run`, so the tick's `long_hold` flag is said once per ticket while it waits (retries unchanged)
