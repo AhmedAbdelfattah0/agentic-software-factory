@@ -95,7 +95,11 @@ test('worker rules keep the shared-worktree and shared-service bans and no longe
   assert.match(rules, /Never stop, reset or drop a service or data another ticket uses, and never touch production/);
   assert.match(rules, /write outside your owned paths fails the node/);
   assert.match(rules, /Run the tests you need/);
-  assert.doesNotMatch(rules, /install dependencies|whole-repository formatter|never the whole suite/);
+  assert.match(rules, /switch branches/);
+  assert.match(rules, /approved integration contract/);
+  assert.doesNotMatch(rules, /install dependenc/i);
+  assert.doesNotMatch(rules, /formatter or generator/i);
+  assert.doesNotMatch(rules, /never the whole suite/i);
 });
 
 for (const name of REQUIRED_SECTIONS) {

@@ -39,7 +39,7 @@ In this order: Task (the node's row from the plan's DAG table), Approved plan an
 (the node's `writes`), Forbidden paths (`othersOwned`, plus the rule that other workers are active and
 nothing outside ownership may be edited), Dependencies and reads, Exclusive resources, Required tests
 (`redSpecs`, `checks`, and the evidence kinds the node's risk labels require), Reuse inventory, Acceptance
-ids, Notes, Worker rules (no commit, no branch switch, no contract change, no stopping a service another ticket uses) and Report block.
+ids, Notes, Worker rules (no commit, no branch switch, no contract change, no stopping a service another ticket uses, never production) and Report block.
 
 The Report block is a fenced `ship-ticket-report` example with exactly the keys `tests`, `red_seen`,
 `blockers` and `needs_outside_ownership`; with `--t0` there is a fifth key `t0` (`{result, checks:[{name, result}]}`),
@@ -60,9 +60,8 @@ Put these in every brief's Notes, or point the worker here. They are first-pass 
 - **Prefer verifying the invariant, not the instance.** When a defect class could recur (an escape, a path check, an
   ordering rule), write one generic test over all surfaces plus a mutation check that makes it fail, not a
   patch for the case a reviewer cited.
-- **Decode strictly, usually.** Prefer not to decode on-disk names or git output lossily (no replacement characters); fail
-  on invalid bytes.
-- **Tests usually should not time.** Prefer no wall-clock assertions, no sleeps as synchronisation, no shared temp names, no
+- **Prefer strict decoding:** fail on invalid bytes rather than decoding lossily (no replacement characters) on-disk names or git output.
+- **Tests should not time (see `references/prove.md`).** Avoid wall-clock assertions, no sleeps as synchronisation, no shared temp names, no
   dependence on scheduler order: use injected clocks, barriers, readiness files written after the guarded
   state exists, and a unique temp directory per test. See `references/prove.md` (Test reliability and evidence).
 - **Run the checks you need while building**; the ticket's task-specific proof is final verification.
