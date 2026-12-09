@@ -1388,7 +1388,7 @@ export function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier 
  * A route the carrier refuses for other reasons stays terminal (the caller Blocks).
  */
 const RETRYABLE_REFUSALS = new Set(['spawn_failed', 'subscription_unverified']);
-const legRetryable = (o) => o?.state === 'recorded' && (o.result?.outcome === 'failed' || (o.result?.outcome === 'refused' && RETRYABLE_REFUSALS.has(o.result.code))
+const legRetryable = (o) => o?.state === 'recorded' && (o.result?.outcome === 'failed' || o.result?.outcome === 'lost' /* ASTF-176 (BRD 18.4): its whole process group was killed with no result: a read-only leg is asked again */ || (o.result?.outcome === 'refused' && RETRYABLE_REFUSALS.has(o.result.code))
   || (o.result?.outcome === 'ran' && !isObj(agentJson(o))));
 /**
  * ASTF-200 (BRD 17.4): the provider ran and answered, but not with an artifact. Unlike a provider failure (paced, never a Block),
