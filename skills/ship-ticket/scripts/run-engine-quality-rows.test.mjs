@@ -7,7 +7,8 @@ import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { POSIX, fixture, passReview, primaryReview } from './engine-test-fixture.mjs';
-import { pathClasses, qualityRowsRefusal, QUALITY_SUBJECTS } from './engine-quality.mjs';
+import { pathClasses, qualityRowsRefusal, QUALITY_SUBJECTS, TEST_SEGMENTS } from './engine-quality.mjs';
+import { SUPPORTING_SEGMENTS } from './check-pr-scope.mjs';
 
 const SKIP = POSIX ? false : 'POSIX process groups: Windows quiescence is unknown (known limit N7)';
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -60,6 +61,7 @@ test('Q4 the path classes are a floor from the existing classifiers; the declare
   assert.deepEqual(c.TEST, ['src/a.spec.ts', 'pkg/__tests__/b.js', 'e2e/flow.js']);
   assert.deepEqual(c.DOC, ['docs/guide.png', 'README.md']);
   assert.deepEqual(pathClasses(['checks/c_check.py'], ['**/*_check.py']).TEST, ['checks/c_check.py']);
+  assert.deepEqual([...TEST_SEGMENTS], SUPPORTING_SEGMENTS.filter((s) => s !== 'docs'), 'the local copy equals the PR scope check\'s segments');
   const S = { quality_rows: 1 };
   const input = (r) => ({ kind: 'original', primary: { rule_rows: r } });
   assert.equal(qualityRowsRefusal(S, input(rows({ TEST: 'NOT_APPLICABLE' })), null)?.code, 'incomplete_contract', 'unreadable paths fail closed');

@@ -6,19 +6,23 @@
  *
  * The classes are a FLOOR read from classifiers the Factory already has (never project-specific globs): a test file is one
  * the test-kind evidence counts (BUILTIN_TEST_GLOBS plus the repository's declared `tests.globs`) or one under a supporting
- * test segment of the PR scope check (SUPPORTING_SEGMENTS, `docs` aside); a documentation file is a text document by
+ * test segment of the PR scope check (its supporting segments, `docs` aside); a documentation file is a text document by
  * extension or one under a `docs` segment. The floor only ADDS obligations: a reviewer still reports a TEST or DOC surface no
  * path shows (a docstring, an inline example). A run recorded without the flag keeps its old contract.
  */
 import { globMatches } from './risk-floor.mjs';
 import { BUILTIN_TEST_GLOBS } from './engine-test-kinds-io.mjs';
-import { SUPPORTING_SEGMENTS } from './check-pr-scope.mjs';
 
 export const QUALITY_SUBJECTS = Object.freeze(['UNIVERSAL', 'AI-FM', 'TEST', 'DOC']);
 const ALWAYS = new Set(['UNIVERSAL', 'AI-FM']);
-/** The text-document subset of check-pr-scope's docs allow-list (images, data and `.txt` say nothing a reader is told). */
+/** The text-document subset of the PR scope check's docs allow-list (images, data and `.txt` say nothing a reader is told). */
 const DOC_TEXT = /\.(md|mdx|markdown|rst|adoc)$/i;
-const TEST_SEGMENTS = new Set(SUPPORTING_SEGMENTS.filter((s) => s !== 'docs'));
+/**
+ * The PR scope check's supporting segments, `docs` aside: kept local because no engine module imports that script (a separation its
+ * own test pins); parity with its SUPPORTING_SEGMENTS is pinned by run-engine-quality-rows.test.mjs.
+ */
+export const TEST_SEGMENTS = Object.freeze(['tests', 'test', '__tests__', 'spec', 'e2e', 'fixtures', '__fixtures__']);
+const TEST_SEGMENT_SET = new Set(TEST_SEGMENTS);
 
 export const qualityRowsOn = (S) => S?.quality_rows === 1;
 
@@ -30,7 +34,7 @@ const globHit = (g, p) => { try { return globMatches(g, p); } catch { return tru
 export function pathClasses(paths, testGlobs = []) {
   const globs = [...BUILTIN_TEST_GLOBS, ...testGlobs];
   return {
-    TEST: paths.filter((p) => dirsOf(p).some((s) => TEST_SEGMENTS.has(s)) || globs.some((g) => globHit(g, p))),
+    TEST: paths.filter((p) => dirsOf(p).some((s) => TEST_SEGMENT_SET.has(s)) || globs.some((g) => globHit(g, p))),
     DOC: paths.filter((p) => DOC_TEXT.test(p) || dirsOf(p).includes('docs')),
   };
 }
