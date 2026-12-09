@@ -294,7 +294,7 @@ check is a previously declared degradation, not a check to poll forever.
 - A host, network, rate-limit, PR-service, tracker-service or explicitly
   rerunnable CI infrastructure failure pauses only that external operation. A failed provider read of
   the PR's validation (CI status, PR, rules, base) is re-read with back-off and never handed to the owner
-  automatically (ASTF-175).
+  automatically; the failing read and its raw answer are in the latest validation record (ASTF-175).
 - On resume, recompute the same candidate ID, verify the approved-plan digest and
   inspect which idempotent operations already succeeded. Continue only the
   missing operation.

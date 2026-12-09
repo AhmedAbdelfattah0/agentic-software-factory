@@ -22,7 +22,7 @@ const GUIDE = Object.freeze({
   base_sync: ['the base move is retried every tick; a lock whose holder died is taken over', 'check the remote and any process still holding the engine lock'],
   quiet_operation: ['it is left running: a live operation is cancelled only on a confirmed stall (no CPU, output or record moving), then retried', 'it may be legitimately slow; only if its process group does nothing but poll, stop it and the run settles it'],
   ci_external: ['the same head is re-read with back-off and diagnosed again on new evidence', 'clear the external cause on the CI host and re-run the checks'],
-  provider_read_failed: ['the failed provider read is repeated with back-off; the ticket continues by itself when it reads (ASTF-175)', 'only if it persists: fix what the named read failure says (gh login, network, provider)'],
+  provider_read_failed: ['the failed provider read is repeated with back-off; the ticket continues by itself when it reads (ASTF-175)', 'only if it persists: fix what the named read failure says (gh login, token permissions, network, provider); the raw answer is in the latest validation record'],
   delivery: ['the deployment, tracker closure and cleanup are read every tick', 'check the named deployment or cleanup on its host'],
   parked: ['the step is re-evaluated every tick', 'fix the named cause'],
 });

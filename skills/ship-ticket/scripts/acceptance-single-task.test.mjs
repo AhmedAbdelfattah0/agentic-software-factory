@@ -356,7 +356,7 @@ test('ASTF-175 BRD 24.6 External integration failure (ASTF-168 host entry): a CI
   assert.equal(readFileSync(join(w.other.repo, 'src', 'b.txt'), 'utf8'), 'b1\n');
 });
 
-test('ASTF-175 BRD 24.6 + 24.4 Manual Delivery (ASTF-168 host entry, REQUIRED continuation): after N unreadable CI status reads, valid green evidence for the exact head continues the normal path to SHIPPED with no owner step, and the unreadable reads stay bounded', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-175 BRD 24.6 + 24.4 Manual Delivery (ASTF-168 host entry, REQUIRED continuation): after N unreadable CI status reads, valid green evidence for the exact head continues the normal path to SHIPPED with no owner step, re-read each tick until it reads', { skip: SKIP, timeout: 900000 }, async (t) => {
   const N = 3;
   const w = await unreadableCi(t, N);
   // the status command answers malformed output N times, then valid JSON (the remote jobs were terminal green all along)
@@ -365,7 +365,7 @@ test('ASTF-175 BRD 24.6 + 24.4 Manual Delivery (ASTF-168 host entry, REQUIRED co
   const rec = w.J().ship_ready['T-1'];
   const reads = validations(w).map((x) => [x.gen, x.result?.outcome ?? x.state, (x.result?.failures ?? []).map((f) => f.code)]);
   assert.ok(w.ciState().garbled >= 1, 'the malformed output was really served');
-  assert.ok(validations(w).length <= N + 2, `the unreadable reads are bounded: ${JSON.stringify(reads)}`);
+  assert.ok(validations(w).length <= N + 2, `one re-read per unreadable answer, no extra validations: ${JSON.stringify(reads)}`);
   assert.deepEqual([rec?.merge, rec?.shipped], ['awaiting_owner_merge', true], `valid evidence continues the normal path to SHIPPED with no owner step; got record ${JSON.stringify(rec)}, CI reads ${JSON.stringify(reads)}, garbled ${w.ciState().garbled}, last tick ${JSON.stringify(out?.tickets?.['T-1'])}`);
   assert.equal(merges(w), 0);
 });
@@ -397,20 +397,21 @@ const resumed = ({ w, rec, waited }) => {
 test('ASTF-175 BRD 24.6 External integration failure (PO 2026-12-09): a CI status unparsable on 14 consecutive polls (beyond the retired bound of 8) is re-read with back-off, never handed off, never SHIPPED, never merged; the independent ticket is built WHILE it waits; valid evidence then resumes to SHIPPED with no owner step', { skip: SKIP, timeout: 900000 }, async (t) => {
   const r = await failedReads(t, { garbage: 14 }, (w) => w.ciState().garbled < 14);
   assert.equal(r.w.ciState().garbled, 14);
-  assert.ok(r.waited.checks >= 13 && /ci_unreadable: check-runs not_json/.test(r.waited.reason), `every read re-read, the raw cause named: ${JSON.stringify(r.waited)}`);
+  assert.ok(r.waited.checks >= 13 && /failed \(ci_unreadable\)/.test(r.waited.reason), `every read re-read, the failing read named: ${JSON.stringify(r.waited)}`);
+  assert.ok(validations(r.w).some((x) => (x.result?.failures ?? []).some((f) => f.code === 'ci_unreadable' && /not_json/.test(f.detail))), 'the raw answer is in the validation record');
   assert.ok(r.peerWhileWaiting, 'the independent ticket was built while T-1 waited');
   resumed(r);
 });
 
 test('ASTF-175 BRD 24.6 External integration failure (PO 2026-12-09: failed gh commands): a CI status call that exits non-zero is re-read with back-off, never handed off, and resumes to SHIPPED once it works', { skip: SKIP, timeout: 900000 }, async (t) => {
   const r = await failedReads(t, { fail: 4 }, (w) => (w.ciState().failed ?? 0) < 4);
-  assert.match(r.waited.reason, /ci_unreadable: check-runs exit 1/, 'the raw failure is the named cause');
+  assert.match(r.waited.reason, /failed \(ci_unreadable\)/, 'the failing read is named');
   resumed(r);
 });
 
 test('ASTF-175 BRD 24.6 External integration failure (PO 2026-12-09): a failed PR read (pr_unreadable) is re-read with back-off, never handed off, and resumes to SHIPPED once it works', { skip: SKIP, timeout: 900000 }, async (t) => {
   const r = await failedReads(t, { prFail: 4 }, (w) => (w.ciState().prFailed ?? 0) < 4);
-  assert.match(r.waited.reason, /pr_unreadable: exit 1/, 'the raw failure is the named cause');
+  assert.match(r.waited.reason, /failed \(pr_unreadable\)/, 'the failing read is named');
   resumed(r);
 });
 

@@ -1300,15 +1300,18 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     // ASTF-156: a TERMINAL refusal (a closed PR, a moved head, a moved base: any hard failure that is neither CI's red nor the owner's
     // merge precondition) is the owner's hand-off at once, before EITHER CI wait (a run in progress, a corrected head's pending CI)
     if (v.state === 'recorded' && !hardRed(failures, true) && (failures ?? []).some((f) => f?.kind === 'hard' && f.code !== 'ci_failed' && !OWNER_MERGE_PRECONDITIONS.has(f.code))) return handoff();
-    // ASTF-175 (PO 2026-12-09): a failed provider read is no evidence either way. On an ordinary head, when every failure that is not the
-    // owner's own merge precondition is a wait and one is a failed read, the validation is read again with the existing back-off: no count
-    // bound, never handed to the owner, parked (the slot is released, independent tickets continue), resumed by itself once the read works.
-    // Before the CI-in-progress wait, so an active run beside a failed read cannot keep the slot. The corrected head keeps its own wait below.
+    // ASTF-175 (PO 2026-12-09): a failed provider read, or a validation that did not run (`nothing_ran`), is no evidence either way: when every
+    // failure that is not the owner's own merge precondition is a wait and one is a failed read, the validation is read again with the existing
+    // provider back-off: no count bound, never handed to the owner, parked (the slot is released, independent tickets continue), resumed by
+    // itself once the read works. Before the CI-in-progress wait, so an active run beside it cannot keep the slot. A corrected head's failed CI
+    // reads keep its own CI wait below; its other failed reads wait here. The reason is stable (head and codes): the raw answers are in the
+    // latest validation record, so a read failing with varying text is still reported as one persistent wait.
     const corrected = Object.values(J.doc.ops).some((o) => o.ticket === key && o.op === CORRECT_OP && o.result?.outcome === 'recorded');
     const rest = (failures ?? []).filter((f) => !OWNER_MERGE_PRECONDITIONS.has(f?.code)), reads = rest.filter((f) => PROVIDER_READ_FAILURES.has(f?.code));
-    if (v.state === 'recorded' && !corrected && reads.length && rest.every((f) => f?.kind === 'pending'))
-      return pacedRecheck(J, ctx, key, pub.head_sha, { code: 'provider_read_failed', parked: 'ci_external', maxStep: CI_RECHECK_STEPS,
-        reason: `the provider reads of head ${pub.head_sha} failed (${reads.map((f) => `${f.code}${f.detail ? `: ${f.detail}` : ''}`).join('; ')}); read again with back-off` },
+    const notRun = v.state === 'recorded' && v.result?.outcome === 'nothing_ran';
+    if (notRun || (v.state === 'recorded' && reads.length && rest.every((f) => f?.kind === 'pending') && (!corrected || reads.some((f) => !CI_PENDING.has(f.code)))))
+      return pacedRecheck(J, ctx, key, pub.head_sha, { code: 'provider_read_failed', parked: 'ci_external',
+        reason: `${notRun ? `the validation of head ${pub.head_sha} did not run` : `the provider reads of head ${pub.head_sha} failed (${[...new Set(reads.map((f) => f.code))].sort().join(', ')}); waiting on ${[...new Set(rest.map((f) => f.code))].sort().join(', ')}`}; read again with back-off (the raw answers are in the latest validation record)` },
         async () => ({ validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate') }));
     if (v.state === 'recorded' && failures?.some((f) => f?.code === 'ci_runs_in_progress'))
       // ASTF-198: re-read with back-off (never a new validation every tick), short-capped so a green run is seen within minutes

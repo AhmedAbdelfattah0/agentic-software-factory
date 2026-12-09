@@ -116,6 +116,7 @@ if (c1 === 'api') {
     let Wd = greenWorld({ ...(pub.ci_green ? {} : { check_runs: [], runs: [], jobs: {} }), ...(pub.gh_world || {}) }); // \`gh_world\`: world overrides (ASTF-175)
     Wd = JSON.parse(JSON.stringify(Wd).split(HEAD).join(head).split(BASE).join(base).split(MB).join(mb).split(REPO).join('acme/widget'));
     Wd.pr.number = pr ? pr.number : 0; Wd.pr.head.ref = pr ? pr.headRefName : 'none';
+    if (pr) { Wd.pr.state = pr.state === 'OPEN' ? 'open' : 'closed'; Wd.pr.merged = pr.state === 'MERGED'; Wd.pr.base.ref = pr.baseRefName || Wd.pr.base.ref; } // the stored PR's state and base
     const lw = path.join(W, 'gh-api-world.' + process.pid + '.json'); fs.writeFileSync(lw, JSON.stringify(Wd));
     const r = fakeGh(lw)(a); fs.rmSync(lw, { force: true }); fs.rmSync(lw + '.calls.jsonl', { force: true });
     process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exitCode = r.status ?? 1;
