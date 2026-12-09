@@ -177,7 +177,7 @@ export function makeWorld(dir, tickets, { merge_strategy, routes = [CODEX_ROUTE]
   writeFileSync(join(dir, 'fake-agent.cjs'), FAKE_AGENT);
   writeFileSync(join(dir, 'effects.jsonl'), '');
   writeFileSync(join(dir, 'clock'), '1000000000');
-  const manifest = { schema: merge_strategy === 'automatic' ? 'ship-ticket-wave-v2' : 'ship-ticket-wave-v1', wave_id: WAVE_ID, endpoint: 'SHIP_READY', heavy_slots: slots ?? Math.min(32, Math.max(1, tickets.length)), ...(merge_strategy ? { merge_strategy } : {}),
+  const manifest = { schema: merge_strategy === 'automatic' ? 'ship-ticket-wave-v2' : 'ship-ticket-wave-v1', wave_id: WAVE_ID, endpoint: 'SHIP_READY', heavy_slots: slots ?? Math.max(1, tickets.length), ...(merge_strategy ? { merge_strategy } : {}),
     ...(routes ? { review_routes: routes } : {}), ...(publication ? { publication } : {}), ...(deployment ? { deployment } : {}),
     tickets: tickets.map((t) => ({ key: t.key, plan: `.specs/plans/${t.key}.md`, run_id: `run-${t.key}`, worktree: join(dir, 'wt', t.key), branch: `feat/${t.key}`, deps: t.deps ?? [], dep_mode: 'merged', resources: t.resources ?? [], ...(t.wave ? { wave: t.wave } : {}), ...(t.owns ? { owns: t.owns } : {}), ...(t.owner_required ? { owner_required: true } : {}) })) };
   for (const t of manifest.tickets) mkdirSync(t.worktree, { recursive: true });

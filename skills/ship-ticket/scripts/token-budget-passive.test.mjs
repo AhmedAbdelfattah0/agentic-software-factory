@@ -328,7 +328,7 @@ test('D9 (b) guard: policy docs say tokens never gate anything, and no judgment 
     join(REPO, 'docs', 'lifecycle.md'), join(REPO, 'AGENTS.md'), join(REPO, 'README.md'), join(REPO, 'docs', 'sprint-and-extended-run.md'),
     join(SKILL, 'references', 'harness-internals.md'), join(SKILL, 'references', 'observability.md')];
   for (const f of others) assert.doesNotMatch(readFileSync(f, 'utf8'), OLD, f);
-  assert.match(readFileSync(join(SKILL, 'references', 'review.md'), 'utf8'), /when the second-reviewer cap is spent/);
+  assert.match(readFileSync(join(SKILL, 'references', 'review.md'), 'utf8'), /Each new original review is counted as one second-reviewer run \(telemetry, never a limit\)/);
   assert.match(readFileSync(join(SKILL, 'references', 'prove.md'), 'utf8'), /the round total is reported, and neither it nor\s+token usage ever stops it/);
   assert.match(readFileSync(join(SKILL, 'references', 'sprint.md'), 'utf8'), /So do a security or approval class, an ownership write by its purpose/);
   // Routing and concurrency: no rule lets token cost decide width, routing or redundancy.
