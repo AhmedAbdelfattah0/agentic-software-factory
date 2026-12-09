@@ -109,7 +109,7 @@ import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
-import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
+import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap, releasedTickets, DEFAULT_STATE_DIR } from './wave.mjs';
 import { readRun, nextStep, ARTIFACT_REFUSALS, PROOF_RED } from './engine-accepted.mjs';
 import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
@@ -231,7 +231,7 @@ const STATUS_SCHEMA = 'ship-ticket-engine-status-v1';
 export const ENGINE_COMMANDS = Object.freeze(['init', 'drive', 'gate red', 'gate reassess', 'gate prove', 'gate ship-ready', 'gate review', 'gate unit-review', 'reconcile']);
 /** The engine commands nextStep may name that the supervisor launches as ops (gate review is the collect op). */
 const LAUNCHED = Object.freeze(['init', 'drive', 'gate red', 'gate reassess', 'gate prove', 'gate ship-ready']); // ASTF-133: gate prove, an earlyChecks run's pre-review step (BRD 9.8, 21.5)
-export const DEFAULT_STATE_DIR = () => join(homedir(), '.ai-skills-state', 'supervisor');
+export { DEFAULT_STATE_DIR }; // defined in wave.mjs: `wave status` reads the same journal directory
 const OUTPUT_CAP = 1024 * 1024;
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
@@ -2877,10 +2877,11 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       // each dependency is MERGED and its recorded merge result is in the dependent's base (stackedDeps; else dep_not_stacked).
       // SHIP_READY or an unmerged SHIPPED (awaiting the owner's merge) never satisfies a code dependency (PO 2026-12-03)
       const readinessFaults = new Map(); // ASTF-171: a Factory fault in readiness would otherwise only read as "not stacked"
+      const released = releasedTickets(J.doc, w.manifest, w.digest); // ASTF-146: the owner's recorded releases, read as `wave status` reads them
       const buildNodes = () => w.manifest.tickets.map((t) => {
         let stacked = t.deps; // a started ticket's base is pinned: never re-gated
         if (baseGated(nodeStates[t.key], { dispatched: dispatchedOf(J, t.key) })) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch (e) { stacked = []; const fault = faultOf(e); if (fault) readinessFaults.set(t.key, fault); } }
-        return { id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: nodeStates[t.key].state, owner_required: t.owner_required === true, class: 'heavy', priority: t.priority ?? 0,
+        return { id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: nodeStates[t.key].state, owner_required: t.owner_required === true, owner_approved: released.has(t.key) || !baseGated(nodeStates[t.key], { dispatched: dispatchedOf(J, t.key) }), class: 'heavy', priority: t.priority ?? 0,
           owns: [...(t.owns ?? []), ...devOwns[t.key]], stacked };
       });
       const stackOf = (decisions) => Object.entries(decisions).filter(([k]) => !readinessFaults.has(k)).map(([k, d]) => [k, d.blockers.filter((b) => b.reason === 'dep_not_stacked').map((b) => b.id)]).filter(([, ids]) => ids.length);
@@ -3636,17 +3637,43 @@ export async function trackerDone({ manifestPath, stateDir = DEFAULT_STATE_DIR()
   }, { hooks: deps.hooks });
 }
 
+/**
+ * ASTF-146 (BRD 7.5, 21.6): the orchestrator's record of an explicit owner decision about a ticket the approved manifest marks `owner_required`
+ * (a business decision or an action outside the existing authorization, never routine technical work). Called by the orchestrator after the
+ * owner decides in the conversation, like `trackerDone`; the owner writes no file and runs no command. The record is scoped to this wave's
+ * manifest digest and the ticket; `release` lets the readiness core launch the ticket (not before, and the plan and START are untouched),
+ * `revoke` takes it back. Idempotent. A ticket the manifest does not mark owner-gated is refused: it never needed a decision.
+ */
+export async function recordOwnerDecision({ manifestPath, stateDir = DEFAULT_STATE_DIR(), ticket, decision }, depsIn = {}) {
+  const deps = withDefaults(depsIn);
+  const refuse = (code, reason) => ({ code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, ...(reason ? { reason } : {}) } });
+  if (!['release', 'revoke'].includes(decision)) return refuse('owner_decision_invalid', 'decision is release or revoke');
+  const w = loadWave(manifestPath, deps, { routes: false });
+  if (!w.ok) return refuse(w.code);
+  const t = w.manifest.tickets.find((x) => x.key === ticket);
+  if (!t) return refuse('owner_decision_unknown_ticket', `${ticket} is not in this wave`);
+  if (w.unbound?.[ticket]) return refuse('owner_decision_unbound', `${ticket}'s own plan binding fails (${w.unbound[ticket]}): fix it first`); // ticket-local: an unrelated unbound ticket never blocks this one
+  if (t.owner_required !== true) return refuse('owner_decision_not_gated', `${ticket} is not owner_required in the approved manifest: routine technical work needs no owner decision`);
+  const paths = journalPaths(stateDir, w.manifest.wave_id);
+  return withJournal(paths, w.manifest.wave_id, async (J) => {
+    const now = J.doc.owner_release?.[ticket];
+    if (now?.digest !== w.digest || now.decision !== decision) { (J.doc.owner_release ??= {})[ticket] = { digest: w.digest, decision }; await J.commit(); }
+    return { code: 0, out: { schema: SUPERVISOR_SCHEMA, outcome: `owner_${decision}d`, ticket } };
+  }, { hooks: deps.hooks });
+}
+
 export async function main(argv, deps = {}) {
   const [cmd, ...rest] = argv;
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) {
     const k = rest[i]?.startsWith('--') ? rest[i].slice(2) : null;
-    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !['wave', 'state-dir', 'write', 'ticket', 'format'].includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
+    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !['wave', 'state-dir', 'write', 'ticket', 'format', 'decision'].includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
     flags[k] = rest[i + 1];
   }
+  if (cmd === 'owner-decision' && flags.wave && flags.ticket && flags.decision) return recordOwnerDecision({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket, decision: flags.decision }, deps);
   if (cmd === 'tracker-done' && flags.wave && flags.ticket) return trackerDone({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket }, deps);
   if (!['run', 'status', 'tick', 'sweep', 'install', 'uninstall'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true') || (flags.format !== undefined && (cmd !== 'status' || flags.format !== 'text')))
-    throw Object.assign(new Error('usage: supervisor.mjs run|status|tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true] [--format text (status)] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>]'), { usage: true });
+    throw Object.assign(new Error('usage: supervisor.mjs run|status|tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true] [--format text (status)] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>] | owner-decision --wave <manifest> --ticket <KEY> --decision release|revoke [--state-dir <dir>]'), { usage: true });
   const manifestPath = resolve(flags.wave);
   const stateDir = flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR();
   if (!isAbsolute(stateDir)) throw Object.assign(new Error('--state-dir must resolve to an absolute path'), { usage: true });
