@@ -24,6 +24,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { workflowCoupling } from './merge-ops.mjs'; // the existing workflow scanner: one reading of `environment` and remote `uses`
 import { resolveExecutable } from './engine-prove.mjs'; // S5's resolver (side-effect-free module): one PATH semantics for proof and feasibility
 import { pinnedSpecs, redRunner, runnerNames } from './engine-dag.mjs'; // the engine's OWN RED contract (gate red): feasibility never re-implements it
@@ -292,7 +293,7 @@ function readStages(files, out) {
 }
 
 const isWorkflow = (n) => /\.ya?ml$/.test(n);
-const gitOut = (root, args) => { const r = spawnSync('git', args, { cwd: root, encoding: 'utf8', timeout: 15000, maxBuffer: 16 * 1024 * 1024 }); return r.status === 0 ? r.stdout : null; };
+const gitOut = (root, args) => { const r = spawnSync('git', args, { cwd: root, encoding: 'utf8', timeout: 15000, maxBuffer: 16 * 1024 * 1024, env: scrubbedGitEnv() }); return r.status === 0 ? r.stdout : null; };
 function workTreeWorkflows(root) {
   let names;
   try { names = readdirSync(join(root, WORKFLOWS)); } catch (e) { if (e.code === 'ENOENT') return {}; throw e; }
