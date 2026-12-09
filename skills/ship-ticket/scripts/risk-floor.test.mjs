@@ -365,8 +365,8 @@ test('docs: debate rule is consistent, the unrelated preflight paragraph is inta
   assert.match(ref('SKILL.md'), /If the independent primary route is absent, follow the capability procedure in the review reference before REVIEW begins\. Missing Codex falls back to a fresh Fable session; if neither can run, use \*\*WAIT_FOR_USER\*\* — the second opinion is mandatory\. Missing concurrency only serializes the two reviews\./);
   // S4 (owner decision 1, 2026-11-22) supersedes RC-1's security-only scope: the PLAN debate is the default for every
   // implementation plan; risk classification alone never skips it (review-wording.test.mjs pins the full S4 wording).
-  assert.match(ref('references/cross-model.md'), /The PLAN debate is the default for every implementation plan \(a plan with a Design Contract\), STANDARD or ELEVATED\. Risk classification alone never skips it\./);
-  assert.match(ref('SKILL.md'), /The reciprocal Planning Debate is the default for every implementation plan, STANDARD and ELEVATED alike; risk classification alone never skips it\./);
+  assert.match(ref('references/cross-model.md'), /The PLAN debate is the default for every plan except a recorded explicit low complexity with STANDARD severity \(BRD 4\.4, 5\.7; ASTF-139\); any other classification keeps it\./);
+  assert.match(ref('SKILL.md'), /The reciprocal Planning Debate is the default for every plan except a recorded explicit low complexity with STANDARD severity \(BRD 4\.4, 5\.7; ASTF-139\); any other risk classification keeps it\./);
   assert.doesNotMatch(ref('SKILL.md'), /including other ELEVATED ones, skip it/);
   for (const f of files) assert.doesNotMatch(readFileSync(new URL(f, root), 'utf8').replace(/\s+/g, ' '), /debate (?:is )?required when the risk floor|risk floor or your own assessment is ELEVATED/, f);
   for (const f of ['SKILL.md', 'references/plan.md']) { assert.match(ref(f), /not evidence of low risk/); assert.match(ref(f), /advisory\s+unless the run is bound with the opt-in test-kinds policy/i); }

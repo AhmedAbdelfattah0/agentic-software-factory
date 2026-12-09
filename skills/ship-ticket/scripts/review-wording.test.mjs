@@ -72,7 +72,7 @@ test('ship.md states the ship-ready check; brief.md holds the base-drift placeme
   assert.ok(b.includes('base-drift.mjs check --repo <R> --base <SHA>'));
   assert.ok(!b.includes('or `rebind`'));
   assert.match(b, /Exit 1 \(overlap\): when the overlapping change is an earlier ticket of the same approved batch, in the approved merge order, rebase, re-run the affected gates and re-record the base SHA/);
-  assert.match(b, /is `WAIT_FOR_USER`; after the user accepts the move, re-record the base SHA/);
+  assert.match(b, /is `WAIT_FOR_USER`; a rebase that introduces a contract or approach conflict is a recorded technical deviation/);
   assert.match(b, /Exit 3 \(git or input failure\): fix the input and rerun; not a user decision/);
 });
 
@@ -283,8 +283,8 @@ test('S4: the restored default, the stopping policy, the checker and the restora
   const f = S4_FILES();
   const skill = flat(f['SKILL.md']), x = flat(f['references/cross-model.md']), plan = flat(f['references/plan.md']), agents = flat(f['AGENTS.md']);
   const obs = flat(f['references/observability.md']), codex = flat(f['references/codex-cli.md']);
-  assert.ok(skill.includes('The reciprocal Planning Debate is the default for every implementation plan, STANDARD and ELEVATED alike; risk classification alone never skips it.'));
-  assert.ok(x.includes('The PLAN debate is the default for every implementation plan (a plan with a Design Contract), STANDARD or ELEVATED.'));
+  assert.ok(skill.includes('The reciprocal Planning Debate is the default for every plan except a recorded explicit low complexity with STANDARD severity (BRD 4.4, 5.7; ASTF-139); any other risk classification keeps it.'));
+  assert.ok(x.includes('The PLAN debate is the default for every plan except a recorded explicit low complexity with STANDARD severity (BRD 4.4, 5.7; ASTF-139); any other classification keeps it.'));
   assert.ok(x.includes('`SKIPPED` is valid only with an explicit owner-approved exception frozen in the plan'));
   assert.ok(x.includes('There is no default call or minute cap.'));
   assert.ok(x.includes('Two consecutive non-productive rounds on the same canonical finding are a diagnostic trigger, never a stop'));
@@ -302,7 +302,7 @@ test('S4: the restored default, the stopping policy, the checker and the restora
   assert.ok(x.includes('Host-trust residual (F-105-1): the host chooses which attempts it records, so a dropped failed attempt, or a failed attempt recorded before a completed one, is not detected'));
   assert.ok(x.includes('`incomplete_review` is derived from the retained results'));
   assert.ok(x.includes('A dispatch failure that left no `result.json` at all has no valid outcome except `SKIPPED` with the owner exception'));
-  assert.ok(x.includes('Restoration: the default scope (every implementation plan) and the read-only relay carrier inside native Plan Mode restore the debate as introduced in b2e015b.'));
+  assert.ok(x.includes('Restoration: the default scope (every plan owed a debate) and the read-only relay carrier inside native Plan Mode restore the debate as introduced in b2e015b.'));
   assert.ok(x.includes('Evolution (owner-requested, 2026-11-22): evidence-driven stopping instead of the old call/minute cap, the checkpoint, the plan-resident attestation and digest cycle, the `debate-check` checker and the separate carrier field.'));
   assert.ok(x.includes('`node scripts/brief.mjs debate-check --plan <frozen plan> --bundle <bundle root> --repo <repo>`'));
   // review repair 1: the workdir binding, the degraded-carrier wording and the backdating residual are stated where they execute
@@ -325,7 +325,7 @@ test('S4: the restored default, the stopping policy, the checker and the restora
   assert.ok(x.includes('instructs the counterpart to reply with exactly one counterpart-response-v1 JSON object and nothing else. The entire final relay message must be that object; otherwise record the round `rejected` with its evidence kept (see the rounds below) and re-ask with a new `request_id`.'));
   assert.ok(x.includes('Free text is never approval evidence.'));
   assert.ok(x.includes('the last counterpart response object is schema-valid and AGREE for the exact plan_version/plan_digest/request_id, verified from the retained relay evidence; the canonical ledger DERIVED from the response objects has no open blocker/major'));
-  assert.ok(agents.includes('The reciprocal PLAN debate is the default for every implementation plan, STANDARD or ELEVATED'));
+  assert.ok(agents.includes('The reciprocal PLAN debate is the default for every plan except a recorded explicit low + STANDARD one (ASTF-139)'));
   assert.ok(obs.includes('Never invoke the logger per debate round while native Plan Mode is active.'));
   assert.ok(codex.includes('Real-relay compatibility inside native Plan Mode is UNVERIFIED until this manual probe passes in a real Plan Mode session'));
 });

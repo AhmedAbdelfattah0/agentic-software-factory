@@ -467,7 +467,7 @@ keeps correcting while each round makes progress. Progress means strictly FEWER
   confirmed like any other, a failed confirmation of it gets a factory `RETRY` on changed work, and an additional control
   is an additive `SECURITY_ADDENDUM` (factory class) or, in a supervised run, a factory deviation carrying `controls`
   (builders declare new boundaries in their report; [references/security-risk.md](references/security-risk.md) section 7a). A waiver or removal of a control is never accepted from anyone
-  (BRD 7.4). A `RETRY` for a moved base still stops for the owner until ASTF-135 (base and drift recovery); an
+  (BRD 7.4). A moved base is the Factory's to recover (rebase or recorded deviation), never an owner stop; an
   in-scope post-freeze drift `RETRY` is already the Factory's (`factory:bounded-retry`, probe P4).
 
 Read-only checks and execution-record appends do not spend either limit. A Design
@@ -796,8 +796,8 @@ governed by the agreed width, ownership and dependencies, never by token cost or
   absent means no limit (never the CPU count). A `host-admit.mjs run` hold (exit 75) is a resource conflict: wait for the other claim
   ([execution-harness.md](references/execution-harness.md)).
 - **Survey and planning.** Use one survey agent. The reciprocal Planning Debate
-  is the default for every implementation plan, STANDARD and ELEVATED alike;
-  risk classification alone never skips it. `SKIPPED` needs an explicit owner
+  is the default for every plan except a recorded explicit low complexity with STANDARD severity (BRD 4.4, 5.7; ASTF-139);
+  any other risk classification keeps it. `SKIPPED` needs an explicit owner
   exception frozen in the plan ([references/cross-model.md](references/cross-model.md)
   "PLAN debate"). The REVIEW second opinion is never skipped (see REVIEW).
 - **Owner instructions.** An explicit human instruction on parallelism or
@@ -904,9 +904,9 @@ This list is the single owner of the stop points, by category: a stop named in a
 reference (a gate or engine refusal, an owner-authority event) belongs to one of
 these categories and still stops. Use **WAIT_FOR_USER** only for:
 
-- **plan approval and material scope change:** the one native plan approval, or a
+- **plan approval and business-objective change:** the one native plan approval, or a
   change of the approved business objective (requirements, product behaviour, external
-  permissions). A technical path outside the Design Contract that the objective needs is a
+  permissions; that ticket only, independent work continues). A technical path, contract or approach change the objective needs is a
   recorded deviation (`run-engine.mjs deviate`), never a stop by itself;
 - **security or assurance exceptions:** an explicit [NN] waiver, no safe local environment for
   required attacks, an
@@ -939,7 +939,7 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
 - **explicit owner authority:** missing acceptance criteria or unresolved
   product behavior, a live blocker or ownership conflict (a path another Factory ticket of the
   batch reserves only holds this ticket, `held_reservation`, never an owner stop; including another
-  actor changing the worktree or a base move that overlaps owned paths and is not an earlier ticket of the approved batch in the approved merge order, or that introduces a material scope, security or contract conflict), an
+  actor changing the worktree or a base move that overlaps owned paths and is not an earlier ticket of the approved batch in the approved merge order, or that introduces a conflict only a change of the approved business objective resolves), an
   unproven subscription-billing route, or credentials, permissions and external
   authority only the user can provide.
 
@@ -949,7 +949,7 @@ data inside the approved plan and retry under the corrective-iteration rule in
 "Bounded repair" (all failures first, one consolidated batch, continue while each
 round makes progress). Never bypass or waive a gate. STOP and return to the
 owner for an owner-reserved class (security, approval, an ownership write that changes the
-business objective (a necessary technical one is a recorded deviation), a drift, security or base `RETRY`, any security review or finding), for any category listed above, when the cause
+business objective (a necessary technical one is a recorded deviation), an owner-authority change of the approved objective; in-scope security findings are the Factory's), for any category listed above, when the cause
 is the gate itself, a nonzero `ship-ready-check`, or when two consecutive rounds show no progress (a round count alone never stops it). The
 judgment-code table in [references/execution-harness.md](references/execution-harness.md)
 says which codes go to the owner.

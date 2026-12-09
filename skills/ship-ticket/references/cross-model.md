@@ -9,7 +9,7 @@ PLAN or REVIEW, or after a compaction). [codex-cli.md](codex-cli.md) owns Codex 
 Use the current orchestrator's known identity, not installed binaries or folder
 names. Record the selection once:
 
-| Orchestrator | PLAN counterpart (every implementation plan) | REVIEW second opinion (mandatory, every ticket) |
+| Orchestrator | PLAN counterpart (every plan owed a debate) | REVIEW second opinion (mandatory, every ticket) |
 |---|---|---|
 | Claude | Codex, else Fable (`carrier.degraded: true`) | fresh Codex session, else fresh Fable session |
 | Codex | Claude | fresh Codex session, else fresh Fable session (both differ from the Opus primary) |
@@ -23,9 +23,7 @@ primary REVIEW workflow stays independent of all builders, even if it uses the
 host's family. Never reuse a PLAN or BUILD session for REVIEW.
 
 Record `host_agent`, `counterpart_agent`, CLI version, carrier and exact session
-ID. The PLAN debate is the default for every implementation plan (a plan with a
-Design Contract), STANDARD or ELEVATED. Risk classification alone never skips
-it. `SKIPPED` is valid only with an explicit owner-approved exception frozen in
+ID. The PLAN debate is the default for every plan except a recorded explicit low complexity with STANDARD severity (BRD 4.4, 5.7; ASTF-139); any other classification keeps it. `SKIPPED` is valid only with an explicit owner-approved exception frozen in
 the plan (the `debate-dispositions-v1:` line, below), and the
 exception covers this ticket only. The debate requires actual counterpart
 participation. If Codex is unavailable or fails after bounded recovery, hold the
@@ -196,7 +194,7 @@ is unchanged; this governs only the PLAN probe.
 
 ## PLAN debate
 
-Restoration: the default scope (every implementation plan) and the read-only relay
+Restoration: the default scope (every plan owed a debate) and the read-only relay
 carrier inside native Plan Mode restore the debate as introduced in b2e015b. That
 change made PLAN a reciprocal debate (initial challenge, host response, focused
 rebuttal to the same counterpart session, concede or defend); it was later narrowed
