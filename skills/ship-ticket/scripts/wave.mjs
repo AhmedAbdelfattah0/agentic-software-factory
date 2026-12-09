@@ -423,6 +423,12 @@ export function deriveTicketState({ status = null, statusError = null, shipReady
   // records the factory deviation (stepTicket) instead of parking it as failed
   const asked = new Set((Array.isArray(status.deviation_requests) ? status.deviation_requests : []).map((q) => q?.node).filter((x) => typeof x === 'string'));
   if (asked.size && status.judgments.every((j) => asked.has(j?.node))) return withLive({ state: 'pending', reason: 'deviation_requested' });
+  // ASTF-203: a run stopped only by unit checks that failed on their still-bound work (the nodes failed by that check alone) is resumable:
+  // the supervisor records the factory correction (stepTicket unitCheckStep) instead of parking it as failed
+  const checked = new Set(status.judgments.filter((j) => j?.code === 'unit_check_failed' && status.units?.[j.node]?.state === 'failed').map((j) => j.node));
+  const members = new Set([...checked].flatMap((u) => (Array.isArray(status.units[u].nodes) ? status.units[u].nodes : [])));
+  if (status.judgments.some((j) => j?.code === 'node_failed') && status.judgments.every((j) => (j?.code === 'unit_check_failed' && checked.has(j.node)) || (j?.code === 'node_failed' && members.has(j.node))))
+    return withLive({ state: 'pending', reason: 'unit_check_failed' });
   const failed = codes.find((c) => FAILED_CODES.has(c));
   if (failed) return withLive({ state: 'failed', reason: failed });
   if (codes.length) return withLive({ state: 'waiting_owner', reason: codes[0] });

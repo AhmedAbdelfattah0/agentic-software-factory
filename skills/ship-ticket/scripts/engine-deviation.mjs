@@ -188,6 +188,13 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
     delete n.deviation_request;
     takeJudgments(d.node);
     restoreCheckFailed(S, d.node);
+  } else if (d.brief !== undefined && n.state === 'failed' && n.unit_check_failed) { // ASTF-203: corrective work for a node failed only by its
+    // unit's check: the unit's nodes return to done unchanged (nothing re-runs) and the failed evidence stays bound; the work changes the
+    // bound code, which the drive then re-checks (unchanged work is never re-checked: engine-units.mjs checkReady)
+    retained.push({ node: d.node, state: 'failed', reason: n.reason ?? null, unit_check_failed: true });
+    restoreCheckFailed(S, d.node);
+    Object.assign(n, { state: 'done', reason: null });
+    takeJudgments(d.node);
   }
   for (const { id, r } of repairs) {
     retained.push({ repair: id, state: r.state, reason: r.reason ?? null });

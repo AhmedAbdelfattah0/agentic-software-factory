@@ -1323,7 +1323,10 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     // the Factory itself just produced); an ordinary head keeps the pre-existing hand-off (ASTF-143)
     const corrected = Object.values(J.doc.ops).some((o) => o.ticket === key && o.op === CORRECT_OP && o.result?.outcome === 'recorded');
     const unsettled = (failures ?? []).filter((f) => f?.kind === 'pending' && CI_PENDING.has(f.code));
-    if (corrected && unsettled.length) return pacedRecheck(J, ctx, key, pub.head_sha, { code: v.result?.ci_active === true ? 'ci_running' : 'ci_pending', parked: 'ci_pending', reason: `CI of the corrected head ${pub.head_sha} has not concluded (${unsettled.map((f) => f.code).join(', ')}). Nothing is cancelled or re-requested: check it on the host; the run re-reads it by itself` }, revalidate);
+    // ASTF-175 (ASTF-168 host entry, BRD 17.3, 24.6): a reading the Factory cannot parse is no evidence either way, so it is re-read, paced, for ANY head
+    // (never the owner's hand-off, never delivery); an ordinary head's genuinely not-green CI keeps the ASTF-143 hand-off
+    const unreadable = unsettled.some((f) => f.code === 'ci_unreadable' || f.code === 'ci_status_unreadable');
+    if ((corrected || unreadable) && unsettled.length) return pacedRecheck(J, ctx, key, pub.head_sha, { code: v.result?.ci_active === true ? 'ci_running' : 'ci_pending', parked: 'ci_pending', reason: `CI of ${corrected ? 'the corrected head ' : 'head '}${pub.head_sha} has not concluded (${unsettled.map((f) => f.code).join(', ')}). Nothing is cancelled or re-requested: check it on the host; the run re-reads it by itself` }, revalidate);
     return handoff();
   }
   const cov = coverage(ctx.manifest, t, S);

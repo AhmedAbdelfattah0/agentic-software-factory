@@ -1485,13 +1485,34 @@ async function proofCorrectionStep(J, ctx, t, S, key) {
   }
   // a first addition is new information: it gets its own root-cause round and never alone establishes that recovery is exhausted
   if (stalled >= 2 + Object.keys(S.nodes).length && (repeat || added >= 2)) return { blocked: await J.block(t.key, 'proof_correction_no_progress', `${names.join(', ')}: the last ${stalled} corrections, a root-cause correction of every node included, produced no failure report not already seen (proof failure ${f.id}). The checks need a diagnosis the Factory could not reach.`) };
+  const unstarted = f.failed.filter((x) => repoStart(t, S, x)).map((x) => `${x.name}: ${x.error ?? x.spawn_error}`);
+  const start = unstarted.length ? `These could not even start (${unstarted.join('; ')}): make the command itself runnable from the repository, running the real tool; never replace it with a stub or a command that checks nothing. If it needs something only the owner can provide, change nothing.\n` : '';
+  return factoryDeviation(J, ctx, t, S, id, node, checksBrief(J, t, S, names, Math.max(again, stalled), start), `pre-review proof failed: ${names.join(', ')}`);
+}
+/** The brief of a correction of the repository's own failed checks `names` (failed `rounds` times before), shared by both corrections. */
+function checksBrief(J, t, S, names, rounds, start = '') {
   const run = names.map((n) => { const c = S.config.testCommands?.[n]; return c ? `${n}: ${JSON.stringify([c.cmd, ...(c.args ?? [])])}` : n; });
   // ASTF-173 (BRD 15.2): hand edits kept at a take-over are remediated in place, never rebuilt
   const hand = J.doc.adopted?.[t.key]?.kept?.length ? `Files of this work hold edits a person made by hand and committed (HEAD and its history). Make only the targeted change the failure needs, in place: keep what their edits intend and everything the failure does not require changing (a hand-written line that is itself the defect may be corrected); never revert, regenerate or rewrite those files.\n` : '';
-  const unstarted = f.failed.filter((x) => repoStart(t, S, x)).map((x) => `${x.name}: ${x.error ?? x.spawn_error}`);
-  const start = unstarted.length ? `These could not even start (${unstarted.join('; ')}): make the command itself runnable from the repository, running the real tool; never replace it with a stub or a command that checks nothing. If it needs something only the owner can provide, change nothing.\n` : '';
-  return factoryDeviation(J, ctx, t, S, id, node, `${hand}${start}The repository's own checks failed on the work before review. Run them, find the cause and correct it inside the approved objective and plan (${t.plan}). Do not edit the plan, and never weaken, skip or delete a check.\nFailed:\n${run.join('\n')}\n${again >= 2 || stalled >= 2 ? `These checks have now failed ${Math.max(again, stalled) + 1} times: state the root cause first and change the approach.\n` : ''}`,
-    `pre-review proof failed: ${names.join(', ')}`);
+  return `${hand}${start}The repository's own checks failed on the work before review. Run them, find the cause and correct it inside the approved objective and plan (${t.plan}). Do not edit the plan, and never weaken, skip or delete a check.\nFailed:\n${run.join('\n')}\n${rounds >= 2 ? `These checks have now failed ${rounds + 1} times: state the root cause first and change the approach.\n` : ''}`;
+}
+/**
+ * ASTF-203 (BRD 7.1, 17.3, 17.10): a unit check that failed before the freeze (its nodes failed by that check alone) is corrected by the
+ * Factory through the same technical deviation: corrective work on one of the unit's nodes, least-corrected first, whose changed bound work
+ * the drive re-checks (engine-deviation.mjs). A correction already recorded for the same failed evidence changed nothing it could re-check:
+ * the ticket Blocks. Null when no unit node is failed by its check.
+ */
+async function unitCheckStep(J, ctx, t, S) {
+  const failedBy = (u) => Object.entries(S.nodes).filter(([, n]) => n.unit === u && n.state === 'failed' && n.unit_check_failed).map(([id]) => id);
+  const u = Object.keys(S.unit_checks ?? {}).find((x) => S.unit_checks[x]?.evidence?.state === 'failed' && failedBy(x).length);
+  if (u === undefined) return null;
+  const ev = S.unit_checks[u].evidence;
+  const id = `unit-check-${createHash('sha256').update(`${S.run_id}\0${ev.id}`).digest('hex').slice(0, 16)}`;
+  const names = [...new Set(ev.results.filter((r) => r.result !== 'pass').map((r) => r.name))].sort();
+  if ((S.deviations ?? []).some((d) => d.id === id)) return { blocked: await J.block(t.key, 'unit_correction_no_effect', `the correction ${id} of unit ${u} (${names.join(', ')}) did not leave work the unit check could re-check: diagnose it`) };
+  const ours = (S.deviations ?? []).filter((d) => d.id.startsWith('unit-check-') && S.nodes[d.node]?.unit === u);
+  const node = failedBy(u).sort((x, y) => ours.filter((d) => d.node === x).length - ours.filter((d) => d.node === y).length || (x < y ? -1 : 1))[0];
+  return factoryDeviation(J, ctx, t, S, id, node, checksBrief(J, t, S, names, ours.length, `Unit ${u} ${ev.reason}.\n`), `unit ${u} check failed: ${names.join(', ')}`);
 }
 /**
  * ASTF-140 (BRD 4.4, 12.2): a task raised AFTER a one-reviewer original review was accepted owes two reviews of it. A recorded deviation
@@ -2531,6 +2552,8 @@ async function stepTicket(J, ctx, t) {
   if (!(remedy?.outside && (S?.judgments ?? []).some((j) => j.node === remedy.id)) && (remedy?.state === 'done' || remedy?.state === 'failed' || (!remedy && work.length))) return ctx.taskGate?.(t.key) ?? recover(J, ctx, t, S);
   const ask = S ? deviationRequest(S) : null; // ASTF-133: a builder stopped for want of exact paths: a factory deviation, then drive
   if (ask) return deviateStep(J, ctx, t, S, ask);
+  const unitFix = S ? await unitCheckStep(J, ctx, t, S) : null; // ASTF-203: a unit check failed before the freeze: a factory correction, then drive
+  if (unitFix) return unitFix;
   const secAsk = S ? securityRequest(S) : null; // ASTF-134: what reassess still owes, through the same deviation channel
   if (secAsk) return securityStep(J, ctx, t, secAsk, S);
   // an interrupted deviate call the engine no longer requests (it took effect, or the node moved on) holds nothing
