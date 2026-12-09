@@ -653,13 +653,13 @@ export function liveAttemptsAlive(status) {
  * ASTF-131: a wave whose runs are pinned is verified and reported by their version (supervisor's choice, waveRuntimeChoice):
  * `cmd` of the pinned copy's wave.mjs, its JSON result, or a refusal result. null: this code is that version (or none is pinned).
  */
-function pinnedWave(cmd, manifestPath) {
+function pinnedWave(cmd, manifestPath, stateDir = null) {
   let found;
   try { found = waveRuntimeChoice(manifestPath, import.meta.url, { rebuild: false }); } catch (e) {
     return { ok: false, code: e.code ?? 'runtime_unavailable', problems: [{ code: e.code ?? 'runtime_unavailable', detail: e.message }] };
   }
   if (!found) return null;
-  const r = spawnSync(process.execPath, [join(found.dir, 'scripts', 'wave.mjs'), cmd, '--wave', manifestPath], { encoding: 'utf8', env: process.env, timeout: 10 * 60 * 1000, maxBuffer: 64 * 1024 * 1024 });
+  const r = spawnSync(process.execPath, [join(found.dir, 'scripts', 'wave.mjs'), cmd, '--wave', manifestPath, ...(stateDir ? ['--state-dir', stateDir] : [])], { encoding: 'utf8', env: process.env, timeout: 10 * 60 * 1000, maxBuffer: 64 * 1024 * 1024 });
   try { return JSON.parse(r.stdout); } catch { return { ok: false, code: 'handover_failed', problems: [{ code: 'handover_failed', detail: `the pinned wave.mjs at ${found.dir} gave no result` }] }; }
 }
 
@@ -760,10 +760,21 @@ export function verifyWave(manifestPath) {
  * The batch's agreed TICKET slots (`heavy_slots`, ASTF-143) are the supervisor's: it alone knows, from its journal, which ticket
  * holds one (slotAccounting); this read-only status reports readiness, not slot use.
  */
-export function waveNodes(manifest, states, { stacked = stackedDeps } = {}) {
+export function waveNodes(manifest, states, { stacked = stackedDeps, released = new Set() } = {}) {
   const byKey = new Map(manifest.tickets.map((t) => [t.key, t]));
-  return manifest.tickets.map((t) => ({ id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: states[t.key].state, owner_required: t.owner_required === true,
+  return manifest.tickets.map((t) => ({ id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: states[t.key].state, owner_required: t.owner_required === true, owner_approved: released.has(t.key),
     class: 'light', priority: t.priority ?? 0, owns: t.owns ?? [], stacked: baseGated(states[t.key]) ? stacked(t, byKey, states) : t.deps }));
+}
+
+/**
+ * ASTF-146 (BRD 7.5, 21.6): the tickets an owner has released. ONE reading of the wave journal's `owner_release` records, for `wave status`
+ * and the supervisor tick alike. A record releases only when it is a `release` for a ticket this manifest marks `owner_required`, recorded
+ * against THIS manifest's digest (another wave, another plan or a foreign key never matches); a later `revoke` replaces it. Only a ticket
+ * not yet started is gated, so a release never stops work already running.
+ */
+export function releasedTickets(doc, manifest, digest) {
+  const gated = new Set(manifest.tickets.filter((t) => t.owner_required === true).map((t) => t.key));
+  return new Set(Object.entries(doc?.owner_release ?? {}).filter(([k, r]) => gated.has(k) && r?.decision === 'release' && r.digest === digest).map(([k]) => k));
 }
 
 /**
@@ -885,14 +896,19 @@ const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 
 /** `wave status`: verify, then per-ticket state + readiness. Launches nothing. */
 export function waveStatus(manifestPath, opts = {}) {
-  const handed = pinnedWave('status', manifestPath);
+  const handed = pinnedWave('status', manifestPath, opts.stateDir ?? null);
   if (handed) return handed.verdict ? handed : { ...handed, states: {}, decisions: {}, ready: [], verdict: 'INCOMPLETE', release: 'manual, pending owner' };
   const v = verifyWave(manifestPath);
   if (!v.ok) return { ...v, states: {}, decisions: {}, ready: [], verdict: 'INCOMPLETE', release: 'manual, pending owner' };
   const manifest = JSON.parse(readRegular(manifestPath, { follow: true }));
   const states = {};
   for (const t of manifest.tickets) { const { plan_text: _p, ...s } = readTicket(t, opts); states[t.key] = s; }
-  const nodes = waveNodes(manifest, states);
+  let released = new Set(); // ASTF-146: the owner's recorded releases (a journal that cannot be read releases nothing)
+  if (opts.stateDir) try { // the journal file of the wave, read-only (the supervisor owns its layout and its writes)
+    const doc = JSON.parse(readRegular(join(opts.stateDir, manifest.wave_id, 'journal.json'), { follow: true }));
+    if (doc?.wave_id === manifest.wave_id) released = releasedTickets(doc, manifest, v.digest);
+  } catch { /* no journal, or one that cannot be read, releases nothing */ }
+  const nodes = waveNodes(manifest, states, { released });
   const { decisions, ready } = evaluateReadiness(nodes);
   return { ok: true, code: null, wave_id: manifest.wave_id, digest: v.digest, release_mode: v.release_mode, release: 'manual, pending owner', states, decisions,
     ready: admissionOrder(nodes, ready), verdict: waveVerdict(decisions), waves: waveLabels(manifest) };
@@ -959,8 +975,8 @@ export function main(argv) {
     process.stdout.write(JSON.stringify(out, null, 2) + '\n');
     return out.ok ? 0 : 2;
   }
-  if (!['verify', 'status'].includes(cmd) || !flags.wave || Object.keys(flags).some((k) => k !== 'wave')) throw Object.assign(new Error('Usage: wave.mjs verify|status --wave <manifest>'), { usage: true });
-  const out = cmd === 'verify' ? verifyWave(resolve(flags.wave)) : waveStatus(resolve(flags.wave));
+  if (!['verify', 'status'].includes(cmd) || !flags.wave || Object.keys(flags).some((k) => k !== 'wave' && !(k === 'state-dir' && cmd === 'status'))) throw Object.assign(new Error('Usage: wave.mjs verify|status --wave <manifest> [--state-dir <dir> (status)]'), { usage: true });
+  const out = cmd === 'verify' ? verifyWave(resolve(flags.wave)) : waveStatus(resolve(flags.wave), flags['state-dir'] ? { stateDir: resolve(flags['state-dir']) } : {});
   process.stdout.write(JSON.stringify(out, null, 2) + '\n');
   return out.ok ? 0 : 2;
 }

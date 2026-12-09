@@ -557,7 +557,7 @@ for (const [name, fn] of Object.entries(S)) test(`wave: ${name}`, () => fn(real)
 const git = (cwd, ...args) => { const r = spawnSync('git', args, { cwd, encoding: 'utf8' }); assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`); return r.stdout; };
 function waveRepo(specs) { // specs: [{key, deps?}] -> { root, manifestPath, tickets, digest }
   const root = mkdtempSync(join(tmpdir(), 'wave-w1-'));
-  const tickets = specs.map((s) => tk(s.key, { worktree: join(root, s.key), deps: s.deps ?? [], ...(s.plan ? { plan: s.plan } : {}) }));
+  const tickets = specs.map((s) => tk(s.key, { worktree: join(root, s.key), deps: s.deps ?? [], ...(s.plan ? { plan: s.plan } : {}), ...(s.owner_required ? { owner_required: true } : {}) }));
   const m = manifest(tickets);
   const text = JSON.stringify(m, null, 2) + '\n';
   const digest = real.manifestDigest(text);
@@ -603,6 +603,35 @@ test('wave CLI: verify and status on a 3-ticket wave, then tamper (cli, read-onl
     assert.equal(st.code, 2);
     assert.deepEqual(st.json.ready, []);
     assert.deepEqual(st.json.states, {});
+  } finally { rmSync(w.root, { recursive: true, force: true }); }
+});
+
+test('ASTF-146 (BRD 7.5, 21.6): an owner_required ticket is released in `wave status` only by a recorded release of this wave and ticket; a foreign or revoked decision releases nothing', async () => {
+  const w = waveRepo([{ key: 'G', owner_required: true }, { key: 'H' }]);
+  const stateDir = join(w.root, 'state');
+  const SUP = await import('./supervisor.mjs');
+  const at = () => cli('status', '--wave', w.manifestPath, '--state-dir', stateDir).json.decisions;
+  const gate = () => [at().G.state, at().G.reason];
+  try {
+    assert.deepEqual(gate(), ['waiting_owner', 'owner_required']);
+    assert.equal(at().H.state, 'ready', 'an ungated ticket is never held by the gate');
+    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'H', decision: 'release' })).out.code, 'owner_decision_not_gated', 'routine technical work needs no decision');
+    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'X', decision: 'release' })).out.code, 'owner_decision_unknown_ticket');
+    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'G', decision: 'maybe' })).out.code, 'owner_decision_invalid');
+    assert.deepEqual(gate(), ['waiting_owner', 'owner_required'], 'a refused decision releases nothing');
+    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'G', decision: 'release' })).code, 0);
+    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'G', decision: 'release' })).code, 0, 'idempotent');
+    assert.deepEqual(gate(), ['ready', 'eligible']);
+    assert.equal(cli('status', '--wave', w.manifestPath).json.decisions.G.state, 'waiting_owner', 'without the journal nothing is released');
+    const file = join(stateDir, 'W-A', 'journal.json'), doc = JSON.parse(readFileSync(file, 'utf8'));
+    for (const foreign of [{ G: { ...doc.owner_release.G, digest: 'sha256:' + '0'.repeat(64) } }, { H: doc.owner_release.G }, { G: { ...doc.owner_release.G, decision: 'grant' } }]) {
+      writeFileSync(file, JSON.stringify({ ...doc, owner_release: foreign }));
+      assert.deepEqual(gate(), ['waiting_owner', 'owner_required'], JSON.stringify(foreign));
+    }
+    writeFileSync(file, JSON.stringify(doc));
+    assert.equal(gate()[0], 'ready');
+    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'G', decision: 'revoke' })).code, 0);
+    assert.deepEqual(gate(), ['waiting_owner', 'owner_required'], 'a revoked decision releases nothing');
   } finally { rmSync(w.root, { recursive: true, force: true }); }
 });
 

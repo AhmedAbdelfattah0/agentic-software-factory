@@ -324,6 +324,36 @@ test('a reconciler that alters a reviewer artifact is refused (no laundering); t
 
 // ------------------------------------------------------------------------------------------------- isolation, authority, recovery
 
+test('ASTF-146 (BRD 7.5, 21.6): a ticket the manifest marks owner_required is launched by the tick only after a recorded owner release; a foreign or revoked decision does not release it; independent tickets are never held', { skip: SKIP }, async (t) => {
+  const dir = world(t, [{ key: 'G', owner_required: true }, { key: 'H' }, { key: 'K', owner_required: true }, { key: 'D', deps: ['G'] }]);
+  const record = (ticket, decision) => SUP.recordOwnerDecision({ ...opts(dir), ticket, decision }, worldDeps(dir));
+  const J0 = await settleAll(dir);
+  assert.ok(J0.ship_ready.H, 'the independent ticket ships while the gated ones wait');
+  assert.equal(count(dir, (e) => e.ticket === 'G' || e.ticket === 'K' || e.ticket === 'D'), 0, 'nothing of a gated ticket (or its dependent) is launched without the decision');
+  assert.equal((await record('H', 'release')).out.code, 'owner_decision_not_gated', 'routine work is never owner-gated');
+  // a foreign decision (another plan\'s digest) and a decision about another ticket release nothing
+  const foreign = journal(dir);
+  await withJournal(journalPaths(opts(dir).stateDir, WAVE_ID), WAVE_ID, async (J) => { J.doc.owner_release = { G: { digest: 'sha256:' + '1'.repeat(64), decision: 'release' }, H: { digest: 'x', decision: 'release' } }; await J.commit(); });
+  assert.ok(foreign);
+  await settleAll(dir);
+  assert.equal(count(dir, (e) => e.ticket === 'G'), 0, 'a foreign decision does not release it');
+  // the matching decision releases G only; K stays gated and D waits for G to be merged
+  assert.equal((await record('G', 'release')).code, 0);
+  assert.equal((await record('G', 'release')).code, 0, 'idempotent');
+  const J1 = await settleAll(dir);
+  assert.ok(J1.ship_ready.G, `G is launched once released: ${JSON.stringify(J1.ship_ready)}`);
+  assert.equal(count(dir, (e) => e.ticket === 'K'), 0, 'releasing G does not release K');
+  assert.equal(count(dir, (e) => e.ticket === 'D'), 0, 'a dependent still waits for its dependency to merge');
+  // a revoked decision releases nothing
+  await record('K', 'release'); await record('K', 'revoke');
+  await settleAll(dir);
+  assert.equal(count(dir, (e) => e.ticket === 'K'), 0, 'a revoked decision does not release it');
+  // the same shared reading serves `wave status`: both agree on the journal
+  const { releasedTickets } = await import('./wave.mjs');
+  const m = JSON.parse(readFileSync(opts(dir).manifestPath, 'utf8'));
+  assert.deepEqual([...releasedTickets(journal(dir), m, worldDeps(dir).verifyWave().digest)], ['G']);
+});
+
 test('owner stop on X while Y and Z continue; a Blocked ticket holds only its dependents (§14.4 #8)', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'X', phase: 'owner_stop' }, { key: 'Y' }, { key: 'Z' }, { key: 'B', phase: 'judgment' }, { key: 'D', deps: ['B'] }, { key: 'E', deps: ['Y'] }]);
   const J0 = await settleAll(dir);
