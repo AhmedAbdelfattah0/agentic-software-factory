@@ -292,13 +292,9 @@ check is a previously declared degradation, not a check to poll forever.
   needs `ExitPlanMode` approval). A security finding or any other owner-reserved class stays
   with the owner.
 - A host, network, rate-limit, PR-service, tracker-service or explicitly
-  rerunnable CI infrastructure failure pauses only that external operation.
-  A failed provider read of the PR's validation (CI status, PR, rules, base or settings) is never a
-  terminal hand-off (ASTF-175, `diagnoseGh`): read-only `gh` probes diagnose it; an unreachable or
-  rate-limited provider is waited for (`github_unreadable`); missing credentials, repository access or
-  SSO, and a read that stays unreadable after the normal read and one changed approach (the same read
-  with explicit API headers), are a named `external_prerequisite` wait on a slow back-off that resumes
-  by itself once the read works.
+  rerunnable CI infrastructure failure pauses only that external operation. A failed provider read of
+  the PR's validation (CI status, PR, rules, base) is re-read with back-off and never handed to the owner
+  automatically (ASTF-175).
 - On resume, recompute the same candidate ID, verify the approved-plan digest and
   inspect which idempotent operations already succeeded. Continue only the
   missing operation.

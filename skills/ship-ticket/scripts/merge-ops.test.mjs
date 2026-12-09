@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { coverage, publicationOf, engineFailures, prFailures, ciFailures, migrationFailures, workflowCoupling, deployCoupling, mergeArgv, reconcileMerge,
-  runMerge, runProbe, ghRunner, verifyDeployments, deploymentOwed, nodeStateOf, INPUT_SCHEMA, RISK_LABEL_CLASSES, workflowEvents, manualOnly, requiredEnvironments, mergeStep, diagnoseGh } from './merge-ops.mjs';
+  runMerge, runProbe, ghRunner, verifyDeployments, deploymentOwed, nodeStateOf, INPUT_SCHEMA, RISK_LABEL_CLASSES, workflowEvents, manualOnly, requiredEnvironments, mergeStep } from './merge-ops.mjs';
 import { tick, sweep, run, main as supervisorMain, deliveryOf, ENVIRONMENT_RETRIES } from './supervisor.mjs';
 import { withJournal, journalPaths, opId } from './supervisor-journal.mjs';
 import { makeWorld, worldDeps, opts, journal, journalFile, writeState, setClock, WAVE_ID } from './supervisor.test-helper.mjs';
@@ -255,54 +255,6 @@ function child(t, over = {}) {
   const candidate = over.candidate ?? (() => ({ candidate_id: X }));
   return { dir, worldFile, run: () => runMerge(input, inputFile, { gh: fakeGh(worldFile), git, candidate }), inputFile, input };
 }
-
-test('ASTF-175 diagnoseGh: a failed provider read is classified by read-only probes, the network-independent question last (negative controls included)', (t) => {
-  const dir = tmp(t, 'diag-');
-  const read = (detail) => [{ code: 'ci_unreadable', kind: 'pending', detail }];
-  const diag = (over, failures = read('check-runs not_json')) => {
-    const f = join(dir, `w${Math.random().toString(36).slice(2)}.json`);
-    writeFileSync(f, JSON.stringify(greenWorld(over)));
-    return diagnoseGh(fakeGh(f), REPO, failures).class;
-  };
-  const R = `repos/${REPO}`;
-  for (const [why, over, failures, want] of [
-    ['reachable, authenticated, readable: the read alone', {}, undefined, 'read_specific'],
-    ['rate_limit down', { rate_limit: 'down' }, undefined, 'unreachable'],
-    ['rate_limit timeout', { rate_limit: 'timeout' }, undefined, 'unreachable'],
-    ['gh auth status timing out is NEVER credentials (it needs the network)', { gh_auth: 'timeout', rate_limit: 'down' }, undefined, 'unreachable'],
-    ['gh auth status timing out with the API reachable: still not credentials', { gh_auth: 'timeout' }, undefined, 'read_specific'],
-    ['gh auth status says not logged in while the API answers', { gh_auth: 'fail' }, undefined, 'credentials'],
-    ['rate_limit 404 says nothing about reachability', { rate_limit: 404 }, undefined, 'read_specific'],
-    ['rate_limit 5xx', { rate_limit: 502 }, undefined, 'provider_unavailable'],
-    ['rate_limit 429', { rate_limit: 429 }, undefined, 'rate_limited'],
-    ['rate_limit exhausted', { rate_limit: 'exhausted' }, undefined, 'rate_limited'],
-    ['rate_limit 401', { rate_limit: 401 }, undefined, 'credentials'],
-    ['repo 404', { fail: { [R]: 404 } }, undefined, 'repo_not_accessible'],
-    ['repo 403 not accessible', { fail: { [R]: 403 } }, undefined, 'repo_not_accessible'],
-    ['repo 403 abuse detection waits', { fail: { [R]: '403-abuse' } }, undefined, 'rate_limited'],
-    ['repo 403 secondary rate limit waits', { fail: { [R]: '403-rate' } }, undefined, 'rate_limited'],
-    ['repo 403 SAML', { fail: { [R]: '403-saml' } }, undefined, 'sso_authorization'],
-    ['repo 5xx', { fail: { [R]: true } }, undefined, 'provider_unavailable'],
-    ['the failed read itself 401', {}, read('check-runs exit 1: HTTP 401'), 'credentials'],
-    ['the failed read 5xx', {}, read('check-runs exit 1: HTTP 502'), 'provider_unavailable'],
-    ['the failed read rate-limited', {}, read('check-runs exit 1: HTTP 403 (rate limit)'), 'provider_unavailable'],
-    ['the failed read 404 alone', {}, read('check-runs exit 1: HTTP 404'), 'read_specific'],
-  ]) assert.equal(diag(over, failures), want, why);
-});
-
-test('ASTF-175 negative control: the changed read approach is the SAME paginated read with explicit headers; a list missing its second page is never accepted as complete through it', async (t) => {
-  const check = greenWorld().check_runs[0];
-  const page1 = Array.from({ length: 100 }, (_, i) => ({ ...check, id: 1000 + i, name: `c${i}` }));
-  const c = child(t, { input: { mode: 'validate', read_approach: 'alternate' }, world: { raw: { [`repos/${REPO}/commits/${HEAD}/check-runs`]: [{ total_count: 150, check_runs: page1 }] } } });
-  const r = await c.run();
-  assert.equal(r.read_approach, 'alternate');
-  assert.ok(r.failures.some((f) => f.code === 'ci_unreadable' && /incomplete/.test(f.detail)), `one page of two is unreadable, never complete: ${JSON.stringify(r.failures)}`);
-  const cr = calls(c.worldFile).filter((a) => a[0] === 'api' && /check-runs/.test(a.at(-1)));
-  assert.ok(cr.length && cr.every((a) => a.includes('--paginate') && a.includes('--slurp') && a.includes('Accept: application/vnd.github+json') && a.includes('X-GitHub-Api-Version: 2022-11-28')), JSON.stringify(cr));
-  const n = child(t, { input: { mode: 'validate' } });
-  await n.run();
-  assert.ok(calls(n.worldFile).filter((a) => a[0] === 'api').every((a) => !a.includes('X-GitHub-Api-Version: 2022-11-28')), 'the normal read carries no extra headers');
-});
 
 test('CI (owner Q2): a COMPLETED red required check is prevented, naming the check; pending/in-progress CI waits; a re-run in progress waits, then green merges', async (t) => {
   // pure: a finished red check is hard whatever the advisory classification; a run still in progress always waits first
@@ -1463,27 +1415,21 @@ async function shippedOnGreenCi(t, tick) {
   const red = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code: 'ci_not_green', kind: 'pending', detail: 'failure' }] } : HELD));
   await runUntil(b.dir, red, () => journal(b.dir).ship_ready.T2);
   assert.deepEqual([journal(b.dir).ship_ready.T2.merge, journal(b.dir).ship_ready.T2.shipped], ['awaiting_owner_merge', false], 'red CI: the owner\'s hand-off, never SHIPPED');
+  // ASTF-175: a failed rules read is no longer the owner's hand-off: it is re-read (parked, paced) and resumes to SHIPPED once it reads
+  const u = await wave(t, [{ key: 'T4' }], { strategy: 'owner' });
+  let fixed = false;
+  const down = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: fixed ? [] : [{ code: 'rules_unreadable', kind: 'pending', detail: 'exit 1' }] } : HELD));
+  down.now = () => (clock += 60 * 60_000);
+  await runUntil(u.dir, down, () => validateRuns(u.dir) >= 3);
+  assert.deepEqual([journal(u.dir).ship_ready.T4, journal(u.dir).ci_recovery?.T4?.code], [undefined, 'provider_read_failed'], 'a failed read: re-read, never handed over');
+  fixed = true;
+  await runUntil(u.dir, down, () => journal(u.dir).ship_ready.T4);
+  assert.deepEqual([journal(u.dir).ship_ready.T4?.merge, journal(u.dir).ship_ready.T4?.shipped], ['awaiting_owner_merge', true], 'resumed by itself');
   for (const [code, shipped] of [['mergeable_state:unstable', false], ['mergeable_state:blocked', true]]) {
     const w = await wave(t, [{ key: 'T3' }], { strategy: 'owner' });
     const one = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code, kind: 'pending', detail: 'x' }] } : HELD));
     await runUntil(w.dir, one, () => journal(w.dir).ship_ready.T3);
     assert.equal(journal(w.dir).ship_ready.T3.shipped, shipped, `${code}: ${shipped ? 'an owner merge precondition only' : 'unproven assurance is never SHIPPED'}`);
-  }
-  // ASTF-175: a failed rules read is never a terminal hand-off: diagnosed unreachable it is the availability wait; diagnosed credentials it
-  // is a NAMED wait (external_prerequisite) re-read on the slow back-off, and once the read works the ticket is SHIPPED with no owner step
-  const credentials = { class: 'credentials', why: 'gh is not authenticated', signature: 'credentials|rules_unreadable:x', evidence: [] };
-  for (const [k, diag] of [['T4', { ...credentials, class: 'unreachable', signature: 'unreachable|x' }], ['T5', credentials]]) {
-    const u = await wave(t, [{ key: k }], { strategy: 'owner' });
-    let fixed = false;
-    const down = fakeDeps((input) => (input.mode === 'validate' ? (fixed ? { outcome: 'validated', failures: [] } : { outcome: 'validated', failures: [{ code: 'rules_unreadable', kind: 'pending', detail: 'exit 1' }], gh_diagnosis: diag }) : HELD));
-    down.now = () => (clock += 60 * 60_000);
-    await runUntil(u.dir, down, () => validateRuns(u.dir) >= 3);
-    const rec = journal(u.dir).ci_recovery?.[k];
-    assert.deepEqual([journal(u.dir).ship_ready[k], rec?.class, rec?.external_prerequisite?.class ?? null], [undefined, diag.class, diag.class === 'credentials' ? 'credentials' : null], `${diag.class}: re-read, never the owner's hand-off`);
-    if (diag.class === 'credentials') assert.match(rec.external_prerequisite.action, /authenticate gh/, 'the wait names the owner action');
-    fixed = true; // the read works again (credentials restored, provider back)
-    await runUntil(u.dir, down, () => journal(u.dir).ship_ready[k]);
-    assert.deepEqual([journal(u.dir).ship_ready[k]?.merge, journal(u.dir).ship_ready[k]?.shipped], ['awaiting_owner_merge', true], `${diag.class}: resumed to SHIPPED by itself`);
   }
 }
 

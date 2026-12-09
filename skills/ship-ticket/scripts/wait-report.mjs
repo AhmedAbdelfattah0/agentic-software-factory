@@ -22,10 +22,7 @@ const GUIDE = Object.freeze({
   base_sync: ['the base move is retried every tick; a lock whose holder died is taken over', 'check the remote and any process still holding the engine lock'],
   quiet_operation: ['it is left running: a live operation is cancelled only on a confirmed stall (no CPU, output or record moving), then retried', 'it may be legitimately slow; only if its process group does nothing but poll, stop it and the run settles it'],
   ci_external: ['the same head is re-read with back-off and diagnosed again on new evidence', 'clear the external cause on the CI host and re-run the checks'],
-  // ASTF-175: a provider (gh) read failed (the checks may be fine: nothing to re-run); the detail carries the diagnosis
-  github_unreadable: ['the failure was diagnosed: an unreachable or rate-limited provider is re-read with back-off until it answers; a failure of the read alone gets the normal read again and one changed approach', 'only if it persists: restore the connectivity or provider the detail names'],
-  // ASTF-175: a diagnosed external prerequisite (credentials, repository access, SSO, or an answer that stays unreadable): named, never terminal
-  external_prerequisite: ['the read is retried on a slow back-off; the run resumes by itself the moment it reads, with no step from you', 'do the action the detail names (it says what the diagnosis found)'],
+  provider_read_failed: ['the failed provider read is repeated with back-off; the ticket continues by itself when it reads (ASTF-175)', 'only if it persists: fix what the named read failure says (gh login, network, provider)'],
   delivery: ['the deployment, tracker closure and cleanup are read every tick', 'check the named deployment or cleanup on its host'],
   parked: ['the step is re-evaluated every tick', 'fix the named cause'],
 });
@@ -35,7 +32,7 @@ export function causeOf(t) {
   if (!t || typeof t !== 'object') return null;
   if (t.held === 'admission' && !t.parked) return { code: 'admission', detail: t.cause ?? null };
   if (typeof t.parked === 'string') {
-    const code = t.parked === 'ci_pending' && t.cause === 'ci_running' ? 'ci_running' : t.parked === 'ci_external' && ['github_unreadable', 'external_prerequisite'].includes(t.cause) ? t.cause : t.parked;
+    const code = t.parked === 'ci_pending' && t.cause === 'ci_running' ? 'ci_running' : t.parked === 'ci_external' && t.cause === 'provider_read_failed' ? t.cause : t.parked;
     return { code, detail: t.reason ?? t.leg ?? t.cause ?? null };
   }
   if (t.waiting === 'ci_runs_in_progress') return { code: t.cause ?? 'ci_pending', detail: t.reason ?? null };

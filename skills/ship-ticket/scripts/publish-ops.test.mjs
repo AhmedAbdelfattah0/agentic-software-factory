@@ -106,14 +106,14 @@ if (c1 === 'pr' && c2 === 'merge') { log({ kind: 'gh:merge', argv: a }); process
 // world built per call from greenWorld with the LIVE head of the PR the call names (its number, or a head sha in the path), the base tip
 // (refs/heads/main) and their merge base, the stored PR number and this repository. Its CI is reported but EMPTY (no check run, no workflow
 // run: never green), so an Owner Merge validation settles for real (the owner's hand-off, never SHIPPED); \`pub.ci_green\` keeps greenWorld's CI
-if (c1 === 'api' || c1 === 'auth') {
+if (c1 === 'api') {
   const g = (args) => (spawnSync(${JSON.stringify(realGit)}, ['--git-dir', path.join(W, 'remote.git'), ...args], { encoding: 'utf8' }).stdout || '').trim();
   const p = a[a.length - 1], prsNow = st.prs.map((x) => ({ ...x, live: g(['rev-parse', '--verify', '--quiet', 'refs/heads/' + x.headRefName]) }));
   const n = /\\/pulls\\/(\\d+)/.exec(p), shas = p.match(/[0-9a-f]{40}/g) || [];
   const pr = (n && prsNow.find((x) => x.number === Number(n[1]))) || prsNow.find((x) => x.live && shas.includes(x.live)) || prsNow[0];
   const base = g(['rev-parse', 'refs/heads/main']), head = (pr && pr.live) || base, mb = g(['merge-base', base, head]);
   import(${JSON.stringify(GH_HELPER_URL)}).then(({ greenWorld, fakeGh, HEAD, BASE, MB, REPO }) => {
-    let Wd = greenWorld(pub.ci_green ? {} : { check_runs: [], runs: [], jobs: {} });
+    let Wd = greenWorld({ ...(pub.ci_green ? {} : { check_runs: [], runs: [], jobs: {} }), ...(pub.gh_world || {}) }); // \`gh_world\`: world overrides (ASTF-175)
     Wd = JSON.parse(JSON.stringify(Wd).split(HEAD).join(head).split(BASE).join(base).split(MB).join(mb).split(REPO).join('acme/widget'));
     Wd.pr.number = pr ? pr.number : 0; Wd.pr.head.ref = pr ? pr.headRefName : 'none';
     const lw = path.join(W, 'gh-api-world.' + process.pid + '.json'); fs.writeFileSync(lw, JSON.stringify(Wd));
@@ -1783,6 +1783,29 @@ for (const [label, config, github] of [['named base (unpinned)', { base: 'main' 
     assert.equal(calls.filter((c) => c === 'pr create').length, 1, 'one create attempt');
   });
 }
+
+// ------------------------------------------------------------------------------------------------- ASTF-175: a failed read releases the slot
+
+test('ASTF-175: a failed provider read (the rules read fails), alone or BESIDE a CI run still in progress, is the parked re-read wait: with ONE slot, independent T2 is built while T1 still waits; never a hand-off', { skip: SKIP, timeout: 300000 }, async (t) => {
+  for (const running of [false, true]) {
+    const w = pubWorld(t, { keys: ['T1', 'T2'], slots: 1, pub: { gh_world: { fail: { 'repos/acme/widget/rules/branches/': true }, ...(running ? { runs: [{ id: 900, run_attempt: 1, status: 'in_progress' }] } : {}) } } });
+    let t2 = { state: 'waiting_owner', reason: 'owner_stop' };
+    const over = { readTicket: (x) => (x.key === 'T1' ? { state: 'ship_ready', reason: 'ship_ready' } : t2) };
+    const step = async () => { await waitLive(w.dir); const r = await tick(opts(w.dir), worldDeps(w.dir, over)); await waitLive(w.dir); return r; };
+    const ops = (k) => Object.values(journal(w.dir).ops).filter((o) => o.ticket === k).length;
+    await step();
+    t2 = { state: 'pending', reason: 'resumable' }; // T2 (independent) is ready from now on
+    let last = null;
+    for (let i = 0; i < 40 && ops('T2') === 0; i++) {
+      last = (await step()).out;
+      assert.equal(journal(w.dir).ship_ready.T1, undefined, `a failed read is never a hand-off: ${JSON.stringify(journal(w.dir).ship_ready.T1)}`);
+    }
+    assert.ok(ops('T2') > 0, `T2 took the slot T1's wait released (running: ${running}): ${JSON.stringify(last)}`);
+    assert.deepEqual([journal(w.dir).ship_ready.T1, journal(w.dir).ci_recovery?.T1?.code], [undefined, 'provider_read_failed'], JSON.stringify(journal(w.dir).ci_recovery));
+    const v = Object.values(journal(w.dir).ops).filter((o) => o.ticket === 'T1' && o.op === 'merge.validate' && o.state === 'recorded').at(-1);
+    assert.ok(['rules_unreadable', ...(running ? ['ci_runs_in_progress'] : [])].every((c) => v.result.failures.some((f) => f.code === c)), `the causes were present: ${JSON.stringify(v.result.failures)}`);
+  }
+});
 
 // ------------------------------------------------------------------------------------------------- ASTF-143: the slot until SHIPPED
 

@@ -26,20 +26,7 @@ test('ASTF-198: a live process alone is not progress: a quiet operation is named
 test('ASTF-198: the causes a tick states: unconcluded CI keeps its own name, a slot or dependency hold is not a wait of this ticket', () => {
   assert.equal(causeOf({ waiting: 'ci_runs_in_progress', cause: 'ci_running' }).code, 'ci_running');
   assert.equal(causeOf({ parked: 'ci_pending', cause: 'ci_running' }).code, 'ci_running');
-  // ASTF-175: a failed provider read is named for itself (its guidance never says "re-run the checks"); a diagnosed external red stays ci_external
-  assert.equal(causeOf({ parked: 'ci_external', cause: 'github_unreadable', reason: 'x' }).code, 'github_unreadable');
-  assert.equal(causeOf({ parked: 'ci_external', cause: 'ci_external' }).code, 'ci_external');
-  const w = {};
-  see(w, 0, { cause: causeOf({ parked: 'ci_external', cause: 'github_unreadable', reason: 'the gh call failed (HTTP 502)' }) });
-  const r = see(w, 30);
-  assert.deepEqual([r.cause, r.detail], ['github_unreadable', 'the gh call failed (HTTP 502)']);
-  assert.ok(!/re-run the checks/.test(r.next_action), r.next_action);
-  // ASTF-175: a diagnosed external prerequisite is a named wait, never a terminal hand-off
-  const x = {};
-  see(x, 0, { cause: causeOf({ parked: 'ci_external', cause: 'external_prerequisite', reason: 'credentials: authenticate gh' }) });
-  const e = see(x, 30);
-  assert.deepEqual([e.cause, e.detail], ['external_prerequisite', 'credentials: authenticate gh']);
-  assert.match(e.recovery, /resumes by itself/);
+  assert.equal(causeOf({ parked: 'ci_external', cause: 'provider_read_failed', reason: 'pr_unreadable: exit 1' }).code, 'provider_read_failed', 'ASTF-175: a failed read is never told to re-run the checks');
   assert.equal(causeOf({ waiting: 'base_conflict_deviation', code: 'lock_held' }).code, 'base_sync');
   assert.equal(causeOf({ held: 'admission' }).code, 'admission');
   assert.equal(causeOf({ held: 'held_slot' }), null);

@@ -91,18 +91,8 @@ export function fakeGh(worldFile) {
       save();
       return { status: 0, stdout: '', stderr: '' };
     }
-    // ASTF-175: the diagnosis reads (merge-ops diagnoseGh): `gh_auth: 'fail' | 'timeout'`; `rate_limit: 'down' | 'timeout' | 'exhausted' | <HTTP code>`
-    if (args[0] === 'auth' && args[1] === 'status') return W.gh_auth === 'fail' ? fail(1, 'You are not logged into any GitHub hosts. To log in, run: gh auth login')
-      : W.gh_auth === 'timeout' ? { status: null, stdout: '', stderr: '', timedOut: true, signal: 'SIGKILL' } : { status: 0, stdout: '', stderr: 'github.com: Logged in' };
     if (args[0] !== 'api') return fail(2, 'fake gh: unsupported');
     const path = args.at(-1), pages = args.includes('--slurp');
-    if (path === 'rate_limit') {
-      if (W.rate_limit === 'timeout') return { status: null, stdout: '', stderr: '', timedOut: true, signal: 'SIGKILL' };
-      if (W.rate_limit === 'down') return fail(1, 'dial tcp: lookup api.github.com: no such host');
-      if (Number.isInteger(W.rate_limit)) return fail(1, `gh: ${W.rate_limit === 429 ? 'API rate limit exceeded' : 'error'} (HTTP ${W.rate_limit})`);
-      const core = { limit: 5000, remaining: W.rate_limit === 'exhausted' ? 0 : 4999, reset: 1 };
-      return ok({ resources: { core }, rate: core });
-    }
     { const raw = Object.entries(W.raw ?? {}).find(([p]) => path.startsWith(p)); if (raw) return ok(raw[1]); } // a verbatim (possibly malformed) 200 body
     const f = Object.entries(W.fail ?? {}).find(([p]) => path.startsWith(p))?.[1];
     if (f === 'timeout') return { status: null, stdout: '', stderr: '', timedOut: true, signal: 'SIGKILL' };
