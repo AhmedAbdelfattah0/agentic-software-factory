@@ -1415,7 +1415,62 @@ async function shippedOnGreenCi(t, tick) {
   const red = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code: 'ci_not_green', kind: 'pending', detail: 'failure' }] } : HELD));
   await runUntil(b.dir, red, () => journal(b.dir).ship_ready.T2);
   assert.deepEqual([journal(b.dir).ship_ready.T2.merge, journal(b.dir).ship_ready.T2.shipped], ['awaiting_owner_merge', false], 'red CI: the owner\'s hand-off, never SHIPPED');
-  for (const [code, shipped] of [['rules_unreadable', false], ['mergeable_state:unstable', false], ['mergeable_state:blocked', true]]) {
+  // ASTF-175: a failed rules read is no longer the owner's hand-off: it is re-read (parked, paced) and resumes to SHIPPED once it reads
+  const u = await wave(t, [{ key: 'T4' }], { strategy: 'owner' });
+  let fixed = false;
+  const down = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: fixed ? [] : [{ code: 'rules_unreadable', kind: 'pending', detail: 'exit 1' }] } : HELD));
+  down.now = () => (clock += 60 * 60_000);
+  await runUntil(u.dir, down, () => validateRuns(u.dir) >= 3);
+  assert.deepEqual([journal(u.dir).ship_ready.T4, journal(u.dir).ci_recovery?.T4?.code], [undefined, 'provider_read_failed'], 'a failed read: re-read, never handed over');
+  fixed = true;
+  await runUntil(u.dir, down, () => journal(u.dir).ship_ready.T4);
+  assert.deepEqual([journal(u.dir).ship_ready.T4?.merge, journal(u.dir).ship_ready.T4?.shipped], ['awaiting_owner_merge', true], 'resumed by itself');
+  // ASTF-175: the wait's reason is STABLE (head and codes; the raw answers stay in the validation records), so a read failing with varying
+  // text is one persistent wait; an interrupted validation (nothing_ran) waits the same way; a CORRECTED head's failed non-CI read waits too
+  const varying = await wave(t, [{ key: 'T6' }], { strategy: 'owner' });
+  let k = 0;
+  const flip = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code: 'rules_unreadable', kind: 'pending', detail: ++k % 2 ? 'exit 1: HTTP 401' : 'timeout' }] } : HELD));
+  flip.now = () => (clock += 60 * 60_000);
+  const reasons = new Set();
+  for (let i = 0; i < 12 && validateRuns(varying.dir) < 4; i++) { await tick(opts(varying.dir), deps(varying.dir, flip)); if (journal(varying.dir).ci_recovery?.T6) reasons.add(journal(varying.dir).ci_recovery.T6.reason); }
+  assert.ok(validateRuns(varying.dir) >= 4 && reasons.size === 1, `one stable reason across varying raw details: ${[...reasons]}`);
+  const vrec = Object.values(journal(varying.dir).ops).filter((o) => o.op === 'merge.validate' && o.state === 'recorded').map((o) => o.result.failures[0].detail);
+  assert.ok(vrec.includes('timeout') && vrec.includes('exit 1: HTTP 401'), `the raw answers are in the validation records: ${vrec}`);
+  const lost = await wave(t, [{ key: 'T7' }], { strategy: 'owner' });
+  let runsSeen = 0;
+  const dying = fakeDeps((input) => (input.mode === 'validate' ? (++runsSeen <= 2 ? null : { outcome: 'validated', failures: [] }) : HELD)); // null: the child died, no result
+  dying.now = () => (clock += 60 * 60_000);
+  await runUntil(lost.dir, dying, () => journal(lost.dir).ship_ready.T7);
+  assert.deepEqual([journal(lost.dir).ship_ready.T7?.shipped, journal(lost.dir).ci_recovery?.T7?.code], [true, 'provider_read_failed'], 'a validation that did not run is read again, never handed over');
+  const cor = await wave(t, [{ key: 'T8' }], { strategy: 'owner' });
+  let corFixed = false;
+  const corDeps = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: corFixed ? [] : [{ code: 'rules_unreadable', kind: 'pending', detail: 'exit 1' }] } : HELD));
+  corDeps.now = () => (clock += 60 * 60_000);
+  await tick(opts(cor.dir), deps(cor.dir, corDeps));
+  const Jc = journal(cor.dir); // the head is a CORRECTED one (a recorded CI correction of this ticket)
+  Jc.ops['rtest:T8:ci.deviate:x'] = { op_id: 'rtest:T8:ci.deviate:x', ticket: 'T8', op: 'ci.deviate', gen: 'x', kind: 'agent', state: 'recorded', result: { outcome: 'recorded' } };
+  writeFileSync(journalFile(cor.dir), JSON.stringify(Jc));
+  await runUntil(cor.dir, corDeps, () => validateRuns(cor.dir) >= 3);
+  assert.deepEqual([journal(cor.dir).ship_ready.T8, journal(cor.dir).ci_recovery?.T8?.code], [undefined, 'provider_read_failed'], 'a corrected head\'s failed rules read waits');
+  corFixed = true;
+  await runUntil(cor.dir, corDeps, () => journal(cor.dir).ship_ready.T8);
+  assert.equal(journal(cor.dir).ship_ready.T8?.shipped, true, 'and resumes by itself');
+  // negative controls: a hard red beside a failed read goes to CI recovery; an authority failure beside one is never hidden behind the wait
+  const hr = await wave(t, [{ key: 'T9' }], { strategy: 'owner' });
+  const redDeps = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code: 'ci_failed', kind: 'hard', detail: 'test' }, { code: 'rules_unreadable', kind: 'pending', detail: 'exit 1' }] } : HELD));
+  redDeps.now = () => (clock += 60 * 60_000);
+  const diagnoses = () => Object.values(journal(hr.dir).ops).filter((o) => o.ticket === 'T9' && o.op === 'ci.diagnose');
+  await runUntil(hr.dir, redDeps, () => diagnoses().length > 0);
+  // the diagnosis op's intent is the proof (this fake launcher serves merge children only, so the agent launch itself is not exercised here)
+  assert.deepEqual([diagnoses().length, journal(hr.dir).ci_recovery?.T9?.code ?? null, journal(hr.dir).ship_ready.T9],
+    [1, null, undefined], 'a red head beside a failed read reaches CI recovery\'s diagnosis of the red, never the read wait');
+  assert.equal(diagnoses()[0].evidence_op, Object.values(journal(hr.dir).ops).filter((o) => o.ticket === 'T9' && o.op === 'merge.validate').at(-1).op_id, 'diagnosing the red validation');
+  const auth = await wave(t, [{ key: 'T10' }], { strategy: 'owner' });
+  const authDeps = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code: 'deploy_coupling_undetermined', kind: 'authority', detail: 'x' }, { code: 'rules_unreadable', kind: 'pending', detail: 'exit 1' }] } : HELD));
+  await runUntil(auth.dir, authDeps, () => journal(auth.dir).ship_ready.T10);
+  const ar = journal(auth.dir).ship_ready.T10;
+  assert.ok(ar?.shipped === false && ar.validation.failures.some((f) => f.code === 'deploy_coupling_undetermined'), `the authority failure is the owner's, not hidden: ${JSON.stringify(ar)}`);
+  for (const [code, shipped] of [['mergeable_state:unstable', false], ['mergeable_state:blocked', true]]) {
     const w = await wave(t, [{ key: 'T3' }], { strategy: 'owner' });
     const one = fakeDeps((input) => (input.mode === 'validate' ? { outcome: 'validated', failures: [{ code, kind: 'pending', detail: 'x' }] } : HELD));
     await runUntil(w.dir, one, () => journal(w.dir).ship_ready.T3);

@@ -304,8 +304,8 @@ export function prFailures(pr, cmp, input, S) {
 
 /** ASTF-198: the back-off steps of an unconcluded CI re-read (1, then 2 minutes). */
 const CI_RECHECK_STEPS = 2;
-/** ASTF-175: unreadable CI answers re-read before the owner is told (an answer that arrived but cannot be parsed). */
-const CI_UNREADABLE_READS = 8;
+/** ASTF-175: the validation failures that are a failed provider read (re-read with back-off, never handed to the owner). */
+const PROVIDER_READ_FAILURES = new Set(['pr_unreadable', 'merge_base_unreadable', 'rules_unreadable', 'base_tip_unreadable', 'ci_unreadable', 'ci_status_unreadable', 'deploy_coupling_unreadable', 'repo_settings_unreadable']);
 
 /**
  * CI: green only for a valid snapshot of the exact head that classifies no_failure_observed, with no workflow run of the head
@@ -1300,6 +1300,20 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     // ASTF-156: a TERMINAL refusal (a closed PR, a moved head, a moved base: any hard failure that is neither CI's red nor the owner's
     // merge precondition) is the owner's hand-off at once, before EITHER CI wait (a run in progress, a corrected head's pending CI)
     if (v.state === 'recorded' && !hardRed(failures, true) && (failures ?? []).some((f) => f?.kind === 'hard' && f.code !== 'ci_failed' && !OWNER_MERGE_PRECONDITIONS.has(f.code))) return handoff();
+    // ASTF-175 (PO 2026-12-09): a failed provider read, or a validation that did not run (`nothing_ran`), is no evidence either way: when every
+    // failure that is not the owner's own merge precondition is a wait and one is a failed read, the validation is read again with the existing
+    // provider back-off: no count bound, never handed to the owner, parked (the slot is released, independent tickets continue), resumed by
+    // itself once the read works. Before the CI-in-progress wait, so an active run beside it cannot keep the slot. A corrected head's failed CI
+    // reads keep its own CI wait below; its other failed reads wait here. The reason is stable (head and codes): the raw answers are in the
+    // latest validation record, so a read failing with varying text is still reported as one persistent wait.
+    const corrected = Object.values(J.doc.ops).some((o) => o.ticket === key && o.op === CORRECT_OP && o.result?.outcome === 'recorded');
+    const rest = (failures ?? []).filter((f) => !OWNER_MERGE_PRECONDITIONS.has(f?.code)), reads = rest.filter((f) => PROVIDER_READ_FAILURES.has(f?.code));
+    const notRun = v.state === 'recorded' && v.result?.outcome === 'nothing_ran';
+    if (notRun || (v.state === 'recorded' && reads.length && rest.every((f) => f?.kind === 'pending') && (!corrected || reads.some((f) => !CI_PENDING.has(f.code)))))
+      return pacedRecheck(J, ctx, key, pub.head_sha, { code: 'provider_read_failed', parked: 'ci_external',
+        reason: notRun ? `the validation of head ${pub.head_sha} did not run (no result recorded); run again with back-off`
+          : `the provider reads of head ${pub.head_sha} failed (${[...new Set(reads.map((f) => f.code))].sort().join(', ')}); waiting on ${[...new Set(rest.map((f) => f.code))].sort().join(', ')}; read again with back-off (the raw answers are in the latest validation record)` },
+        async () => ({ validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate') }));
     if (v.state === 'recorded' && failures?.some((f) => f?.code === 'ci_runs_in_progress'))
       // ASTF-198: re-read with back-off (never a new validation every tick), short-capped so a green run is seen within minutes
       // Not `parked`: CI verification runs inside the task slot until SHIPPED (PO 2026-12-03)
@@ -1323,18 +1337,8 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     if (hardRed(failures, true)) return recover(v, revalidate);
     // a CORRECTED head whose CI is still pending, unreadable or incomplete stays in paced validation (never the owner's hand-off of a head
     // the Factory itself just produced); an ordinary head keeps the pre-existing hand-off (ASTF-143)
-    const corrected = Object.values(J.doc.ops).some((o) => o.ticket === key && o.op === CORRECT_OP && o.result?.outcome === 'recorded');
     const unsettled = (failures ?? []).filter((f) => f?.kind === 'pending' && CI_PENDING.has(f.code));
     if ((corrected && unsettled.length)) return pacedRecheck(J, ctx, key, pub.head_sha, { code: v.result?.ci_active === true ? 'ci_running' : 'ci_pending', parked: 'ci_pending', reason: `CI of the corrected head ${pub.head_sha} has not concluded (${unsettled.map((f) => f.code).join(', ')}). Nothing is cancelled or re-requested: check it on the host; the run re-reads it by itself` }, revalidate);
-    // ASTF-175 (ASTF-168 host entry, BRD 17.3, 24.6): an answer the Factory received but cannot parse is no evidence either way, so on an ordinary head it
-    // is re-read with back-off (named for what it is, parked `ci_external`; never pending, never delivery) up to CI_UNREADABLE_READS times in all; if it
-    // never becomes readable the owner is told (the hand-off below, naming it). A gh call that itself failed (exit, timeout, rate limit) and a genuinely
-    // not-green CI keep the ASTF-143 hand-off at once.
-    const parseFail = (f) => (f?.code === 'ci_unreadable' || f?.code === 'ci_status_unreadable') && !/\b(exit|timeout)\b/.test(String(f.detail ?? ''));
-    const unread = (fs) => (fs ?? []).length > 0 && fs.every(parseFail); // ONLY unparsable answers: a failed gh call or a not-green CI beside one hands off at once
-    const unreadReads = vOps.filter((o) => o.state === 'recorded' && unread((o.result?.failures ?? []).filter((f) => f?.kind === 'pending' && CI_PENDING.has(f.code)))).length;
-    if (unread(unsettled) && unreadReads < CI_UNREADABLE_READS) return pacedRecheck(J, ctx, key, pub.head_sha, { code: 'ci_unreadable', parked: 'ci_external', maxStep: CI_RECHECK_STEPS,
-      reason: `the CI status of head ${pub.head_sha} came back unreadable (${unsettled.filter((f) => f.code.includes('unreadable')).map((f) => f.detail).join('; ')}); it is read again, and the owner is told after ${CI_UNREADABLE_READS} unreadable reads` }, revalidate);
     return handoff();
   }
   const cov = coverage(ctx.manifest, t, S);
