@@ -383,6 +383,9 @@ test('Owner Merge + publication: adopt the SHIP commit, push it once (non-force)
   assert.deepEqual(J.blocked, {});
   const P = J.ship_ready.T1;
   assert.equal(P.merge, 'awaiting_owner_merge');
+  // ASTF-175: the validation really read the PR (no read failure) and holds the owner's hand-off for the one real cause: no CI reported
+  const fcodes = (P.validation?.failures ?? []).map((f) => f.code);
+  assert.ok(P.shipped === false && !fcodes.some((c) => /_unreadable$/.test(c)) && fcodes.some((c) => ['ci_not_green', 'required_check_missing'].includes(c)), `the PR was read; the missing CI is the cause: ${JSON.stringify(P.validation)}`);
   assert.equal(P.publication.commit, w.commit);
   assert.deepEqual(P.publication.pushed, { remote: 'origin', ref: 'refs/heads/feat/T1', oid: w.commit });
   assert.equal(P.publication.pr.number, 100);
@@ -1805,6 +1808,7 @@ async function slotUntilShipped(t, tk) {
       shipped = true;
       // this world's fake gh cannot show green CI, so the hand-off is recorded without SHIPPED (merge-ops.test.mjs covers SHIPPED)
       assert.deepEqual([rec.merge, rec.shipped], ['awaiting_owner_merge', false], `the Owner Merge hand-off record: ${JSON.stringify(rec.validation)}`);
+      assert.ok(!(rec.validation?.failures ?? []).some((f) => /_unreadable$/.test(f.code)) && rec.validation.failures.some((f) => ['ci_not_green', 'required_check_missing'].includes(f.code)), `the PR was read; no CI is the cause: ${JSON.stringify(rec.validation)}`);
       assert.ok(ops('T2') > 0, `the slot released by the record goes to ready T2 in the same tick: ${JSON.stringify(r.out)}`);
     } else {
       assert.deepEqual([r.out.slots.held_by, r.out.held?.T2, ops('T2')], [['T1'], 'held_slot', 0], `T1 publishes inside its slot; T2 waits: ${JSON.stringify(r.out)}`);

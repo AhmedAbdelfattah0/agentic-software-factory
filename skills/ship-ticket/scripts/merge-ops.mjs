@@ -304,33 +304,51 @@ export function prFailures(pr, cmp, input, S) {
 
 /** ASTF-198: the back-off steps of an unconcluded CI re-read (1, then 2 minutes). */
 const CI_RECHECK_STEPS = 2;
+/** ASTF-175: the slow back-off step of a named external-prerequisite wait (HOLD_RETRY_BASE_MS * 2^3: 8 minutes between reads). */
+const PREREQUISITE_RECHECK_STEPS = 4;
 /** ASTF-175: the validation failures that are a failed provider (gh) read: diagnosed (diagnoseGh) and routed, never a bare hand-off. */
 const GH_READ_FAILURES = new Set(['pr_unreadable', 'merge_base_unreadable', 'rules_unreadable', 'base_tip_unreadable', 'ci_unreadable', 'ci_status_unreadable', 'deploy_coupling_unreadable', 'repo_settings_unreadable']);
 
 const ghReadFailure = (f) => f?.kind === 'pending' && GH_READ_FAILURES.has(f.code);
 /**
- * ASTF-175 (PO 2026-12-09): the deterministic diagnosis of a failed provider read, by read-only gh calls through the same runner:
- * `gh auth status` fails -> credentials; the API's rate_limit read fails (exit, timeout) -> unreachable; it reads 0 remaining ->
- * rate_limited; the repository read is refused (404, a 403 that is not a rate limit) -> repo_not_accessible; else the provider is
- * reachable and gh authenticated: a timeout, rate limit or 5xx of the failed read itself -> provider_unavailable, anything else
- * (an unparsable or malformed answer, a 401/404 of this endpoint alone) -> read_specific. The signature is the class and the shape of
- * the failed reads (shas and long numbers elided): the supervisor's ladder compares it. -> { class, why, signature, evidence }.
+ * ASTF-175 (PO 2026-12-09): the deterministic diagnosis of a failed provider read, by read-only gh calls through the same runner, the
+ * network-independent question last. (1) The API's rate_limit read: a timeout or an exit with no HTTP status -> unreachable; 5xx ->
+ * provider_unavailable; 429, a rate-limit text or 0 remaining -> rate_limited; 401 -> credentials; any other 4xx answers nothing
+ * about reachability and falls through. (2) The repository read: the same guards; 404, or a 403 "not accessible" -> repo_not_accessible;
+ * a 403 of a rate limit, abuse detection or secondary limit -> rate_limited; a SAML 403 -> sso_authorization. (3) A 401 of the failed read
+ * itself -> credentials. (4) `gh auth status` failing on a definite "not logged in" (never a timeout or a bare exit, which need the network)
+ * while the API answered -> credentials. (5) A timeout, rate limit or 5xx of the failed read -> provider_unavailable; anything else (an
+ * unparsable or malformed answer, a 404 of this endpoint alone) -> read_specific. The signature is the class and the shape of the failed
+ * reads (shas and long numbers elided): the supervisor's ladder compares it. -> { class, why, signature, evidence }.
  */
 export function diagnoseGh(gh, repo, failures, evidence = []) {
   const reads = failures.filter(ghReadFailure);
   const shape = (d) => String(d ?? '').replace(/\b[0-9a-f]{40}\b/g, '<sha>').replace(/\b\d{5,}\b/g, '<n>');
   const out = (cls, why) => ({ class: cls, why, signature: `${cls}|${reads.map((f) => `${f.code}:${shape(f.detail)}`).sort().join(',')}`, evidence: evidence.slice(0, 5) });
-  const line = (r) => String(r.stderr ?? '').trim().split('\n')[0].slice(0, 200);
-  const auth = gh(['auth', 'status']);
-  if (auth.status !== 0) return out('credentials', `gh is not authenticated (gh auth status: ${auth.timedOut ? 'timeout' : line(auth) || `exit ${auth.status}`})`);
+  // a probe's answer -> a class, or null (it says nothing: fall through)
+  const probe = (r, what, text) => {
+    if (r.ok) return null;
+    const why = String(r.reason ?? ''), http = /\bHTTP (\d{3})\b/.exec(why)?.[1] ?? null, said = `${what}: ${why}${text ? ` (${text.split('\n')[0].slice(0, 120)})` : ''}`;
+    if (why === 'timeout' || (/^exit/.test(why) && !http)) return out('unreachable', `the provider API is not reachable (${said})`);
+    if (/^5/.test(http ?? '')) return out('provider_unavailable', `the provider answers a server error (${said})`);
+    if (http === '429' || /rate limit/i.test(why) || /rate limit|abuse detection|secondary rate/i.test(text ?? '')) return out('rate_limited', `the provider rate-limits gh (${said})`);
+    if (http === '401') return out('credentials', `the provider refuses gh's credentials (${said})`);
+    if (http === '403' && /SAML/i.test(text ?? '')) return out('sso_authorization', `the token is not authorized for the organization's SAML single sign-on (${said})`);
+    return null;
+  };
   const rl = readValidated(gh, 'rate_limit', 'rate_limit');
-  if (!rl.ok && /\bHTTP 401\b/.test(rl.reason ?? '')) return out('credentials', `the provider refuses gh's credentials (rate_limit: ${rl.reason})`);
-  if (!rl.ok && /^(timeout|exit)/.test(rl.reason ?? '')) return out('unreachable', `the provider API is not reachable (rate_limit: ${rl.reason})`);
+  const a = probe(rl, 'rate_limit', READS.last?.path === 'rate_limit' ? READS.last.response : '');
+  if (a) return a;
   if (rl.ok && rl.value.resources.core.remaining === 0) return out('rate_limited', 'the provider API rate limit is exhausted (rate_limit: 0 remaining)');
   const rp = readValidated(gh, 'repo', `repos/${repo}`);
-  if (!rp.ok && (rp.refused || (/\bHTTP (401|403|404)\b/.test(rp.reason ?? '') && !/rate limit/i.test(rp.reason ?? ''))))
-    return out('repo_not_accessible', `the authenticated gh account cannot read ${repo} (${rp.reason})`);
-  if (!rp.ok && /^(timeout|exit)/.test(rp.reason ?? '') && !/\bHTTP 4\d\d\b/.test(rp.reason ?? '')) return out('unreachable', `the provider API is not reachable (repos/${repo}: ${rp.reason})`);
+  const text = READS.last?.path === `repos/${repo}` ? READS.last.response : '';
+  const b = probe(rp, `repos/${repo}`, text);
+  if (b) return b;
+  if (!rp.ok && (rp.refused || /\bHTTP (403|404)\b/.test(rp.reason ?? ''))) return out('repo_not_accessible', `the authenticated gh account cannot read ${repo} (${rp.reason}${text ? `: ${text.split('\n')[0].slice(0, 120)}` : ''})`);
+  if (reads.some((f) => /\bHTTP 401\b/.test(String(f.detail ?? '')))) return out('credentials', 'the failed read was refused as unauthenticated (HTTP 401)');
+  const auth = gh(['auth', 'status']);
+  if (auth.status !== 0 && !auth.timedOut && /not logged in|gh auth login|authentication failed|token .*invalid/i.test(String(auth.stderr ?? '')))
+    return out('credentials', `gh is not logged in (gh auth status: ${String(auth.stderr ?? '').trim().split('\n')[0].slice(0, 160)})`);
   if (reads.some((f) => /\btimeout\b|rate limit|\bHTTP 5\d\d\b/i.test(String(f.detail ?? '')))) return out('provider_unavailable', 'gh is authenticated and the provider reachable; the failed read answered a timeout, a rate limit or a server error');
   return out('read_specific', `gh is authenticated, the provider reachable and ${repo} readable: the failure is this read's own`);
 }
@@ -519,12 +537,10 @@ export const ghRunner = (env = process.env) => (args, timeout = GH_READ_TIMEOUT_
  * an unavailable feature, so it WAITS like every other 403 (a rate limit, abuse detection, SAML enforcement) and a timeout.
  */
 function ghJson(gh, path, { pages = false } = {}) {
-  // ASTF-175: the changed read approach of the diagnosis ladder: a list as its one non-paginated page (ghList's completeness checks
-  // still apply, so a list beyond one page stays unreadable), a body with an explicit Accept header
-  const shape = READS.alternate ? (pages ? [] : ['-H', 'Accept: application/vnd.github+json']) : pages ? ['--paginate', '--slurp'] : [];
-  const r = gh(['api', ...shape, path]);
+  // ASTF-175: the changed read approach of the diagnosis ladder is the SAME read (same pagination, same completeness checks) with the
+  // API's explicit media type and version headers; nothing else changes, so it can never accept less evidence than the normal read
+  const r = gh(['api', ...(pages ? ['--paginate', '--slurp'] : []), ...(READS.alternate ? ALTERNATE_HEADERS : []), path]);
   READS.last = { path, response: String((r.status === 0 ? r.stdout : r.stderr) ?? '').trim().slice(0, 300) };
-  if (READS.alternate && pages && r.status === 0) { try { const v = JSON.parse(r.stdout); return { ok: true, value: [v] }; } catch { return { ok: false, reason: 'not_json' }; } }
   if (r.status !== 0) {
     const http = /\bHTTP (\d{3})\b/.exec(String(r.stderr ?? ''))?.[1] ?? null, limited = /rate limit/i.test(String(r.stderr ?? ''));
     return { ok: false, reason: r.timedOut ? 'timeout' : `exit ${r.status ?? r.error}${http ? `: HTTP ${http}` : ''}${limited ? ' (rate limit)' : ''}`,
@@ -616,6 +632,7 @@ export const PROVIDER_READS = Object.freeze({
  * (endpoint, reason, the first bytes of the raw answer), reset by runMerge for each run.
  */
 const READS = { alternate: false, last: null, failed: [] };
+const ALTERNATE_HEADERS = Object.freeze(['-H', 'Accept: application/vnd.github+json', '-H', 'X-GitHub-Api-Version: 2022-11-28']);
 /** THE read path: `name` must be registered. -> { ok, value } (a body) | { ok, items, pages } (a list) | { ok: false, reason, refused }. */
 function readValidated(gh, name, path) {
   READS.last = null;
@@ -1342,7 +1359,7 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     const v = vOps.at(-1) ?? null;
     if (!v) return { validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v`, 'validate') };
     const failures = v.result?.outcome === 'validated' && Array.isArray(v.result.failures) ? v.result.failures : null;
-    const handoff = (extra = {}) => write({ ...extra, merge: 'awaiting_owner_merge', shipped: failures !== null && failures.every((f) => OWNER_MERGE_PRECONDITIONS.has(f?.code)),
+    const handoff = () => write({ merge: 'awaiting_owner_merge', shipped: failures !== null && failures.every((f) => OWNER_MERGE_PRECONDITIONS.has(f?.code)),
       validation: failures !== null ? { failures } : `not validated: ${v.result?.outcome ?? 'unknown'}`, ...(Array.isArray(v.result?.deploy_obligations) ? { deploy_obligations: v.result.deploy_obligations } : {}) });
     if (v.state === 'recorded' && S?.config?.succession !== undefined && failures?.some((f) => f?.code === 'ci_failed') && drifted(failures.filter((f) => !OWNER_MERGE_PRECONDITIONS.has(f?.code))))
       return { parked: 'base_moved', op_id: v.op_id, reason: 'the base moved under a red head: the run follows it (routine base drift) before any CI correction' };
@@ -1368,44 +1385,50 @@ export async function mergeStep(J, ctx, t, S, published = null) {
     // fail closed: SHIPPED only when every remaining validation failure is one of the owner's own merge preconditions (approvals
     // branch rules still require, a base to update, the merge order, the merge method or queue); any other failure (CI not green,
     // an unstable state, a review or gate mismatch) is the owner's hand-off without SHIPPED; a failed provider read
-    // waits instead (ASTF-175, below)
+    // is diagnosed and waited for instead (ASTF-175, below)
     const revalidate = async () => ({ validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate') });
     if (hardRed(failures, true)) return recover(v, revalidate);
-    // a CORRECTED head whose CI is still pending, unreadable or incomplete stays in paced validation (never the owner's hand-off of a head
-    // the Factory itself just produced); an ordinary head keeps the pre-existing hand-off (ASTF-143) except for a failed provider read (below)
     const corrected = Object.values(J.doc.ops).some((o) => o.ticket === key && o.op === CORRECT_OP && o.result?.outcome === 'recorded');
     const unsettled = (failures ?? []).filter((f) => f?.kind === 'pending' && CI_PENDING.has(f.code));
-    if ((corrected && unsettled.length)) return pacedRecheck(J, ctx, key, pub.head_sha, { code: v.result?.ci_active === true ? 'ci_running' : 'ci_pending', parked: 'ci_pending', reason: `CI of the corrected head ${pub.head_sha} has not concluded (${unsettled.map((f) => f.code).join(', ')}). Nothing is cancelled or re-requested: check it on the host; the run re-reads it by itself` }, revalidate);
-    // ASTF-175 (PO 2026-12-09, BRD 17.3, 17.4, 24.6): a provider read that failed is no evidence either way. On an ordinary head, when it is an
-    // unreadable CI reading, or every failure that is not the owner's own merge precondition is such a failed read, the child's diagnosis
-    // (diagnoseGh) routes it, never a bare HTTP code:
-    // - credentials / repo_not_accessible: a genuine external prerequisite: the owner's hand-off at once, NAMED (what the owner must do);
-    // - unreachable / rate_limited / provider_unavailable: waiting for a capability (availability recovery): re-read with back-off, no count
-    //   bound, the diagnosis in the wait; the ticket continues by itself when the reads succeed;
+    // ASTF-175 (PO 2026-12-09, BRD 17.3, 17.4, 24.6): a provider read that failed is no evidence either way and never a terminal hand-off.
+    // When every failure that is not the owner's own merge precondition is a wait (`pending`) and one is a failed read, on any head
+    // (ordinary or corrected), the child's diagnosis (diagnoseGh) routes it. Every route is a paced re-read (pacedRecheck) that resumes by
+    // itself the moment the reads work:
+    // - unreachable / rate_limited / provider_unavailable: the availability wait (cause github_unreadable, the diagnosis in the reason);
+    // - credentials / repo_not_accessible / sso_authorization, and a read_specific ladder that is exhausted: a NAMED wait the owner sees
+    //   (cause external_prerequisite: the owner action and the diagnosis), re-read on a slow back-off, so restored access resumes the run
+    //   with no owner step;
     // - read_specific (reachable, authenticated, this read's own failure): a finite approach ladder, not a counter: the normal read again,
-    //   then on the same signature ONE changed approach (the child's `alternate` read), then, still the same signature, the hand-off NAMED
-    //   with the evidence. A changed signature is progress and restarts the ladder. Position and signature are telemetry fields of
-    //   ci_recovery[key]; its `checks` count is telemetry only. A genuinely not-green or red CI is unchanged.
+    //   then ONE changed approach (the same read with explicit API headers), then the named wait with the evidence. Progress is a signature
+    //   never seen for this head (a bounded `seen` list): alternating known signatures advance the ladder.
+    // Ladder position, signatures and evidence are telemetry fields of ci_recovery[key]; its `checks` count is telemetry only. Hard (red)
+    // and authority failures keep their handling above and below.
     const rest = (failures ?? []).filter((f) => !OWNER_MERGE_PRECONDITIONS.has(f?.code));
-    const reads = rest.filter(ghReadFailure);
-    if (reads.length && (unsettled.some(ghReadFailure) || rest.every(ghReadFailure))) {
+    if (rest.length && rest.every((f) => f?.kind === 'pending') && rest.some(ghReadFailure)) {
+      const reads = rest.filter(ghReadFailure);
       const d = isObj(v.result?.gh_diagnosis) ? v.result.gh_diagnosis : { class: 'unreachable', why: 'no diagnosis was recorded', signature: 'undiagnosed', evidence: [] };
-      const named = (action) => handoff({ external_prerequisite: { class: d.class, action, diagnosis: d.why, signature: d.signature, evidence: d.evidence ?? [] } });
-      if (d.class === 'credentials') return named('authenticate gh for the provider (gh auth login, or renew the token the run uses); the run re-validates by itself afterwards');
-      if (d.class === 'repo_not_accessible') return named(`grant the authenticated gh account read access to ${pub.repo} (or correct the remote)`);
-      const rec0 = J.doc.ci_recovery?.[key];
-      const same = rec0?.head === pub.head_sha && rec0?.code === 'github_unreadable' && rec0?.signature === d.signature;
-      const step = d.class !== 'read_specific' ? 0 : rec0?.ladder_op === v.op_id ? rec0.ladder : same ? (rec0.ladder ?? 0) + 1 : 1;
-      if (step >= 3) return named(`the provider's answer to ${[...new Set((d.evidence ?? []).map((e) => e.endpoint))].join(', ') || 'the read'} stayed unreadable through the normal read and one changed read approach, while gh is authenticated and the provider reachable: check that endpoint's answer on the provider`);
-      const approach = step === 2 ? 'alternate' : 'normal';
+      const all = (J.doc.ci_recovery ??= {}), rec0 = all[key]?.head === pub.head_sha && all[key]?.code === 'github_unreadable' ? all[key] : null;
+      const seen = rec0?.seen ?? [], fresh = !seen.includes(d.signature);
+      const ladder = d.class !== 'read_specific' ? (rec0?.ladder ?? 0) : rec0?.ladder_op === v.op_id ? rec0.ladder : fresh ? 1 : (rec0?.ladder ?? 0) + 1;
+      const endpoints = [...new Set((d.evidence ?? []).map((e) => e?.endpoint).filter(Boolean))].join(', ') || reads.map((f) => f.code).join(', ');
+      const ACTIONS = { credentials: 'authenticate gh for the provider (gh auth login, or renew the token the run uses)', repo_not_accessible: `grant the authenticated gh account read access to ${pub.repo} (or correct the remote)`,
+        sso_authorization: 'authorize the token for the organization\'s SAML single sign-on' };
+      const action = ACTIONS[d.class] ?? (d.class === 'read_specific' && ladder >= 3 ? `the provider's answer to ${endpoints} stays unreadable although gh is authenticated and the provider reachable (the normal read and one changed approach failed alike): check that endpoint's answer on the provider` : null);
+      const approach = d.class === 'read_specific' && ladder === 2 ? 'alternate' : 'normal';
       const reason = `${d.class}: ${d.why}; failed reads: ${reads.filter((f) => f.detail != null).map((f) => `${f.code} [${f.detail}]`).join('; ') || reads.map((f) => f.code).join(', ')}`
-        + (d.class === 'read_specific' ? `; next: ${approach === 'alternate' ? 'one changed read approach' : 'the normal read again'}` : '; waiting for the provider, read again with back-off');
-      const r = await pacedRecheck(J, ctx, key, pub.head_sha, { code: 'github_unreadable', parked: 'ci_external', maxStep: CI_RECHECK_STEPS, reason },
+        + (action ? `; the owner's action: ${action}; read again on a slow back-off, the run resumes by itself once it reads`
+          : d.class === 'read_specific' ? `; next: ${approach === 'alternate' ? 'one changed read approach' : 'the normal read again'}` : '; waiting for the provider, read again with back-off');
+      const fields = { class: d.class, signature: d.signature, ladder, ladder_op: v.op_id, approach, seen: d.class === 'read_specific' && fresh ? [...seen, d.signature].slice(-8) : seen,
+        ...(action ? { external_prerequisite: { class: d.class, action, diagnosis: d.why, signature: d.signature, evidence: d.evidence ?? [] } } : { external_prerequisite: null }) };
+      if (rec0) Object.assign(rec0, fields); // rides pacedRecheck's own commit, before any re-read is launched
+      const r = await pacedRecheck(J, ctx, key, pub.head_sha, { code: 'github_unreadable', parked: 'ci_external', maxStep: action ? PREREQUISITE_RECHECK_STEPS : CI_RECHECK_STEPS, reason },
         async () => ({ validating: await launchChild(VALIDATE_OP, `h${pub.head_sha}.v${vOps.length + 1}`, 'validate', approach === 'alternate' ? { read_approach: 'alternate' } : {}) }));
-      Object.assign(J.doc.ci_recovery[key], { class: d.class, signature: d.signature, ladder: step, ladder_op: v.op_id, approach });
-      await J.commit();
-      return r;
+      if (!rec0) { Object.assign(all[key], fields); await J.commit(); } // a new record: pacedRecheck only created it (its first read is paced, nothing launched)
+      return action ? { ...r, cause: 'external_prerequisite', action } : r; // named on every tick of the wait, a re-read tick too
     }
+    // a CORRECTED head whose CI is still pending or incomplete stays in paced validation (never the owner's hand-off of a head the Factory
+    // itself just produced); an ordinary head keeps the pre-existing hand-off (ASTF-143)
+    if ((corrected && unsettled.length)) return pacedRecheck(J, ctx, key, pub.head_sha, { code: v.result?.ci_active === true ? 'ci_running' : 'ci_pending', parked: 'ci_pending', reason: `CI of the corrected head ${pub.head_sha} has not concluded (${unsettled.map((f) => f.code).join(', ')}). Nothing is cancelled or re-requested: check it on the host; the run re-reads it by itself` }, revalidate);
     return handoff();
   }
   const cov = coverage(ctx.manifest, t, S);

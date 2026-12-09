@@ -34,6 +34,12 @@ test('ASTF-198: the causes a tick states: unconcluded CI keeps its own name, a s
   const r = see(w, 30);
   assert.deepEqual([r.cause, r.detail], ['github_unreadable', 'the gh call failed (HTTP 502)']);
   assert.ok(!/re-run the checks/.test(r.next_action), r.next_action);
+  // ASTF-175: a diagnosed external prerequisite is a named wait, never a terminal hand-off
+  const x = {};
+  see(x, 0, { cause: causeOf({ parked: 'ci_external', cause: 'external_prerequisite', reason: 'credentials: authenticate gh' }) });
+  const e = see(x, 30);
+  assert.deepEqual([e.cause, e.detail], ['external_prerequisite', 'credentials: authenticate gh']);
+  assert.match(e.recovery, /resumes by itself/);
   assert.equal(causeOf({ waiting: 'base_conflict_deviation', code: 'lock_held' }).code, 'base_sync');
   assert.equal(causeOf({ held: 'admission' }).code, 'admission');
   assert.equal(causeOf({ held: 'held_slot' }), null);
