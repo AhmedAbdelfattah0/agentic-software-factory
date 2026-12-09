@@ -1550,7 +1550,7 @@ async function unitCheckStep(J, ctx, t, S) {
     const reported = (d) => new Set(String(d.reason).startsWith(prefix) ? String(d.reason).slice(prefix.length).split(', ') : []);
     const seen = [];
     let stalled = 0, added = 0, repeat = false;
-    for (const now of [...mine.map(reported), new Set(said)]) {
+    for (const now of [...mine.map(reported), new Set(said.join(', ').split(', '))]) { // the current report is read exactly as a recorded one is (a cause may itself hold ', ')
       const covered = seen.filter((old) => [...old].every((x) => now.has(x)));
       repeat = covered.some((old) => old.size === now.size);
       if (covered.length) { stalled += 1; if (!repeat) added += 1; } else { stalled = 0; added = 0; }
