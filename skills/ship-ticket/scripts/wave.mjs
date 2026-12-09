@@ -196,11 +196,11 @@ function deploymentProblems(m) {
 export const mergeStrategyOf = (m) => m?.merge_strategy ?? DEFAULT_MERGE_STRATEGY;
 /** The manifest's publication authorization (absent = none). */
 export const publicationOf = (m) => m?.publication ?? DEFAULT_PUBLICATION;
-const safeResource = (r) => typeof r === 'string' && RESOURCE_PREFIXES.some((p) => r.startsWith(p) && /^[A-Za-z0-9._/-]{1,100}$/.test(r.slice(p.length)));
+const safeResource = (r) => typeof r === 'string' && RESOURCE_PREFIXES.some((p) => r.startsWith(p) && /^[A-Za-z0-9._/-]{1,100}$/.test(r.slice(p.length).replace(/:R$/, ''))); // ASTF-179: a trailing :R is a shared read
 
 /** A DAG resource name as a claimable one: the DAG admits characters and lengths a claim name does not (`cache:@scope/pkg`). The same
  *  name always maps the same way, so two runs that declare it still exclude each other; two names mapping together only wait. */
-const claimName = (r) => String(r).replace(/^([a-z]+:)(.*)$/s, (_, prefix, name) => prefix + name.replace(/[^A-Za-z0-9._/-]/g, '_').slice(0, 100));
+const claimName = (r) => String(r).replace(/^([a-z]+:)(.*?)(:R)?$/s, (_, prefix, name, read = '') => prefix + name.replace(/[^A-Za-z0-9._/-]/g, '_').slice(0, 100) + read);
 
 // ---- manifest ---------------------------------------------------------------------------------------------------
 /** Digest of the manifest file text: `sha256:<hex>` over the bytes. Throws `wave_manifest_crlf` on a CR (no normalisation: the bytes are what was approved). */

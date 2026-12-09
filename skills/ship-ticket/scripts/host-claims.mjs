@@ -48,7 +48,8 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { acquireLock, writeStateAtomic } from './lib/durable-io.mjs';
 import { groupIdentity, processInfo, startRecord, recordDiffers, sameStart, LIVE } from './engine-quiesce.mjs';
-import { ownedContainers, reusableContainers } from './docker-lifecycle.mjs';
+import { ownedContainers, reusableContainers, cleanupOwned, dockerArgs } from './docker-lifecycle.mjs';
+import { randomUUID } from 'node:crypto';
 import { createHash } from 'node:crypto';
 import { checkRuntime } from './engine-runtime.mjs'; // ASTF-131
 import { exists } from './lib/run-placement.mjs';
@@ -421,4 +422,24 @@ export function peakSampler({ loadavg = osLoadavg, intervalMs = 5000 } = {}) {
   take();
   const timer = setInterval(take, intervalMs); timer.unref?.();
   return { stop: () => { clearInterval(timer); take(); return { ...m }; } };
+}
+
+const SERVICE_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/; // `lock:<key>-start` and `docker:<key>` stay within the 100-character opaque names
+/**
+ * ASTF-179 (BRD 8.5, 8.6, 15.8): remove a SHARED service (containers labelled owner + run `svc-<key>`) only when no ticket still
+ * uses it. A ticket that uses the service holds an `R` claim on `docker:<key>` (readers share, so compatible tickets share one
+ * instance); the cleanup takes the exclusive `W` claim on the same resource, so the existing store decides: a live or unknown
+ * user holds it (nothing removed, the users named), a dead user's claim is reclaimed on proof, and a ticket starting to use the
+ * service meanwhile is held until the removal is over. Nothing new: the claim, its reclaim and the exact-label removal.
+ */
+export async function cleanupSharedService({ dir, owner, key, dryRun = true, spawn = spawnSync, ...deps }) {
+  if (!SERVICE_KEY.test(key ?? '')) throw coded('host_claim_invalid', `shared service key ${JSON.stringify(key)} must be a safe id`);
+  dockerArgs('list', owner, `svc-${key}`); // a bad owner or key is refused before anything is claimed, not once the service happens to be free
+  const opId = boundedOpId(['svc-cleanup', key, randomUUID().slice(0, 8)]);
+  let c;
+  try { c = await claim({ dir, opId, cls: 'light', weight: 0, resources: [{ resource: `docker:${key}`, mode: 'W' }], docker: spawn, ...deps }); }
+  catch (e) { await releaseClaim({ dir, opId, docker: spawn, ...deps }).catch(() => {}); throw e; } // a claim published before the failure is not left charged
+  if (!c.admit) return { kept: true, removed: 0, reason: c.reason, held_by: c.conflicts }; // conflicts: the holders of THIS resource (an unreadable record conflicts with every claim)
+  try { return { kept: false, ...cleanupOwned(owner, `svc-${key}`, { dryRun, spawn, shared: true }) }; }
+  finally { await releaseClaim({ dir, opId, docker: spawn, ...deps }); }
 }

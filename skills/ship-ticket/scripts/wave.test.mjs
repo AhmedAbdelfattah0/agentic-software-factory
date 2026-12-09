@@ -149,6 +149,8 @@ const S = {
     bad({ resources: ['db'] }, 'wave_resource_invalid');
     bad({ resources: ['evil:x'] }, 'wave_resource_invalid');
     assert.deepEqual(codesOf(manifest([tk('T1', { resources: ['db:main', 'port:3000'], owns: ['src/a.mjs'] })]), m), []);
+    assert.deepEqual(codesOf(manifest([tk('T1', { resources: ['docker:pg16:R', 'db:pg16/t1'] })]), m), [], 'ASTF-179: a trailing :R is a shared read');
+    bad({ resources: ['docker:pg16:X'] }, 'wave_resource_invalid');
     assert.deepEqual(codesOf({ ...manifest(), extra: 1 }, m), ['wave_schema_invalid']);
     assert.deepEqual(codesOf(manifest([{ ...tk('T1'), surprise: true }]), m), ['wave_schema_invalid']);
     assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 3 }), m), [], 'ASTF-129: no host-derived 2-slot ceiling');

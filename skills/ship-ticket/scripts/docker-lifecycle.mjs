@@ -8,6 +8,12 @@ import { isEntrypoint } from './harness.mjs';
 const SAFE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const LABEL = 'ai-skills.ship-ticket.owner';
 const RUN = 'ai-skills.ship-ticket.run';
+/**
+ * ASTF-179 (BRD 8.5, 8.6, 15.8): a service several tickets share carries the run label `svc-<key>` (the two existing labels,
+ * no third one), so a ticket's own per-run cleanup can never match it. Removing one is the claim-gated
+ * host-claims.mjs cleanupSharedService; the plain cleanup refuses it.
+ */
+export const SHARED_SERVICE_RUN = /^svc-/;
 
 export function dockerArgs(action, owner, runId) {
   if (!SAFE.test(owner) || !SAFE.test(runId)) throw new Error('owner and run-id must be safe opaque IDs');
@@ -55,7 +61,8 @@ export function orphanRuns(owner, spawn = spawnSync) {
   return { owner, dry_run: true, runs };
 }
 
-export function cleanupOwned(owner, runId, { dryRun = true, spawn = spawnSync } = {}) {
+export function cleanupOwned(owner, runId, { dryRun = true, spawn = spawnSync, shared = false } = {}) {
+  if (SHARED_SERVICE_RUN.test(runId) && !shared) throw new Error('a shared service is removed only through host-admit.mjs service-cleanup, which checks that no ticket still uses it');
   const ids = ownedContainers(owner, runId, spawn);
   if (dryRun) return { dry_run: true, containers: ids, removed: 0 };
   // Re-verify BOTH labels for each ID immediately before removal; fail closed.
