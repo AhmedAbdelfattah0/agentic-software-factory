@@ -8,13 +8,16 @@
  *
  * CLI: check-pr-scope.mjs check --repo <path> --ticket <T> --run-id <id> --base <ref> --plan <plan.md> [--dag <dag.json>] [--out <file>]
  *      check-pr-scope.mjs lint --plan <plan.md>            (the same rule function on the plan alone, before approval)
- *      check-pr-scope.mjs contract --mode engine|manual [--dag <dag.json>] [--planned <p>]... [--supporting <s>]...
+ *      check-pr-scope.mjs contract --mode engine --dag <dag.json> [--supporting <s>]...
  *
  * The contract is one fenced block at column 0 with a blank line before and after it, inside the plan digest bound by
  * START (the whole narrative is bound, so no second hash of the block is restated):
  *   ```scope-contract
- *   {"v":1,"mode":"manual","dag":null,"planned":["src/checkout","src/checkout/page.tsx"],"supporting":["tests"]}
+ *   {"v":1,"mode":"engine","dag":"sha256:<64 hex>","planned":["src/checkout/**"],"supporting":["tests"]}
  *   ```
+ * A manual-mode contract (`"mode":"manual"`, no DAG) is RETIRED for new plans (ASTF-181, BRD 9.1, 21.1: every task runs
+ * under the Engine): `contract --mode manual` and `lint` refuse it (`manual_mode_retired`). `check` still decodes one, so
+ * a run approved before the retirement keeps its scope verified and its evidence readable.
  * Rules (validatePlanText, shared by lint and check; all refusals exit 2):
  *  R0 no C0/C1 control other than TAB, LF and CRLF, no DEL, U+2028/2029 or BOM anywhere in the file (RUN-STATE body
  *     included); lines split on \r?\n, which then equals the CommonMark line model; blank = spaces and tabs only;
@@ -40,8 +43,8 @@
  *  - every entry is a path with no trailing slash covering itself and everything below (the DAG write syntax): the
  *    engine-dag normalRel rule, printable ASCII only without < > & ` | " (engine globs * ? [ ] { } allowed), no
  *    duplicate;
- *  - planned: manual mode literal paths only (no * or ?; brackets and braces match literally, `app/[id]/page.tsx`)
- *    and at least one; engine mode may carry the DAG's globs; a single-segment entry or a wildcard-only first segment
+ *  - planned: a legacy manual-mode contract (decoded for old runs only) holds literal paths, at least one (no * or ?;
+ *    brackets and braces match literally); engine mode may carry the DAG's globs; a single-segment entry or a wildcard-only first segment
  *    is allowed and flagged `broad_planned` (advisory: the engine DAG is the breadth authority);
  *  - supporting: literal, last segment in the closed set tests, test, __tests__, spec, e2e, fixtures, __fixtures__,
  *    docs; no segment .github, .git, .claude, .ship-ticket, .specs or node_modules; disjoint from planned
@@ -90,8 +93,7 @@
  * (designContract + security-plan.mjs globRe), pinned by the property test. Supporting paths are OUTSIDE the Design
  * Contract: CLEAN alone does not establish that every candidate path is inside it. They are listed in the record and
  * the PR body for the reviewer; on an engine policy-2 run the engine's reassess flags them as out-of-plan-path
- * (REAPPROVAL), so engine-run authors put test directories that will change into the DAG writes. Supporting is most
- * useful in manual mode. The record carries the approved contract line (`contract`) for the reviewer.
+ * (REAPPROVAL), so engine-run authors put test directories that will change into the DAG writes. The record carries the approved contract line (`contract`) for the reviewer.
  *
  * What it proves: the candidate's path set (the set the candidate ID hashes) against the approved contract. What it
  * does not prove: behaviour inside a planned file (a new route inside page.tsx is reassess's new-route signal).
@@ -132,7 +134,7 @@ const FORBIDDEN_SEGMENTS = ['.github', '.git', '.claude', '.ship-ticket', '.spec
 const DOCS_ALLOWED = /\.(md|mdx|markdown|txt|rst|adoc|png|jpg|jpeg|gif|svg|webp|ico|pdf|csv)$/i;
 const USAGE = 'Usage: check-pr-scope.mjs check --repo <path> --ticket <T> --run-id <id> --base <ref> --plan <plan.md> [--dag <dag.json>] [--out <file>]\n'
   + '       check-pr-scope.mjs lint --plan <plan.md>\n'
-  + '       check-pr-scope.mjs contract --mode engine|manual [--dag <dag.json>] [--planned <p>]... [--supporting <s>]...';
+  + '       check-pr-scope.mjs contract --mode engine --dag <dag.json> [--supporting <s>]...';
 
 class Refusal extends Error {
   constructor(exit, code, message) { super(`${code}: ${message}`); this.exit = exit; this.code = code; }
@@ -678,7 +680,8 @@ const printContract = (out) => process.stdout.write(`${out.block}\n`);
 
 function contractCommand(rest) {
   const f = flags(rest, ['mode', 'dag', 'planned', 'supporting'], ['planned', 'supporting']);
-  if (!f || !['engine', 'manual'].includes(f.mode) || (f.mode === 'engine') !== (f.dag !== undefined)) { process.stderr.write(USAGE + '\n'); return 2; }
+  if (f?.mode === 'manual' || f?.planned) refuse(f.mode === 'manual' ? 'manual_mode_retired' : 'bad_input', f.mode === 'manual' ? 'a manual-mode scope contract is retired: every run is engine-supervised. Use --mode engine --dag <dag.json>' : 'planned is the DAG write set: use --dag <dag.json> without --planned');
+  if (!f || f.mode !== 'engine' || (f.mode === 'engine') !== (f.dag !== undefined)) { process.stderr.write(USAGE + '\n'); return 2; }
   const d = f.dag === undefined ? null : readDag(resolve(f.dag));
   printContract(contractFor({ mode: f.mode, dag: d?.digest ?? null, planned: f.planned ?? d?.writes ?? [], supporting: f.supporting ?? [] }));
   return 0;
@@ -692,6 +695,7 @@ function lintCommand(rest) {
   const b = validatePlanText(text);
   const format = planFormatProblems(text);
   if (format.length) refuse(format[0].code, format.map((p) => `${p.code}: ${p.message}`).join('; '));
+  if (JSON.parse(b.body).mode === 'manual') refuse('manual_mode_retired', 'the plan declares a manual-mode scope contract, which is retired for new plans: every run is engine-supervised (regenerate it with contract --mode engine --dag <dag.json>)');
   printContract(contractOutput(b.body));
   process.stderr.write(`check-pr-scope lint: PASS${text.includes(BEGIN) ? '' : ' (draft: no RUN-STATE)'}\n`);
   return 0;

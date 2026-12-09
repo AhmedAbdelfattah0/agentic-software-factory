@@ -42,7 +42,7 @@ test('F-3: the plan template states a Recording paths line outside the contract 
   assert.ok(t.includes('**Recording paths:** `.specs/plans/<TICKET>.md` (this plan) and the predeclared ticket-keyed `session-log.md` entry.'));
   assert.ok(t.includes('they are not contract paths and are never added to the block above. State this line next to the scope when presenting it to the owner.'));
   const raw = read('../references/plan.md');
-  const open = raw.indexOf('```scope-contract\n{"v":1,"mode":"<engine|manual>"');
+  const open = raw.indexOf('```scope-contract\n{"v":1,"mode":"engine"');
   const close = raw.indexOf('```', open + 10);
   assert.ok(open > 0 && close > open);
   assert.ok(!raw.slice(open, close).includes('session-log.md'), 'session-log.md is not inside the scope-contract template block');
@@ -114,7 +114,9 @@ const EXCLUSION = "The Codex plugin's Companion path (`codex-rescue` forwarder, 
 
 test('REVIEW carrier: approved carriers, exclusion, no shared broker, PID-set check and measured limits', () => {
   const t = doc('codex-cli.md');
-  assert.ok(t.includes('Approved REVIEW carriers are the read-only relay, `codex exec -s read-only` and `codex review`.'));
+  // ASTF-204: `codex review` takes none of a reviewer's limits, so it is not one
+  assert.ok(t.replaceAll('\n', ' ').includes('Approved REVIEW carriers are the read-only relay and `codex exec -s read-only`, both through `counterpart.mjs`.'));
+  assert.ok(t.includes('Do not use `codex review`'));
   assert.ok(t.includes(EXCLUSION));
   assert.ok(t.includes('Never shut down a broker another job may use; the approved carriers have no shared broker, so there is no start-versus-shutdown race and no timer or periodic cleanup.'));
   assert.ok(t.includes('a PID started during the run and alive after is a leak.'));

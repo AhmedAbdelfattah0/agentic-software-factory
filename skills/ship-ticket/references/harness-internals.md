@@ -45,27 +45,42 @@ headless agent CLI that this harness relies on.
 
 - **Verified adapters:** Claude and Codex arguments are built from flags checked
   against Claude Code 2.1.339 and Codex CLI 0.173.0:
-  `claude -p --output-format json --no-session-persistence --permission-mode <acceptEdits|auto|dontAsk|manual> --setting-sources project --strict-mcp-config --settings <exclusions> [--model <id>]`
-  and `codex exec --json --ephemeral -s <read-only|workspace-write> --disable apps --disable plugins [-m <id>] -`. `permissionMode` defaults to `auto` (Claude Code's native Auto Mode, documented for `claude -p`: its classifier normally approves routine actions such as running the project's tests without a per-command allowlist, where `acceptEdits` denies Bash commands that have no allow rule). Auto Mode needs a supported model and can be disabled by an admin (`disableAutoMode`); the classifier can still block an action, and in `claude -p` the run then continues, so a worker's report is checked (`blockers`) before its node is done. Auto Mode is not an OS sandbox: ownership is still verified from the work-tree diff. `config.permissionMode` overrides the default (`acceptEdits` is the stricter choice; see https://code.claude.com/docs/en/permission-modes). Caller `args` are rejected, so `--model` cannot be smuggled in. `--model`/`-m`
+  `claude -p --output-format json --no-session-persistence --permission-mode <acceptEdits|auto|dontAsk|manual> <role permissions> [--model <id>]`
+  and `codex exec --json --ephemeral -s <read-only|workspace-write> <role permissions> [-m <id>] -`. `permissionMode` defaults to `auto` (Claude Code's native Auto Mode, documented for `claude -p`: its classifier normally approves routine actions such as running the project's tests without a per-command allowlist, where `acceptEdits` denies Bash commands that have no allow rule). Auto Mode needs a supported model and can be disabled by an admin (`disableAutoMode`); the classifier can still block an action, and in `claude -p` the run then continues, so a worker's report is checked (`blockers`) before its node is done. Auto Mode is not an OS sandbox: ownership is still verified from the work-tree diff. `config.permissionMode` overrides the default (`acceptEdits` is the stricter choice; see https://code.claude.com/docs/en/permission-modes). Caller `args` are rejected, so `--model` cannot be smuggled in. `--model`/`-m`
   is emitted only when `modelMap` maps the routed tier; otherwise the provider
   default runs (`model: "provider-default"`). Hooks are not disabled (no `--bare`), so
   PostToolUse guards such as nn-guard still run.
-- A routed Codex agent runs with its own `CODEX_HOME`, `<your Codex home>.ship-ticket` (ASTF-202, `codexAgentHome` in
-  `provider-env.mjs`): a link to your `auth.json`, the sign-in keys and your `projects`/hook trust from `config.toml`, and your
-  `~/.agents/skills` switched off. Your `AGENTS.md`, rules, model, reasoning effort, MCP servers and plugins are not read; the
-  repository's `AGENTS.md` (whole), skills, and (when you already trust it) `.codex` config and rules are. Your own files are
-  never written. An unmapped tier therefore runs the CLI's built-in default model, not yours. A keyring sign-in belongs to a
-  home's path: run `CODEX_HOME=~/.codex.ship-ticket codex login` once. API billing uses a second home (`…-api`) that also
-  keeps `model_provider(s)`. The PLAN
-  and REVIEW relays (`codex-delegate`) are not routed agents and are unchanged.
+- **Agents are the providers' own agents in the person's own environment** (ASTF-204): their configuration, MCP servers,
+  skills, CLIs and sign-in, with no copy or second configuration. The router alone chooses the model. The Factory overrides,
+  with each CLI's own switches, only what was shown to conflict (`provider-env.mjs`):
 
-- **A routed Claude agent runs without the person's own configuration:** no user or local settings (`advisorModel`,
-  hooks, plugins, permissions), no `CLAUDE.md` from their home or any folder above the repository, no MCP server,
-  no auto memory. The repository's own settings and instructions still load. Login is untouched: from user settings
-  a subscription agent gets only proxy, certificate and OAuth-token variables; authorized API billing also gets
-  the authentication helpers and every variable that does not choose a model or switch a feature. Codex agents
-  still load the person's Codex configuration. On Windows, a temp path a `.cmd` shim cannot take means the
-  `CLAUDE.md` exclusions are skipped with a warning.
+  | Role | Claude | Codex |
+  |---|---|---|
+  | Builder | user and project settings; deny `git commit` and `git push`; no fallback model or model alias | their config; Codex's auto reviewer approves MCP calls; no approval request to leave the sandbox is granted; `.rules` as below; provider pinned under subscription |
+  | Reviewer, challenger | project settings only, no MCP, only Read/Grep/Glob | read-only, their `config.toml` and `.rules` files ignored, no account apps or plugins |
+
+  Every Claude agent runs without the advisor tool (a second model would answer) and without auto memory (one agent's
+  conclusions would reach the next). Codex agents read the repository's instructions whole.
+
+  Codex takes `.rules` files all or none. Your `allow` rules run their commands outside the sandbox, so your rules are
+  ignored; a repository's rules are never dropped silently: where a builder cannot have them without yours, or a read-only
+  agent would lose them, the Codex dispatch is refused with that reason (use another route).
+
+  Limits, none of them a boundary to rely on:
+  - The deny rules match the plain commands only. Delivery is the engine's: ownership is checked from the work-tree diff, and
+    review and publication bind the candidate.
+  - A Claude builder has no OS sandbox (unchanged): Auto Mode is its control for writes outside the work tree, which the
+    ownership check does not see.
+  - A Claude builder runs your hooks and MCP servers, as when you run Claude yourself: they act outside the work tree
+    without the ownership check seeing it.
+  - A Codex builder has network only if the person's config grants it to the sandbox. A Codex reviewer under API billing
+    cannot use a custom `model_provider`.
+- A read-only counterpart the host launches itself (a PLAN or REVIEW delegate relay, or `codex exec`) goes through
+  `counterpart.mjs`: the same environment, and for Codex a launcher first on PATH that adds the reviewer's arguments, which a
+  relay cannot pass. The Claude relay is already read-only without MCP.
+- Inside cmux, its `codex` and `claude` wrappers are switched to pass-through for every agent: they add their own settings
+  and, for Codex, bypass hook trust.
+- Earlier versions kept a second Codex home, `<your Codex home>.ship-ticket`; nothing reads it now and it may be deleted.
 
 - **Prompts** go on stdin, never on argv (process listings, Windows length limits).
 

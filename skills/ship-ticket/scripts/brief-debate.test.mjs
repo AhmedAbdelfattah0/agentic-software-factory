@@ -626,6 +626,7 @@ const a = process.argv.slice(2);
 const get = (k) => { const i = a.indexOf(k); return i < 0 ? null : a[i + 1]; };
 const out = get('--out-dir'); const cd = get('--cd'); const session = get('--session'); const timeout = get('--timeout');
 const mode = process.env.FAKE_MODE || 'ok';
+if (process.env.FAKE_ENV_LOG) appendFileSync(process.env.FAKE_ENV_LOG, JSON.stringify({ path: process.env.PATH }) + '\\n');
 mkdirSync(out, { recursive: true });
 let brief = ''; try { brief = readFileSync(0, 'utf8'); } catch {}
 const claude = process.env.FAKE_CARRIER === 'claude';
@@ -684,6 +685,19 @@ test('probe with a FAKE relay (parser and classifier only, not real-relay eviden
   const out = JSON.parse(r.stdout);
   assert.equal(out.relay_kind_verified, false, 'the probe never claims the relay is the real one');
   for (const k of ['dispatch', 'fresh_result', 'resume', 'cancellation', 'coverage']) assert.equal(out.codex_route[k].result, 'pass', `${k}: ${JSON.stringify(out.codex_route[k])}`);
+});
+
+test('probe with a FAKE relay: every dispatch runs behind the counterpart launcher, which is then removed (ASTF-204)', { skip: POSIX_ONLY }, (t) => {
+  const f = probeFixture(t);
+  const log = join(f.d, 'env.log');
+  const r = probe(f, 'ok', [], { FAKE_ENV_LOG: log });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const seen = readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(seen.length, 3);
+  for (const s of seen) {
+    assert.match(s.path.split(':')[0], /ship-ticket-codex-/);
+    assert.ok(!existsSync(s.path.split(':')[0]));
+  }
 });
 
 test('probe with a FAKE relay: a non-detached helper child of the relay is not the cancellation target, and the probe survives', { skip: POSIX_ONLY }, (t) => {
@@ -1361,9 +1375,11 @@ test('[rr3-B2] inherited GIT_* overrides are scrubbed and the workdir must be a 
 
 test('[rr3-B4] the pinned CLI must report a non-empty version that the relay reports too', { skip: POSIX_ONLY }, (t) => {
   const f = probeFixture(t);
-  const out = JSON.parse(probe({ ...f, codex: '/usr/bin/true' }, 'ok').stdout);
+  const silent = join(f.d, 'silent-codex'); // exits 0 and prints no version, on every OS (GNU `true --version` prints one)
+  writeFileSync(silent, '#!/bin/sh\nexit 0\n'); chmodSync(silent, 0o755);
+  const out = JSON.parse(probe({ ...f, codex: silent }, 'ok').stdout);
   assert.equal(out.codex_route.dispatch.result, 'fail', JSON.stringify(out.codex_route.dispatch));
-  assert.equal(B.classifyProbe({ relay_present: true, codex_version: { status: 0, version: '', path: '/usr/bin/true' }, login: { status: 0 }, nonce: 'n',
+  assert.equal(B.classifyProbe({ relay_present: true, codex_version: { status: 0, version: '', path: silent }, login: { status: 0 }, nonce: 'n',
     dispatch: { result: { status: 'completed', threadId: 't', sandbox: 'read-only', codexVersion: '', finalMessage: PROBE_MSG('n') } } }).dispatch.result, 'fail', 'an empty version fails closed');
 });
 

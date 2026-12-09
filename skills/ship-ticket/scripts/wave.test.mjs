@@ -149,6 +149,8 @@ const S = {
     bad({ resources: ['db'] }, 'wave_resource_invalid');
     bad({ resources: ['evil:x'] }, 'wave_resource_invalid');
     assert.deepEqual(codesOf(manifest([tk('T1', { resources: ['db:main', 'port:3000'], owns: ['src/a.mjs'] })]), m), []);
+    assert.deepEqual(codesOf(manifest([tk('T1', { resources: ['docker:pg16:R', 'db:pg16/t1'] })]), m), [], 'ASTF-179: a trailing :R is a shared read');
+    bad({ resources: ['docker:pg16:X'] }, 'wave_resource_invalid');
     assert.deepEqual(codesOf({ ...manifest(), extra: 1 }, m), ['wave_schema_invalid']);
     assert.deepEqual(codesOf(manifest([{ ...tk('T1'), surprise: true }]), m), ['wave_schema_invalid']);
     assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 3 }), m), [], 'ASTF-129: no host-derived 2-slot ceiling');
@@ -557,7 +559,7 @@ for (const [name, fn] of Object.entries(S)) test(`wave: ${name}`, () => fn(real)
 const git = (cwd, ...args) => { const r = spawnSync('git', args, { cwd, encoding: 'utf8' }); assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`); return r.stdout; };
 function waveRepo(specs) { // specs: [{key, deps?}] -> { root, manifestPath, tickets, digest }
   const root = mkdtempSync(join(tmpdir(), 'wave-w1-'));
-  const tickets = specs.map((s) => tk(s.key, { worktree: join(root, s.key), deps: s.deps ?? [], ...(s.plan ? { plan: s.plan } : {}) }));
+  const tickets = specs.map((s) => tk(s.key, { worktree: join(root, s.key), deps: s.deps ?? [], ...(s.plan ? { plan: s.plan } : {}), ...(s.owner_required ? { owner_required: true } : {}) }));
   const m = manifest(tickets);
   const text = JSON.stringify(m, null, 2) + '\n';
   const digest = real.manifestDigest(text);
@@ -606,6 +608,51 @@ test('wave CLI: verify and status on a 3-ticket wave, then tamper (cli, read-onl
   } finally { rmSync(w.root, { recursive: true, force: true }); }
 });
 
+test('ASTF-146 (BRD 7.5, 21.6): an owner_required ticket is released in `wave status` only by a recorded release of this wave and ticket; a foreign or revoked decision releases nothing', async () => {
+  const w = waveRepo([{ key: 'G', owner_required: true }, { key: 'H' }]);
+  const home = process.env.HOME;
+  const profile = process.env.USERPROFILE;
+  process.env.HOME = process.env.USERPROFILE = join(w.root, 'home'); // the supervisor's default state directory, which `wave status` reads too, never the developer's own
+  const stateDir = join(process.env.HOME, '.ai-skills-state', 'supervisor');
+  const SUP = await import('./supervisor.mjs');
+  const at = () => cli('status', '--wave', w.manifestPath).json.decisions; // no --state-dir: status and the supervisor share the default
+  const gate = () => [at().G.state, at().G.reason];
+  try {
+    assert.deepEqual(gate(), ['waiting_owner', 'owner_required']);
+    assert.equal(at().H.state, 'ready', 'an ungated ticket is never held by the gate');
+    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'H', decision: 'release' })).out.code, 'owner_decision_not_gated', 'routine technical work needs no decision');
+    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'X', decision: 'release' })).out.code, 'owner_decision_unknown_ticket');
+    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'G', decision: 'maybe' })).out.code, 'owner_decision_invalid');
+    assert.deepEqual(gate(), ['waiting_owner', 'owner_required'], 'a refused decision releases nothing');
+    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'G', decision: 'release' })).code, 0);
+    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'G', decision: 'release' })).code, 0, 'idempotent');
+    assert.deepEqual(gate(), ['ready', 'eligible']);
+    assert.equal(cli('status', '--wave', w.manifestPath, '--state-dir', join(w.root, 'elsewhere')).json.decisions.G.state, 'waiting_owner', 'another journal directory releases nothing');
+    assert.equal(real.waveNodes(JSON.parse(w.text), { G: { state: 'pending', reason: 'resumable' }, H: { state: 'pending', reason: 'not_started' } }).find((n) => n.id === 'G').owner_approved, true, 'a ticket already started is never re-gated (a revoke does not strand it)');
+    const init = { G: { state: 'pending', reason: 'initialized' }, H: { state: 'pending', reason: 'not_started' } };
+    assert.equal(real.waveNodes(JSON.parse(w.text), init).find((n) => n.id === 'G').owner_approved, false, 'an initialized run nobody acted on is still gated');
+    const ran = { ops: { a: { ticket: 'G', pid: 7, result: { outcome: 'ran' } } }, binding: { manifest_digest: w.digest } };
+    assert.equal(real.journalDispatch(ran, w.digest)('G'), true);
+    assert.equal(real.journalDispatch(ran, 'sha256:' + '9'.repeat(64))('G'), null, 'a journal bound to another manifest proves nothing about this one');
+    assert.equal(real.journalDispatch({ ops: ran.ops }, w.digest)('G'), null, 'an unbound journal proves nothing');
+    assert.equal(real.waveNodes(JSON.parse(w.text), init, { dispatched: (k) => k === 'G' }).find((n) => n.id === 'G').owner_approved, true, 'the supervisor journal\'s dispatch evidence ends the gate, as in the tick');
+    const file = join(stateDir, 'W-A', 'journal.json'), doc = JSON.parse(readFileSync(file, 'utf8'));
+    for (const foreign of [{ G: { ...doc.owner_release.G, digest: 'sha256:' + '0'.repeat(64) } }, { H: doc.owner_release.G }, { G: { ...doc.owner_release.G, decision: 'grant' } }]) {
+      writeFileSync(file, JSON.stringify({ ...doc, owner_release: foreign }));
+      assert.deepEqual(gate(), ['waiting_owner', 'owner_required'], JSON.stringify(foreign));
+    }
+    writeFileSync(file, JSON.stringify(doc));
+    assert.equal(gate()[0], 'ready');
+    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'G', decision: 'revoke' })).code, 0);
+    assert.deepEqual(gate(), ['waiting_owner', 'owner_required'], 'a revoked decision releases nothing');
+    // ticket-local: an unrelated ticket whose plan binding fails does not stop the owner's decision about G
+    writeFileSync(join(w.tickets[1].worktree, w.tickets[1].plan), '# changed\n');
+    git(w.tickets[1].worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'unbind');
+    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'G', decision: 'release' })).code, 0);
+    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'H', decision: 'release' })).out.code, 'owner_decision_unbound', 'and H itself is still refused');
+  } finally { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; if (profile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = profile; rmSync(w.root, { recursive: true, force: true }); }
+});
+
 test('wave CLI: worktree precondition (wrong branch / dirty), unlisted claiming plan, bad manifests (cli)', () => {
   const w = waveRepo([{ key: 'T1' }, { key: 'T2' }]);
   try {
@@ -642,7 +689,7 @@ test('wave: read-only vocabulary and import graph (B11)', () => {
   // S1: lib/run-placement.mjs is the read-only placement resolver of engine state (a leaf: node built-ins only, no writes)
   // ASTF-135: lib/red-environment.mjs is the pure RED-environment predicate (no import at all), shared with the engine's preflight and init
   // ASTF-192: lib/git-env.mjs is the one scrubbed environment of every git child (pure: no fs, no spawn)
-  assert.deepEqual(specs.sort(), ['./brief.mjs', './engine-runtime.mjs', './harness.mjs', './lib/git-env.mjs', './lib/red-environment.mjs', './lib/run-placement.mjs', './lib/shape.mjs', './run-state.mjs', './ship-ready-check.mjs', 'node:child_process', 'node:crypto', 'node:fs', 'node:path', 'node:url'].sort());
+  assert.deepEqual(specs.sort(), ['./brief.mjs', './engine-runtime.mjs', './harness.mjs', './lib/git-env.mjs', './lib/red-environment.mjs', './lib/run-placement.mjs', './lib/shape.mjs', './run-state.mjs', './ship-ready-check.mjs', 'node:child_process', 'node:crypto', 'node:fs', 'node:os', 'node:path', 'node:url'].sort());
   // ASTF-131: engine-runtime.mjs is the pinned-version resolver; wave calls it with rebuild: false, so it reads only
   assert.ok(!specs.some((s) => s !== './engine-runtime.mjs' && /gate|carrier|engine-|run-engine|durable-io/.test(s)), 'no gate/carrier/engine internals are imported');
   assert.ok(/rebuild: false/.test(src), 'the resolver is read-only here');

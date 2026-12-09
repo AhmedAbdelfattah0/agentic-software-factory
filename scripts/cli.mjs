@@ -1656,6 +1656,9 @@ function cmdValidate() {
 // `scope` limits each term to the skills that can legitimately be talking about
 // it, plus the repo guidance files. A term with no scope applies everywhere.
 const RETIRED_VOCABULARY = [
+  // ASTF-181 (BRD 9.1, 21.1): a manual-mode scope contract is no longer issued; only the decoder in check-pr-scope.mjs (a script, not scanned) reads one.
+  [/check-pr-scope\.mjs contract\s+--mode\s+manual|<engine\|manual>/g,
+    'ASTF-181: new plans carry an engine-mode scope contract only; a manual-mode contract is retired for new runs and stays verifiable for old ones', ['ship-ticket']],
   // ASTF-133 (BRD 7.4, PO 2026-12-03: no waivers): the engine's unit clear, security waiver and test-kind waiver are removed; a
   // legacy line stays parseable and authorizes nothing. Only run-state.mjs RETIRED_AUTHORITY_EVENTS names them (scripts are not scanned).
   [/\bclear-unit\b|\bUNIT_CLEAR(?:ED)?\b|\bunit_clear_(?:refused|unauthorized)\b|\bSECURITY_WAIVER\b|\bTEST_KIND_WAIVER\b/g,

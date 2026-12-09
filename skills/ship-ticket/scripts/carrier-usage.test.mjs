@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runStateAppendOnly, workerRunStateAppend, AUTHORITY_EVENTS, prepareDispatch, dispatch, childEnv, verifySubscription, verifyApproval, spawnSpec,
   ownershipViolations, orchestratorPathsChanged, verifyReviewExecution, BILLING_ENV, prepareAgentTask } from './carrier.mjs';
-import { claudeSettingsArgs } from './provider-env.mjs';
+import { claudeRoleArgs, codexRoleArgs } from './provider-env.mjs';
 import { extractUsage, summarizeUsage } from './usage.mjs';
 import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 import { WORKER_FAILURE_BOUND_MS, waitFor, waitForFile, processGone } from './test-wait.test-helper.mjs';
@@ -60,14 +60,14 @@ test('PR-5 prepareAgentTask: a read-only REVIEW-phase task (review legs, RCA) ro
   assert.equal(c.model_tier, 'strong', 'routeModel: REVIEW is always strong');
   assert.equal(c.model, 'claude-opus-x', 'model = modelMap[tier]');
   assert.deepEqual(c.args, ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'dontAsk',
-    '--setting-sources', 'project', '--strict-mcp-config', ...claudeSettingsArgs('subscription', process.env, process.platform, realpathSync(fx.repo)), '--tools', 'Read,Grep,Glob', '--model', 'claude-opus-x'], 'an explicit read-only tool surface and nothing of the person\'s own settings or MCP servers');
+    ...claudeRoleArgs(true, 'subscription'), '--model', 'claude-opus-x'], 'an explicit read-only tool surface, no user settings and no MCP server');
   assert.ok(!prepareDispatch(config(fx, { modelMap: { strong: 'x' } })).args.includes('--tools'), 'writers keep their tool surface');
   // the same unresolved-strong refusal as the writer carrier: no modelMap.strong, or an unverified adapter
   assert.throws(() => prepareAgentTask(task({ modelMap: {} })), /strong tier requires modelMap.strong/);
   assert.throws(() => prepareAgentTask(task({ provider: 'gemini', executable: 'gemini', args: ['x'] })), /strong tier requires modelMap.strong/);
   // codex: always the read-only sandbox, whatever the config says
   const x = prepareAgentTask(task({ provider: 'codex', modelMap: { strong: 'gpt-x' } }));
-  assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '-s', 'read-only', '--disable', 'apps', '--disable', 'plugins', '-m', 'gpt-x', '-']);
+  assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '-s', 'read-only', ...codexRoleArgs(true, 'subscription', process.env, fx.repo), '-m', 'gpt-x', '-']);
   assert.throws(() => prepareAgentTask(task({ provider: 'codex', modelMap: { strong: 'gpt-x' }, sandbox: 'workspace-write' })), /read-only/);
   assert.throws(() => prepareAgentTask(task({ permissionMode: 'acceptEdits' })), /read-only/);
   assert.throws(() => prepareAgentTask(task({ phase: 'BUILD' })), /REVIEW/);
@@ -104,9 +104,9 @@ test('REPAIR redSpecs require non-empty RED evidence before dispatch', (t) => {
 test('verified adapters build exact verified flags and reject smuggled arguments', (t) => {
   const fx = fixture(t);
   const c = prepareDispatch(config(fx, { modelMap: { strong: 'opus' }, risk: ['auth'] }));
-  assert.deepEqual(c.args, ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'auto', '--setting-sources', 'project', '--strict-mcp-config', ...claudeSettingsArgs('subscription', process.env, process.platform, realpathSync(fx.repo)), '--model', 'opus']);
+  assert.deepEqual(c.args, ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'auto', ...claudeRoleArgs(false, 'subscription', process.env, process.platform, 'opus'), '--model', 'opus']);
   const x = prepareDispatch(config(fx, { provider: 'codex', complexity: 'low', modelMap: { economy: 'gpt-mini' } }));
-  assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '-s', 'workspace-write', '--disable', 'apps', '--disable', 'plugins', '-m', 'gpt-mini', '-']);
+  assert.deepEqual(x.args, ['exec', '--json', '--ephemeral', '-s', 'workspace-write', ...codexRoleArgs(false, 'subscription', process.env, fx.repo), '-m', 'gpt-mini', '-']);
   assert.throws(() => prepareDispatch(config(fx, { args: ['--model', 'haiku'] })), /builds its own/);
   assert.throws(() => prepareDispatch(config(fx, { permissionMode: 'bypassPermissions' })), /permissionMode/);
   assert.throws(() => prepareDispatch(config(fx, { permissionMode: 'plan' })), /permissionMode/);

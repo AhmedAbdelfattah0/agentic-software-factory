@@ -109,7 +109,7 @@ import { homedir, tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
-import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap } from './wave.mjs';
+import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap, releasedTickets, DEFAULT_STATE_DIR } from './wave.mjs';
 import { readRun, nextStep, ARTIFACT_REFUSALS, PROOF_RED } from './engine-accepted.mjs';
 import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
@@ -130,6 +130,7 @@ import { enginePaths, exists } from './lib/run-placement.mjs';
 import { AUTHORITY_EVENTS, runStateEvents } from './run-state.mjs';
 import { journalPaths, withJournal, readJournal, opId, repoId, coded, MAX_PROBES } from './supervisor-journal.mjs';
 import { ADMISSION_HELD_EXIT } from './host-admit.mjs';
+import { claim as claimResource, releaseClaim, storeDir, boundedOpId } from './host-claims.mjs'; // ASTF-179: the lease on a shared service
 import { engineCommand, heavyCommand } from './engine-host-claim.mjs'; // ASTF-185: which launches claim the ticket's resources
 import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS, approvedPlan, planObjective } from './publish-ops.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
@@ -230,7 +231,7 @@ const STATUS_SCHEMA = 'ship-ticket-engine-status-v1';
 export const ENGINE_COMMANDS = Object.freeze(['init', 'drive', 'gate red', 'gate reassess', 'gate prove', 'gate ship-ready', 'gate review', 'gate unit-review', 'reconcile']);
 /** The engine commands nextStep may name that the supervisor launches as ops (gate review is the collect op). */
 const LAUNCHED = Object.freeze(['init', 'drive', 'gate red', 'gate reassess', 'gate prove', 'gate ship-ready']); // ASTF-133: gate prove, an earlyChecks run's pre-review step (BRD 9.8, 21.5)
-export const DEFAULT_STATE_DIR = () => join(homedir(), '.ai-skills-state', 'supervisor');
+export { DEFAULT_STATE_DIR }; // defined in wave.mjs: `wave status` reads the same journal directory
 const OUTPUT_CAP = 1024 * 1024;
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
@@ -238,11 +239,11 @@ const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 /**
  * PR-2 adapter: the command that runs `argv` inside a host claim. The ONE place heavy commands are claimed. ASTF-185: each of
- * `resources` (the ticket's declared exclusive resources, `claimedResources`) is claimed for writing, so two tickets in separate
+ * `resources` (the ticket's declared exclusive resources, `claimedResources`) is claimed for writing (a name ending `:R`, for reading: compatible tickets share it, ASTF-179), so two tickets in separate
  * worktrees never run heavy work against one non-duplicable resource at once: the second is held (exit 75, held_resource).
  */
 export const admittedCommand = (argv, resources = []) => ({ file: process.execPath,
-  args: [HOST_ADMIT, 'run', ...resources.flatMap((r) => ['--resource', `${r}:W`]), '--', ...argv], shell: false });
+  args: [HOST_ADMIT, 'run', ...resources.flatMap((r) => ['--resource', r.endsWith(':R') ? r : `${r}:W`]), '--', ...argv], shell: false }); // ASTF-179: `<name>:R` is claimed shared (readers share), anything else for writing
 /**
  * ASTF-185: the resources a launch op claims: the manifest ticket's declared `resources` (wave.mjs, approval-bound), for a heavy
  * engine command only (engine-host-claim.mjs heavyCommand: the commands that run the ticket's checks); a light command (init, a
@@ -474,6 +475,29 @@ export function archiveViaEngine(t, { spawn = spawnSync } = {}) {
 }
 
 /**
+ * ASTF-179 (BRD 8.6, 15.8): a ticket uses a shared service for as long as the supervisor drives it, not only while one of its
+ * commands runs. For each `docker:<key>:R` the ticket declares (and does not also declare exclusive) the supervisor, which
+ * stays alive for the wave, holds a read claim on `docker:<key>` from the first tick until the ticket's SHIP_READY is recorded, so the
+ * claim-gated `host-admit.mjs service-cleanup` of a peer finds the service in use between two of its commands. Held by this
+ * process and never bound, so a supervisor that died is reclaimed on proof like any claim, and a restarted one takes it again.
+ * A lease that cannot be taken now (the cleanup holds the service) is retried on the next tick. Held only by a long-lived
+ * supervisor (`run`), not by a one-shot `tick` process.
+ */
+const leased = new Set();
+export const leaseNames = (t) => (t.resources ?? []).filter((r) => r.startsWith('docker:') && r.endsWith(':R') && !t.resources.includes(r.slice(0, -2))).map((r) => r.slice(0, -2));
+export async function leasePass(J, manifest, deps) {
+  for (const t of manifest.tickets) {
+    const started = opsOf(J, t.key).some((o) => engineCommand(o.argv)), cleaned = Boolean(J.doc.ship_ready[t.key] || J.doc.handed_off?.[t.key]); // started: an engine command ran (a base sync of a waiting dependent does not count) // SHIP_READY recorded: the ticket is done with the service (its own teardown must not meet its own lease)
+    for (const name of leaseNames(t)) {
+      const id = boundedOpId(['lease', t.key, t.run_id, name]);
+      try {
+        if (cleaned) { if (leased.has(id)) { const r = await deps.lease.release(id); if (r?.released || r?.reason === 'absent') leased.delete(id); } } // a failed release is retried next tick
+        else if (!leased.has(id) && started) { const c = await deps.lease.acquire(id, name); if (c?.admit) leased.add(id); } // only a claim this process holds counts; a started ticket only (a waiting dependent must not block its prerequisite)
+      } catch { /* the claim store is unreadable: retried on the next tick; the cleanup side fails closed */ }
+    }
+  }
+}
+/**
  * ASTF-160 (BRD 15.7, 15.8): once a ticket's delivery is SHIPPED (manual: the PR's required CI passed; automatic: merged) and no
  * deployment is still to be verified, remove its local work tree and branch. Re-evaluated every tick until it is `cleaned`, so a
  * deferred cleanup (dirty tree, active ticket) completes by itself once its prerequisite holds, and an
@@ -532,6 +556,9 @@ const defaultDeps = () => ({
   challenge: (t, input, opts) => deviateViaEngine(t, input, { ...opts, command: 'challenge' }), // ASTF-140: the same bounded engine call
   baseTip, planSync, applySync, // ASTF-135: the Git step of a base move (seams only so a test can observe or interrupt it)
   syncSuccession: (t, step, opts) => syncSuccessionViaEngine(t, step, opts),
+  lease: { // ASTF-179: a seam only so a test can observe the lease; the real one is the host claim store
+    acquire: (opId, resource) => claimResource({ dir: storeDir(), opId, cls: 'light', weight: 0, resources: [{ resource, mode: 'R' }] }),
+    release: (opId) => releaseClaim({ dir: storeDir(), opId }) },
   cleanup: (input) => cleanupWorkspace(input), // ASTF-160 (BRD 15.7): a seam only so a test can observe or interrupt it
   archiveRun: (t) => archiveViaEngine(t),
   prMerged: (rec) => prMergedViaGh(rec),
@@ -2883,10 +2910,11 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       // each dependency is MERGED and its recorded merge result is in the dependent's base (stackedDeps; else dep_not_stacked).
       // SHIP_READY or an unmerged SHIPPED (awaiting the owner's merge) never satisfies a code dependency (PO 2026-12-03)
       const readinessFaults = new Map(); // ASTF-171: a Factory fault in readiness would otherwise only read as "not stacked"
+      const released = releasedTickets(J.doc, w.manifest, w.digest); // ASTF-146: the owner's recorded releases, read as `wave status` reads them
       const buildNodes = () => w.manifest.tickets.map((t) => {
         let stacked = t.deps; // a started ticket's base is pinned: never re-gated
         if (baseGated(nodeStates[t.key], { dispatched: dispatchedOf(J, t.key) })) { try { stacked = deps.stackedDeps(t, byKey, nodeStates); } catch (e) { stacked = []; const fault = faultOf(e); if (fault) readinessFaults.set(t.key, fault); } }
-        return { id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: nodeStates[t.key].state, owner_required: t.owner_required === true, class: 'heavy', priority: t.priority ?? 0,
+        return { id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: nodeStates[t.key].state, owner_required: t.owner_required === true, owner_approved: released.has(t.key) || !baseGated(nodeStates[t.key], { dispatched: dispatchedOf(J, t.key) }), class: 'heavy', priority: t.priority ?? 0,
           owns: [...(t.owns ?? []), ...devOwns[t.key]], stacked };
       });
       const stackOf = (decisions) => Object.entries(decisions).filter(([k]) => !readinessFaults.has(k)).map(([k, d]) => [k, d.blockers.filter((b) => b.reason === 'dep_not_stacked').map((b) => b.id)]).filter(([, ids]) => ids.length);
@@ -3077,6 +3105,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       reconcile();
       recordFacts(J, ctx, w.manifest); // before cleanup archives the run
       await cleanupPass(J, w.manifest, deps, out);
+      await leasePass(J, w.manifest, deps); // ASTF-179
       // `unknown`: holders kept because their state cannot be read (the owner's to look at: the slot stays held until they can be)
       const unread = J.doc.slots.filter((e) => nodeStates[e.id]?.evidence === 'unknown').map((e) => e.id);
       out.slots = { agreed: slots, held_by: J.doc.slots.map((e) => e.id), running: J.doc.slots.filter((e) => isRunning(e.id)).map((e) => e.id), ...(unread.length ? { unknown: unread } : {}) };
@@ -3641,17 +3670,43 @@ export async function trackerDone({ manifestPath, stateDir = DEFAULT_STATE_DIR()
   }, { hooks: deps.hooks });
 }
 
+/**
+ * ASTF-146 (BRD 7.5, 21.6): the orchestrator's record of an explicit owner decision about a ticket the approved manifest marks `owner_required`
+ * (a business decision or an action outside the existing authorization, never routine technical work). Called by the orchestrator after the
+ * owner decides in the conversation, like `trackerDone`; the owner writes no file and runs no command. The record is scoped to this wave's
+ * manifest digest and the ticket; `release` lets the readiness core launch the ticket (not before, and the plan and START are untouched),
+ * `revoke` takes it back. Idempotent. A ticket the manifest does not mark owner-gated is refused: it never needed a decision.
+ */
+export async function recordOwnerDecision({ manifestPath, stateDir = DEFAULT_STATE_DIR(), ticket, decision }, depsIn = {}) {
+  const deps = withDefaults(depsIn);
+  const refuse = (code, reason) => ({ code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, ...(reason ? { reason } : {}) } });
+  if (!['release', 'revoke'].includes(decision)) return refuse('owner_decision_invalid', 'decision is release or revoke');
+  const w = loadWave(manifestPath, deps, { routes: false });
+  if (!w.ok) return refuse(w.code);
+  const t = w.manifest.tickets.find((x) => x.key === ticket);
+  if (!t) return refuse('owner_decision_unknown_ticket', `${ticket} is not in this wave`);
+  if (w.unbound?.[ticket]) return refuse('owner_decision_unbound', `${ticket}'s own plan binding fails (${w.unbound[ticket]}): fix it first`); // ticket-local: an unrelated unbound ticket never blocks this one
+  if (t.owner_required !== true) return refuse('owner_decision_not_gated', `${ticket} is not owner_required in the approved manifest: routine technical work needs no owner decision`);
+  const paths = journalPaths(stateDir, w.manifest.wave_id);
+  return withJournal(paths, w.manifest.wave_id, async (J) => {
+    const now = J.doc.owner_release?.[ticket];
+    if (now?.digest !== w.digest || now.decision !== decision) { (J.doc.owner_release ??= {})[ticket] = { digest: w.digest, decision }; await J.commit(); }
+    return { code: 0, out: { schema: SUPERVISOR_SCHEMA, outcome: `owner_${decision}d`, ticket } };
+  }, { hooks: deps.hooks });
+}
+
 export async function main(argv, deps = {}) {
   const [cmd, ...rest] = argv;
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) {
     const k = rest[i]?.startsWith('--') ? rest[i].slice(2) : null;
-    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !['wave', 'state-dir', 'write', 'ticket', 'format'].includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
+    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !['wave', 'state-dir', 'write', 'ticket', 'format', 'decision'].includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
     flags[k] = rest[i + 1];
   }
+  if (cmd === 'owner-decision' && flags.wave && flags.ticket && flags.decision) return recordOwnerDecision({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket, decision: flags.decision }, deps);
   if (cmd === 'tracker-done' && flags.wave && flags.ticket) return trackerDone({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket }, deps);
   if (!['run', 'status', 'tick', 'sweep', 'install', 'uninstall'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true') || (flags.format !== undefined && (cmd !== 'status' || flags.format !== 'text')))
-    throw Object.assign(new Error('usage: supervisor.mjs run|status|tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true] [--format text (status)] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>]'), { usage: true });
+    throw Object.assign(new Error('usage: supervisor.mjs run|status|tick|sweep|install|uninstall --wave <manifest> [--state-dir <dir>] [--write true] [--format text (status)] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>] | owner-decision --wave <manifest> --ticket <KEY> --decision release|revoke [--state-dir <dir>]'), { usage: true });
   const manifestPath = resolve(flags.wave);
   const stateDir = flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR();
   if (!isAbsolute(stateDir)) throw Object.assign(new Error('--state-dir must resolve to an absolute path'), { usage: true });

@@ -41,9 +41,9 @@ The commands below are what the ENGINE runs for each phase under `supervisor.mjs
 | UNDERSTAND | `harness.mjs resources` once, to record host capacity |
 | PLAN | none |
 | BUILD | `run-engine.mjs drive` the bound DAG (it schedules by width and conflicts and dispatches through the carrier); `gate` RED before production nodes; `docker-lifecycle.mjs labels` for any container |
-| PROVE | `run-engine.mjs drive` for writer repairs; `schedule` checks with exclusive `port:`/`db:`/`docker:` locks; `docker-lifecycle.mjs reuse` before starting a service |
+| PROVE | `run-engine.mjs drive` for writer repairs; `schedule` checks with exclusive `port:`/`db:`/`docker:` locks (a `:R` name is a shared read); `docker-lifecycle.mjs reuse` before starting a service |
 | REVIEW | `schedule` advice only; dispatch stays on the read-only relay (the engine never dispatches REVIEW); record its artifacts with `gate` |
-| SHIP | `gate` ship-ready, then `usage.mjs summary` and `eval.mjs report`; `docker-lifecycle.mjs cleanup` dry run, then `--apply` for this run's containers |
+| SHIP | `gate` ship-ready, then `usage.mjs summary` and `eval.mjs report`; `docker-lifecycle.mjs cleanup` dry run, then `--apply` for this run's containers, then `host-admit.mjs service-cleanup` for each shared service it used |
 
 Write every helper input and output outside the candidate (a scratch directory
 or the repository's Git metadata); never add them to the reviewed candidate.
@@ -1490,6 +1490,39 @@ confirm with `docker inspect` that its published ports, datastore and image are
 the intended environment's. If none matches, start a new labelled container;
 never attach to the first ID returned. Images, volumes and networks are never removed, and there
 is no prune.
+
+### A service several tickets share (ASTF-179, BRD 8.4, 8.5, 8.6, 15.8)
+
+Compatible tickets share one instance. Nothing new is built for it: a DAG node's `resources` name may end in `:R` (a shared read;
+without it the name is exclusive, as before). The scheduler runs two readers of one name together and serializes a reader against
+its writer; the supervisor's launch claims a `:R` name shared and every other declared name for writing. For a service `<key>`
+(a safe id of up to 80 characters naming the image and its configuration, unique on the host):
+
+| What | Convention |
+|---|---|
+| The instance | one container labelled owner + run `svc-<key>` (`docker-lifecycle.mjs labels <owner> svc-<key>`) |
+| Starting it | a short command run through `host-admit.mjs run --class light --resource lock:<key>-start:W --resource docker:<key>:R -- <start>` (never declared on a DAG node, whose resources are claimed on every heavy command): `reuse <owner> svc-<key>` first, start only if none runs, so two tickets never start two |
+| A ticket using it | nodes that declare `docker:<key>:R`: readers share the instance |
+| Its test data | its own namespace, declared `db:<key>/<ticket>` (exclusive, so never shared with a second runner of the same ticket) |
+| A migration | a node that declares `db:<key>` (exclusive); nodes touching the schema declare `db:<key>:R`, so the migration waits for them and they wait for it |
+| An incompatible need | a different `<key>` (another image or configuration): a separate instance |
+
+Releasing one ticket leaves the service running for the others. A ticket's own `cleanup <owner> <run-id>` matches its own labels
+only and refuses an `svc-` run. At teardown each ticket runs `host-admit.mjs service-cleanup <owner> <key> [--apply]` for the
+services it used; it takes the exclusive claim on `docker:<key>`, so any user holds it (exit 75, the holders named, nothing
+removed), a dead holder's claim is reclaimed on proof as for any claim, and the last ticket's teardown removes the service.
+A ticket uses the service for as long as the supervisor drives it, not only while a command runs: the supervisor holds a read
+lease (under `supervisor run`; a one-shot `tick` ends with its process) on each `docker:<key>` the ticket declares `:R` (and not
+also exclusive) from the tick after its first engine command until its SHIP_READY (or hand-off) is recorded (`leasePass`), so a peer's teardown between two of its
+commands finds the service in use. The ticket's own teardown meets no lease of its own once SHIP_READY is recorded; run before
+that tick it exits 75 naming the lease, and is run again.
+
+Limits, accepted: a ticket parked for the owner (the supervisor ended) holds no lease and a peer's teardown may then remove the
+service, which its next start step recreates (it is test infrastructure holding no evidence or work of record); within one run
+the engine's durable locks still serialize two nodes that declare the same `:R` name (safe, only slower); a cleanup process
+killed in the instant of its `docker rm` can let a new user find a container being removed, whose start step then runs again;
+a teardown that never ran leaves the service for the next `docker-lifecycle.mjs orphans <owner>` look and `service-cleanup`
+(the same manual recovery as a ticket's own containers); a literal DAG name ending `:R` now means a shared read.
 
 ## Take-over of a run executed without the supervisor (ASTF-173)
 
