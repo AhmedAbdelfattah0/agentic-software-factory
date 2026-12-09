@@ -56,6 +56,7 @@ import { spawnSync } from 'node:child_process';
 import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { homedir } from 'node:os';
 import { validate } from './lib/shape.mjs';
 import { isEntrypoint } from './harness.mjs';
 import { BEGIN, END, parseRunState } from './run-state.mjs';
@@ -762,7 +763,7 @@ export function verifyWave(manifestPath) {
  */
 export function waveNodes(manifest, states, { stacked = stackedDeps, released = new Set() } = {}) {
   const byKey = new Map(manifest.tickets.map((t) => [t.key, t]));
-  return manifest.tickets.map((t) => ({ id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: states[t.key].state, owner_required: t.owner_required === true, owner_approved: released.has(t.key),
+  return manifest.tickets.map((t) => ({ id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: states[t.key].state, owner_required: t.owner_required === true, owner_approved: released.has(t.key) || !baseGated(states[t.key]),
     class: 'light', priority: t.priority ?? 0, owns: t.owns ?? [], stacked: baseGated(states[t.key]) ? stacked(t, byKey, states) : t.deps }));
 }
 
@@ -770,8 +771,11 @@ export function waveNodes(manifest, states, { stacked = stackedDeps, released = 
  * ASTF-146 (BRD 7.5, 21.6): the tickets an owner has released. ONE reading of the wave journal's `owner_release` records, for `wave status`
  * and the supervisor tick alike. A record releases only when it is a `release` for a ticket this manifest marks `owner_required`, recorded
  * against THIS manifest's digest (another wave, another plan or a foreign key never matches); a later `revoke` replaces it. Only a ticket
- * not yet started is gated, so a release never stops work already running.
+ * not yet started is gated (`baseGated`, as for the base check), so neither a revoke nor a missing record ever stops work already running.
  */
+/** The supervisor's default journal directory: `wave status` reads the same one the supervisor writes (supervisor.mjs re-exports it). */
+export const DEFAULT_STATE_DIR = () => join(homedir(), '.ai-skills-state', 'supervisor');
+
 export function releasedTickets(doc, manifest, digest) {
   const gated = new Set(manifest.tickets.filter((t) => t.owner_required === true).map((t) => t.key));
   return new Set(Object.entries(doc?.owner_release ?? {}).filter(([k, r]) => gated.has(k) && r?.decision === 'release' && r.digest === digest).map(([k]) => k));
@@ -904,9 +908,9 @@ export function waveStatus(manifestPath, opts = {}) {
   const states = {};
   for (const t of manifest.tickets) { const { plan_text: _p, ...s } = readTicket(t, opts); states[t.key] = s; }
   let released = new Set(); // ASTF-146: the owner's recorded releases (a journal that cannot be read releases nothing)
-  if (opts.stateDir) try { // the journal file of the wave, read-only (the supervisor owns its layout and its writes)
-    const doc = JSON.parse(readRegular(join(opts.stateDir, manifest.wave_id, 'journal.json'), { follow: true }));
-    if (doc?.wave_id === manifest.wave_id) released = releasedTickets(doc, manifest, v.digest);
+  try { // the wave journal the supervisor writes, read-only; the verified manifest bytes only, and a journal that is not this wave's releases nothing
+    const doc = JSON.parse(readRegular(join(opts.stateDir ?? DEFAULT_STATE_DIR(), manifest.wave_id, 'journal.json'), { follow: true }));
+    if (manifestDigest(readRegular(manifestPath, { follow: true })) === v.digest && doc?.wave_id === manifest.wave_id && doc?.schema === 'ship-ticket-wave-journal-v1') released = releasedTickets(doc, manifest, v.digest);
   } catch { /* no journal, or one that cannot be read, releases nothing */ }
   const nodes = waveNodes(manifest, states, { released });
   const { decisions, ready } = evaluateReadiness(nodes);

@@ -332,9 +332,7 @@ test('ASTF-146 (BRD 7.5, 21.6): a ticket the manifest marks owner_required is la
   assert.equal(count(dir, (e) => e.ticket === 'G' || e.ticket === 'K' || e.ticket === 'D'), 0, 'nothing of a gated ticket (or its dependent) is launched without the decision');
   assert.equal((await record('H', 'release')).out.code, 'owner_decision_not_gated', 'routine work is never owner-gated');
   // a foreign decision (another plan\'s digest) and a decision about another ticket release nothing
-  const foreign = journal(dir);
   await withJournal(journalPaths(opts(dir).stateDir, WAVE_ID), WAVE_ID, async (J) => { J.doc.owner_release = { G: { digest: 'sha256:' + '1'.repeat(64), decision: 'release' }, H: { digest: 'x', decision: 'release' } }; await J.commit(); });
-  assert.ok(foreign);
   await settleAll(dir);
   assert.equal(count(dir, (e) => e.ticket === 'G'), 0, 'a foreign decision does not release it');
   // the matching decision releases G only; K stays gated and D waits for G to be merged
