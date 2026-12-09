@@ -1119,6 +1119,14 @@ function verdict(w, J, label) {
     assert.equal(J.ship_ready.T1.publication.pr.number, ghState(w.dir).prs[0].number, label);
     return 'published';
   }
+  // ASTF-175: a kill inside the merge validation leaves a published PR whose validation did not run (`nothing_ran`): that is the paced re-check
+  // wait (`ci_recovery`, provider_read_failed), no longer the owner's hand-off. The publication itself is complete and exactly once.
+  const pr = Object.values(J.ops).find((o) => o.op === 'pr');
+  if (!J.blocked.T1 && J.ci_recovery?.T1?.code === 'provider_read_failed' && pr?.state === 'recorded' && pr.result?.outcome === 'published') {
+    assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), w.commit, label);
+    assert.equal(ghState(w.dir).prs.length, 1, label);
+    return 'published';
+  }
   assert.equal(J.blocked.T1?.code, 'ambiguous_unresolved', `${label}: ${JSON.stringify(J.blocked.T1 ?? J.ship_ready.T1)}`);
   assert.equal(J.ops[J.blocked.T1.op_id].state, 'ambiguous', `${label}: the uncertain op is preserved, never replayed`);
   return 'ambiguous';
