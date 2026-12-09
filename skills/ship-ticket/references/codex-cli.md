@@ -27,6 +27,15 @@ Use the installed `codex-delegate` read-only relay. Its skill is discovered by
 name, not via a sibling-relative path. Read its transport instructions; do not
 run its implementation workflow. It needs both the relay and the binary.
 
+**Every counterpart launch goes through `scripts/counterpart.mjs`** (ASTF-204), which
+gives it a reviewer's limits in the person's own environment
+([harness-internals.md](harness-internals.md)):
+`node <SHIP_TICKET_SKILL>/scripts/counterpart.mjs codex -- node <relay.mjs> …`
+(`claude` for the Claude relay; `-- codex exec …` for the CLI itself). Pass `--model`
+when a particular model is wanted: a Codex reviewer does not read the person's config.
+`debate-probe` and `plan-route` limit their own dispatches. Besides the relay's
+`--out-dir`, a Codex launch writes a launcher in the temporary folder and removes it.
+
 Send the brief on stdin, with `--cd <repo>` (the repository itself or a linked
 worktree of it, never a snapshot copy), `--read-only --effort high`. Execution duration is passive telemetry (D10): the
 relay runs without `--timeout` (its unbounded route); a relay that cannot run
@@ -94,7 +103,7 @@ orchestrator records both facts beside `codex_route`. To cross-check the
 real relay by hand, run the same dispatches yourself and read each `result.json`:
 
 ```bash
-R="<installed-codex-delegate>/scripts/relay.mjs"; O="<session scratch>/plan-probe-manual"
+I="<SHIP_TICKET_SKILL>/scripts/counterpart.mjs"; R="<installed-codex-delegate>/scripts/relay.mjs"; O="<session scratch>/plan-probe-manual"
 Z=sha256:0000000000000000000000000000000000000000000000000000000000000000
 B="request_id: probe-manual
 plan_version: v1
@@ -102,12 +111,12 @@ plan_digest: $Z
 
 Do not read or change anything. Reply with exactly this one JSON object and nothing else:
 {\"v\":1,\"request_id\":\"probe-manual\",\"plan_version\":\"v1\",\"plan_digest\":\"$Z\",\"verdict\":\"AGREE\",\"findings\":[]}"
-printf '%s\n' "$B" | node "$R" --cd "<target-repo>" --read-only --effort high --timeout 5m --out-dir "$O/dispatch"
-printf '%s\n' "$B" | node "$R" --cd "<target-repo>" --read-only \
+printf '%s\n' "$B" | node "$I" codex -- node "$R" --cd "<target-repo>" --read-only --effort high --timeout 5m --out-dir "$O/dispatch"
+printf '%s\n' "$B" | node "$I" codex -- node "$R" --cd "<target-repo>" --read-only \
   --effort high --timeout 5m --session "<threadId from $O/dispatch/result.json>" --out-dir "$O/resume"
 echo 'Do not change any file. Run the read-only shell command `sleep 600`, then reply done.' | \
-  node "$R" --cd "<target-repo>" --read-only --effort high --timeout 30s --out-dir "$O/cancel" &
-sleep 10; ps -A -o pid=,ppid=,pgid=,command= | awk -v p=$! '$2 == p'   # the codex child and its pgid
+  node "$I" codex -- node "$R" --cd "<target-repo>" --read-only --effort high --timeout 30s --out-dir "$O/cancel" &
+sleep 10; ps -A -o pid=,ppid=,pgid=,command= | awk -v p=$(pgrep -P $! node) '$2 == p'   # the codex child (of the relay) and its pgid
 wait; ps -A -o pid=,pgid= | awk -v g=<that pgid> '$2 == g'           # must print nothing
 ```
 
@@ -130,12 +139,8 @@ The binary plus a verified cancellation route suffices; absence of the
 PLAN relay alone does not disable REVIEW. Prefer the existing read-only relay
 when available, without `--timeout` (as in [cross-model.md](cross-model.md)). The second opinion has
 no time bound (duration is telemetry only): a slow leg keeps its ticket waiting.
-Otherwise use `codex exec -s read-only -c model_reasoning_effort=high` with the scope
-packet on stdin. An instructed `codex review` is also valid:
-
-```bash
-codex review -c model_reasoning_effort=high "<instructions including exact scope>"
-```
+Otherwise use `counterpart.mjs codex -- codex exec -s read-only -c model_reasoning_effort=high` with the scope
+packet on stdin. Do not use `codex review`: it does not accept the reviewer's limits.
 
 For bare binary commands, verify an external cancellation route before launch;
 these commands have no relay timeout flag, and a native timed wait is not a
@@ -148,8 +153,8 @@ all untracked candidate files, candidate ID, ACs and exclusions. Start fresh,
 concurrently with the primary workflow. Result and fallback policy are shared
 with the Claude route in [cross-model.md](cross-model.md).
 
-Approved REVIEW carriers are the read-only relay, `codex exec -s read-only` and
-`codex review`. The Codex plugin's Companion path (`codex-rescue` forwarder, `codex-companion task`) is not a REVIEW carrier.
+Approved REVIEW carriers are the read-only relay and `codex exec -s read-only`, both
+through `counterpart.mjs`. The Codex plugin's Companion path (`codex-rescue` forwarder, `codex-companion task`) is not a REVIEW carrier.
 On plugin 1.0.6 / codex-cli 0.166.0 (2026-11-29) its default-path executions were observed to
 leave a broker, an app-server and MCP processes alive per working directory after
 the review ended, accumulating across worktrees; see the live evidence records.

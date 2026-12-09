@@ -19,7 +19,7 @@ import { resolvePinned, isSelf } from './engine-runtime.mjs';
 import { earlyChecksPassed } from './engine-prove.mjs';
 import { baseCandidate } from './engine-base-read.mjs';
 
-// ASTF-202: no test run builds an agent home beside the developer's own Codex home (this path never exists).
+// ASTF-204: no test run reads the developer's own Codex config (this path never exists).
 process.env.CODEX_HOME = '/nonexistent/ship-ticket-test-codex-home';
 
 export const POSIX = process.platform !== 'win32';

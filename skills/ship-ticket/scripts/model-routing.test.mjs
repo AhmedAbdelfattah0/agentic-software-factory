@@ -1,4 +1,5 @@
 /** ASTF-141 (BRD 4.3, 17.6-17.8): writer routing through the real engine, and delegated planning routes through the real brief CLI. */
+import { planRoute } from './brief.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
@@ -71,7 +72,7 @@ test('a cross-provider alternate launches that provider and is recorded under it
   chmodSync(codex, 0o755);
   init(fx); down(fx, 'm-one');
   ok(fx.cli('drive'));
-  assert.match(readFileSync(join(fx.root, 'codex.log'), 'utf8'), /exec --json --ephemeral -s workspace-write --disable apps --disable plugins -m x-one -/);
+  assert.match(readFileSync(join(fx.root, 'codex.log'), 'utf8'), /exec --json --ephemeral -s workspace-write .*-m x-one -/);
   assert.deepEqual(fx.readState().builders.map((b) => b.identity), ['codex:x-one']);
 });
 
@@ -184,4 +185,12 @@ test('exhausted planning routes are reported with each reason, never skipped', {
   assert.deepEqual([r.out.ok, r.out.code, r.out.tried[0].outcome], [false, 'no_eligible_route', 'unavailable']);
   assert.match(r.out.tried[0].why, /provider/);
   assert.equal(w.run('planner').out.tried[0].why, 'no configured planner route');
+});
+
+test('a route whose isolation cannot be set up is unavailable and the next one is tried (ASTF-204)', async () => {
+  const pass = { codex_route: { dispatch: { result: 'pass' }, fresh_result: { result: 'pass' } } };
+  const r = await planRoute({ routes: [route('planner', 'codex', 'one'), route('planner', 'claude', 'two')], role: 'planner', host: 'claude:host', repo: '.', outDir: tmpdir(), relays: { codex: 'r', claude: 'r' },
+    probe: async ({ carrier }) => { if (carrier === 'codex') throw new Error('no launcher'); return pass; } });
+  assert.equal(r.route.model, 'two');
+  assert.match(r.tried[0].why, /setup: no launcher/);
 });

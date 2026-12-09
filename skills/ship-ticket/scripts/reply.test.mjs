@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { replyJson, agentJson } from './supervisor.mjs';
-import { childEnv, claudeSettingsArgs } from './provider-env.mjs';
+import { childEnv, claudeRoleArgs } from './provider-env.mjs';
 
 test('ASTF-200: the one object a reply ends with is read, with prose or a fence before it', () => {
   const o = { outcome: 'PASS', note: 'a "}" and a { inside strings' };
@@ -40,21 +40,15 @@ test('ASTF-200: a claude child loads no auto memory and keeps only the connectio
   mkdirSync(join(home, '.claude'));
   writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({ advisorModel: 'x', apiKeyHelper: '/bin/key', awsAuthRefresh: 'aws sso login',
     env: { CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', VAULT_ADDR: 'v', AI_SKILLS_SUPERVISOR: 'W-1', Path: 'mine', HTTPS_PROXY: 'http://proxy', ANTHROPIC_BASE_URL: 'http://api', AWS_PROFILE: 'p', ANTHROPIC_MODEL: 'other' } }));
-  assert.deepEqual(childEnv('claude', 'subscription', { HOME: home }), { HOME: home, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', HTTPS_PROXY: 'http://proxy' });
+  assert.deepEqual(childEnv('claude', 'subscription', { HOME: home }), { HOME: home, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1', HTTPS_PROXY: 'http://proxy' });
   const api = childEnv('claude', 'api', { HOME: home });
   assert.deepEqual([api.ANTHROPIC_BASE_URL, api.AWS_PROFILE, api.ANTHROPIC_MODEL, api.CLAUDE_CODE_DISABLE_CLAUDE_MDS, api.VAULT_ADDR], ['http://api', 'p', undefined, undefined, 'v']);
   assert.equal(childEnv('claude', 'subscription', { HOME: home, HTTPS_PROXY: 'http://mine' }).HTTPS_PROXY, 'http://mine', 'the process environment wins');
   const guarded = childEnv('claude', 'api', { HOME: home, PATH: '/bin', AI_SKILLS_SUPERVISOR: 'W-1' });
   assert.deepEqual([guarded.AI_SKILLS_SUPERVISOR, guarded.PATH], [undefined, '/bin']);
   assert.equal(guarded.Path, process.platform === 'win32' ? undefined : 'mine');
-  const settings = (billing) => JSON.parse(claudeSettingsArgs(billing, { HOME: home }, 'linux')[1]);
-  const own = home.replaceAll('\\', '/');
-  const excluded = [`${own}/.claude/CLAUDE.md`, `${own}/.claude/rules/**`, `${own}/CLAUDE.md`, `${own}/CLAUDE.local.md`];
-  assert.deepEqual(settings('subscription'), { claudeMdExcludes: excluded });
-  mkdirSync(join(home, 'work', 'repo', 'packages', 'api'), { recursive: true });
-  mkdirSync(join(home, 'work', 'repo', '.git'));
-  const nested = JSON.parse(claudeSettingsArgs('subscription', { HOME: home }, 'linux', join(home, 'work', 'repo', 'packages', 'api'))[1]).claudeMdExcludes;
-  assert.ok(nested.includes(`${own}/work/CLAUDE.md`) && nested.includes(`${own}/work/.claude/rules/**`), 'folders above the repository');
-  assert.ok(!nested.some((p) => p.startsWith(`${own}/work/repo/`)), 'never the repository, even from a folder below its top');
-  assert.deepEqual(settings('api'), { claudeMdExcludes: excluded, apiKeyHelper: '/bin/key', awsAuthRefresh: 'aws sso login' });
+  // a read-only agent loads no user settings: under API billing only their authentication helpers are passed on (ASTF-204)
+  const settings = (billing) => JSON.parse(claudeRoleArgs(true, billing, { HOME: home }, 'linux').find((a) => a.startsWith('{')) ?? '{}');
+  assert.deepEqual(settings('subscription'), {});
+  assert.deepEqual(settings('api'), { apiKeyHelper: '/bin/key', awsAuthRefresh: 'aws sso login' });
 });
