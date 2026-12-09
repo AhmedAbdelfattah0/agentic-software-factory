@@ -1250,7 +1250,9 @@ export function dispatchWorkflow(gh, repo, workflow, ref) {
 export async function mergeStep(J, ctx, t, S, published = null) {
   const key = t.key, repoKey = ctx.repo(t);
   const ops = Object.values(J.doc.ops).filter((o) => o.ticket === key && OPS.has(o.op));
-  const write = async (rec) => { J.doc.ship_ready[key] = { at_seq: seqOf(S), ...rec, ...(published ? { publication: published } : {}) }; await J.commit(); return { ship_ready: J.doc.ship_ready[key] }; };
+  // ASTF-151: obligations deferred past this stage travel with the ship record, and hold the tracker closure (deploy-ops settleDelivery)
+  const open = (S?.stage?.obligations ?? []).filter((o) => o.status === 'open').map((o) => ({ row: o.row, stage: o.deferred_stage, follow_up: o.tracker_ref ?? o.trigger }));
+  const write = async (rec) => { J.doc.ship_ready[key] = { at_seq: seqOf(S), ...(open.length ? { obligations_open: open } : {}), ...rec, ...(published ? { publication: published } : {}) }; await J.commit(); return { ship_ready: J.doc.ship_ready[key] }; };
   const merged = ops.find((o) => o.op === MERGE_OP && ['merged', 'merged_externally'].includes(o.result?.outcome));
   // never a second merge. ASTF-154: the deployment obligations native policy attaches to it (ship.md "Complete the tracker
   // item"); a merge recorded without that reading (merged externally) is `unknown`, never "none"
