@@ -1542,15 +1542,23 @@ async function unitCheckStep(J, ctx, t, S) {
     // (unit_check_failed, the owner's), and a changed bound work writes NEW evidence and a new correction
     if (mine.some((d) => d.id === id)) return null; // a correction that changed nothing stops the ticket at the engine's named stop until it is diagnosed: another unit's repair could not run beside it
     if (!failedBy(u).length) continue;
-    const reason = `unit ${u} check failed: ${names.join(', ')}`;
-    // BRD 12.8-12.12, 17.4 (as the proof correction): a round is progress when a failing check an earlier correction of this unit reported is gone;
-    // corrections after which every check reported so far still fails (a repeated report, or one that only adds) are the stalled streak
-    const namesOf = (d) => new Set(String(d.reason).slice(String(d.reason).indexOf(': ') + 2).split(', '));
-    let stalled = 0;
-    for (const d of [...mine].reverse()) { if (![...namesOf(d)].every((n) => names.includes(n))) break; stalled += 1; }
-    if (stalled >= 2 + Object.values(S.nodes).filter((n) => n.unit === u).length) return { blocked: await J.block(t.key, 'unit_correction_no_progress', `${names.join(', ')}: the last ${stalled} corrections of unit ${u}, a root-cause correction of every node included, left the same checks failing: diagnose it`) };
+    // what this report names: the failing checks, or (checks that passed but changed declared files or moved the base) the engine's cause
+    const said = names.length ? names : [String(ev.reason)];
+    const prefix = `unit ${u} check failed: `, reason = prefix + said.join(', ');
+    // BRD 12.8-12.12, 17.4, the proof correction's own rule: a report is progress when something every earlier report of this unit said is gone;
+    // a repeated report, or one that only ADDS to an earlier one, is not. Rounds without progress get the root cause, then no safe recovery remains.
+    const reported = (d) => new Set(String(d.reason).startsWith(prefix) ? String(d.reason).slice(prefix.length).split(', ') : []);
+    const seen = [];
+    let stalled = 0, added = 0, repeat = false;
+    for (const now of [...mine.map(reported), new Set(said)]) {
+      const covered = seen.filter((old) => [...old].every((x) => now.has(x)));
+      repeat = covered.some((old) => old.size === now.size);
+      if (covered.length) { stalled += 1; if (!repeat) added += 1; } else { stalled = 0; added = 0; }
+      seen.push(now);
+    }
+    if (stalled >= 2 + Object.values(S.nodes).filter((n) => n.unit === u).length && (repeat || added >= 2)) return { blocked: await J.block(t.key, 'unit_correction_no_progress', `${said.join(', ')}: the last ${stalled} corrections of unit ${u}, a root-cause correction of every node included, produced nothing new: diagnose it`) };
     const node = failedBy(u).sort((x, y) => mine.filter((d) => d.node === x).length - mine.filter((d) => d.node === y).length || (x < y ? -1 : 1))[0];
-    return factoryDeviation(J, ctx, t, S, id, node, checksBrief(J, t, S, names, mine.length, `Unit ${u} ${ev.reason}.\n`), reason);
+    return factoryDeviation(J, ctx, t, S, id, node, checksBrief(J, t, S, said, mine.length, `Unit ${u} ${ev.reason}.\n`), reason);
   }
   return null;
 }
