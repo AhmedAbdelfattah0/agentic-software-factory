@@ -170,7 +170,10 @@ test('the supervisor holds the ticket\'s read lease between its commands: a peer
   const deps = { lease: { acquire: (opId, resource) => claim({ dir, opId, cls: 'light', weight: 0, resources: [{ resource, mode: 'R' }] }), release: (opId) => releaseClaim({ dir, opId }) } };
   await leasePass(J, manifest, deps);
   assert.equal(existsSync(join(dir, 'claims')) ? readdirSync(join(dir, 'claims')).length : 0, 0, 'a ticket with no work under way (a waiting dependent) holds no lease');
-  J.doc.ops.o1 = { ticket: 'T1' };
+  J.doc.ops.sync = { ticket: 'T1', argv: ['git', 'fetch'] };
+  await leasePass(J, manifest, deps);
+  assert.equal(existsSync(join(dir, 'claims')) ? readdirSync(join(dir, 'claims')).length : 0, 0, 'a base sync of a waiting dependent is not work under way');
+  J.doc.ops.o1 = { ticket: 'T1', argv: [process.execPath, '/x/run-engine.mjs', 'drive', '--repo', '/w', '--ticket', 'T1'] };
   await leasePass(J, manifest, deps);
   await leasePass(J, manifest, deps); // a second tick does not take it twice
   assert.equal(readdirSync(join(dir, 'claims')).length, 1);
@@ -178,6 +181,13 @@ test('the supervisor holds the ticket\'s read lease between its commands: a peer
   const held = await cleanupSharedService({ dir, owner: OWNER, key: KEY, dryRun: false, spawn: fake.spawn });
   assert.deepEqual([held.kept, held.removed], [true, 0]);
   assert.equal(held.held_by.length, 1);
+  let answer = { released: false, reason: 'record_changed' };
+  const flaky = { acquire: deps.lease.acquire, release: async (id) => (answer.released ? deps.lease.release(id) : answer) };
+  J.doc.handed_off = { T1: { at_seq: 1 } };
+  await leasePass(J, manifest, flaky);
+  assert.equal(readdirSync(join(dir, 'claims')).length, 1, 'a release the store refused leaves the claim, and it is retried');
+  answer = { released: true };
+  await leasePass(J, manifest, flaky);
   J.doc.ship_ready.T1 = { shipped: false };
   await leasePass(J, manifest, deps);
   assert.deepEqual(readdirSync(join(dir, 'claims')), [], 'released once SHIP_READY is recorded, so the last ticket\'s own teardown is not held by its own lease');

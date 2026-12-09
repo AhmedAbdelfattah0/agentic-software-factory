@@ -487,11 +487,11 @@ const leased = new Set();
 export const leaseNames = (t) => (t.resources ?? []).filter((r) => r.startsWith('docker:') && r.endsWith(':R') && !t.resources.includes(r.slice(0, -2))).map((r) => r.slice(0, -2));
 export async function leasePass(J, manifest, deps) {
   for (const t of manifest.tickets) {
-    const started = opsOf(J, t.key).length > 0, cleaned = Boolean(J.doc.ship_ready[t.key]); // SHIP_READY recorded: the ticket is done with the service (its own teardown must not meet its own lease)
+    const started = opsOf(J, t.key).some((o) => engineCommand(o.argv)), cleaned = Boolean(J.doc.ship_ready[t.key] || J.doc.handed_off?.[t.key]); // started: an engine command ran (a base sync of a waiting dependent does not count) // SHIP_READY recorded: the ticket is done with the service (its own teardown must not meet its own lease)
     for (const name of leaseNames(t)) {
       const id = boundedOpId(['lease', t.key, t.run_id, name]);
       try {
-        if (cleaned) { if (leased.has(id)) { await deps.lease.release(id); leased.delete(id); } } // a failed release is retried next tick
+        if (cleaned) { if (leased.has(id)) { const r = await deps.lease.release(id); if (r?.released || r?.reason === 'absent') leased.delete(id); } } // a failed release is retried next tick
         else if (!leased.has(id) && started) { const c = await deps.lease.acquire(id, name); if (c?.admit) leased.add(id); } // only a claim this process holds counts; a started ticket only (a waiting dependent must not block its prerequisite)
       } catch { /* the claim store is unreadable: retried on the next tick; the cleanup side fails closed */ }
     }

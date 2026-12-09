@@ -1501,7 +1501,7 @@ its writer; the supervisor's launch claims a `:R` name shared and every other de
 | What | Convention |
 |---|---|
 | The instance | one container labelled owner + run `svc-<key>` (`docker-lifecycle.mjs labels <owner> svc-<key>`) |
-| Starting it | a short command run through `host-admit.mjs run --class light --resource lock:<key>-start:W -- <start>` (never declared on a DAG node, whose resources are claimed on every heavy command): `reuse <owner> svc-<key>` first, start only if none runs, so two tickets never start two |
+| Starting it | a short command run through `host-admit.mjs run --class light --resource lock:<key>-start:W --resource docker:<key>:R -- <start>` (never declared on a DAG node, whose resources are claimed on every heavy command): `reuse <owner> svc-<key>` first, start only if none runs, so two tickets never start two |
 | A ticket using it | nodes that declare `docker:<key>:R`: readers share the instance |
 | Its test data | its own namespace, declared `db:<key>/<ticket>` (exclusive, so never shared with a second runner of the same ticket) |
 | A migration | a node that declares `db:<key>` (exclusive); nodes touching the schema declare `db:<key>:R`, so the migration waits for them and they wait for it |
@@ -1513,7 +1513,7 @@ services it used; it takes the exclusive claim on `docker:<key>`, so any user ho
 removed), a dead holder's claim is reclaimed on proof as for any claim, and the last ticket's teardown removes the service.
 A ticket uses the service for as long as the supervisor drives it, not only while a command runs: the supervisor holds a read
 lease (under `supervisor run`; a one-shot `tick` ends with its process) on each `docker:<key>` the ticket declares `:R` (and not
-also exclusive) from its first tick until the ticket's SHIP_READY is recorded (`leasePass`), so a peer's teardown between two of its
+also exclusive) from the tick after its first engine command until its SHIP_READY (or hand-off) is recorded (`leasePass`), so a peer's teardown between two of its
 commands finds the service in use. The ticket's own teardown meets no lease of its own once SHIP_READY is recorded; run before
 that tick it exits 75 naming the lease, and is run again.
 
