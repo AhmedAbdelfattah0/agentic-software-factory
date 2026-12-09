@@ -188,9 +188,22 @@ test('the supervisor holds the ticket\'s read lease between its commands: a peer
   assert.equal(readdirSync(join(dir, 'claims')).length, 1, 'a release the store refused leaves the claim, and it is retried');
   answer = { released: true };
   await leasePass(J, manifest, flaky);
+  assert.deepEqual(readdirSync(join(dir, 'claims')), [], 'a hand-off alone releases the lease');
   J.doc.ship_ready.T1 = { shipped: false };
   await leasePass(J, manifest, deps);
   assert.deepEqual(readdirSync(join(dir, 'claims')), [], 'released once SHIP_READY is recorded, so the last ticket\'s own teardown is not held by its own lease');
   const gone = await cleanupSharedService({ dir, owner: OWNER, key: KEY, dryRun: false, spawn: fake.spawn });
   assert.deepEqual([gone.kept, gone.removed], [false, 1]);
+});
+
+test('SHIP_READY alone releases the lease', { skip: SKIP }, async (t) => {
+  const dir = tmp(t);
+  const J = { doc: { ship_ready: {}, ops: { o: { ticket: 'T2', argv: [process.execPath, '/x/run-engine.mjs', 'gate', 'prove', '--repo', '/w', '--ticket', 'T2'] } } } };
+  const manifest = { tickets: [{ key: 'T2', run_id: 'r2', resources: [`docker:${KEY}:R`] }] };
+  const deps = { lease: { acquire: (opId, resource) => claim({ dir, opId, cls: 'light', weight: 0, resources: [{ resource, mode: 'R' }] }), release: (opId) => releaseClaim({ dir, opId }) } };
+  await leasePass(J, manifest, deps);
+  assert.equal(readdirSync(join(dir, 'claims')).length, 1);
+  J.doc.ship_ready.T2 = { shipped: false };
+  await leasePass(J, manifest, deps);
+  assert.deepEqual(readdirSync(join(dir, 'claims')), []);
 });
