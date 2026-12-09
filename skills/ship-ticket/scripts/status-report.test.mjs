@@ -139,3 +139,18 @@ test('ASTF-169: only a Factory merge with its delivery ended is DONE; an owner m
   assert.equal(of({ merge: 'awaiting_owner_merge', shipped: false, validation: { failures: [{ code: 'ci_failed' }] } }).headline, 'NOT DONE - HANDED TO THE OWNER');
   assert.deepEqual(factsOf({}), {});
 });
+
+test('ASTF-161: a source with no item is never reported as waiting for, or asking for, a tracker closure', () => {
+  const manifest = { wave_id: 'w', tickets: [{ key: 'md-a', tracker_sync: false }] };
+  const of = (rec) => renderOutcome(reportOf(manifest, { ship_ready: { 'md-a': rec } }, { now: 0 })[0]);
+  const owner = { merge: 'merged', shipped: true, observed: 'owner_merge', deploy_obligations: [], cleanup: { outcome: 'cleaned' } };
+  assert.match(of(owner), /^MERGED BY OWNER - NOTHING LEFT[\s\S]*Remaining: nothing\.[\s\S]*Your action: none\./);
+  assert.match(of({ ...owner, deploy_obligations: ['p'] }), /^NOT DONE - MERGED, DEPLOYMENT NOT CONFIRMED[\s\S]*Remaining: deployment verification\./);
+  assert.match(of({ ...owner, cleanup: undefined }), /^NOT DONE - MERGED, CLEANUP PENDING[\s\S]*Remaining: local cleanup\./);
+  assert.match(of({ merge: 'awaiting_owner_merge', shipped: true }), /Remaining: your merge, any deployment\./);
+  assert.match(of({ merge: 'awaiting_owner_merge', shipped: false }), /Remaining: publication, merge, any deployment\./);
+  for (const rec of [owner, { ...owner, deploy_obligations: ['p'] }, { merge: 'awaiting_owner_merge', shipped: true }]) {
+    assert.match(of(rec), /Tracker: not applicable/);
+    assert.doesNotMatch(of(rec), /tracker closure|close the tracker item/);
+  }
+});

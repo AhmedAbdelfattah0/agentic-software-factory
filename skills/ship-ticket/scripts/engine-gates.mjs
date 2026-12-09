@@ -8,6 +8,7 @@
  */
 import { adversarialOn, examRefusal, probeDefects, confirmProbes, examShipRefusal, examSummary } from './engine-adversarial.mjs';
 import { challengeStands } from './engine-challenge.mjs';
+import { qualityRowsOn, qualityRowsRefusal } from './engine-quality.mjs'; // ASTF-167
 import { existsSync, statSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
@@ -319,6 +320,9 @@ async function reviewGate(E, given, candidate) {
     const cited = ['original', 'confirmation'].includes(input.kind) ? citationRefusal(sec) : null; // R2: a repair may have removed it
     if (cited) return cited;
   }
+  // ASTF-167: the quality rows an original owes (UNIVERSAL, AI-FM; TEST and DOC not waved off when their paths changed)
+  const unrowed = input.kind === 'original' && qualityRowsOn(S) ? qualityRowsRefusal(S, input, baseCandidate(E.ctx.repoRoot, S, S.pinned_exclusions).paths ?? null) : null;
+  if (unrowed) return unrowed;
   // ASTF-166: the post-BUILD adversarial examination; a FAIL row's probe must fail on this candidate before it counts
   const unexamined = examRefusal(S, E.ctx.repoRoot, input, E.adversarialRows);
   if (unexamined) return unexamined;

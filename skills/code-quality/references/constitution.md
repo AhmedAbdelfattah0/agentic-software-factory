@@ -153,13 +153,13 @@ echo "✅ .code-quality.md created"
 
 ## Universal Principles (stack-agnostic — always in force)
 - Names reveal intent — no unqualified `data`/`result`/`temp`/`helper`/`handle_*`
-- Functions ≤20 lines target, one thing; ≤4 params (5th → config object); no boolean flags
+- Functions do one thing; length (~20 lines) and parameter count (~5) are signals to investigate, never a FAIL by themselves; no boolean flags
 - Comments explain WHY, never WHAT
 - SOLID: one actor per module · extend via new code, not type-branches · no override
   that refuses the parent contract · small interfaces · abstractions live with the client
 - DRY = one representation of each piece of KNOWLEDGE (not "no similar-looking code");
   Rule of 3 before extracting; wrong abstraction is worse than duplication — re-inline it
-- Complexity ceilings: cyclomatic ≤10, nesting ≤5
+- Complexity signals: cyclomatic above ~10, nesting deeper than ~5 → investigate; a FAIL names the demonstrated harm with evidence
 - YAGNI: no interface/factory/flag/option without a caller today — "who calls this today?"
 
 ## AI Failure-Mode Guardrails (stack-agnostic — always in force)

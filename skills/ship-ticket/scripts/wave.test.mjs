@@ -1080,3 +1080,34 @@ test('ASTF-147: a FIFO at the manifest path never blocks runtime selection, veri
     assert.deepEqual([JSON.parse(e.stdout).error, JSON.parse(e.stdout).code], [true, 'not_a_repo'], 'the code the supervisor classifies a no-effect refusal by');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('ASTF-161: tracker_sync false is digest-bound, only for a source with no item, and absent by default', () => {
+  const base = { runId: 'run-1', worktree: '/w/t1', branch: 'feat/a', routes: [] };
+  const plain = real.singleManifest({ ...base, ticket: 'md-export' });
+  assert.ok(plain.ok && !plain.text.includes('tracker_sync') && plain.tracker_note === undefined, 'a default manifest keeps its bytes');
+  const off = real.singleManifest({ ...base, ticket: 'md-export', trackerSync: false });
+  assert.ok(off.ok, JSON.stringify(off.problems));
+  assert.equal(JSON.parse(off.text).tickets[0].tracker_sync, false);
+  assert.notEqual(off.digest, plain.digest, 'the approval binds the choice');
+  assert.match(off.tracker_note, /^No tracker item is closed for md-export/);
+  assert.ok(real.singleManifest({ ...base, ticket: 'req-0a1b2c3d4e', trackerSync: false }).ok);
+  for (const ticket of ['ABC-12', '1234', 'gh-7']) {
+    const r = real.singleManifest({ ...base, ticket, trackerSync: false });
+    assert.deepEqual([r.ok, r.problems?.map((p) => p.code)], [false, ['wave_tracker_sync_invalid']], `${ticket} has an item that must be closed`);
+  }
+});
+
+test('ASTF-161: `wave.mjs one --tracker-sync false` prints the key and the plan note, and refuses a bad value or a ticket that has an item', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'wave-one-'));
+  try {
+    const one = (ticket, value) => spawnSync(process.execPath, [join(HERE, 'wave.mjs'), 'one', '--ticket', ticket, '--run-id', 'run-1', '--repo', repo, '--branch', 'feat/a', '--publication', 'none', '--tracker-sync', value], { encoding: 'utf8', timeout: 60000 });
+    const ok = one('md-export', 'false');
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    assert.equal(JSON.parse(JSON.parse(ok.stdout).text).tickets[0].tracker_sync, false);
+    assert.match(JSON.parse(ok.stdout).tracker_note, /^No tracker item is closed for md-export/);
+    assert.equal(one('md-export', 'no').status, 1);
+    const refused = one('ABC-12', 'false');
+    assert.equal(refused.status, 2, refused.stdout);
+    assert.deepEqual(JSON.parse(refused.stdout).problems.map((p) => p.code), ['wave_tracker_sync_invalid']);
+  } finally { rmSync(repo, { recursive: true, force: true }); }
+});

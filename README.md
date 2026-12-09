@@ -13,8 +13,8 @@ Agentic Software Factory is an open-source, hybrid software engineering framewor
 The framework is packaged as agent skills that follow the open [`SKILL.md` standard](https://agentskills.io).
 That standard is the delivery mechanism, not the identity: it lets the same framework run in
 [Claude Code](https://claude.com/claude-code) and install into OpenAI Codex, Gemini CLI and Google
-Antigravity too. The flagship workflow, `ship-ticket`, takes a tracker ticket (Jira or Azure DevOps)
-through UNDERSTAND, PLAN, BUILD, PROVE, REVIEW and SHIP, and ends with one reviewed pull request.
+Antigravity too. The flagship workflow, `ship-ticket`, takes a task (Jira, Azure DevOps, GitHub Issues,
+a Markdown document or a direct request) through UNDERSTAND, PLAN, BUILD, PROVE, REVIEW and SHIP, and ends with one reviewed pull request.
 
 > **Repository name.** This repository was renamed from `AI-Skills` to `agentic-software-factory`.
 > The old URL redirects. Several identifiers keep the old name for compatibility, see
@@ -78,7 +78,7 @@ enforced is laid out in [docs/adaptive-execution.md](docs/adaptive-execution.md)
 
 | Skill | What it does |
 |---|---|
-| [`ship-ticket`](skills/ship-ticket/SKILL.md) | Implements one Jira or Azure DevOps ticket end to end: UNDERSTAND, PLAN, BUILD, PROVE, REVIEW, SHIP. Includes the execution engine, gates and the sprint/extended-run procedure. |
+| [`ship-ticket`](skills/ship-ticket/SKILL.md) | Implements one task (Jira, Azure DevOps, GitHub Issues, Markdown or a direct request) end to end: UNDERSTAND, PLAN, BUILD, PROVE, REVIEW, SHIP. Includes the execution engine, gates and the sprint/extended-run procedure. |
 | [`vapt`](skills/vapt/SKILL.md) | Adversarial testing of code that was just written. Attacks a local instance and commits the abuse cases as tests, so the repository's CI re-runs them. |
 | [`code-quality`](skills/code-quality/SKILL.md) | Rules for any language plus Angular (`NG-*`) and backend (`BE-*`) rule sets that the agent and reviewer apply, a Design Contract gate and a verification pass. |
 | `angular-code-quality`, `backend-code-quality` | Deprecated alias stubs for one release. They hold no rules and point at `code-quality`. |
@@ -172,7 +172,7 @@ npx github:AhmedAbdelfattah0/agentic-software-factory install generate-ticket sh
 #    /ship-ticket PROJ-123
 ```
 
-`ship-ticket` reads the ticket from the tracker, writes a plan for your approval, builds on a ticket
+`ship-ticket` reads the task from its source, writes a plan for your approval, builds on a ticket
 branch, proves the result with the repository's own checks, gets a primary review and a recorded
 second opinion, and opens one pull request. Use `generate-ticket` first when you need to write the
 backlog.

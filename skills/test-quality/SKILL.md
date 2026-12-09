@@ -122,10 +122,14 @@ invent a coverage or quality score.
 
 ## Scope discipline
 
-Review the test diff, not the whole suite. Pre-existing violations in tests
-you didn't touch are flagged only in an explicit audit, marked `pre-existing`.
-Full findings contract: `../code-quality/references/review-standard.md` (if
-absent — standalone install — the rules in this file suffice).
+Review the test diff and the existing tests of the behavior it changes, not
+the whole suite. A pre-existing weak test of that behavior (one that would pass
+with the change broken) is a finding of this review and is fixed with it; an
+unrelated one is not a finding against the change: it is marked `pre-existing`
+and reported separately for its own follow-up. Full findings contract:
+`../code-quality/references/review-standard.md` (if absent — standalone install —
+in short: the diff and its affected call paths are in scope, related
+pre-existing problems are fixed, unrelated ones are reported separately).
 
 ## What this skill does not do
 

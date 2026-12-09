@@ -403,6 +403,13 @@ removal catches a file changed meanwhile; any failure keeps the work tree. If th
 recorded merge, or the host's own record (`gh pr view`: MERGED with this exact head), shows the
 work is merged. The outcome is `ship_ready[<ticket>].cleanup` in the supervisor journal.
 
+A Markdown document or a direct request has no item to close: its manifest ticket
+says `tracker_sync: false` (only `md-` and `req-` ids may), the supervisor records
+`tracker: not_applicable` and no `tracker_due` is raised. A GitHub issue is closed
+like any tracker item, with `gh issue close <N> --repo <owner/repo>` of the issue's own
+repository; its PR and commit messages carry no
+closing keyword (`Closes`, `Fixes`, `Resolves`).
+
 Each ticket has exactly one closer. Its own PR links the ticket with a non-closing
 reference only (a Jira key or a comment, `AB#<id>` without a closing keyword), so
 a merge never closes an item by itself. Under Automatic Merge with no required

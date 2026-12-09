@@ -578,6 +578,18 @@ const passesOver = (a) => [a, ...['coverage_partitions', 'acceptance_criteria', 
   .some((r) => omits(r) && [r.outcome, r.security_outcome, r.attack_review_outcome, r.parity_outcome].includes('PASS'));
 const OMITTED = 'a PASS with a non-empty omitted[] is refused: what was left out is not verified (report it FAIL, or verify it)';
 
+/** ASTF-180: the primary's separately reported pre-existing problems, bounded (at most 20, each reason at most 500 characters, no control characters). */
+const REPORTED_MAX = 20, REASON_MAX = 500;
+const plainText = (v, max) => String(v).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, max);
+/** Both reviewers' entries (primary first, then the second opinion's), de-duplicated by path and reason, then capped. */
+export const reportedSeparately = (...artifacts) => {
+  const seen = new Set();
+  return artifacts.flatMap((a) => (Array.isArray(a?.reasoned_exclusions) ? a.reasoned_exclusions : []))
+    .filter((x) => isObj(x) && x.pre_existing === true && nonEmpty(x.path) && nonEmpty(x.reason))
+    .map((x) => ({ path: plainText(x.path, REASON_MAX), reason: plainText(x.reason, REASON_MAX) }))
+    .filter((x) => { const k = `${x.path}\n${x.reason}`; return !seen.has(k) && seen.add(k); }).slice(0, REPORTED_MAX);
+};
+
 /** Contract gaps of an original primary review (the review.md output contract, nested rows and enums included). */
 function contractGaps(p) {
   if (!isObj(p)) return ['missing primary review artifact (counts or a route name are not a review)'];
@@ -785,6 +797,9 @@ export function gateReview(input, policy = {}) {
   const record = { review_execution: rx, kind: 'original', outcome: p.outcome, candidate_id: p.candidate_id, reviewer_identity: p.reviewer_identity,
     second_opinion_route: hasSo ? so.route : null, graded_artifacts: { ...(input.graded_artifacts ?? {}) }, fix_findings: fixes.map((f) => f.id), findings, write_set, overflow,
     ...(rcaFirst.length ? { rca_required: rcaFirst.map((k) => k.key) } : {}),
+    // ASTF-180 (BRD 13.12, 14.5, 14.6): unrelated pre-existing problems either reviewer reported separately (reasoned_exclusions with
+    // pre_existing: true), kept on the record for the PR body; they decide nothing here and are not findings against the candidate
+    ...(reportedSeparately(p, hasSo ? so : null).length ? { reported_separately: reportedSeparately(p, hasSo ? so : null) } : {}),
     ...(policy.rcaVerdict === true ? { rca_verdict: { remedy_carried_out: verdict.remedy_carried_out, approach_changed: verdict.approach_changed, evidence: String(verdict.evidence).slice(0, SUMMARY_MAX) } } : {}),
     ...(policy.recordVerdicts === true ? { primary_outcome: p.outcome, second_opinion_outcome: hasSo ? so.outcome : null,
       second_opinion_identity: hasSo ? so.reviewer_identity : null, reconciliation: boundedSummary(input.reconciliation.summary) }

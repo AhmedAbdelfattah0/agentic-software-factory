@@ -13,11 +13,15 @@ Metz, McCabe).
    `item`, `temp`, `value`, `obj`, `info`, `helper`, `manager`, `utils`,
    `handle_*`, `process_*`, `do_*`. A name answers *why it exists and what it
    does* (`raw_csv_bytes`, `parsed_invoice`). (Clean Code Ch. 2)
-2. **Functions stay small and do one thing.** Target ≤20 lines, one level of
-   abstraction; refactor ceiling ~50. If you can extract a sub-function whose
-   name doesn't restate the body, the parent was doing two things. (Ch. 3)
-3. **≤4 parameters.** At 5, introduce a request/config object. Never boolean
-   flag arguments — split into two functions.
+2. **Functions do one thing at one level of abstraction.** Length is a
+   signal, not a verdict: past roughly 20 lines, look for a second job; past
+   roughly 50, look hard. If you can extract a sub-function whose name doesn't
+   restate the body, the parent was doing two things. (Ch. 3) A long function
+   that is cohesive, reads top to bottom and has one reason to change passes;
+   a short one that is wrong fails on its behavior.
+3. **Long parameter lists are a signal.** Around 5 parameters, ask whether a
+   request/config object names a real concept. Never boolean flag arguments —
+   split into two functions.
 4. **Command/Query Separation.** A function either returns a value (query,
    noun-ish name) or has a side effect (command, verb name) — never both via
    output arguments.
@@ -52,15 +56,21 @@ Metz, McCabe).
   real shared knowledge is obvious.
 - Can't *name* the knowledge a duplicated block represents? Leave the duplication.
 
-## KISS — complexity ceilings
+## KISS — complexity signals
 
-- **Cognitive Complexity ≤10 per function** (SonarSource; target <7 for new
-  code) and **cyclomatic ≤10, nesting ≤5** (McCabe). Refactor before
-  exceeding, not after.
+- **Cognitive Complexity above about 10 per function** (SonarSource; about 7
+  for new code), **cyclomatic above about 10 or nesting deeper than about 5**
+  (McCabe) are signals to investigate, not limits. Read the function and ask
+  whether the paths are essential to the problem or accidental.
 - The two metrics answer different questions: cyclomatic = "how many paths —
   is this testable"; cognitive = "how hard is this for a human to follow".
   **When they disagree, prefer cognitive** — readability is the scarcer
   resource.
+- **No figure in this file is a FAIL by itself** (BRD 13.3, 13.11). A FAIL
+  names the demonstrated harm — a defect, a path no test reaches, a reader
+  misled, a change that must touch two places — with its evidence. A function
+  is never rejected only for its line count, and an abstraction is never added
+  only to satisfy a principle.
 - The simplest design that passes today's tests wins. Cleverness that needs a
   comment to explain *how it works* (not why) is a smell.
 

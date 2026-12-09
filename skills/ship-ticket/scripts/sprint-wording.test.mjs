@@ -219,3 +219,25 @@ test('plan.md, understand.md and cross-model.md additions', () => {
   has(understand, 'A sprint, board or iteration link, or an explicit ticket list for an extended run, is read through [sprint.md](sprint.md) (intake), not as one ticket.');
   has(cross, 'Before an extended run, check this availability for the whole run; if neither route can run, do not start');
 });
+
+test('ASTF-161: the five task sources, the #N rule, safe ids and local failures', () => {
+  for (const row of ['| **Jira** |', '| **Azure DevOps** |', '| **GitHub Issues** |', '| **Markdown** |', '| **Direct request** |']) has(understand, row);
+  has(understand, 'its acceptance-criteria section is the criteria');
+  has(understand, '**A bare `N` or `#N` names no source by itself.**');
+  has(understand, 'Anything else, or evidence that disagrees, is ambiguous: ask.');
+  assert.ok(!understand.includes('a bare number `1234`, `#1234`'), 'a number is never mapped to Azure DevOps by its shape');
+  has(understand, '`gh-<N>` for a GitHub issue of the checkout\'s own repository, and `gh-<N>-<6 hex');
+  has(understand, 'pass it as `--repo` on every read and on the closure');
+  has(understand, 'A transient remote failure (timeout, 5xx, rate limit) is retried and stays local to that item');
+  has(sprint, '**GitHub Issues:** a milestone or issue list');
+  has(sprint, '**Markdown and direct requests:**');
+  has(plan, 'No tracker item is closed for <KEY>: its source has none (tracker_sync false).');
+});
+
+test('ASTF-162: understand.md reads the discovery cache first and refreshes only stale facts', () => {
+  has(understand, '**Read what earlier tasks discovered first:** `node scripts/project-facts.mjs get --repo <worktree>`.');
+  has(understand, 'discover only what is `stale` or not there yet');
+  has(understand, 'deployment, git and branching conventions');
+  has(understand, 'The cache holds data only, never an approval');
+  has(understand, '`put` writes, so run it as the first action after plan approval, before any source edit'); has(understand, 'it is always read live and never cached'); has(understand, 'Before reading the files a fact comes from, run `capture --repo <worktree> --path <p>...`');
+});

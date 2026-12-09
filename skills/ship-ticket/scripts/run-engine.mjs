@@ -801,6 +801,7 @@ async function initLocked(ctx, placement) {
       ...(classification ? { classification } : {}),
       authority_model: 2, // ASTF-133: authorized_by is a classed declaration (engine-authority.mjs authorizes)
       adversarial: 1, // ASTF-166: the original review examines the built behaviour; ship-ready requires the record
+      quality_rows: 1, // ASTF-167: the original review carries the UNIVERSAL, AI-FM, TEST and DOC rows (engine-quality.mjs)
       ...(dag.config.securityPolicy === 2 ? { security_checks: 1, security_applicability: 1 } : {}), // ASTF-165: mandatory checks need a verified source
       // ASTF-126 (BRD 9.5, 11.1): every NEW run proves natively before its first review. The default is applied here, never written
       // into the approved DAG (its bytes and digest are unchanged); a run recorded without it keeps its own semantics on resume.
