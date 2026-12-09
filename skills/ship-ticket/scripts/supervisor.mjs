@@ -3106,6 +3106,8 @@ export function deliveryOf(r, obs) {
     const moving = obs?.deployment !== undefined && open.some((e) => e.reason === 'trigger_in_progress' || e.reason === 'trigger_waiting' || (e.deployment_id !== undefined && e.reason !== 'other_revision_live'));
     return { wait: 'deployment', moving, why: { deployment: d?.state ?? 'pending', environments: Object.fromEntries(entries.map(([k, e]) => [k, e.reason ?? e.state])) } };
   }
+  // ASTF-151: the Factory never verifies a deferred obligation, so the tracker item stays open for its follow-up to close
+  if (r.obligations_open?.length) return r.cleanup?.outcome === 'cleaned' ? { end: 'owner', why: { obligations: r.obligations_open } } : { wait: 'cleanup', why: { cleanup: r.cleanup?.reason ?? null } };
   if (r.tracker === 'due') return { end: 'tracker_due', why: { tracker: 'due' } };
   if (r.tracker !== 'closed') return { wait: 'tracker' };
   return r.cleanup?.outcome === 'cleaned' ? { end: 'shipped' } : { wait: 'cleanup', why: { cleanup: r.cleanup?.reason ?? null } };

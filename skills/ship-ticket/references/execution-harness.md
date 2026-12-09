@@ -398,8 +398,15 @@ that ticket's own acceptance (CI, exact-head review, merge). The approved line i
 stage record must equal the one that retained line derives, with every status `open` (`stage_state_invalid`), and owner
 commands check the retained line against the approved narrative (`stage_policy_mismatch`); a foreign-worktree command never
 reads its caller's plan. This is a shape check under the same-user bound, not authentication of `state.json`. Declared
-`artifacts` extend the Design Contract that `gate reassess` matches. Limits: stage availability is plan-asserted (W8b: a
-plan that omits a stage that exists can defer that stage's row; only the owner's approval of the visible line controls it);
+`artifacts` extend the Design Contract that `gate reassess` matches. **Availability** (ASTF-151) is checked against the
+project, not taken from the line: `preflight`, `init` and every SHIP_READY read `.github/workflows` of the base commit and
+of the work tree. A deferral of the `local` stage, of a stage or environment that a `pull_request`,
+`pull_request_target` or `merge_group` job names as its `environment`, or of a check that is such a job's id or name is
+refused (`stage_deferral_invalid`); a job whose `if:` is false under every pre-merge event of its workflow (the event, the
+ref and the merged flag are known; any other value is not) is a later stage. A remote reusable workflow, a computed or aliased environment or unreadable jobs in
+those workflows is `stage_availability_unknown` (only a plan with deferrals is affected; there is no override, so such a
+project cannot defer). A workflow read that fails (`stage_availability_unreadable`) is an error, not a plan verdict. While an obligation is open the ticket's tracker closure is not announced due. Limits: only GitHub workflow files are read, and a plan name that matches no
+workflow name is taken as declared;
 a new-route signal raised by a client call such as `this.api.get(` stays unclassified (the ticket is Blocked, as before);
 recording an obligation does not enforce deployment. Section 3b status rules are unchanged; [ship.md](ship.md) names the open
 obligation as the route for a deferred future-stage row; every other row must be verified or shown not applicable by evidence
