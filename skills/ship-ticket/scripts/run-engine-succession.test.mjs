@@ -388,14 +388,28 @@ const RCA = (over = {}) => ({ cause: 'the fix patched the formatter but the stal
   remedy: 'invalidate the fixture cache where the value is produced instead of patching the formatter', verification: 'the spec fails before and passes after the cache is invalidated',
   paths: ['src/impl.mjs'], ...over });
 const gateRca = (fx, input) => fx.gate('rca', input);
+/** ASTF-215: a confirmation FAIL of a finding failed once opens the next repair in the same execution; drive runs it. */
+function secondRepair(fx) {
+  fx.behave({ ...JSON.parse(readFileSync(join(fx.root, 'behaviour.json'), 'utf8')), 'repair-rx1-2': { write: { 'src/impl.mjs': IMPL_V2 + '// fix 2\n' } } });
+  ok(fx.cli('drive'), 'the second repair');
+}
+/** ASTF-215: ... and its confirmation FAILs too: the finding's third occurrence, so the RCA is required (BRD 12.8-12.10). */
+function secondRound(fx) {
+  secondRepair(fx);
+  const r = fx.gate('review', failConfirm('rx1', candidate(fx, stateOf(fx))));
+  ok(r, 'the second confirmation FAILs: the third occurrence');
+  assert.deepEqual(r.out.rca_required, ['rx1:F1'], r.stdout);
+}
 
 test('ASTF-137 (engine): a failed confirmation -> gate rca (substance checked) -> the remedy repair -> a generation records the RCA by digest -> the generation review runs without a RETRY', { skip: SKIP }, (t) => {
   const { fx } = run(t, { behaviour: { r: { write: { 'spec/red.test.mjs': spec() } }, impl: { write: { 'src/impl.mjs': IMPL_V2 } }, fix: { write: { 'src/impl.mjs': IMPL_V2 + '// fix 1\n' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive')); ok(fx.gate('red', { node: 'r', command: 'unit' })); ok(fx.cli('drive'));
   ok(fx.gate('review', judged(failReview('rx1', candidate(fx, stateOf(fx)), 'src/impl.mjs', fx.prompt('fix')), { approach: 'patch the formatter' })), 'round 1 FAIL');
   ok(fx.cli('drive'), 'the one repair');
-  ok(fx.gate('review', failConfirm('rx1', candidate(fx, stateOf(fx)))), 'the confirmation FAILs: the finding is stalled');
-  assert.equal(stateOf(fx).review_chain.filter(r => r.outcome === 'FAIL').length, 2);
+  ok(fx.gate('review', failConfirm('rx1', candidate(fx, stateOf(fx)))), 'the confirmation FAILs: the next repair opens (ASTF-215)');
+  assert.equal(gateRca(fx, RCA()).out?.code, 'rca_not_due', 'a finding failed twice is no RCA yet: the second repair comes first');
+  secondRound(fx);
+  assert.equal(stateOf(fx).review_chain.filter(r => r.outcome === 'FAIL').length, 3);
   // substance: machine checks on recorded facts
   const refusedRca = (over, code) => { const r = gateRca(fx, RCA(over)); assert.equal(r.out?.code, code, r.stdout); };
   refusedRca({ cause: '' }, 'incomplete_contract');
@@ -420,7 +434,7 @@ test('ASTF-137 (engine): a failed confirmation -> gate rca (substance checked) -
   const d = fx.cli('drive');
   ok(d, 'the remedy runs through the carrier');
   assert.equal(stateOf(fx).repairs.find(r => r.id === id).state, 'done');
-  assert.equal(stateOf(fx).review_chain.filter(r => r.kind === 'repair').length, 1, 'the remedy records no review-chain repair and no freeze');
+  assert.equal(stateOf(fx).review_chain.filter(r => r.kind === 'repair').length, 2, 'the remedy records no review-chain repair and no freeze (the two are the finding-bound repairs)');
   const g = succeed(fx, { kind: 'correction', reason: 'RCA remedy', paths: ['src/impl.mjs'] });
   ok(g, g.stdout);
   const gen = g.out.generation;
@@ -437,7 +451,7 @@ test('ASTF-137 (engine): a failed confirmation -> gate rca (substance checked) -
   refused(fx.gate('review', { ...verdict(passReview('rx-g1', c), { evidence: '' }), generation: 1 }), 'rca_verdict_missing');
   ok(fx.gate('review', { ...verdict(passReview('rx-g1', c)), generation: 1 }), 'the generation review is authorized without a RETRY');
   assert.equal(stateOf(fx).review_chain.filter(r => r.kind === 'retry').length, 0);
-  assert.equal(stateOf(fx).review_chain.filter(r => r.outcome === 'FAIL').length, 2, 'the failure history is kept');
+  assert.equal(stateOf(fx).review_chain.filter(r => r.outcome === 'FAIL').length, 3, 'the failure history is kept');
 });
 
 test('ASTF-137 (engine): a remedy that changes nothing fails; a new RCA supersedes it (one tier up); the generation records exactly the remedy\'s outcome', { skip: SKIP }, (t) => {
@@ -446,6 +460,7 @@ test('ASTF-137 (engine): a remedy that changes nothing fails; a new RCA supersed
   ok(fx.gate('review', failReview('rx1', candidate(fx, stateOf(fx)), 'src/impl.mjs', fx.prompt('fix'), { distinct: true, approach: 'patch the formatter' })), 'round 1 FAIL');
   ok(fx.cli('drive'), 'repair');
   ok(fx.gate('review', failConfirm('rx1', candidate(fx, stateOf(fx)))), 'confirmation FAIL');
+  secondRound(fx);
   const first = gateRca(fx, RCA());
   ok(first, first.stdout);
   const id1 = first.out.record.id;
@@ -486,6 +501,7 @@ test('ASTF-137 (engine): a remedy that wrote edits and then failed is the OWNER\
   ok(fx.gate('review', failReview('rx1', candidate(fx, stateOf(fx)), 'src/impl.mjs', fx.prompt('fix'), { distinct: true, approach: 'patch the formatter' })), 'round 1 FAIL');
   ok(fx.cli('drive'), 'repair');
   ok(fx.gate('review', failConfirm('rx1', candidate(fx, stateOf(fx)))), 'confirmation FAIL');
+  secondRound(fx);
   const first = gateRca(fx, RCA());
   ok(first, first.stdout);
   const p1 = stateOf(fx).repairs.find(r => r.id === first.out.record.id).promptFile;
@@ -514,6 +530,7 @@ test('ASTF-137 (engine): the third occurrence opens no repair, a RETRY is refuse
   ok(fx.gate('review', failReview('rx1', candidate(fx, stateOf(fx)), 'src/impl.mjs', fx.prompt('fix'), { distinct: true, approach: 'patch the formatter' })), 'round 1 FAIL');
   ok(fx.cli('drive'), 'repair');
   ok(fx.gate('review', failConfirm('rx1', candidate(fx, stateOf(fx)))), 'confirmation FAIL');
+  secondRepair(fx); // ASTF-215: the repair the failed confirmation opened is owed: a RETRY never cancels it, so it runs first
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx2', predecessor: 'rx1', authorized_by: 'owner' });
   const c = candidate(fx, stateOf(fx));
   refused(fx.gate('review', failReview('rx2', c, 'src/impl.mjs', fx.prompt('fix'), {})), 'incomplete_contract'); // the same finding again: repeats or distinct
@@ -1676,6 +1693,7 @@ for (const exit of [0, 1]) test(`ASTF-137: a remedy that writes OUTSIDE its writ
   ok(fx.gate('review', failReview('rx1', candidate(fx, stateOf(fx)), 'src/impl.mjs', fx.prompt('fix'), { distinct: true, approach: 'patch the formatter' })), 'round 1 FAIL');
   ok(fx.cli('drive'), 'repair');
   ok(fx.gate('review', failConfirm('rx1', candidate(fx, stateOf(fx)))), 'confirmation FAIL');
+  secondRound(fx);
   const rec = gateRca(fx, RCA());
   ok(rec, rec.stdout);
   const id = rec.out.record.id;

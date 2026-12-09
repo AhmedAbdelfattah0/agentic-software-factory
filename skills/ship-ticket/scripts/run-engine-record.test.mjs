@@ -482,7 +482,7 @@ test('[R3] engine: a final and a unit confirmation with primary PASS and second-
   assert.equal(f.confirmation.out.code, 'review_accepted');
   const fc = f.chain[2];
   assert.deepEqual([fc.kind, fc.outcome, fc.primary_outcome, fc.second_opinion_outcome], ['confirmation', 'FAIL', 'PASS', 'FAIL']);
-  assert.equal(J(without(fc, ['primary_outcome'])), J({ ...BASE_FINAL_CHAIN[2], outcome: 'FAIL', second_opinion_outcome: 'FAIL' }));
+  assert.equal(J(without(fc, ['primary_outcome'])), J({ ...BASE_FINAL_CHAIN[2], outcome: 'FAIL', second_opinion_outcome: 'FAIL', repair_opened: true })); // ASTF-215: the failed final confirmation opens the next repair
   assert.equal(f.shipReady.status, 2, 'ship-ready still refuses a FAIL confirmation');
   assert.equal(f.shipReady.out.code, 'review_not_accepted');
 

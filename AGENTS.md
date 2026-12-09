@@ -516,7 +516,6 @@ developing:
 
 | Current behavior described below | BRD requirement |
 |---|---|
-| REVIEW accepts at most one consolidated repair batch and one targeted confirmation; a failed confirmation is the result | §12.8–12.12: per underlying finding, at most two repair rounds with the same approach; the third occurrence triggers root cause analysis and a changed approach; genuinely new findings continue to be fixed |
 | PROVE returns to the owner after two rounds with no progress, or when a fix would change security guarantees | §7.5, §17.4, §17.10: change the approach or escalate the model; involve the owner only for a genuine external blocker |
 | An Integration Contract drift returns to human approval; an explicitly authorized retry gets a new REVIEW execution ID. ASTF-133's recorded deviations cover a write set, an approach and corrective work, not a change of the pinned Integration Contract artifact, whose digest the BUILD join verifies | §7.1, §7.2, §18.7: technical adjustments, security remediation and recovery need no routine approval |
 | Reciprocal PLAN debate is the default for every plan, skipped only with an owner exception | §4.4, §5.7: debate depends on task classification. The Engine now treats only a recorded explicit low complexity with STANDARD severity as light (no planning debate, one independent review); everything else, including a missing or unreadable record, keeps the debate (ASTF-139) |
@@ -591,9 +590,11 @@ comes from the changed trust boundaries.
 *Review is bounded*: PROVE finishes formatters, generators, tests, docs and
 evidence before REVIEW. A clean candidate needs one primary workflow plus the
 mandatory second opinion, concurrent when resources allow. Accepted findings
-form at most one consolidated repair batch and only that repair's affected closure
-receives one targeted confirmation. A failed confirmation is the result, never a
-new review cycle. The exhaustive prose inventory, copied byte preimages,
+form one consolidated repair batch and only that repair's affected closure
+receives one targeted confirmation by a reviewer that built nothing. A failed
+confirmation opens the next finding-bound repair over the original write set while
+no finding has failed one approach three times; the third occurrence goes to the RCA
+(ASTF-215, BRD 12.8-12.10), never a new full review cycle. The exhaustive prose inventory, copied byte preimages,
 many-to-many repair packet and unconditional clean-candidate signing dispatch were
 deleted because they made workflow bookkeeping cost more than code review.
 
@@ -650,9 +651,9 @@ second-opinion work is stopped because it ran longer than estimated, so no deadl
 preflighted; only infrastructure timeouts (locks, connection and handshake, short git/ps reads) remain. A slow reviewer
 and a hung one cannot be told apart; the round keeps waiting. A missing Codex second opinion falls back to Fable.
 
-In PROVE, the Factory collects all failures first, fixes them in one consolidated batch inside the approved scope and re-runs the chain, continuing while each round makes progress (the round total is reported, never a stop); it returns to the owner only after two rounds with no progress, or when a fix would change requirements, scope, security guarantees or an owner-reserved decision. REVIEW may use one repair batch and
-one targeted confirmation. Read-only checks and compact append-only execution
-events spend neither limit. A necessary technical path outside the Design Contract, a replaced
+In PROVE, the Factory collects all failures first, fixes them in one consolidated batch inside the approved scope and re-runs the chain, continuing while each round makes progress (the round total is reported, never a stop); it returns to the owner only after two rounds with no progress, or when a fix would change requirements, scope, security guarantees or an owner-reserved decision. REVIEW repairs and confirms per finding
+(each repair batch gets one targeted confirmation; a finding's third occurrence goes to the RCA). Read-only checks and compact append-only execution
+events spend neither. A necessary technical path outside the Design Contract, a replaced
 approach or corrective work the plan omitted is a recorded technical deviation
 (`run-engine.mjs deviate`, ASTF-133): engine state bound to the approved objective, a trusted actor
 class and the candidate, never an edit of the plan, START or DAG, and reviewed with a mandatory

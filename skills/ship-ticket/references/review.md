@@ -1,4 +1,4 @@
-# REVIEW — one independent review, one repair, one targeted confirmation
+# REVIEW — one independent review, finding-bound repairs, each with its targeted confirmation
 
 Loaded only when REVIEW starts. Counterpart selection and dispatch live in
 [cross-model.md](cross-model.md); UI comparison depth lives in
@@ -16,10 +16,10 @@ review        one independent checklist-backed review
 second        one mandatory second opinion (Codex; else Fable, same-provider)
 challenge     one bounded exchange on findings only one reviewer reported, before repair
 clean         both reviews clean (or every finding settled): record PASS and continue to SHIP
-findings      reconcile once, then apply at most one repair batch
+findings      reconcile once, then apply one consolidated repair batch
 confirmation  check only repaired findings and their affected closure
 PASS          continue to SHIP
-FAIL          end once with the exact evidence and required next decision
+FAIL          the next repair batch while no finding failed three times; else the RCA (Two-cycle limit)
 ```
 
 A clean standard ticket has one primary workflow: one dispatch for a small or
@@ -628,7 +628,7 @@ reruns and UI slice. It checks only:
 
 Confirmation is finding-specific in what it checks: the prior findings, their dependency-closed surface and
 anything the repair introduced, on a frozen packet, in addition to the checks above. This narrows the scope
-only; a new actionable finding is still the terminal result below, and a blocker is never suppressed to
+only; a new actionable finding still fails the confirmation (below), and a blocker is never suppressed to
 satisfy the cap.
 
 Pass it only the captures of screens the repair changed. When the repair
@@ -644,9 +644,10 @@ pair's spec file. The gate cannot infer a security or architecture finding on a 
 without such a label: supplying the second opinion there stays the orchestrator's
 duty. A confirmation records no dispute of a dropped
 pair, whatever its rows, findings or evidence say: only an original review does
-([security-risk.md](security-risk.md) section 13, L2). Default estimate: 6 minutes (recorded, never enforced). The confirmation returns `PASS` or `FAIL` with evidence. It may not
-request another repair. A new actionable finding or failed check is the terminal
-result for this execution, not the start of another review cycle. A residual
+([security-risk.md](security-risk.md) section 13, L2). Default estimate: 6 minutes (recorded, never enforced). The confirmation returns `PASS` or `FAIL` with evidence. It does
+not choose the repair: a FAIL opens the next finding-bound repair over the original write set while no
+finding has failed one approach three times, and at the third occurrence the RCA comes first (ASTF-215,
+BRD 12.8-12.10; "Two-cycle limit" below). A residual
 within the plan's recorded ship threshold is not actionable here: the confirmation
 names it in its `evidence`, and it ships with a recorded follow-up tracker item.
 
@@ -664,24 +665,27 @@ With `config.unitReview`, the per-unit reviews, the unit repair routing and the 
 In force from 2026-11-23 (owner P0 priority); engine enforcement of the assessment step arrives with FR-4c.
 
 A review cycle is counted per implementation revision (head), not per reviewer. Opus and Codex on the same head
-are one cycle. There are at most two cycles per implementation attempt:
+are one cycle. The limit is per finding and approach (BRD 12.8), never a count of cycles per execution:
 
 - **Cycle 1:** the independent reviews of one head. Reconcile their findings into one consolidated repair plan
-  (the one repair batch above).
-- **Cycle 2:** the targeted confirmation above, the independent review of the consolidated repair. It is not a
-  new full review, and it does not allow any number of repair batches.
+  (the repair batch above).
+- **Cycle 2 and later:** the targeted confirmation above, the independent review of each consolidated repair. It is
+  not a new full review. A confirmation FAIL opens the next finding-bound repair over the original write set
+  (ASTF-215) while no finding has failed the same approach three times; each repair gets its own targeted
+  confirmation, by a reviewer that built nothing, on the candidate that repair produced.
 
 An implementation attempt is never reset by a commit or a new head: "new head = new attempt" is not a way round
 the cap. A new attempt starts through a RUN-STATE `RETRY` for ticket runs (see below for who writes it); for
 Factory-dev PRs, a recorded owner-approved revised plan or strategy.
 
-A failed confirmation is the terminal `FAIL` above. When cycle 2 still returns a qualifying Major or Blocker,
-STOP automatic repair: this review execution gets no further repair, and a new original review needs the `RETRY` below.
-A confirmation that fails on the same defect class as a primary finding, whatever its severity (including a Minor) and
+A failed confirmation is not terminal while its findings have failed fewer than three times: the engine opens the next
+repair itself (`repair_owed`). A finding the confirmation reports that is none of the fixes counts against the shared
+`unattributed` identity and is repaired like any other. A confirmation that fails on the same defect class as a primary finding, whatever its severity (including a Minor) and
 including a failed check, is that finding's second occurrence, and the next review that fails it again is its third:
-only the third requires the structured Root-Cause / Architecture Assessment (the RCA below), never another patch of the same approach. There is no third repair cycle inside one review execution, and no second repair batch clears it. For
-a ticket run the Factory resumes on its own, by writing the assessment and then a `RETRY` (`authorized_by`
-`factory:bounded-retry`, never the owner's name), while the correction stays inside the approved scope and each round
+only the third requires the structured Root-Cause / Architecture Assessment (the RCA below), never another patch of the same approach. At the third occurrence STOP automatic repair of that approach: the
+confirmation record carries `rca_required` and no further repair opens until the RCA records a changed approach. For
+a ticket run the Factory resumes on its own, through the RCA route below (or, for a new original review, by writing the
+assessment and then a `RETRY` with `authorized_by` `factory:bounded-retry`, never the owner's name), while the correction stays inside the approved scope and each round
 makes progress: strictly fewer findings, or a finding set not seen in an earlier round (an oscillation is not
 progress). A Factory retry is allowed after the first no-progress round; stop after two CONSECUTIVE no-progress rounds. Each new original review spends one second-reviewer run of the cap; token usage never gates it
 ([execution-harness.md](execution-harness.md) "Token telemetry"). The
@@ -700,7 +704,7 @@ The approach is a recorded judgment too (BRD 12.8, 12.10): a row that `repeats` 
 (`gate rca`) answers EVERY finding owed one at once, states a cause, a remedy and its verification, cites EACH of those findings by its own key (a record id or a path alone is no
 evidence), needs a repair approach recorded for each of them, and keeps its paths contained in an approved write. Whether the approach really changed is the independent reviewer's judgment, never a similarity score: the first review after a remedy (the generation's, or a unit's release) must record `primary.rca_verdict = { remedy_carried_out, approach_changed, evidence }`, and a verdict of false on either cannot PASS (`rca_verdict_missing`, `rca_verdict_negative`). The recorded RCA is bound by its digest to ONE remedy repair, carried out through the carrier (a remedy that fails, with or without edits, is superseded by a new RCA that is told what it changed, the failed one and the partial work kept; the diagnosis of a repeat runs on the strong tier, while the remedy is never routed to the review tier because its builder could no longer review; the generation records exactly the outcome the remedy produced), and a generation records it (`succeed`; it copies the RCA and its digest and answers exactly the failed records it named, the
 history staying in the chain). That generation owes its ONE fresh review, authorized without a RETRY, whose reviewers are told what the RCA promised and judge whether it was carried out. A finding's third occurrence opens no repair and no RETRY is accepted
-before its RCA; a finding whose confirmation just failed the second time takes the same RCA path instead of waiting for a RETRY. In a run with no frozen review (unit reviews
+before its RCA; a unit review's finding whose confirmation just failed the second time (a unit confirmation opens no further repair) takes the same RCA path instead of waiting for a RETRY. In a run with no frozen review (unit reviews
 only) a carried-out remedy releases the unit it answered once, without a generation or a RETRY.
 
 Owner approval is required when two consecutive rounds
@@ -732,9 +736,10 @@ or re-scope a brief to pass a provider safeguard, and never resubmit an altered 
    fresh builder, and whether to reuse instead of repair.
 5. What changes in the next attempt and which guarantees it keeps.
 
-**Manual versus engine today.** The engine enforces only: one repair per review execution (`round_limit`), one
-confirmation per review execution (`confirmation_spent`), and that a new original review needs a RUN-STATE
-`RETRY` (`retry_unauthorized`). The engine cannot tell who wrote a `RETRY` line. Until FR-4c, writing the
+**Manual versus engine today.** The engine enforces only: one confirmation per repair (a second one is
+`chain_broken`), no further repair at a finding's third occurrence (`rca_required`), and that a new original review
+needs a RUN-STATE `RETRY` (`retry_unauthorized`). No count of repairs or confirmations refuses anything: ASTF-215
+retired `round_limit` and `confirmation_spent`. The engine cannot tell who wrote a `RETRY` line. Until FR-4c, writing the
 assessment and binding it to the record are orchestrator duties, and nothing checks that the assessment file
 exists. The agents reason about the cause and pick the approach; the owner approves the resumption only in the
 owner cases above.

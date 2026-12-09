@@ -320,7 +320,10 @@ test('(e) supervised: a FAILed confirmation of an in-scope security finding cont
   const out = await tick();
   const blocked = Jd()?.blocked?.['T-1'];
   assert.ok(!(blocked && blocked.code === 'authority_required'), `confirmation_fail of a security finding must not need an owner RETRY: ${J(blocked)} ${J(out?.tickets?.['T-1'])}`);
-  // the positive signal: ASTF-137's recovery route (an RCA agent op, then its remedy and a generation; no RETRY line) took it
-  assert.ok(out?.tickets?.['T-1']?.rca && Object.values(Jd()?.ops ?? {}).some(o => o.op === 'rca'), J(out?.tickets?.['T-1']));
+  // the positive signal (ASTF-215): the failed confirmation (the finding's second occurrence) opened the next finding-bound repair, and the
+  // supervisor drives it (no RCA yet, no RETRY line); the third occurrence would take ASTF-137's RCA route (review-repair-rounds.test.mjs)
+  assert.equal(fx.readState().review_chain.find(r => r.kind === 'confirmation')?.repair_opened, true, J(fx.readState().review_chain));
+  assert.ok(fx.readState().repairs.some(r => r.id === 'repair-rx-1-2'), J(fx.readState().repairs.map(r => [r.id, r.state])));
+  assert.ok(out?.tickets?.['T-1']?.launched?.op_id?.includes(':drive:'), J(out?.tickets?.['T-1']));
   assert.ok(!runStateEvents(fx.planFile).some(e => e.event === 'RETRY'), 'no RETRY line was needed');
 });

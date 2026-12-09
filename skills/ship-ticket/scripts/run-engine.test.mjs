@@ -85,8 +85,8 @@
  *     (<= 10 attempts); elsewhere it is thrown at once.
  *
  * Judgment codes (STATUS.judgments[].code): approval_mismatch, dag_mismatch, crash_with_writes,
- *   quiescence_unknown, post_freeze_drift, repair_outside_findings, repair_unauthorized,
- *   round_limit; review-2 additions are listed in run-engine-repair.test.mjs.
+ *   quiescence_unknown, post_freeze_drift, repair_outside_findings, repair_unauthorized
+ *   (round_limit retired by ASTF-215); review-2 additions are listed in run-engine-repair.test.mjs.
  *
  * State fields written by `gate` (engine reads them; only the labelled defensive test seeds them):
  *   freeze: null | { candidate, seq }                               REVIEW freeze
@@ -850,7 +850,7 @@ test('a PASS review opens no REPAIR, even when the run log has a REVIEW start', 
  * purpose: the supported path (gate review -> repair) is covered end to end by R9 in
  * run-engine-repair.test.mjs, and these prove `authorize` still fails closed on anything else.
  */
-test('defensive: a legacy record, a spent REVIEW repair and a removed PROVE-kind repair are refused before any spawn', async (t) => {
+test('defensive: a legacy record and a removed PROVE-kind repair are refused before any spawn; a REVIEW repair is never refused by its round count (ASTF-215)', async (t) => {
   const seeded = async (chain, rounds, repairs) => {
     const fx = fixture(t, { nodes: STAGED, behaviour: STAGED_BEHAVIOUR });
     await (await fx.engine()).init(fx.ctx());
@@ -867,8 +867,8 @@ test('defensive: a legacy record, a spent REVIEW repair and a removed PROVE-kind
   assert.ok(codes(legacy.r).includes('repair_unauthorized'), JSON.stringify(legacy.r.judgments));
   const canonical = [{ review_execution: 'review-1', kind: 'original', outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', paths: ['src/a.txt'] }], write_set: ['src/a.txt'] }];
   const spent = await seeded(canonical, { prove_repair_batches: 0, review_repairs: { 'review-1': 1 } }, review);
-  assert.ok(codes(spent.r).includes('round_limit'));
-  assert.equal(spent.r.rounds.review_repairs['review-1'], 1, 'counters are never reset');
+  assert.ok(!codes(spent.r).includes('round_limit'), JSON.stringify(spent.r.judgments)); // ASTF-215: no count refuses a repair the canonical FAIL record authorizes
+  assert.ok(spent.r.rounds.review_repairs['review-1'] >= 1, 'counters are never reset (telemetry)');
   const prove = await seeded([], { prove_repair_batches: 2, review_repairs: {} },
     (pf) => [{ id: 'repair-1', kind: 'prove', writes: ['src/a.txt'], promptFile: pf, state: 'pending' }]);
   assert.ok(codes(prove.r).includes('repair_unauthorized'), JSON.stringify(prove.r.judgments));

@@ -849,7 +849,9 @@ export const failedRounds = (S) => (S?.review_chain ?? []).filter((r) => ['origi
 /** ASTF-136 (BRD 12.8, 12.11): the findings on their third occurrence since their last RCA, from the engine's own review chain and generations. */
 /** ASTF-137: the findings an RCA is owed for (third occurrence, or a confirmation that just failed a second time), and the remedy in flight. */
 const rcaWork = (S) => { const c = rcaCandidates(S); return { work: [...c.due, ...c.stalled], remedy: openRemedy(S) }; };
-const inChain = (S, c) => (c.unit ? (S?.unit_reviews?.[c.unit]?.chain ?? []) : (S?.review_chain ?? [])).some((r) => r.review_execution === c.rx && r.kind === c.kind);
+// ASTF-215: a final review's confirmation is collected once per repair (the latest record of the execution is a confirmation), never once per execution
+const inChain = (S, c) => { const mine = (c.unit ? (S?.unit_reviews?.[c.unit]?.chain ?? []) : (S?.review_chain ?? [])).filter((r) => r.review_execution === c.rx);
+  return !c.unit && c.kind === 'confirmation' ? mine.at(-1)?.kind === 'confirmation' : mine.some((r) => r.kind === c.kind); };
 
 // ---------------------------------------------------------------------------------------------------- launch ops
 
@@ -1824,7 +1826,10 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // the op generation binds the evidence the reviewers were shown: a unit (or a final review on unit evidence) whose evidence moved before collection gets fresh legs, never the old ones
   // (hashed: a long unit name must stay within the journal's id bound)
   const bound_to = unit || facts.units_consumed ? [facts.candidate_id, facts.units_consumed ?? null] : null;
-  const opx0 = bound_to ? `${rx}.e-${createHash('sha256').update(JSON.stringify(bound_to)).digest('hex').slice(0, 10)}` : rx;
+  // ASTF-215: the confirmation of a later repair of the same execution is its own op (the first keeps the plain execution id)
+  const round = !unit && kind === 'confirmation' ? (S?.review_chain ?? []).filter((r) => r.review_execution === rx && r.kind === 'repair').length : 0;
+  const rxr = round > 1 ? `${rx}.repair${round}` : rx;
+  const opx0 = bound_to ? `${rxr}.e-${createHash('sha256').update(JSON.stringify(bound_to)).digest('hex').slice(0, 10)}` : rxr;
   // ASTF-156 (BRD 11.7): on an unpinned run the legs are keyed by the merge base their reviewers are launched on, and the collection names
   // that one to the gate (which records no other): a base that moved before collection gets fresh legs; an unreadable base waits
   const mb = !unit && kind === 'original' && S?.base == null ? reviewMergeBase(t.worktree, S?.config?.base) : null;

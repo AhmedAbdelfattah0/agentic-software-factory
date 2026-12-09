@@ -1146,8 +1146,9 @@ stop (D11). Token usage
 never gates anything, a correction round included (see Token telemetry). The Factory makes routine corrections
 as an edit plus a gate re-run; a failed pre-review proof is corrected through a recorded deviation
 ([prove.md](prove.md)). REVIEW
-keeps one repair and one confirmation per review execution (`rounds.review_repairs[<review_execution>]`).
-Beyond them, or after a terminal failure, is `round_limit`: a new original review needs a RUN-STATE `RETRY`,
+counts its repairs per review execution (`rounds.review_repairs[<review_execution>]`, telemetry: ASTF-215 retired
+`round_limit`): each repair gets one confirmation, a failed one opens the next repair while no finding has failed
+three times, and the third occurrence goes to the RCA. After a terminal failure a new original review needs a RUN-STATE `RETRY`,
 which the Factory writes under the same progress rule (`authorized_by` `factory:bounded-retry`, never the
 owner's name) when the cause is a review FAIL that stays inside the approved scope. Each new original review
 spends one second-reviewer run of the cap. A counter moves only when the dispatch is actually
@@ -1168,7 +1169,7 @@ not list goes to the OWNER (fail closed).
 | `repair_owed`, `mark_obligation_owed`, `deviation_review_missing`, `deviation_unreviewed`, `deviation_work_owed`, `deviation_work_failed`, `deviation_candidate_mismatch`, `prove_owed`, `deviation_attempts_live`, `deviation_conflict`, `deviation_replace_after_freeze`, `deviation_invalid` | Factory | ASTF-133 (ASTF-134: a deviation may also carry `controls`, an add-only addendum judged by the same rules as `SECURITY_ADDENDUM`): finish or replace the owed repair, keep the obligation, add the deviation rows, run the fresh original review the deviation authorizes (`rx-dev-<id>`, named by `next`; no RETRY), wait for the attempt, use a new id or corrective work; `deviation_candidate_mismatch`: record the later change as a deviation of its own (or revert the drift); `prove_owed`: run `gate prove` of the candidate (on an earlyChecks run `next` names it before every review, and the supervisor launches it) |
 | `rca_required` (also from a deviation's fresh original) | Factory | the RCA comes first (ASTF-137: `gate rca`, its remedy, the succession generation), then the review |
 | `deviation_outside_objective`, `objective_mismatch`, `actor_untrusted`, `deviation_path_protected`, `deviation_unsupported` | Owner | on a supervised run `deviation_outside_objective` is the same authority hand-off as every owner RETRY (a Block that releases the supervision marker; the owner's RETRY on changed work opens the next original); the deviation's purpose is outside the approved objective (BRD 7.3), it is not bound to the approved objective or a trusted actor class, it would write a protected resource, or the run predates recorded deviations |
-| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit`, `post_freeze_drift` (probe P4) | Factory | a bounded new review: write the root-cause assessment, then a `RETRY` recorded `factory:bounded-retry` under the progress rule. An in-scope security finding is the Factory's too (ASTF-134); the owner when the base moved (until ASTF-135), or when the business objective must change. A path outside every node's writes that the objective needs is a recorded technical deviation (`deviate`), after which reassess and the PR scope check treat it as in-contract. A failed security review stays with the owner regardless of the ELEVATED tier |
+| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `post_freeze_drift` (probe P4) | Factory | a bounded new review: write the root-cause assessment, then a `RETRY` recorded `factory:bounded-retry` under the progress rule. An in-scope security finding is the Factory's too (ASTF-134); the owner when the base moved (until ASTF-135), or when the business objective must change. A path outside every node's writes that the objective needs is a recorded technical deviation (`deviate`), after which reassess and the PR scope check treat it as in-contract. A failed security review stays with the owner regardless of the ELEVATED tier |
 | `review_terminal` (an overflow FAIL) | Factory (a security finding included, ASTF-134) | routine recovery (PO 2026-12-03): change the work, then a factory RETRY; the engine never accepts a factory re-review of the candidate that FAILed |
 | `stale_candidate`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
 | `run_mismatch`, `approval_mismatch`, `dag_mismatch` | Owner | the approved plan or DAG changed, which is a material change |
@@ -1243,7 +1244,7 @@ The wave journal's `defects` map, also printed as `factory_defects` by `tick` an
 `crash_with_writes`, `quiescence_unknown` (on Windows for every attempt without a valid result, where descendants
 can outlive the leader: known limit N7 below),
 `ownership_violation`, `ownership_unavailable`, `post_freeze_drift`,
-`repair_outside_findings`, `repair_unauthorized`, `round_limit`,
+`repair_outside_findings`, `repair_unauthorized`,
 `red_invalidated`, `red_required`, `candidate_unavailable`, `proof_failure_unresolved`, `proof_remediation_required`,
 `proof_diagnosis_invalid` (B59: a failing proof held on unchanged code) and `repair_failed` (computed: a final-review
 repair that failed; it is terminal for its review execution. In a run since ASTF-133 a RETRY never cancels it

@@ -622,17 +622,25 @@ test('ASTF-137: A then unrelated B needs no RCA; A, A-reworded, A needs one, the
 // ASTF-137 (BRD 12.9, 12.10, 12.12, 17.2; U-32): a real failed chain -> RCA -> remedy -> generation -> the generation's review, observed through the supervisor
 async function e2eRecovery(t, { third }) {
   const w = realWave(t, { width: 1, base: 'main', pinnedBase: { remote: 'origin' }, succession: { version: 1 }, redEnvironment: { setup: [] }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] }, unit: { cmd: process.execPath, args: ['-e', ''] } } },
-    { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } }, remedy: { write: { 'src/a.txt': 'the different approach' } } }, [{ id: 'a', writes: ['src/a.txt'] }], { origin: true });
+    { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } }, 'repair-rx-1-2': { write: { 'src/a.txt': 'fixed again' } }, remedy: { write: { 'src/a.txt': 'the different approach' } } }, [{ id: 'a', writes: ['src/a.txt'] }], { origin: true });
   const { fx } = w;
   const ok = (r, m) => assert.equal(r.status, 0, `${m ?? ''} ${r.stdout}${r.stderr}`);
   ok(fx.cli('drive'), 'build');
-  // the real chain: A fails its original review and its confirmation (stalled), and, when `third`, an owner RETRY's fresh original fails it a third time
+  // the real chain: A fails its original review and its confirmation, which opens the second repair (ASTF-215); then either that repair's
+  // confirmation fails too (the third occurrence) or, when `third`, an owner RETRY's fresh original fails it a third time
   const failed = failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'));
   failed.reconciliation.dispositions[0].approach = 'patch the formatter';
   ok(fx.gate('review', failed), 'original 1');
   ok(fx.cli('drive'), 'repair');
   const conf = confirmReview('rx-1', fx.candidate()); conf.primary.outcome = 'FAIL';
   ok(fx.gate('review', conf), 'confirmation FAIL');
+  ok(fx.cli('drive'), 'the second repair (a RETRY never cancels an owed repair)');
+  if (!third) {
+    const conf2 = confirmReview('rx-1', fx.candidate()); conf2.primary.outcome = 'FAIL';
+    const r = fx.gate('review', conf2);
+    ok(r, 'the second confirmation FAILs (the third occurrence)');
+    assert.deepEqual(r.out.rca_required, ['rx-1:F1'], 'the third occurrence opens no repair');
+  }
   if (third) {
     fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'rx-2', predecessor: 'rx-1', authorized_by: 'owner' });
     const again = fx.gate('review', failReview('rx-2', fx.candidate(), 'src/a.txt', fx.prompt('fix'), { repeats: 'rx-1:F1' }));
@@ -671,9 +679,9 @@ async function e2eRecovery(t, { third }) {
   assert.equal(isGen(w.J()).length, 1, 'progress is observable after a restart and nothing is re-run');
   assert.equal(Object.values(w.J().ops).filter((o) => o.op === 'rca').length, 1, 'one RCA');
   assert.equal(Object.values(w.J().ops).filter((o) => /^review$/.test(o.op) && o.result?.outcome === 'collected').length, 1, 'the generation review was collected exactly once');
-  assert.equal(w.S().review_chain.filter((r) => r.outcome === 'FAIL').length, third ? 3 : 2, 'the failure history is kept');
+  assert.equal(w.S().review_chain.filter((r) => r.outcome === 'FAIL').length, 3, 'the failure history is kept');
 }
-test('ASTF-137 e2e (real engine): a confirmation that failed a second time -> RCA recorded by the engine -> remedy driven -> generation -> exactly one generation review, accepted, no RETRY, across a restart', { skip: SKIP, timeout: 900000 }, (t) => e2eRecovery(t, { third: false }));
+test('ASTF-137 e2e (real engine): a second repair\'s confirmation that failed (the third occurrence, ASTF-215) -> RCA recorded by the engine -> remedy driven -> generation -> exactly one generation review, accepted, no RETRY, across a restart', { skip: SKIP, timeout: 900000 }, (t) => e2eRecovery(t, { third: false }));
 test('ASTF-137 e2e (real engine): the THIRD occurrence (no repair opened) -> RCA -> remedy -> generation -> exactly one generation review, accepted, no RETRY, across a restart', { skip: SKIP, timeout: 900000 }, (t) => e2eRecovery(t, { third: true }));
 
 // ASTF-137 (BRD 9.1, 12.9): the unit reviews are dispatched, collected and gated by the supervisor like the final review (no second review lifecycle)
@@ -1966,8 +1974,8 @@ test('real run lock held (as the sweep reconcile holds it): the drive records no
   void r;
 });
 
-test('real gate: FAIL -> supervisor repair brief -> repair_owed -> repair -> confirmation FAIL (no RCA at the second occurrence); a collect under a held run lock is re-collected once', { skip: SKIP, timeout: 600000 }, async (t) => {
-  const w = realWave(t, {}, { a: { write: { 'src/a.txt': 'a1' } }, 'repair-rx-1': { write: { 'src/a.txt': 'fixed' } } });
+test('real gate: FAIL -> supervisor repair brief -> repair_owed -> repair -> confirmation FAIL (no RCA at the second occurrence) -> the second repair and ITS confirmation (ASTF-215); a collect under a held run lock is re-collected once', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const w = realWave(t, {}, { a: { write: { 'src/a.txt': 'a1' } }, 'repair-rx-1': { write: { 'src/a.txt': 'fixed' } }, 'repair-rx-1-2': { write: { 'src/a.txt': 'fixed at the cause' } } });
   await w.run((J) => Object.values(J.ops).some((x) => x.op === 'drive')); // returns once the drive has finished, before its settle
   const c1 = w.fx.candidate();
   const p1 = primaryReview(c1, { outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', path: 'src/a.txt' }], acceptance_criteria: [{ criterion: 'AC1', outcome: 'FAIL', evidence: 'src/a.txt' }] });
@@ -1995,15 +2003,23 @@ test('real gate: FAIL -> supervisor repair brief -> repair_owed -> repair -> con
   const c2 = w.fx.candidate();
   w.art('primary-confirmation', { reviewer_identity: 'opus:review', candidate_id: c2, checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 still reproduces' });
   w.art('second-confirmation', { route: 'codex', reviewer_identity: 'codex:gpt', candidate_id: c2, checked_findings: ['F1'], outcome: 'FAIL', evidence: 'x' });
-  await w.run((J) => J.blocked['T-1']);
-  assert.deepEqual(w.S().review_chain.map((r) => [r.kind, r.outcome ?? null]), [['original', 'FAIL'], ['repair', null], ['confirmation', 'FAIL']]);
-  // ASTF-137: the one finding failed twice: not yet an RCA REQUIRED, but the engine would wait for a RETRY, so the supervisor takes the RCA path
+  // ASTF-215: the one finding failed twice: no RCA yet (BRD 12.8); the failed confirmation opened the second repair, which drive runs
+  await w.run(() => w.S().review_chain.filter((r) => r.kind === 'repair').length === 2);
+  assert.deepEqual(w.S().review_chain.map((r) => [r.kind, r.outcome ?? null]), [['original', 'FAIL'], ['repair', null], ['confirmation', 'FAIL'], ['repair', null]]);
   const rec = findingRecurrence(w.S().review_chain);
   assert.deepEqual(rec.keys.map((k) => [k.key, k.occurrences]), [['rx-1:F1', 2]], 'the one finding failed twice');
   assert.deepEqual(rec.needs_rca, []);
-  assert.equal(Object.values(w.J().ops).filter((x) => x.op === 'rca').length, 1, 'the RCA path, not a RETRY request');
-  assert.equal(w.J().blocked['T-1'].code, 'recovery_no_different_path', 'this agent left no remedy (no artifact): the ticket alone is Blocked with the reason, not an owner RETRY');
-  assert.equal(Object.values(w.J().ops).filter((x) => x.op === 'review.primary' || x.op === 'confirmation.primary').length, 2, 'no third review');
+  assert.equal(Object.values(w.J().ops).filter((x) => x.op === 'rca').length, 0, 'no RCA and no RETRY request at the second occurrence');
+  assert.equal(readFileSync(join(w.fx.repo, 'src', 'a.txt'), 'utf8'), 'fixed at the cause', 'the second repair ran from the engine-written brief');
+  // the second repair's own confirmation: dispatched and collected under its own op ids, by independent reviewers, on the candidate it produced
+  const c3 = w.fx.candidate();
+  w.art('primary-confirmation', { reviewer_identity: 'opus:review', candidate_id: c3, checked_findings: ['F1'], outcome: 'PASS', evidence: 'F1 fixed at its cause' });
+  w.art('second-confirmation', { route: 'codex', reviewer_identity: 'codex:gpt', candidate_id: c3, checked_findings: ['F1'], outcome: 'PASS', evidence: 'x' });
+  await w.run(() => w.S().review_chain.at(-1)?.kind === 'confirmation' && w.S().review_chain.length === 5);
+  assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
+  assert.deepEqual(w.S().review_chain.at(-1).outcome, 'PASS', JSON.stringify(w.S().review_chain.at(-1)));
+  assert.ok(Object.values(w.J().ops).some((x) => /:confirmation\.primary:rx-1\.repair2$/.test(x.op_id)), 'the second confirmation has its own op: ' + Object.keys(w.J().ops).filter((k) => k.includes('confirmation')).join(', '));
+  assert.equal(Object.values(w.J().ops).filter((x) => x.op === 'review.primary' || x.op === 'confirmation.primary').length, 3, 'one review and two targeted confirmations, never a new full review');
 });
 
 // ------------------------------------------------------------------------------------------------- PR-5b: second-opinion routes (S7 Option A)

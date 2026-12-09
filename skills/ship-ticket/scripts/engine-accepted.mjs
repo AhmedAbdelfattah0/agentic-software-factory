@@ -299,6 +299,9 @@ function review({ S, X, at }) {
     return P('REVIEW', 'not_accepted', 'an accepted FAIL original: its finding-bound repair is owed', ev, { code: 'repair_owed' });
   }
   if (last.kind === 'repair') return proveFirst ?? P('REVIEW', 'not_accepted', 'the repair is recorded: a targeted confirmation is owed', ev, { code: 'confirmation_owed', review_execution: last.review_execution });
+  // ASTF-215 (BRD 12.8-12.10): a failed confirmation opened the next finding-bound repair, or (a finding's third occurrence) requires the RCA
+  if (last.kind === 'confirmation' && Array.isArray(last.rca_required) && last.rca_required.length) return P('REVIEW', 'not_accepted', `finding ${last.rca_required.join(', ')} failed review a third time: no repair opens, the RCA and a changed approach (a succession generation) come first`, ev, { code: 'rca_required' });
+  if (last.kind === 'confirmation' && last.repair_opened) return P('REVIEW', 'not_accepted', 'the confirmation FAILed with findings not yet failed three times: the next finding-bound repair is owed', ev, { code: 'repair_owed' });
   if (last.kind === 'confirmation') return P('REVIEW', 'not_accepted', 'the confirmation FAILed: only an owner RETRY continues', ev, { code: 'confirmation_fail' });
   return P('REVIEW', 'not_accepted', `unrecognized last chain record ${last.kind}`, ev, { code: 'chain_unrecognized' });
 }

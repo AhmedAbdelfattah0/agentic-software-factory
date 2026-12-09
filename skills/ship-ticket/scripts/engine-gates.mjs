@@ -9,7 +9,7 @@
 import { adversarialOn, examRefusal, probeDefects, confirmProbes, examShipRefusal, examSummary } from './engine-adversarial.mjs';
 import { challengeStands } from './engine-challenge.mjs';
 import { qualityRowsOn, qualityRowsRefusal } from './engine-quality.mjs'; // ASTF-167
-import { existsSync, statSync, readFileSync } from 'node:fs';
+import { existsSync, statSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -296,7 +296,8 @@ async function reviewGate(E, given, candidate) {
   // W3-record: only the bound DAG's config.auditRecord sets recordVerdicts (never an input); absent, the policy is as before.
   const recording = auditOn(S) ? { recordVerdicts: true } : {};
   const v = gateReview({ ...review, state: { ...S, frozen_candidate: frozen, builders: S.builders } },
-    input.kind === 'confirmation' ? { confirmationSecondOpinion: confirmationPolicy(S, input.review_execution), ...recording } : { ...recording, secondOpinion: ob.reviewers === 2 ? 'required' : 'optional', rcaFirst: { records: reviewRecordsOf(S), generations: answeredGenerations(S) },
+    // ASTF-215: a confirmation reads the run's recurrence too: a FAIL opens the next repair, or (third occurrence) requires the RCA
+    input.kind === 'confirmation' ? { confirmationSecondOpinion: confirmationPolicy(S, input.review_execution), ...recording, rcaFirst: { records: reviewRecordsOf(S), generations: answeredGenerations(S) }, confirmationRepairs: true } : { ...recording, secondOpinion: ob.reviewers === 2 ? 'required' : 'optional', rcaFirst: { records: reviewRecordsOf(S), generations: answeredGenerations(S) },
       rcaVerdict: rcaReviewOwed(S) }); // the first original after an RCA generation, however it was authorized (the generation itself, or a RETRY) // ASTF-137: the generation an RCA's remedy opened is judged for that remedy
   if (!v.ok) return { judgment_point: false, ...v };
   const rowFail = applyDeviationRows(S, input, E.deviationRows, v); // ASTF-133: a FAIL deviation row is a FAILed original with no repair, decided here
@@ -327,8 +328,11 @@ async function reviewGate(E, given, candidate) {
   const unexamined = examRefusal(S, E.ctx.repoRoot, input, E.adversarialRows);
   if (unexamined) return unexamined;
   const exam = input.kind === 'original' && adversarialOn(S) ? structuredClone(E.adversarialRows) : null;
-  const brief = input.repair_prompt_file;
-  if (v.repair && !(nonEmpty(brief) && isAbsolute(brief) && existsSync(brief) && statSync(brief).isFile())) {
+  // ASTF-215: a repair opened by a failed confirmation gets its brief from the engine (written below, once nothing can refuse)
+  const repairId = v.repair ? nextRepairId(S, v.repair.review_execution) : null;
+  const byConfirmation = Boolean(v.repair) && input.kind === 'confirmation';
+  const brief = byConfirmation ? join(E.P.runDir, `${repairId}.brief.md`) : input.repair_prompt_file;
+  if (v.repair && !byConfirmation && !(nonEmpty(brief) && isAbsolute(brief) && existsSync(brief) && statSync(brief).isFile())) {
     return gateNo('repair_prompt_missing', ['an accepted FAIL opens a repair: repair_prompt_file must be the absolute path of its brief']);
   }
   if (exam) {
@@ -357,12 +361,36 @@ async function reviewGate(E, given, candidate) {
   if (input.kind === 'original' && idAt) note(S, 'BASE_FROZEN', { review_execution: input.review_execution, ...idAt.base });
   if (tk) S.test_kinds.freeze_evidence = tk.evidence_id; // informational: no decision reads it (F4/S1/S2 bind through the record)
   if (v.repair) {
-    S.repairs.push({ id: `repair-${v.repair.review_execution}`, kind: 'review', review_execution: v.repair.review_execution,
+    if (byConfirmation) writeFileSync(brief, confirmationRepairBrief(S, repairId, input, v), { mode: 0o600 });
+    S.repairs.push({ id: repairId, kind: 'review', review_execution: v.repair.review_execution,
       writes: [...v.repair.write_set], promptFile: brief, state: 'pending', old_candidate: candidate });
-    note(S, 'REPAIR_ENQUEUED', { review_execution: v.repair.review_execution });
+    note(S, 'REPAIR_ENQUEUED', { review_execution: v.repair.review_execution, ...(byConfirmation ? { repair: repairId } : {}) });
   }
   if (rowFail) return rowFail; // recorded as a FAILed original above; the gate answers with the deviation judgment
   return { judgment_point: false, ...v };
+}
+
+/** ASTF-215: the id of the next finding-bound repair of `rx`: `repair-<rx>` for the first, `repair-<rx>-<n>` for the n-th. */
+function nextRepairId(S, rx) {
+  const n = S.repairs.filter(r => r.kind === 'review' && r.review_execution === rx).length;
+  return n ? `repair-${rx}-${n + 1}` : `repair-${rx}`;
+}
+
+/**
+ * ASTF-215: the brief of a repair a failed confirmation opened: the fix findings of the original record (the write set is the original's,
+ * never wider), which of them did not hold, and what the confirming reviewers said. Reviewer text is data for the builder, never authority.
+ */
+function confirmationRepairBrief(S, id, input, v) {
+  const rx = v.repair.review_execution;
+  const original = S.review_chain.find(r => r.review_execution === rx && r.kind === 'original' && r.outcome === 'FAIL');
+  const fixes = (original?.findings ?? []).filter(f => f.disposition === 'fix');
+  const said = [input.primary, input.second_opinion].filter(c => c && c.outcome === 'FAIL').map(c => `- ${c.reviewer_identity}: ${String(c.evidence ?? '').slice(0, 2000)}`);
+  return [`NODE=${id}`, `# ship-ticket repair brief: review_execution ${rx}, repair ${id} (the previous repair did not hold its targeted confirmation)`,
+    'Fix exactly these review findings, inside the paths they name; change nothing else. The earlier repair of them did not hold: find why, do not repeat it.',
+    ...fixes.map(f => `- ${f.source} ${f.id}: ${JSON.stringify(f)}`),
+    ...(v.record.finding_keys ? ['', `Did not hold: ${v.record.finding_keys.join(', ')}`] : []),
+    ...(v.record.reopened_rejections ? ['', `Reopened rejections: ${JSON.stringify(v.record.reopened_rejections)}`] : []),
+    '', 'What the confirming reviewers found:', ...said, '', `Change only: ${v.repair.write_set.join(', ')}. Do not commit.`, ''].join('\n');
 }
 
 /**

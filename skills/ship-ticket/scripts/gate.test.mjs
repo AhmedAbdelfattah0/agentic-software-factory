@@ -94,9 +94,11 @@
  *   codes: 'review_accepted' | 'incomplete_contract' | 'reviewer_is_builder' |
  *     'stale_candidate' | 'missing_second_opinion' | 'second_opinion_unusable' |
  *     'missing_reconciliation' | 'outcome_inconsistent' | 'chain_broken' |
- *     'confirmation_spent' | 'review_terminal'
+ *     'review_terminal'
  *   An accepted FAIL with 'fix' dispositions returns repair:{review_execution,
  *   write_set} = sorted union of the fixed findings' paths and repair_ownership.
+ *   ASTF-215: a confirmation confirms the latest repair once ('chain_broken' otherwise); with
+ *   policy.rcaFirst a FAIL returns repair (the original write set) or rca_required.
  *   Overflow on either reviewer: PASS is 'outcome_inconsistent'; a FAIL is recorded
  *   (overflow: true, write_set []) as 'review_terminal' { ok, judgment_point: true,
  *   terminal: true } and opens no repair (only an authorized retry continues).
@@ -907,10 +909,18 @@ test('chain: confirmation must check every fixed finding on the repaired candida
   assert.equal(gateReview(repairBuilder).code, 'reviewer_is_builder');
 });
 
-test('chain: a second confirmation in one review_execution is refused', () => {
+test('chain (ASTF-215): a confirmed repair is never confirmed again; a later repair of the same execution gets its own confirmation, bound to ITS candidate', () => {
   const input = confirmInput();
   input.state.review_chain.push({ review_execution: 'rx-1', kind: 'confirmation', outcome: 'FAIL', candidate_id: 'sha256:c2', reviewer_identity: 'claude-opus:review-1' });
-  assert.equal(gateReview(input).code, 'confirmation_spent');
+  const again = gateReview(input);
+  assert.equal(again.code, 'chain_broken');
+  assert.match(again.reasons.join(' '), /latest repair already has its confirmation/);
+  input.state.review_chain.push({ ...repairRecord, old_candidate: 'sha256:c2', new_candidate: 'sha256:c3' });
+  input.state.frozen_candidate = 'sha256:c3';
+  assert.equal(gateReview(input).code, 'stale_candidate', 'the confirmation must name the latest repair\'s candidate');
+  const next = gateReview({ ...input, primary: { ...input.primary, candidate_id: 'sha256:c3' } });
+  assert.equal(next.ok, true, JSON.stringify(next));
+  assert.equal(next.record.outcome, 'PASS');
 });
 
 // ---------------------------------------------------------------------------

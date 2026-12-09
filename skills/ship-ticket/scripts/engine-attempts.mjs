@@ -25,7 +25,7 @@ import { neededPaths, openDeviations, owns, deviationWaits, deviationReady, work
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 import { recordDeclaration } from './engine-security-decl.mjs'; // ASTF-134
 
-const MAX_REVIEW_REPAIRS = 1, MAX_RETRIES = 1;
+const MAX_RETRIES = 1;
 const UNSETTLED = ['intent', 'launched'];
 /** The schema of the completion envelope the engine's own launcher writes (launcher.mjs). */
 const ENVELOPE_SCHEMA = 'ship-ticket-engine-envelope-v1';
@@ -746,11 +746,11 @@ export async function dispatchNodes(E, transient, { onIdle, hold } = {}) {
   if (failure) throw failure;
 }
 
-/** The round counters of a review repair: the final review's, or (lazily created) the unit reviews'. */
+/** The round counters of a review repair: the final review's, or (lazily created) the unit reviews'. Telemetry only (ASTF-215): nothing refuses by them. */
 const repairRounds = (S, r) => (r.kind === 'review' ? S.rounds.review_repairs : (S.rounds.unit_review_repairs ??= {}));
 
 /**
- * REPAIR authorization from engine state alone: the gate review chain and the round counters. A
+ * REPAIR authorization from engine state alone: the gate review chain (its canonical FAIL original bounds the writes). A
  * 'unit-review' repair goes through the same path with its unit's review chain (engine-unit-review.mjs).
  */
 function authorize(S, r) {
@@ -760,8 +760,8 @@ function authorize(S, r) {
     const fail = (r.kind === 'review' ? S.review_chain ?? [] : unitChain(S, r)).find(e => e.review_execution === rx && e.outcome === 'FAIL'
       && Array.isArray(e.write_set) && Array.isArray(e.findings) && e.findings.every(f => Array.isArray(f?.paths)));
     if (!fail) return { code: 'repair_unauthorized', reason: `no canonical FAIL review record ${rx} in engine state` };
-    // A repair already holding its round (re-queued by an automatic infra retry) re-dispatches within it.
-    if ((repairRounds(S, r)[rx] ?? 0) >= MAX_REVIEW_REPAIRS && !r.round_held) return { code: 'round_limit', reason: `review ${rx} already had its repair` };
+    // ASTF-215 (BRD 12.8): no count of repairs authorizes or refuses one. Each repair is opened by an accepted FAIL record (an original, or a
+    // confirmation whose findings have not yet failed one approach three times, gate.mjs confirm) and the RCA stops the third occurrence.
     if (!r.writes?.length || !r.writes.every(p => under(p, fail.write_set))) return { code: 'repair_unauthorized', reason: 'repair writes exceed the finding paths' };
     return { allowed: r.writes, phase: 'REPAIR' };
   }
