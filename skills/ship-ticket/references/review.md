@@ -48,15 +48,14 @@ Finish these checks before announcing REVIEW or appending its start event:
   ExitPlanMode approval on a qualified surface, report `scope approval NOT verified: the approval was not a native ExitPlanMode approval on a qualified approval surface; do not build` and stop.
   Raw HTML in the plan is no longer refused by the check; a viewer that lets it
   hide or run content does not qualify, by that policy. The reviewer reads the block and checks every supporting path, which lies outside the Design Contract (on an
-  engine policy-2 run reassess reports it as out-of-plan; supporting is most
-  useful in manual mode). Exit 1 (a material
+  engine policy-2 run reassess reports it as out-of-plan). Exit 1 (a material
   path) is a path outside the approved contract. When it is necessary technical work inside the
   approved objective (BRD 7.2), record it as a technical deviation (`run-engine.mjs deviate`, see
   [execution-harness.md](execution-harness.md)) and rerun the check: it is then listed as class
   `deviation`, never as material. Only a change of the approved business objective is
   **WAIT_FOR_USER** and re-approval through `ExitPlanMode`. An engine-mode contract always needs `--dag` (`dag_required`),
-  also after a failed engine init; a manual-mode contract refuses `--dag` and any
-  engine evidence of the run. A contract or mode change is a plan change: re-approval through `ExitPlanMode`.
+  also after a failed engine init; a manual-mode contract (retired for new plans, still
+  verified on an older run) refuses `--dag` and any engine evidence of the run. A contract or mode change is a plan change: re-approval through `ExitPlanMode`.
   Exit 2 or 3 is never a pass. When the plan text itself must change (a missing,
   ambiguous, noncanonical or invalid contract block), the remedy is re-approval
   through `ExitPlanMode`, since an edited plan changes the digest and gives

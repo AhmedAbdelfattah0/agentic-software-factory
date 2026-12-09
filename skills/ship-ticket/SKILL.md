@@ -394,7 +394,7 @@ Design Contract gates still refuse that). No mandatory gate changes at any level
 If the independent primary route is absent, follow the capability procedure in
 the review reference before REVIEW begins. Missing Codex falls back to a fresh Fable session; if neither can run, use
 **WAIT_FOR_USER** — the second opinion is mandatory. Missing concurrency only
-serializes the two reviews. Before the first ticket of an extended run starts, verify that a second reviewer can run (Codex, else the owner-authorized Fable exception, counted in the cap) and that permissions are pre-granted; otherwise do not start.
+serializes the two reviews. Before the first ticket of an extended run starts, verify that permissions are pre-granted and, when any task owes two reviews (everything except an explicit low-complexity STANDARD task, ASTF-139), that a second reviewer can run (Codex, else the owner-authorized Fable exception, counted in the cap); otherwise do not start.
 
 ## Security sensitivity
 

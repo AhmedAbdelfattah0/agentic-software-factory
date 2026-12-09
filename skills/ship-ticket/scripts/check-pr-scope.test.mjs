@@ -982,11 +982,14 @@ test('the contract helper prints the block, which check accepts', (t) => {
   assert.equal(p.status, 0, p.stderr);
   const out = S.contractOutput(bodyOf({ mode: 'engine', dag: d.digest, planned: ['src/a', 'src/b'], supporting: ['docs', 'tests'] }));
   assert.equal(p.stdout, `${out.block}\n`);
+  // ASTF-181: a manual-mode contract is no longer issued (the decoder keeps reading old ones, tested above)
   const m = spawnSync(process.execPath, [SCRIPT, 'contract', '--mode', 'manual', '--planned', 'src/x', '--planned', 'src/a'], { encoding: 'utf8' });
-  const mo = S.contractOutput(bodyOf({ planned: ['src/a', 'src/x'] }));
-  assert.equal(m.stdout, `${mo.block}\n`);
-  const bad = spawnSync(process.execPath, [SCRIPT, 'contract', '--mode', 'manual', '--planned', 'src/*.ts'], { encoding: 'utf8' });
-  assert.equal(bad.status, 2);
+  assert.equal(m.status, 2);
+  assert.equal(m.stdout, '');
+  assert.match(m.stderr, /manual_mode_retired/);
+  const planned = spawnSync(process.execPath, [SCRIPT, 'contract', '--mode', 'engine', '--dag', d.file, '--planned', 'src/zzz'], { encoding: 'utf8' });
+  assert.equal(planned.status, 2);
+  assert.equal(planned.stdout, '');
   writePlan(r, out.block);
   r.write('src/a/x.ts');
   assert.equal(run(r, ['--dag', d.file]).status, 0);
@@ -1044,7 +1047,8 @@ test('property: a mutated declaration is refused or classifies exactly as the ca
 test('S6 and F11 wording pins', () => {
   const plan = flat(ref('plan.md')), review = flat(ref('review.md')), ship = flat(ref('ship.md'));
   assert.ok(ref('plan.md').includes('````markdown\n'), 'the template has a four-backtick outer fence');
-  assert.ok(plan.includes('```scope-contract {"v":1,"mode":"<engine|manual>","dag":"<sha256 of the DAG file, or null in manual mode>","planned":[<the DAG writes, or literal paths in manual mode>],"supporting":[<test or docs directories, e.g. "tests">]} ```'));
+  assert.ok(plan.includes('```scope-contract {"v":1,"mode":"engine","dag":"<sha256 of the DAG file>","planned":[<the DAG writes>],"supporting":[<test or docs directories, e.g. "tests">]} ```'));
+  assert.ok(!/contract\s+--mode\s+manual|<engine\|manual>/.test(plan), 'ASTF-181: plan.md issues no manual-mode contract');
   assert.ok(plan.includes('The Files touched column is explanation for the approver and is read by no script; the fenced `scope-contract` block is the authoritative scope.'));
   assert.ok(plan.includes('Scope approval is valid only from a native ExitPlanMode approval given on a qualified approval surface: a surface that shows the complete, untruncated plan and does not let raw HTML or Markdown extensions hide or run content. Qualified surfaces: the Claude Code terminal, Claude Desktop, and Plannotator\'s Approve action.')); // supersedes the old single-surface pin (2026-11-24)
   assert.ok(plan.includes('Browser, GitHub and editor previews are never valid approval surfaces.'));

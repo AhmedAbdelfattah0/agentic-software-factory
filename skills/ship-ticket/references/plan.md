@@ -315,7 +315,7 @@ no producer/consumer boundary changes.>
 <Files touched: explanation for the approver only; the fenced block below is the scope.>
 
 ```scope-contract
-{"v":1,"mode":"<engine|manual>","dag":"<sha256 of the DAG file, or null in manual mode>","planned":[<the DAG writes, or literal paths in manual mode>],"supporting":[<test or docs directories, e.g. "tests">]}
+{"v":1,"mode":"engine","dag":"<sha256 of the DAG file>","planned":[<the DAG writes>],"supporting":[<test or docs directories, e.g. "tests">]}
 ```
 
 **Recording paths:** `.specs/plans/<TICKET>.md` (this plan) and the predeclared ticket-keyed `session-log.md` entry. Both are committed with the ticket, so the commit has two files more than the contract lists; they are not contract paths and are never added to the block above. State this line next to the scope when presenting it to the owner.
@@ -731,16 +731,11 @@ BRD 7.1, 7.2) and needs no re-approval; only a change of the approved objective 
 
 **The scope contract.** The Files touched column is explanation for the approver and is read by no script; the fenced `scope-contract` block is the authoritative scope.
 Generate it rather than typing it: `node scripts/check-pr-scope.mjs contract
---mode engine --dag <dag.json> --supporting tests` (planned is the DAG write set)
-or `node scripts/check-pr-scope.mjs contract --mode manual --planned src/checkout
---supporting tests`. It prints the three-line block. A manual-mode example:
-
-````
-```scope-contract
-{"v":1,"mode":"manual","dag":null,"planned":["src/checkout","src/checkout/page.tsx"],"supporting":["tests"]}
-```
-
-````
+--mode engine --dag <dag.json> --supporting tests` (planned is the DAG write set). It
+prints the three-line block. Every run is Engine-supervised, so a new plan carries an
+engine-mode contract only: `contract` and `lint` refuse a manual-mode
+block (`manual_mode_retired`). A run approved earlier with a manual-mode block is still
+verified by `check` and keeps its evidence.
 
 The rules, which `lint --plan` checks before approval and `check` re-checks on the
 approved file, the RUN-STATE body included:
@@ -763,8 +758,8 @@ approved file, the RUN-STATE body included:
   through `ExitPlanMode`; it is never converted silently.
 
 Every entry is a repository path with no trailing slash that covers itself and
-everything below it. `planned` is the DAG write set in engine mode (globs as the
-DAG carries them) and literal paths in manual mode. `supporting` entries end in
+everything below it. `planned` is the DAG write set (globs as the
+DAG carries them). `supporting` entries end in
 `tests`, `test`, `__tests__`, `spec`, `e2e`, `fixtures`, `__fixtures__` or `docs`
 and never overlap a planned entry (checked segment by segment, globs included); a
 file under one counts as supporting only when it is a plain, non-executable file
@@ -774,9 +769,7 @@ jpg, jpeg, gif, svg, webp, ico, pdf, csv). Under a tests-class entry any other
 plain file counts as supporting by design and is listed for the reviewer.
 Supporting paths are outside the Design Contract: on an engine run with security
 policy 2 the engine's reassess reports them as out-of-plan paths (REAPPROVAL), so
-put a test directory that will change into the DAG writes; supporting is most
-useful in manual mode. In manual mode `[ ]` and `{ }` are literal characters
-(`app/[id]/page.tsx`); `*` and `?` are refused. Entries are printable ASCII
+put a test directory that will change into the DAG writes. Entries are printable ASCII
 without `` ` ``, `|`, `"`, `<`, `>` or `&`.
 
 **Approval of the scope (owner policy, qualified surface).** Scope approval is valid only from a native ExitPlanMode approval given on a qualified approval surface: a surface that shows the complete, untruncated plan and does not let raw HTML or Markdown extensions hide or run content. Qualified surfaces: the Claude Code terminal, Claude Desktop, and Plannotator's Approve action. Plannotator is a view and approve layer over the same native ExitPlanMode result: its Deny returns feedback and a revised plan needs a fresh approval. Merely viewing or rendering a plan is never approval; chat text and AskUserQuestion are never approval. Editing the plan after START voids it through the START digest binding (`approval_mismatch`). Known accepted residual: an agent-written START, an auto-approving hook, or a local request to an approval UI endpoint (e.g. Plannotator `/api/approve`, no token or origin check in the installed build) cannot be detected by the engine; the owner accepted this for the current local workflow; `approval_surface` is audit metadata only, never evidence.
