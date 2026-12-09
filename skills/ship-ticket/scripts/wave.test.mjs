@@ -609,7 +609,8 @@ test('wave CLI: verify and status on a 3-ticket wave, then tamper (cli, read-onl
 test('ASTF-146 (BRD 7.5, 21.6): an owner_required ticket is released in `wave status` only by a recorded release of this wave and ticket; a foreign or revoked decision releases nothing', async () => {
   const w = waveRepo([{ key: 'G', owner_required: true }, { key: 'H' }]);
   const home = process.env.HOME;
-  process.env.HOME = join(w.root, 'home'); // the supervisor's default state directory, which `wave status` reads too, never the developer's own
+  const profile = process.env.USERPROFILE;
+  process.env.HOME = process.env.USERPROFILE = join(w.root, 'home'); // the supervisor's default state directory, which `wave status` reads too, never the developer's own
   const stateDir = join(process.env.HOME, '.ai-skills-state', 'supervisor');
   const SUP = await import('./supervisor.mjs');
   const at = () => cli('status', '--wave', w.manifestPath).json.decisions; // no --state-dir: status and the supervisor share the default
@@ -626,6 +627,9 @@ test('ASTF-146 (BRD 7.5, 21.6): an owner_required ticket is released in `wave st
     assert.deepEqual(gate(), ['ready', 'eligible']);
     assert.equal(cli('status', '--wave', w.manifestPath, '--state-dir', join(w.root, 'elsewhere')).json.decisions.G.state, 'waiting_owner', 'another journal directory releases nothing');
     assert.equal(real.waveNodes(JSON.parse(w.text), { G: { state: 'pending', reason: 'resumable' }, H: { state: 'pending', reason: 'not_started' } }).find((n) => n.id === 'G').owner_approved, true, 'a ticket already started is never re-gated (a revoke does not strand it)');
+    const init = { G: { state: 'pending', reason: 'initialized' }, H: { state: 'pending', reason: 'not_started' } };
+    assert.equal(real.waveNodes(JSON.parse(w.text), init).find((n) => n.id === 'G').owner_approved, false, 'an initialized run nobody acted on is still gated');
+    assert.equal(real.waveNodes(JSON.parse(w.text), init, { dispatched: (k) => k === 'G' }).find((n) => n.id === 'G').owner_approved, true, 'the supervisor journal\'s dispatch evidence ends the gate, as in the tick');
     const file = join(stateDir, 'W-A', 'journal.json'), doc = JSON.parse(readFileSync(file, 'utf8'));
     for (const foreign of [{ G: { ...doc.owner_release.G, digest: 'sha256:' + '0'.repeat(64) } }, { H: doc.owner_release.G }, { G: { ...doc.owner_release.G, decision: 'grant' } }]) {
       writeFileSync(file, JSON.stringify({ ...doc, owner_release: foreign }));
@@ -639,8 +643,8 @@ test('ASTF-146 (BRD 7.5, 21.6): an owner_required ticket is released in `wave st
     writeFileSync(join(w.tickets[1].worktree, w.tickets[1].plan), '# changed\n');
     git(w.tickets[1].worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'unbind');
     assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'G', decision: 'release' })).code, 0);
-    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'H', decision: 'release' })).code, 2, 'and H itself is still refused');
-  } finally { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; rmSync(w.root, { recursive: true, force: true }); }
+    assert.equal((await SUP.recordOwnerDecision({ manifestPath: w.manifestPath, stateDir, ticket: 'H', decision: 'release' })).out.code, 'owner_decision_unbound', 'and H itself is still refused');
+  } finally { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; if (profile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = profile; rmSync(w.root, { recursive: true, force: true }); }
 });
 
 test('wave CLI: worktree precondition (wrong branch / dirty), unlisted claiming plan, bad manifests (cli)', () => {

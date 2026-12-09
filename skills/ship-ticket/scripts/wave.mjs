@@ -761,11 +761,14 @@ export function verifyWave(manifestPath) {
  * The batch's agreed TICKET slots (`heavy_slots`, ASTF-143) are the supervisor's: it alone knows, from its journal, which ticket
  * holds one (slotAccounting); this read-only status reports readiness, not slot use.
  */
-export function waveNodes(manifest, states, { stacked = stackedDeps, released = new Set() } = {}) {
+export function waveNodes(manifest, states, { stacked = stackedDeps, released = new Set(), dispatched = () => null } = {}) {
   const byKey = new Map(manifest.tickets.map((t) => [t.key, t]));
-  return manifest.tickets.map((t) => ({ id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: states[t.key].state, owner_required: t.owner_required === true, owner_approved: released.has(t.key) || !baseGated(states[t.key]),
+  return manifest.tickets.map((t) => ({ id: t.key, deps: t.deps, dep_mode: t.dep_mode, state: states[t.key].state, owner_required: t.owner_required === true, owner_approved: released.has(t.key) || !baseGated(states[t.key], { dispatched: dispatched(t.key) }),
     class: 'light', priority: t.priority ?? 0, owns: t.owns ?? [], stacked: baseGated(states[t.key]) ? stacked(t, byKey, states) : t.deps }));
 }
+
+/** The supervisor's default journal directory: `wave status` reads the same one the supervisor writes (supervisor.mjs re-exports it). */
+export const DEFAULT_STATE_DIR = () => join(homedir(), '.ai-skills-state', 'supervisor');
 
 /**
  * ASTF-146 (BRD 7.5, 21.6): the tickets an owner has released. ONE reading of the wave journal's `owner_release` records, for `wave status`
@@ -773,9 +776,6 @@ export function waveNodes(manifest, states, { stacked = stackedDeps, released = 
  * against THIS manifest's digest (another wave, another plan or a foreign key never matches); a later `revoke` replaces it. Only a ticket
  * not yet started is gated (`baseGated`, as for the base check), so neither a revoke nor a missing record ever stops work already running.
  */
-/** The supervisor's default journal directory: `wave status` reads the same one the supervisor writes (supervisor.mjs re-exports it). */
-export const DEFAULT_STATE_DIR = () => join(homedir(), '.ai-skills-state', 'supervisor');
-
 export function releasedTickets(doc, manifest, digest) {
   const gated = new Set(manifest.tickets.filter((t) => t.owner_required === true).map((t) => t.key));
   return new Set(Object.entries(doc?.owner_release ?? {}).filter(([k, r]) => gated.has(k) && r?.decision === 'release' && r.digest === digest).map(([k]) => k));
@@ -904,15 +904,18 @@ export function waveStatus(manifestPath, opts = {}) {
   if (handed) return handed.verdict ? handed : { ...handed, states: {}, decisions: {}, ready: [], verdict: 'INCOMPLETE', release: 'manual, pending owner' };
   const v = verifyWave(manifestPath);
   if (!v.ok) return { ...v, states: {}, decisions: {}, ready: [], verdict: 'INCOMPLETE', release: 'manual, pending owner' };
-  const manifest = JSON.parse(readRegular(manifestPath, { follow: true }));
+  const manifestText = readRegular(manifestPath, { follow: true }), manifest = JSON.parse(manifestText);
   const states = {};
   for (const t of manifest.tickets) { const { plan_text: _p, ...s } = readTicket(t, opts); states[t.key] = s; }
-  let released = new Set(); // ASTF-146: the owner's recorded releases (a journal that cannot be read releases nothing)
+  let released = new Set(), dispatched = () => null; // ASTF-146: the owner's recorded releases (a journal that cannot be read releases nothing)
   try { // the wave journal the supervisor writes, read-only; the verified manifest bytes only, and a journal that is not this wave's releases nothing
     const doc = JSON.parse(readRegular(join(opts.stateDir ?? DEFAULT_STATE_DIR(), manifest.wave_id, 'journal.json'), { follow: true }));
-    if (manifestDigest(readRegular(manifestPath, { follow: true })) === v.digest && doc?.wave_id === manifest.wave_id && doc?.schema === 'ship-ticket-wave-journal-v1') released = releasedTickets(doc, manifest, v.digest);
+    if (manifestDigest(manifestText) === v.digest && doc?.wave_id === manifest.wave_id && doc?.schema === 'ship-ticket-wave-journal-v1') { // the very bytes projected are the verified ones
+      released = releasedTickets(doc, manifest, v.digest);
+      dispatched = (k) => dispatchedOps(Object.values(doc.ops ?? {}).filter((o) => o?.ticket === k)); // the supervisor's own evidence that a ticket started
+    }
   } catch { /* no journal, or one that cannot be read, releases nothing */ }
-  const nodes = waveNodes(manifest, states, { released });
+  const nodes = waveNodes(manifest, states, { released, dispatched });
   const { decisions, ready } = evaluateReadiness(nodes);
   return { ok: true, code: null, wave_id: manifest.wave_id, digest: v.digest, release_mode: v.release_mode, release: 'manual, pending owner', states, decisions,
     ready: admissionOrder(nodes, ready), verdict: waveVerdict(decisions), waves: waveLabels(manifest) };
