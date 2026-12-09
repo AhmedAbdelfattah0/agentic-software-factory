@@ -323,11 +323,11 @@ function isCheck(check, name, matrix) {
  * pull-request (or merge-queue) workflow job names, or its check is such a job's id or name. A job conditioned onto a branch,
  * tag or non-pull-request event is a later stage. What those workflows cannot show (a remote reusable workflow, a computed
  * environment, unreadable jobs) is `stage_availability_unknown`, never absent. Returns { code, message } or null.
- * Bound: workflow files only (no other CI system), and a plan name that matches no workflow name is taken as declared.
+ * An environment those workflows run that the plan's `stages` omit is `stage_omitted`, deferral or not. Bound: workflow files only
+ * (no other CI system), and a plan name that matches no workflow name is taken as declared (CI still gates the merge on every check).
  */
 export function availabilityRefusal(policy, repoRoot, base = null) {
   const bases = base?.merge_base ? [base.merge_base, base.sha] : ['HEAD']; // a run's base record, else the checkout (preflight, init)
-  if (!policy.deferred.length) return null;
   const local = policy.deferred.filter(d => d.stage.toLowerCase() === 'local').map(d => d.row);
   if (local.length) return { code: 'stage_deferral_invalid', message: `row(s) ${local.join(', ')} defer the local stage: every run executes locally` };
   const seen = { checks: new Set(), matrices: new Set(), environments: new Set(), unknown: [] };
@@ -338,7 +338,10 @@ export function availabilityRefusal(policy, repoRoot, base = null) {
   const has = (set, v) => set.has(v.trim().toLowerCase());
   const present = policy.deferred.filter(d => has(seen.environments, d.stage) || has(seen.environments, d.environment) || [...seen.checks].some(n => isCheck(policy.rows.find(r => r.id === d.row).check.trim().toLowerCase(), n, seen.matrices.has(n))));
   if (present.length) return { code: 'stage_deferral_invalid', message: `row(s) ${present.map(d => `${d.row} (${d.stage})`).join(', ')}: the project's pull-request workflows run this stage or check, so it is verified before merge, never deferred` };
-  if (seen.unknown.length) return { code: 'stage_availability_unknown', message: `cannot tell which stages the pull-request workflows run: ${[...new Set(seen.unknown)].join('; ')}` };
+  // ASTF-151: an environment a pull-request job runs is a stage that exists in this run, so the plan must name it (omitting it blocks)
+  const omitted = [...seen.environments].filter(e => !/^[*&]|\$\{\{/.test(e) && !policy.stages.some(s => s.trim().toLowerCase() === e));
+  if (omitted.length) return { code: 'stage_omitted', message: `the project's pull-request workflows run the stage(s) ${omitted.join(', ')}, which the plan's stages leave out: declare them in stages (CI verifies them before the merge)` };
+  if (policy.deferred.length && seen.unknown.length) return { code: 'stage_availability_unknown', message: `cannot tell which stages the pull-request workflows run: ${[...new Set(seen.unknown)].join('; ')}` };
   return null;
 }
 
@@ -366,7 +369,7 @@ export function requiredArtifacts(labels, ticket) {
  *   (`node x.mjs --test spec`) passes here and fails closed at gate red;
  * - runner_not_executable: a testCommands cmd that does not resolve to an executable file;
  * - surface_inventory_incomplete: the existing security-plan path pre-scan (inventoryGaps, L4: path-only) of planned writes.
- * - stage_deferral_invalid / stage_availability_unknown (ASTF-151): the project runs a deferred stage, or cannot show;
+ * - stage_deferral_invalid / stage_omitted / stage_availability_unknown (ASTF-151): the project runs a deferred stage, runs one the plan leaves out, or cannot show;
  * Returns the full path signal pre-scan so the plan sees each signal its writes will raise.
  */
 export function feasibility({ policy, config, nodes, ticket, repoRoot, riskLabels = [], sp = null, block = null, env }) {
