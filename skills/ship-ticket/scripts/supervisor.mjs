@@ -135,7 +135,8 @@ import { engineCommand, heavyCommand } from './engine-host-claim.mjs'; // ASTF-1
 import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS, approvedPlan, planObjective } from './publish-ops.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
-import { opResult } from './engine-attempts.mjs';
+import { opResult, boundedDiagnosis } from './engine-attempts.mjs';
+import { failureSignature } from './engine-prove.mjs'; // ASTF-210: the proof correction's own normalisation of a failure
 import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mjs'; // ASTF-171
 import { observeWait, causeOf, digest } from './wait-report.mjs'; // ASTF-198
 import { factsOf, reportOf, renderOutcome, renderStatus, renderSummary, eventsOf } from './status-report.mjs'; // ASTF-169
@@ -366,6 +367,81 @@ export function deviateViaEngine(t, input, { run = spawnSync, timeout = DEVIATE_
 }
 
 /**
+ * ASTF-210: the engine's own `mark failed->pending` of one node, issued by the supervisor (its wave id in the env, as `deviate`). The
+ * engine answers with its status view (exit 2 when other judgments remain); a refusal throws its engine code.
+ */
+export function markViaEngine(t, { node, reason }, { run = spawnSync, timeout = DEVIATE_BOUND_MS, env = process.env, wave } = {}) {
+  const r = run(process.execPath, [RUN_ENGINE, 'mark', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id, '--node', node, '--transition', 'failed->pending', '--reason', reason],
+    { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024, env: { ...env, ...(wave ? { [SUPERVISOR_ENV]: wave } : {}) } });
+  let out = null;
+  try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
+  if ((r.status === 0 || r.status === 2) && out && !out.error) return out;
+  if (out?.code === 'factory_fault') throw Object.assign(coded('factory_fault', 'run-engine mark crashed'), { fault: out.fault });
+  // a signal, a timeout or no typed answer: the call was interrupted (it may or may not have committed), never a refusal
+  if (typeof out?.code !== 'string') throw coded('mark_interrupted', `run-engine mark gave no typed answer (exit ${r.status}, signal ${r.signal ?? r.error?.code ?? 'none'})`);
+  throw coded(out.code, out.message ?? `run-engine mark exited ${r.status}`);
+}
+const REARM_OP = 'rearm';
+const REARM_TRANSIENT = new Set(['lock_held', 'lock_timeout', 'mark_interrupted']);
+/** ASTF-210: a re-arm whose MARK the engine committed (the node left `failed`, or was marked since: its retries moved) is recorded, never made again. */
+function rearmTookEffect(S, o) {
+  const n = S?.nodes?.[o.node];
+  return Boolean(n) && (n.state !== 'failed' || (n.retries ?? 0) > o.retries);
+}
+/**
+ * ASTF-210 (BRD 17.3, 17.4, 21.6): a node that ended `failed` with no owner-class judgment on it (an environment not prepared, a
+ * provider error, a blocker the worker reported) is re-armed by the supervisor with the engine's own `mark failed->pending`, under the
+ * supervisor's authority (a journaled call, reconciled from the engine state, so a crash gives exactly one MARK). The retry is routed
+ * up a tier by the engine (`unsuccessful`) and is told how the previous attempt ended. Progress is the proof correction's rule: a
+ * failure this node has not reported before is progress; a reason seen before (a repeat, or an oscillation) is not. After two
+ * consecutive rounds without progress the node is parked naming its own blocker (the slot goes to other tickets) until an operator
+ * `run`. Null when no such node is failed.
+ */
+async function rearmStep(J, ctx, t, S) {
+  if ((S.authority?.untrusted ?? []).length) return null; // E5: an untrusted authority line is the owner's stop, never re-armed past
+  const judged = new Set((S.judgments ?? []).map((j) => j?.node));
+  const failed = Object.entries(S.nodes ?? {}).filter(([id, n]) => n?.state === 'failed' && !judged.has(id) && !n.unit_check_failed && !n.deviation_request).map(([id]) => id).sort();
+  // an operator `run` allows one more re-arm of this ticket's parked nodes (J.doc.rearm_allow, kept until this step uses it)
+  const allow = J.doc.rearm_allow?.[t.key] === true;
+  if (!failed.length) { if (allow) { delete J.doc.rearm_allow[t.key]; await J.commit(); } return null; }
+  const repo = ctx.repo(t), rearmed = [], parked = [];
+  const sig = (r) => failureSignature(r, t.worktree) ?? ''; // the proof correction's normalisation: times, ids, temp paths and positions do not count as new
+  for (const node of failed) {
+    const n = S.nodes[node], reason = String(n.reason ?? 'terminal failure'), retries = n.retries ?? 0;
+    const gen = `${createHash('sha256').update(node).digest('hex').slice(0, 16)}.${retries}`; // bounded: a node id may be long; the record keeps it
+    const sid = opId(repo, t.key, REARM_OP, gen), o = J.op(sid);
+    const seen = opsOf(J, t.key).filter((x) => x.kind === 'call' && x.op === REARM_OP && x.node === node && x.op_id !== sid).sort((a, b) => a.retries - b.retries).map((x) => x.sig);
+    const reasons = [...seen, sig(reason)];
+    let stalled = 0;
+    reasons.forEach((r, i) => { stalled = reasons.slice(0, i).includes(r) ? stalled + 1 : 0; });
+    if (!o && stalled >= 2 && !allow) { parked.push(`${node}: ${boundedDiagnosis(reason, t.worktree, 300)}`); continue; }
+    if (o?.state === 'recorded') { if (o.result?.outcome === 'refused') return { parked: 'rearm_refused', code: o.result.code, reason: `the engine refused the re-arm of ${node}: ${o.result.code}` }; continue; }
+    if (!o) {
+      if (allow) delete J.doc.rearm_allow[t.key];
+      await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: REARM_OP, gen, node, retries, sig: sig(reason), reason: boundedDiagnosis(reason, t.worktree, 300) });
+    }
+    try {
+      await ctx.deps.mark(t, { node, reason: `supervisor re-arm (ASTF-210) of failed node ${node}: ${boundedDiagnosis(reason, t.worktree, 200)}` }, { wave: ctx.manifest?.wave_id });
+      await boundary(ctx.deps.hooks, 'after-mark', { op_id: sid });
+    } catch (e) {
+      if (e.fault) throw e; // ASTF-171: the engine crashed, it refused nothing
+      let now = null;
+      try { now = ctx.deps.readState(t); } catch { now = null; }
+      if (!rearmTookEffect(now, J.op(sid))) {
+        // interrupted or a held lock: the MARK did not happen; the op stays at intent and the next tick makes the call again
+        if (REARM_TRANSIENT.has(e.code)) return { parked: 'rearm_transient', code: e.code, retry_after_ms: ROUTE_WAIT_MS };
+        await J.move(sid, 'recorded', { result: { outcome: 'refused', code: e.code ?? 'mark_failed' } });
+        return { parked: 'rearm_refused', code: e.code ?? 'mark_failed', reason: e.message }; // the engine's typed refusal: parked with it, never a journal Block
+      }
+    }
+    await J.move(sid, 'recorded', { result: { outcome: 'marked' } });
+    rearmed.push(node);
+  }
+  if (rearmed.length) return { rearmed };
+  return parked.length ? { parked: 'node_failed_no_progress', reason: `two consecutive retries reported a failure already seen, so no further retry is made: ${parked.join('; ')}. Resolve that blocker, then run again.` } : null;
+}
+
+/**
  * ASTF-133 (BRD 7.1, 7.2): a builder that stopped for want of exact paths outside its write set (the engine's structured
  * deviation_request) gets a factory deviation within the approved objective: no failed review, no owner stop. The call is
  * idempotent by its id, so an interrupted one is simply made again; a refusal Blocks this ticket alone.
@@ -554,6 +630,7 @@ const defaultDeps = () => ({
   rca: (t, record) => rcaViaEngine(t, record),
   deviate: (t, input, opts) => deviateViaEngine(t, input, opts), // ASTF-133
   challenge: (t, input, opts) => deviateViaEngine(t, input, { ...opts, command: 'challenge' }), // ASTF-140: the same bounded engine call
+  mark: (t, input, opts) => markViaEngine(t, input, opts), // ASTF-210: the supervisor's re-arm of a failed node
   baseTip, planSync, applySync, // ASTF-135: the Git step of a base move (seams only so a test can observe or interrupt it)
   syncSuccession: (t, step, opts) => syncSuccessionViaEngine(t, step, opts),
   lease: { // ASTF-179: a seam only so a test can observe the lease; the real one is the host claim store
@@ -1270,6 +1347,12 @@ async function settle(J, ctx, o, { gateChecked = false } = {}) {
   if (isDeployOp(o)) return settleDeploy(J, ctx, o); // ASTF-158: a deployment trigger (never replayed; see deploy-ops.mjs)
   if (isMergeOp(o)) return settleMerge(J, ctx, o); // PR-6b: merge, probe and validate ops (never replayed; see merge-ops.mjs)
   if (o.kind === 'call' && o.op === 'deviate') return o; // ASTF-133: idempotent by id: its own step makes the call again
+  if (o.kind === 'call' && o.op === REARM_OP) { // ASTF-210: a MARK the engine committed is recorded; one it did not is made again by its own step
+    const t = ctx.ticket(o.ticket);
+    let S = null;
+    try { S = t ? deps.readState(t) : null; } catch { S = null; }
+    return rearmTookEffect(S, o) ? J.move(o.op_id, 'recorded', { result: { outcome: 'marked', reconciled: true } }) : o;
+  }
   if (o.kind === 'call' && o.op === CORRECT_OP) { const t = ctx.ticket(o.ticket); return settleCorrection(J, t ? deps.readState(t) : null, o); } // ASTF-156: the same, read from the engine state
   if (o.kind === 'call' && o.op === SYNC_OP) return o; // ASTF-135: a base move resumes from its recorded phase and the actual Git and engine state (its own step)
   if (o.kind === 'call') { // an interrupted succession call: it may have taken effect, so it is never repeated
@@ -2605,7 +2688,7 @@ async function stepTicket(J, ctx, t) {
   const { deps } = ctx;
   const ops = opsOf(J, t.key);
   // PR-6a: a publication op that is WAITING (re-armed at intent, no pid) is not live work: its decision is publishStep's
-  const busy = (o) => live(o) && !(o.kind === 'call' && [CORRECT_OP, 'deviate', SYNC_OP].includes(o.op)) && !(sameOpRetry(o) && o.state === 'intent' && !o.pid && (o.wait || o.failures)); // PR-6b: a waiting merge op too; ASTF-135: a base move is continued by its own step
+  const busy = (o) => live(o) && !(o.kind === 'call' && [CORRECT_OP, 'deviate', SYNC_OP, REARM_OP].includes(o.op)) && !(sameOpRetry(o) && o.state === 'intent' && !o.pid && (o.wait || o.failures)); // PR-6b: a waiting merge op too; ASTF-135: a base move is continued by its own step
   if (ops.some(busy)) return { skipped: 'op_live', ops: ops.filter(busy).map((o) => o.op_id) };
   const S = deps.readState(t);
   // ASTF-131: a ticket pinned to a Factory version is supervised only by that version's copy (main hands a wave's tick to it);
@@ -2625,6 +2708,8 @@ async function stepTicket(J, ctx, t) {
   if (unitFix) return unitFix;
   const secAsk = S ? securityRequest(S) : null; // ASTF-134: what reassess still owes, through the same deviation channel
   if (secAsk) return securityStep(J, ctx, t, secAsk, S);
+  const rearm = S ? await rearmStep(J, ctx, t, S) : null; // ASTF-210: a failed node with no owner-class judgment is re-armed while it makes progress
+  if (rearm) return rearm;
   // an interrupted deviate call the engine no longer requests (it took effect, or the node moved on) holds nothing
   for (const o of ops.filter((x) => x.kind === 'call' && x.op === 'deviate' && live(x))) await J.move(o.op_id, 'recorded', { result: { outcome: 'superseded', reason: 'the engine no longer requests it' } });
   const endedAt = (o) => o.result.at ?? statSync(o.result.out).mtimeMs; // (a completed drive records no time: its output's own)
@@ -2880,6 +2965,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
         return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'wave_plan_changed', reason: 'the manifest (its merge strategy, review routes or publication) changed since this wave started: a plan change is the owner\'s' } };
       }
       J.doc.manifest_path = resolve(manifestPath); // ASTF-168: `list` names the command that resumes this wave (never part of the binding)
+      if (deps.newRun) J.doc.rearm_allow = Object.fromEntries(w.manifest.tickets.map((x) => [x.key, true])); // ASTF-210: kept until each ticket's re-arm step uses it
       await J.commit('after-tick-start');
       const out = { schema: SUPERVISOR_SCHEMA, outcome: 'ticked', wave_id: w.manifest.wave_id, merge_strategy: w.merge_strategy, publication: w.publication, settled: [], tickets: {} };
       for (const o of Object.values(J.doc.ops).filter(live).filter((x) => !orphans.has(x.ticket))) {
@@ -3311,9 +3397,9 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
     const { schema, outcome, ...rest } = out;
     return { code, out: { schema, outcome, final_outcomes: Object.fromEntries(reports.items.map((x) => [x.key, renderOutcome(x)])), new_outcomes: Object.keys(out.tickets ?? {}).filter((k) => newOutcomes.has(k)), ...(reports.items.length > 1 ? { summary: reports.summary, summary_new: newSummary } : {}), ...rest } };
   };
-  let last = null, same = 0, ticks = 0, busy = 0;
+  let last = null, same = 0, ticks = 0, busy = 0, fresh = true; // ASTF-210: `newRun` until a tick holds the journal (a busy one did nothing)
   for (;;) {
-    const r = await tick({ manifestPath, stateDir }, ticks ? callDeps : { ...callDeps, newRun: true });
+    const r = await tick({ manifestPath, stateDir }, fresh ? { ...callDeps, newRun: true } : callDeps);
     ticks += 1;
     if (r.out.outcome === 'refused') return r;
     if (r.out.outcome === 'busy') {
@@ -3321,7 +3407,7 @@ export async function run({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, deps
       await sleep(pace);
       continue;
     }
-    busy = 0;
+    busy = 0; fresh = false;
     for (const [k, v] of Object.entries(r.out.tickets ?? {})) {
       if (!v?.long_hold || told.has(k)) continue;
       told.add(k);
