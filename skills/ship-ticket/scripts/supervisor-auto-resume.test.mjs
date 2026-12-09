@@ -8,14 +8,15 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as SUP from './supervisor.mjs';
 import { makeWorld, worldDeps, opts, effects, journal, readState } from './supervisor.test-helper.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
+import { fixture } from './engine-test-fixture.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HELPER = join(HERE, 'supervisor.test-helper.mjs');
@@ -148,7 +149,11 @@ for (const [sig, stops] of [['SIGINT', true], ['SIGTERM', false], ['SIGHUP', fal
   } else {
     assert.equal(signal, sig, `ended by the signal (${code})`);
     assert.equal(journal(dir).owner_stop, undefined, 'no stop recorded');
-    assert.notEqual((await SUP.tick(opts(dir), worldDeps(dir))).out.outcome, 'owner_stopped');
+    const n = drives(dir).length;
+    let r;
+    await waitFor(async () => { r = await SUP.tick(opts(dir), worldDeps(dir)); return r.out.outcome !== 'busy'; }, 'the killed run\'s lock is reclaimed', { ms: 30000 });
+    assert.equal(r.out.outcome, 'ticked', JSON.stringify(r.out));
+    assert.equal(drives(dir).length, n, 'the running work is not launched again');
   }
   assert.ok(drives(dir).every((o) => !o.pgid || alive(o.pgid)), 'the launched work was not signalled');
 });
@@ -247,4 +252,37 @@ test('ASTF-218: `run` registers the jobs on its first tick only, and removes the
   // a library call with injected dependencies but no launchctl never touches the jobs
   const quiet = await SUP.main(['tick', '--wave', opts(dir).manifestPath, '--state-dir', opts(dir).stateDir], { ...worldDeps(dir), sleep: async () => {} });
   assert.equal(quiet.out.auto_resume, undefined);
+});
+
+test('ASTF-218: Ctrl-C to the installed CLI\'s `run` that handed over to a pinned copy: the parent tries to record the stop FIRST, then forwards the signal; the pinned child ends', { skip: SKIP, timeout: 120000 }, async (t) => {
+  // as supervisor-run-handover.test.mjs builds a pinned wave (a CLI `init` pins the run to a copy); the wave is not approved here,
+  // so the parent's record is refused, and the forward must happen all the same
+  const fx = fixture(t, { commit: true, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } } });
+  assert.equal(fx.cli('init', { dag: fx.dagFile }).status, 0);
+  for (const args of [['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'T-1 base']]) assert.equal(spawnSync('git', args, { cwd: fx.repo }).status, 0);
+  const branch = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: fx.repo, encoding: 'utf8' }).stdout.trim();
+  const manifestPath = join(fx.root, 'W-H.wave.json');
+  writeFileSync(manifestPath, JSON.stringify({ schema: 'ship-ticket-wave-v2', wave_id: 'W-H', endpoint: 'SHIP_READY', heavy_slots: 1, review_routes: [{ id: 'codex-primary', provider: 'codex', model: 'gpt-5', role: 'primary' }],
+    tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch, deps: [], dep_mode: 'merged', resources: [] }] }));
+  const o = { manifestPath, stateDir: join(fx.root, 'journal') };
+  const pidFile = join(fx.root, 'pinned.pid'), preload = join(fx.root, 'preload.mjs');
+  // only the pinned supervisor.mjs stays alive (and ignores SIGINT until the forward, which it records)
+  writeFileSync(preload, `import { writeFileSync, appendFileSync } from 'node:fs';
+if (/runtime.*supervisor\\.mjs$/.test(process.argv[1] ?? '')) { writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000); process.stdout.on('error', () => {});
+  process.on('SIGINT', () => { appendFileSync(${JSON.stringify(pidFile + '.sig')}, 'INT\\n'); process.exit(130); }); }\n`);
+  const driver = `const { run } = await import(${JSON.stringify(new URL('./supervisor.mjs', import.meta.url).href)});
+    const r = await run(${JSON.stringify(o)}); process.stdout.write(JSON.stringify(r)); process.exit(0);`;
+  const parent = spawn(process.execPath, ['--input-type=module', '-e', driver], { env: { ...process.env, NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  parent.stderr.on('data', (c) => { stderr += c; });
+  const exited = new Promise((res) => parent.once('close', (c, sg) => res([c, sg])));
+  let child = null;
+  t.after(() => { try { parent.kill('SIGKILL'); } catch { /* gone */ } if (child) try { process.kill(child, 'SIGKILL'); } catch { /* gone */ } });
+  await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8') !== '', 'the pinned child started', { ms: 30000 });
+  child = Number(readFileSync(pidFile, 'utf8'));
+  process.kill(parent.pid, 'SIGINT'); // the parent ONLY
+  await waitFor(() => { try { process.kill(child, 0); return false; } catch { return true; } }, 'the pinned child is gone', { ms: 40000 });
+  await exited;
+  assert.equal(readFileSync(pidFile + '.sig', 'utf8'), 'INT\n', 'the child received the forwarded SIGINT');
+  assert.match(stderr, /the stop was NOT recorded/, 'the parent tried to record the stop first and said it could not');
 });

@@ -3258,7 +3258,7 @@ export function waveFinished(doc, out) {
 
 /**
  * ASTF-152 (BRD 9.1, 9.8, 21.1, 21.4): THE entry for every approved task, a batch of one or of N alike. It is the existing
- * `tick` repeated (no scheduler install, no second driver) with the existing `sweep` (the engine's recovery pass) now and then,
+ * `tick` repeated (no second driver; ASTF-218: its first tick registers the wave's LaunchAgents, the same `tick` and `sweep` as jobs) with the existing `sweep` (the engine's recovery pass) now and then,
  * until each ticket is SHIPPED (journal `shipped`), handed to the owner, Blocked, or the batch stops moving: no work of it
  * running (an op waiting at intent, e.g. publication waiting for the SHIP commit, is not running) and its tickets' results
  * unchanged for RUN_STALLED_TICKS ticks, which is reported with each ticket's actual blocker. Restartable at any point: every

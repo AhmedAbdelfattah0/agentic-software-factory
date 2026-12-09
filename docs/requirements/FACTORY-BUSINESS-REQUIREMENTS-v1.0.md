@@ -1791,7 +1791,7 @@ The user must not be required to repeat the original task descriptions or approv
 
 Internal context interruptions, subagent interruptions, or recoverable process failures occurring while the Factory is actively executing must be recovered automatically.
 
-The explicit resume requirement applies to reopening a previous execution session, not routine internal recovery.
+The explicit resume requirement applies only to an execution the owner intentionally stopped (18.3), not to routine internal recovery.
 
 ## 18.5 State Reconciliation
 
@@ -1823,7 +1823,7 @@ Routine recovery and plan adjustments must not require renewed approval.
 
 - Execution can be interrupted and reopened without losing approved plans.
 - The Factory displays the previous execution state.
-- Reopened execution waits for explicit resume.
+- Reopened execution waits for explicit resume only after an intentional owner stop; interrupted authorized work resumes automatically (ASTF-218).
 - Internal active-session interruptions recover automatically.
 - Actual Git and delivery state is reconciled before continuing.
 - Completed operations are not duplicated unnecessarily.
@@ -2514,7 +2514,7 @@ The following requirements apply across all Factory capabilities and take preced
 
 22. Automatic delivery requires explicit opt-in.
 
-23. Reopening a previous execution requires explicit resume.
+23. Reopening a previous execution requires explicit resume only after an intentional owner stop; a crash, interruption or reboot resumes automatically (ASTF-218).
 
 24. Factory updates require explicit authorization.
 

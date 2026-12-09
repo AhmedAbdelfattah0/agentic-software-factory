@@ -1026,10 +1026,10 @@ message look like completion.
   `run`), **WAIT_FOR_USER**: start no `run`, edit nothing and change nothing outside until
   the owner asks to resume. Otherwise the work is already resuming: report, never wait. A
   crash, an interrupted process or a reboot is no stop: the wave's LaunchAgents (registered
-  by `run`, macOS) tick it at the next interval, or at login after a reboot. Where `run`
-  reported `auto_resume` other than `registered` or `already_registered` (another OS, a
-  launchctl failure), run the wave again yourself. Never ask the user to repeat the task or
-  to approve an approved plan again.
+  by `run`, macOS) tick it at the next interval, or at login after a reboot. With no stop
+  recorded, running `supervisor.mjs run --wave <manifest>` again yourself is always safe
+  (it repeats no stage), and it is how the work resumes where no job runs (another OS, a
+  launchctl failure). Never ask the user to repeat the task or to approve an approved plan again.
 - **Active execution** (BRD 18.4): a lost notification, a context compaction, an
   interrupted subagent or process inside the session that is already executing is
   recovered at once, with no question.
