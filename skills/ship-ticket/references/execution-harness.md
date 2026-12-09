@@ -316,8 +316,8 @@ reviewer independence, billing and ownership checks are the carrier's and
 engine's event file `engine.jsonl`, `lock`, `attempts/` (per-attempt envelopes and outputs) and `usage.jsonl` (imported
 orchestrator/reviewer usage, read by the token telemetry) live in one run directory of the git COMMON dir,
 `<git-common-dir>/ai-skills/ship-ticket/runs/<TICKET>/`, so `git worktree remove` loses none of them. A run started before
-S1 (policy versions 1-12), or a new run under the documented escape hatch (the DAG's `config.durableRun: false`, or
-`SHIP_TICKET_PLACEMENT=legacy` in the engine's environment), keeps the legacy placement under
+S1 (policy versions 1-12), or a run approved before 2026-12-10 under the escape hatch (the DAG's `config.durableRun: false`, or
+`SHIP_TICKET_PLACEMENT=legacy` in the engine's environment; init refuses it, `durable_hatch_retired`, for a later approval, ASTF-181), keeps the legacy placement under
 `git rev-parse --git-path ai-skills/ship-ticket/` (in a linked worktree that is its private gitdir): `<TICKET>.state.json`,
 `<TICKET>.engine.jsonl`, `<TICKET>.lock`, `<TICKET>.attempts/` and `<TICKET>.usage.jsonl`. Existing runs are never migrated.
 The placement of an existing run is read from the filesystem (`scripts/lib/run-placement.mjs`, the one resolver every
@@ -798,8 +798,8 @@ S1 rollback boundary (durable runs, policy versions 13-24): an engine without S1
 durable run; it cannot see it. It looks only at the legacy `--git-path` placement, so it reports `no_state` and would `init`
 a second, legacy run of the same START beside the durable one (duplicate dispatch); back on S1 the ticket is then refused
 as `state_placement_ambiguous`. Before rolling S1 back, finish or `archive --retire true` every durable run, and never
-re-`init` one on the older engine. A run that must stay readable by an engine without S1 is started under the escape hatch
-(`config.durableRun: false` in the DAG, or `SHIP_TICKET_PLACEMENT=legacy`). Lock and recovery-marker records keep the
+re-`init` one on the older engine. A run approved before 2026-12-10 that must stay readable by an engine without S1 was started under the escape hatch
+(`config.durableRun: false` in the DAG, or `SHIP_TICKET_PLACEMENT=legacy`); a later approval cannot use it (`durable_hatch_retired`). Lock and recovery-marker records keep the
 705ae1b representation of `process_start_time` and carry the S1 canonical start time in a separate `start_identity`, so an
 engine without S1 contending for the same lock still sees a live S1 holder as live.
 
