@@ -111,7 +111,7 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
 3. Write ONE unified plan file. It holds: the batch header (tickets, dependencies
    and file or resource conflicts between them, the dependency order (waves are labels),
    the delivery choice (`owner` for Manual or `automatic` for Automatic, asked
-   once, with no per-class scope), the cap, and the model
+   once, with no per-class scope), and the model
    routing for builders, primary reviewer,
    second opinion and orchestrator); each ticket's staged plan embedded verbatim,
    byte for byte, then a technical Appendix, the last part of the unified plan, holding the table of

@@ -683,7 +683,7 @@ only the third requires the structured Root-Cause / Architecture Assessment (the
 a ticket run the Factory resumes on its own, by writing the assessment and then a `RETRY` (`authorized_by`
 `factory:bounded-retry`, never the owner's name), while the correction stays inside the approved scope and each round
 makes progress: strictly fewer findings, or a finding set not seen in an earlier round (an oscillation is not
-progress). A Factory retry is allowed after the first no-progress round; stop after two CONSECUTIVE no-progress rounds. Each new original review spends one second-reviewer run of the cap; token usage never gates it
+progress). A Factory retry is allowed after the first no-progress round; stop after two CONSECUTIVE no-progress rounds. Each new original review is counted as one second-reviewer run (telemetry, never a limit); token usage never gates it
 ([execution-harness.md](execution-harness.md) "Token telemetry"). The
 total round count is reported, never a stop (D11).
 
@@ -704,7 +704,7 @@ before its RCA; a finding whose confirmation just failed the second time takes t
 only) a carried-out remedy releases the unit it answered once, without a generation or a RETRY.
 
 Owner approval is required when two consecutive rounds
-show no progress, when the second-reviewer cap is spent, when the fix would change requirements,
+show no progress, when the fix would change requirements,
 scope, security guarantees or an owner-reserved decision (a revised plan returns to the owner), and for a
 `RETRY` that serves a moved base (until ASTF-135). In-scope security remediation is the Factory's (ASTF-134): a FAIL
 carrying a security finding is repaired, confirmed and, after a failed confirmation, re-reviewed on changed work under

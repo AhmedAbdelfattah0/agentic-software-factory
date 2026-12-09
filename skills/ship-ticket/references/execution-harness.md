@@ -1150,7 +1150,7 @@ keeps one repair and one confirmation per review execution (`rounds.review_repai
 Beyond them, or after a terminal failure, is `round_limit`: a new original review needs a RUN-STATE `RETRY`,
 which the Factory writes under the same progress rule (`authorized_by` `factory:bounded-retry`, never the
 owner's name) when the cause is a review FAIL that stays inside the approved scope. Each new original review
-spends one second-reviewer run of the cap. A counter moves only when the dispatch is actually
+is counted as one second-reviewer run (telemetry, never a limit). A counter moves only when the dispatch is actually
 launched, never on a refused one; an automatic infra retry of a review repair re-dispatches
 within the round it already holds. Counters are never reset.
 

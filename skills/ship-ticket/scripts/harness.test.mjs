@@ -168,10 +168,15 @@ test('concurrency risk routes to strong, including REPAIR; REPAIR routes like BU
   assert.equal(routeModel('REPAIR', { id: 'a' }), 'inherit');
 });
 
-test('ASTF-129: an omitted width is a fixed 3, never the CPU count', () => {
+test('ASTF-212: an omitted width is no limit (every ready, non-conflicting node), an explicit width N is honored, any positive integer is valid', () => {
   const nodes = ['a', 'b', 'c', 'd'].map(id => node(id));
-  assert.equal(schedule({ phase: 'BUILD', nodes }).max_concurrency, 3);
-  assert.deepEqual(schedule({ phase: 'BUILD', nodes }).waves.map(w => w.nodes.length), [3, 1]);
+  assert.equal(schedule({ phase: 'BUILD', nodes }).max_concurrency, 4);
+  assert.deepEqual(schedule({ phase: 'BUILD', nodes }).waves.map(w => w.nodes.length), [4]);
+  assert.deepEqual(schedule({ phase: 'BUILD', nodes, maxConcurrency: 3 }).waves.map(w => w.nodes.length), [3, 1]);
+  const many = Array.from({ length: 40 }, (_, i) => node('n' + i));
+  assert.deepEqual(schedule({ phase: 'BUILD', nodes: many }).waves.map(w => w.nodes.length), [40], 'no ceiling of 32');
+  assert.deepEqual(schedule({ phase: 'BUILD', nodes: many, maxConcurrency: 33 }).waves.map(w => w.nodes.length), [33, 7]);
+  assert.throws(() => schedule({ phase: 'BUILD', nodes, maxConcurrency: 0 }), /positive integer/);
   assert.doesNotMatch(schedule.toString(), /cpus\(/, 'schedule() never reads the CPU count');
 });
 

@@ -394,7 +394,7 @@ Design Contract gates still refuse that). No mandatory gate changes at any level
 If the independent primary route is absent, follow the capability procedure in
 the review reference before REVIEW begins. Missing Codex falls back to a fresh Fable session; if neither can run, use
 **WAIT_FOR_USER** — the second opinion is mandatory. Missing concurrency only
-serializes the two reviews. Before the first ticket of an extended run starts, verify that permissions are pre-granted and, when any task owes two reviews (everything except an explicit low-complexity STANDARD task, ASTF-139), that a second reviewer can run (Codex, else the owner-authorized Fable exception, counted in the cap); otherwise do not start.
+serializes the two reviews. Before the first ticket of an extended run starts, verify that permissions are pre-granted and, when any task owes two reviews (everything except an explicit low-complexity STANDARD task, ASTF-139), that a second reviewer can run (Codex, else the owner-authorized Fable exception, counted as telemetry); otherwise do not start.
 
 ## Security sensitivity
 
@@ -441,7 +441,7 @@ PROVE and REVIEW have separate limits:
 keeps correcting while each round makes progress. Progress means strictly FEWER
   failures, or a failure set not seen in an earlier round; an oscillation
   (A, then B, then A again) is not progress. It stops and returns to the owner when
-  two consecutive rounds show no progress, or the second-reviewer cap is spent,
+  two consecutive rounds show no progress,
   or the fix would change the approved business objective (requirements, product
   behaviour), security guarantees or an owner-reserved decision. A necessary
   technical deviation inside the objective (a file outside the write set, a
@@ -786,9 +786,9 @@ governed by the agreed width, ownership and dependencies, never by token cost or
     ([references/cross-model.md](references/cross-model.md)).
 
   Never let a subagent inherit the main model by default.
-- **Concurrency.** Engine runs: the plan's `config.width` (1..32, default 1) and ownership conflicts; nothing
-  else (no memory, CPU or host-pressure check). Hand-run schedules and non-DAG subagents: `maxConcurrency`, default
-  3 (fixed, never the CPU count). A `host-admit.mjs run` hold (exit 75) is a resource conflict: wait for the other claim
+- **Concurrency.** Engine runs: the plan's `config.width` (a positive integer; absent means every ready,
+  non-conflicting node runs at once) and ownership conflicts; nothing else (no memory, CPU or host-pressure check).
+  Hand-run schedules and non-DAG subagents: `maxConcurrency`, absent means no limit (never the CPU count). A `host-admit.mjs run` hold (exit 75) is a resource conflict: wait for the other claim
   ([execution-harness.md](references/execution-harness.md)).
 - **Survey and planning.** Use one survey agent. The reciprocal Planning Debate
   is the default for every implementation plan, STANDARD and ELEVATED alike;
@@ -993,7 +993,7 @@ The engine enforces the deviation's write set and the independent review of the 
 
 Use **FAIL** for:
 
-- two consecutive correction rounds show no progress, or the second-reviewer cap is spent;
+- two consecutive correction rounds show no progress;
 - REVIEW confirmation fails or requests another candidate change and the
   corrective-iteration rule does not allow a Factory `RETRY` (a residual
   within the plan's recorded ship threshold is a follow-up, not a failure);

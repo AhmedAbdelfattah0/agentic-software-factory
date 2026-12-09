@@ -348,7 +348,7 @@ export function engineResources(state) {
   const attempts = (Array.isArray(state?.attempts) ? state.attempts : []).filter((a) => a?.envelope);
   const maxOf = (key) => { const v = attempts.map((a) => a.envelope[key]).filter(known); return v.length ? Math.max(...v) : UNKNOWN; };
   const spans = attempts.map((a) => [Date.parse(a.started_at), Date.parse(a.envelope.ended_at)]).filter(([s, e]) => Number.isFinite(s) && Number.isFinite(e) && e >= s);
-  const width = state?.config?.width ?? 1;
+  const width = state?.config?.width ?? (Object.keys(state?.nodes ?? {}).length || 1); // no width declared: every node may run
   const wall = spans.length ? Math.max(...spans.map((x) => x[1])) - Math.min(...spans.map((x) => x[0])) : 0;
   const busy = spans.reduce((a, [s, e]) => a + (e - s), 0);
   return { peak_rss_mb: maxOf('peak_rss_mb'), peak_cpu_pct: maxOf('peak_cpu_pct'),

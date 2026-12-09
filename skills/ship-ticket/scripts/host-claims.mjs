@@ -60,7 +60,6 @@ export const BLOCKED_SCHEMA = 'ship-ticket-host-blocked-v1';
 const SAFE_OP = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 const SAFE_LABEL = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const OPAQUE = /^(port|db|cache|docker|fixture|generator|lock):[A-Za-z0-9._/-]{1,100}$/;
-const MAX_WEIGHT = 32;
 const coded = (code, message) => Object.assign(new Error(`${code}: ${message}`), { code });
 /**
  * RCA-S2-ROUND3 (d): an op id from `parts` (ticket, run id, command, nonce, ...) that always satisfies SAFE_OP: unsafe
@@ -113,7 +112,7 @@ const claimFile = (dir, id) => join(paths(dir).claims, `${id}.json`);
 
 function validClaim(c, id) {
   return isObj(c) && c.schema === CLAIM_SCHEMA && c.op_id === id && SAFE_OP.test(id) && ['heavy', 'light'].includes(c.class)
-    && Number.isInteger(c.weight) && c.weight >= 0 && c.weight <= MAX_WEIGHT && Array.isArray(c.resources)
+    && Number.isInteger(c.weight) && c.weight >= 0 && Array.isArray(c.resources)
     && c.resources.every(x => isObj(x) && typeof x.resource === 'string' && ['R', 'W'].includes(x.mode))
     && (c.container_label === null || (isObj(c.container_label) && SAFE_LABEL.test(c.container_label.owner ?? '') && SAFE_LABEL.test(c.container_label.run ?? '')))
     && (c.pgid === null || (Number.isInteger(c.pgid) && c.pgid > 0)) && (c.leader_start === null || typeof c.leader_start === 'string')
@@ -332,7 +331,7 @@ export async function claim({ dir, opId, cls, weight, resources = [], containerL
   if (!SAFE_OP.test(opId ?? '')) throw coded('host_claim_invalid', `op_id ${JSON.stringify(opId)} must be a safe id`);
   if (cls !== 'heavy' && cls !== 'light') throw coded('host_claim_invalid', 'class must be heavy or light');
   const w = weight ?? (cls === 'heavy' ? 1 : 0);
-  if (!Number.isInteger(w) || (cls === 'heavy' ? w < 1 || w > MAX_WEIGHT : w !== 0)) throw coded('host_claim_invalid', `weight ${w}: heavy 1..${MAX_WEIGHT}, light 0`);
+  if (!Number.isInteger(w) || (cls === 'heavy' ? w < 1 : w !== 0)) throw coded('host_claim_invalid', `weight ${w}: heavy a positive integer, light 0`);
   if (containerLabel !== null && !(isObj(containerLabel) && SAFE_LABEL.test(containerLabel.owner ?? '') && SAFE_LABEL.test(containerLabel.run ?? '')))
     throw coded('host_claim_invalid', 'containerLabel must be { owner, run } safe ids');
   if (runState !== null && !(typeof runState === 'string' && isAbsolute(runState))) throw coded('host_claim_invalid', 'runState must be an absolute path or null');

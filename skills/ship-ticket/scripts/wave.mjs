@@ -104,8 +104,6 @@ export const WIDTH_REASON_MAX = 500;
 export const DEP_MODES = Object.freeze(['merged']);
 /** ASTF-143 (PO 2026-12-03): accepted by the closed schema only so validation names it (`wave_dep_mode_retired`), never run. */
 export const RETIRED_DEP_MODES = Object.freeze(['ship_ready']);
-/** The agreed slots of a wave: the same 1..32 range as `config.width` (ASTF-129: no host-derived heavy-slot ceiling). */
-export const HEAVY_SLOTS_MAX = 32;
 /** PINNED: an eligible node passed over for this many admission rounds is promoted ahead of every priority (WA-15). */
 export const STARVATION_BOUND = 4;
 export const RESOURCE_PREFIXES = Object.freeze(['port:', 'db:', 'cache:', 'docker:', 'fixture:', 'generator:', 'lock:']);
@@ -240,7 +238,6 @@ export function validateManifest(m) {
   if (m.width_reason !== undefined && !safeReason(m.width_reason)) add('wave_width_reason_invalid', `width_reason must be one line of 1..${WIDTH_REASON_MAX} characters`);
   for (const p of routeProblems(m.review_routes)) add('wave_review_routes_invalid', p);
   for (const p of deploymentProblems(m)) add('wave_deployment_invalid', p);
-  if (m.heavy_slots > HEAVY_SLOTS_MAX) add('wave_heavy_slots_invalid', `heavy_slots must be 1..${HEAVY_SLOTS_MAX}`);
   if (m.tickets.length === 0) add('wave_empty', 'a wave needs at least one ticket');
   const keys = new Set(), dupKeys = new Set();
   for (const t of m.tickets) { if (keys.has(t.key)) dupKeys.add(t.key); keys.add(t.key); }

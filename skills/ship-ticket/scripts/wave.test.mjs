@@ -155,7 +155,7 @@ const S = {
     assert.deepEqual(codesOf(manifest([{ ...tk('T1'), surprise: true }]), m), ['wave_schema_invalid']);
     assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 3 }), m), [], 'ASTF-129: no host-derived 2-slot ceiling');
     assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 32 }), m), []);
-    assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 33 }), m), ['wave_heavy_slots_invalid']);
+    assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 33 }), m), [], 'ASTF-212: no fixed ceiling, only a positive integer');
     assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 0 }), m), ['wave_schema_invalid']);
     assert.deepEqual(codesOf(manifest([tk('T1', { priority: -1 })]), m), ['wave_schema_invalid']);
     assert.deepEqual(codesOf(manifest(undefined, { endpoint: 'MERGED' }), m), ['wave_schema_invalid']);

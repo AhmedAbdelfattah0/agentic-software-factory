@@ -143,3 +143,17 @@ test('ASTF-135 factoryDefaults: every skip reason leaves the config exactly as a
   // a declared RED environment makes a RED-bearing run eligible
   assert.equal(eligible({ ...BASE_CFG, redEnvironment: { setup: [] } }, red), null);
 });
+
+test('ASTF-212: config.width is a positive integer or absent; init adds no default width', async () => {
+  const { validateEngineDag } = await import('./engine-dag.mjs');
+  const dag = (config) => ({ schema: 'ship-ticket-engine-dag-v1', config: { provider: 'claude', ...config }, nodes: [{ id: 'a', promptFile: 'p.txt' }] });
+  assert.equal('width' in validateEngineDag(dag({})).config, false, 'no declared width stays undeclared (every ready node runs)');
+  for (const w of [1, 32, 33, 500]) assert.equal(validateEngineDag(dag({ width: w })).config.width, w, String(w));
+  for (const w of [0, -1, 1.5, '2']) assert.throws(() => validateEngineDag(dag({ width: w })), { code: 'dag_invalid' }, String(w));
+});
+
+test('ASTF-212: widthAdvisory is silent when no width is declared', () => {
+  assert.equal(widthAdvisory({}, [W('a'), W('b'), W('c')]), null);
+  assert.equal(widthAdvisory(undefined, [W('a'), W('b')]), null);
+  assert.equal(widthAdvisory({ width: 40 }, [W('a'), W('b')]), null);
+});
