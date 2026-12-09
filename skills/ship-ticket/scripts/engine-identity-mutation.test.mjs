@@ -51,7 +51,7 @@ export const IDENTITY_MUTANTS = [
   { tag: 'I10', name: 'load: any freeze or SHIP_READY base is well-formed', edits: [{ file: ID, from: 'export function wellFormedFreezeBase(B, pin) {\n', to: 'export function wellFormedFreezeBase(B, pin) {\n  return true;\n' }] },
   // H2: the default branch is read from the LOCAL refs/remotes/origin/HEAD symref, formatted as ls-remote --symref prints it
   { tag: 'I11', name: 'init (HEAD mode): resolveBaseRef reads the local origin/HEAD symref', edits: [{ file: 'ship-ticket/scripts/remote-identity.mjs',
-    from: "  const r = authGit(repoRoot, ['ls-remote', '--symref', '--', remote, 'HEAD']);",
+    from: "  const r = authGit(repoRoot, ['ls-remote', '--symref', '--', remote, 'HEAD'], { env: strictGitEnv({ GIT_NO_REPLACE_OBJECTS: '1' }) });",
     to: "  const l = authGit(repoRoot, ['symbolic-ref', 'refs/remotes/origin/HEAD']); const r = { ...l, stdout: `ref: ${l.stdout.trim().replace('refs/remotes/origin/', 'refs/heads/')}\\tHEAD\\n` };" }] },
   // ---- Round 1 (attempt 1)
   { tag: 'I12', name: 'ship-ready: identity and base are not read again after the proof (a proof command re-points origin)',
@@ -85,7 +85,7 @@ export const IDENTITY_MUTANTS = [
   { tag: 'I25', name: 'verifyFrozenBase: any object with a url is a snapshot (no frozen re-validated record of this run)',
     edits: [{ file: ID, from: '  const snap = recordOk ? validIdentityRecord(record, B?.identity) : null;', to: "  const snap = recordOk && typeof record?.url === 'string' ? record : null;" }] },
   { tag: 'I26', name: 'the snapshot read falls back to two --get-all processes (url, then pushurl)',
-    edits: [{ file: ID, from: "    const r = authGit(root, ['config', '-z', '--get-regexp', `^remote\\\\.${reEscape(remote)}\\\\.(url|pushurl)$`]);",
+    edits: [{ file: ID, from: "    const r = authGit(root, ['config', '-z', '--get-regexp', `^remote\\\\.${reEscape(remote)}\\\\.(url|pushurl)$`], { env: hardenedGitEnv() });",
       to: "    const a = authGit(root, ['config', '--get-all', `remote.${remote}.url`]), p = authGit(root, ['config', '--get-all', `remote.${remote}.pushurl`]);\n    const r = { status: a.status === 0 ? 0 : a.status, stdout: [...a.stdout.split('\\n').filter(Boolean).map((v) => `remote.${remote}.url\\n${v}`), ...p.stdout.split('\\n').filter(Boolean).map((v) => `remote.${remote}.pushurl\\n${v}`)].join('\\0') };" }] },
   { tag: 'I27', name: 'the remote name is not regex-escaped (up.stream also matches upXstream)', edits: [{ file: ID, from: '${reEscape(remote)}', to: '${remote}' }] },
   { tag: 'I29', name: 'reassess (flag on): S-12\'s base check by the snapshot skips the rewind check against the pin',

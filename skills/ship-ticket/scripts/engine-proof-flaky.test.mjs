@@ -458,8 +458,9 @@ test('F15 an env shebang whose lookup the resolver cannot model (an assignment, 
   const script = (line) => { const f = join(dir, `s${++n}`); writeFileSync(f, `${line}\nexit 0\n`); chmodSync(f, 0o755); return f; };
   const env = { PATH: process.env.PATH };
   const sh = prove.resolveExecutable('sh', env, dir, 'darwin');
-  assert.deepEqual(prove.resolveExecutable(script('#!/usr/bin/env sh'), env, dir, 'darwin')?.interpreter, sh, 'control: env sh is sh on PATH');
-  assert.deepEqual(prove.resolveExecutable(script('#!/usr/bin/env -S sh -e'), env, dir, 'darwin')?.interpreter, sh, 'env -S sh: the command after -S');
+  const viaEnv = { ...sh, env: prove.resolveExecutable('/usr/bin/env', env, dir, 'darwin') }; // both files exec runs
+  assert.deepEqual(prove.resolveExecutable(script('#!/usr/bin/env sh'), env, dir, 'darwin')?.interpreter, viaEnv, 'control: env sh is sh on PATH');
+  assert.deepEqual(prove.resolveExecutable(script('#!/usr/bin/env -S sh -e'), env, dir, 'darwin')?.interpreter, viaEnv, 'env -S sh: the command after -S');
   assert.equal(prove.resolveExecutable(script('#!/usr/bin/env -S PATH=/opt/tools sh'), env, dir, 'darwin'), null, 'an assignment changes the lookup');
   assert.equal(prove.resolveExecutable(script('#!/usr/bin/env -i sh'), env, dir, 'darwin'), null, 'another option');
   assert.equal(prove.resolveExecutable(script('#!/usr/bin/env -S "sh"'), env, dir, 'darwin'), null, 'a quoted name');
