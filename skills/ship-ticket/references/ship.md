@@ -173,7 +173,7 @@ nothing is committed; a filter that round-trips (LFS-style) is fine. It never am
 touches another branch. It then publishes the commit once ("Open and link the PR"). Do not create a WIP commit or amend later
 merely to record external results.
 
-A task is one branch, one commit and one PR. A batch of N tasks is N of each, through the same supervisor, with a declared dependency
+A task is one branch and one PR; the supervisor makes the single commit (current engine behavior, not a rule for agents). A batch of N tasks is N branches and N PRs, through the same supervisor, with a declared dependency
 (`dep_mode: merged`) where one task needs another's merged code; nothing is stacked on a shared branch.
 
 Commit, push, PR, CI and tracker results do not exist before the commit. Report
@@ -292,7 +292,9 @@ check is a previously declared degradation, not a check to poll forever.
   needs `ExitPlanMode` approval). A security finding or any other owner-reserved class stays
   with the owner.
 - A host, network, rate-limit, PR-service, tracker-service or explicitly
-  rerunnable CI infrastructure failure pauses only that external operation.
+  rerunnable CI infrastructure failure pauses only that external operation. A failed provider read of
+  the PR's validation (CI status, PR, rules, base) is re-read with back-off and never handed to the owner
+  automatically; the failing read and its raw answer are in the latest validation record (ASTF-175).
 - On resume, recompute the same candidate ID, verify the approved-plan digest and
   inspect which idempotent operations already succeeded. Continue only the
   missing operation.

@@ -1411,10 +1411,11 @@ function reuseLines(recon) {
 }
 
 const WORKER_RULES = [
-  'Do not commit, stash, push, merge, rebase, reset, switch branches, install dependencies, run a whole-repository formatter or generator, or change an approved integration contract.',
+  'Do not commit, stash, push, merge, rebase, reset or switch branches (the worktree and index are shared and HEAD is the candidate base), and do not change an approved integration contract. A write outside your owned paths fails the node.',
+  'Never stop, reset or drop a service or data another ticket uses, and never touch production.',
   'The orchestrator owns shared seams, barriers, reconciliation and all Git operations.',
   'Write the failing test first when a RED spec is listed, and run it to see it fail before you write the code.',
-  'Run only the test files listed under Required tests, never the whole suite, unless the brief says so.',
+  'Run the tests you need; use a shared service only through the resource your node declares.',
   'Never print or store a home directory path, user name or email address in any repository file.',
 ];
 /** ASTF-134: only a security-policy-2 run takes builder declarations (engine-security-decl.mjs); every other brief stays byte-identical. */

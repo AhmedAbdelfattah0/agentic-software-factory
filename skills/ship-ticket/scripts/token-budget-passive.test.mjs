@@ -167,7 +167,7 @@ test('D9 round 2: each obsolete token code, through EVERY reader entry point, ch
     const mixed = [J(code), REAL];
     const ma = ENTRY_POINTS.status_wave_next(t, mixed);
     assert.deepEqual(codes(ma.status), ['ownership_violation'], code);
-    assert.deepEqual(ma.wave, { state: 'waiting_owner', reason: 'ownership_violation' }, code);
+    assert.deepEqual(ma.wave, { state: 'pending', reason: 'ownership_violation' }, code); // ASTF-216: a Factory-class judgment is stepped (the engine's next still stops on it)
     assert.deepEqual([ma.next.action, ma.next.code], ['stop', 'ownership_violation'], code);
     const mb = ENTRY_POINTS.drive_and_retained_output(t, mixed);
     assert.equal(mb.viaLast.action, 'stop', code);
@@ -309,11 +309,12 @@ test('D9 (b) guard: policy docs say tokens never gate anything, and no judgment 
   const harness = readFileSync(join(SKILL, 'references', 'execution-harness.md'), 'utf8');
   const rows = judgmentTable(harness);
   const all = rows.flatMap(([c]) => c);
-  for (const c of ['round_limit', 'run_mismatch', 'ownership_violation', 'quiescence_unknown']) assert.ok(all.includes(c), c);
+  for (const c of ['confirmation_fail', 'run_mismatch', 'ownership_violation', 'quiescence_unknown']) assert.ok(all.includes(c), c); // (round_limit retired by ASTF-215)
   assert.deepEqual(all.filter(c => /budget|token/.test(c)), []);
   assert.ok(harness.indexOf('**Judgment points**') >= 0 && harness.indexOf('**Token telemetry.**') > harness.indexOf('**Judgment points**'));
   const list = harness.slice(harness.indexOf('**Judgment points**'), harness.indexOf('**Token telemetry.**'));
-  assert.match(list, /`round_limit`/);
+  assert.match(list, /`repair_unauthorized`/);
+  assert.doesNotMatch(list, /`round_limit`/, 'ASTF-215: round_limit is no longer a judgment');
   assert.doesNotMatch(list, /budget/);
   const NEVER = /Token usage never gates anything/;
   const OLD = /budget_stop|stop_dispatch|budget_unenforceable|config\.budget[^.\n]{0,80}mandatory|budget is spent|spent[- ]budget|budget headroom|`config\.budget` headroom|token (?:budget )?ceiling|ticket budget only/i;
@@ -328,7 +329,7 @@ test('D9 (b) guard: policy docs say tokens never gate anything, and no judgment 
     join(REPO, 'docs', 'lifecycle.md'), join(REPO, 'AGENTS.md'), join(REPO, 'README.md'), join(REPO, 'docs', 'sprint-and-extended-run.md'),
     join(SKILL, 'references', 'harness-internals.md'), join(SKILL, 'references', 'observability.md')];
   for (const f of others) assert.doesNotMatch(readFileSync(f, 'utf8'), OLD, f);
-  assert.match(readFileSync(join(SKILL, 'references', 'review.md'), 'utf8'), /when the second-reviewer cap is spent/);
+  assert.match(readFileSync(join(SKILL, 'references', 'review.md'), 'utf8'), /Each new original review is counted as one second-reviewer run \(telemetry, never a limit\)/);
   assert.match(readFileSync(join(SKILL, 'references', 'prove.md'), 'utf8'), /the round total is reported, and neither it nor\s+token usage ever stops it/);
   assert.match(readFileSync(join(SKILL, 'references', 'sprint.md'), 'utf8'), /So do a security or approval class, an ownership write by its purpose/);
   // Routing and concurrency: no rule lets token cost decide width, routing or redundancy.

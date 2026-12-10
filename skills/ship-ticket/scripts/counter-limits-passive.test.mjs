@@ -6,8 +6,8 @@
  *   C2  unit re-checks past the allowance and a third invalidation run and are recorded; no parent_ceiling, no storm;
  *   C3  cycle integrity (the one check that replaced an incidental ceiling refusal): a unit confirmation whose cycle hold was
  *       released (stale, then restored) is refused `unit_review_open`, and a fresh original review is accepted;
- *   C4  the per-execution round limit is unchanged in the engine: one repair and one confirmation per review execution, a failed
- *       confirmation opens no third cycle and a second confirmation is `confirmation_spent`;
+ *   C4  ASTF-215: no per-execution round limit: a failed confirmation of a finding failed twice opens the next repair in the same
+ *       execution (the RCA comes at its third occurrence, review-repair-rounds.test.mjs); a confirmed repair is not confirmed again;
  *   C5  supervisor: a persistent nothing-ran outcome is re-launched past the former limit of 4, one launch per tick, counted
  *       and reported, never Blocked;
  *   C5b supervisor: two failed review rounds on one finding run no RCA and no third review (ASTF-136: the RCA is the third
@@ -115,13 +115,13 @@ test('C3: a unit confirmation whose cycle hold was released (stale, then restore
   assert.equal(fx.cli('status').out.units.api.review.state, 'pass');
 });
 
-test('C4: the per-execution round limit is unchanged: one repair, one confirmation; a failed confirmation opens no third cycle', { skip: SKIP }, (t) => {
+test('C4 (ASTF-215): no per-execution round limit: a failed confirmation opens the next repair; a confirmed repair is not confirmed again', { skip: SKIP }, (t) => {
   const fx = fixture(t, { commit: true, nodes: [{ id: 'a', writes: ['src/a.txt'] }],
-    behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
+    behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } }, 'repair-rx-1-2': { write: { 'src/a.txt': 'fixed again' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
   ok(fx.cli('drive'), 'the one repair');
-  const failed = confirmReview('rx-1', fx.candidate());
+  const failed = { ...confirmReview('rx-1', fx.candidate()), repair_prompt_file: fx.prompt('repair-rx-1-2') }; // ASTF-215: the next repair's brief, as for an original
   failed.primary.outcome = 'FAIL';
   fx.gate('review', failed);
   assert.equal(fx.readState().review_chain.filter(r => r.outcome === 'FAIL').length, 2, 'two failed rounds recorded');
@@ -129,9 +129,10 @@ test('C4: the per-execution round limit is unchanged: one repair, one confirmati
   assert.deepEqual(findingRecurrence(fx.readState().review_chain).needs_rca, [], 'one finding that failed twice is not yet an RCA (BRD 12.8)');
   fx.cli('drive');
   fx.cli('drive');
-  assert.equal(fx.runs('fix').length, 1, 'no second repair inside the execution');
+  assert.deepEqual([fx.runs('fix').length, fx.runs('repair-rx-1-2').length], [1, 1], 'the next repair runs inside the execution, once');
+  ok(fx.gate('review', confirmReview('rx-1', fx.candidate())), 'its own confirmation');
   const again = fx.gate('review', confirmReview('rx-1', fx.candidate()));
-  assert.equal(again.out?.code, 'confirmation_spent', again.stdout);
+  assert.equal(again.out?.code, 'chain_broken', again.stdout);
 });
 
 // ------------------------------------------------------------------ supervisor

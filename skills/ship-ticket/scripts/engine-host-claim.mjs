@@ -8,7 +8,7 @@
  *     nothing of the failed in-engine design (RCA-S2-ROUND2/3: hold vs budget, barrier and judgment ordering) returns.
  * The engine library (drive(), gate(), dispatch, units, gates) never imports this module.
  *
- * Weights: drive = min(config.width, DAG nodes) (every node counts as heavy: main has no per-node class); gate red, gate
+ * Weights: drive = min(config.width, DAG nodes), no width = node count (every node counts as heavy: main has no per-node class); gate red, gate
  * prove and gate ship-ready = 1 (one runner at a time); `gate review` = 1 in a config.testKinds run, because it runs the
  * evidence suite (engine-gates.mjs reviewGate -> ensureEvidence -> runEvidence; review round 1 MAJOR-1); every other engine
  * command is light (0): status, resume, a review gate without test kinds, mark, archive, ... LLM-only operations are light.
@@ -20,7 +20,6 @@ import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { enginePaths } from './lib/run-placement.mjs';
 import { driveWeight } from './engine-dag.mjs';
-import { DEFAULT_MAX_CONCURRENCY } from './harness.mjs';
 import { listClaims, storeDir, groupAlive, boundedOpId } from './host-claims.mjs';
 import { groupIdentity, processInfo } from './engine-quiesce.mjs';
 import { checkRuntime } from './engine-runtime.mjs'; // ASTF-131
@@ -36,12 +35,12 @@ const HEAVY_GATES = new Set(['red', 'prove', 'ship-ready']);
 export const heavyCommand = (cmd, gateKind, S) => cmd === 'drive'
   || (cmd === 'gate' && (HEAVY_GATES.has(gateKind) || (gateKind === 'review' && S?.config?.testKinds !== undefined)));
 
-/** The claim weight engine command `cmd` of run state `S` needs (0 = light). Width without config.width is the runtime default. */
+/** The claim weight engine command `cmd` of run state `S` needs (0 = light). Without config.width every node may run at once. */
 export function requiredWeight(S, cmd, gateKind) {
   if (!heavyCommand(cmd, gateKind, S)) return 0;
   if (cmd !== 'drive') return 1;
-  const width = Number.isInteger(S?.config?.width) ? S.config.width : DEFAULT_MAX_CONCURRENCY; // harness.mjs schedule default
-  return driveWeight({ width }, Object.keys(S?.nodes ?? {}).length || 1);
+  const nodes = Object.keys(S?.nodes ?? {}).length || 1;
+  return driveWeight({ width: Number.isInteger(S?.config?.width) ? S.config.width : nodes }, nodes); // no width declared: every node may run
 }
 
 /**

@@ -45,6 +45,8 @@ The commands below are what the ENGINE runs for each phase under `supervisor.mjs
 | REVIEW | `schedule` advice only; dispatch stays on the read-only relay (the engine never dispatches REVIEW); record its artifacts with `gate` |
 | SHIP | `gate` ship-ready, then `usage.mjs summary` and `eval.mjs report`; `docker-lifecycle.mjs cleanup` dry run, then `--apply` for this run's containers, then `host-admit.mjs service-cleanup` for each shared service it used |
 
+When the orchestrator creates a ticket worktree it prepares it natively, with the project's own commands (install project dependencies, start the project's local services or stack, apply migrations), so sibling workers do not race it. Its local services must be this ticket's own (its own slot or stack); a change against a genuinely shared target uses the exclusive-resource declaration.
+
 Write every helper input and output outside the candidate (a scratch directory
 or the repository's Git metadata); never add them to the reviewed candidate.
 
@@ -116,7 +118,7 @@ node <SHIP_TICKET_SKILL>/scripts/harness.mjs schedule /abs/wave-input.json
   host-scoped `blocked.json`). Occupancy (the sum of the weights of the live and unknown claims) is reported, never
   compared with a limit. Each claim decision and each post-admission peak is appended to `samples.jsonl`. An
   engine command (`run -- node .../run-engine.mjs <cmd> ...`) derives its class and weight (`drive`:
-  min(`config.width`, DAG nodes); `gate red|prove|ship-ready`: 1; `gate review` of a `config.testKinds` run: 1, because it
+  min(`config.width`, DAG nodes), no width = node count; `gate red|prove|ship-ready`: 1; `gate review` of a `config.testKinds` run: 1, because it
   runs the evidence suite; every other command light), so `--class`/`--weight` are refused for it.
   A run-bound claim is judged on the state of ITS run, keyed on the run id and the run's creation time it recorded,
   never on the state file path alone (successive runs of a ticket share it): the live state if it is that run, else that
@@ -184,7 +186,7 @@ What it enforces:
     escalates.
   - **Independence:** a builder takes a route that leaves a strong primary and (when two reviews are owed) a distinct
     approved second opinion that built nothing. Reviewers are chosen the same way. A high-risk task therefore needs at
-    least two strong routes; with one, the review is Blocked (`reviewer_is_builder`) naming each route and why.
+    least two strong routes; with one, the review parks (`reviewer_is_builder`) naming each route and why.
 - **Phase:** BUILD, PROVE, SHIP and REPAIR only; PLAN and REVIEW are refused.
   `REPAIR` (a review repair writer) routes like BUILD, is recorded as
   `phase: "REPAIR"` in results and usage, and requires `reviewExecution` (the
@@ -207,8 +209,8 @@ What it enforces:
   by the served-model equality for a provider that reports its model (claude),
   not for one that reports none (codex: adapter-level check only). Map every
   builder tier in `modelMap`: a builder on the default model of the primary's or
-  route 1's provider Blocks the review before either launches; a fallback route on
-  such a provider is skipped, and the ticket ends `second_opinion_unavailable`
+  route 1's provider parks the review before either launches; a fallback route on
+  such a provider is skipped, and the ticket parks `second_opinion_unavailable`
   only if no later route is usable.
 - **Plan roots are orchestrator-owned.** A change under `.specs`/`.spec` during a
   run is RUN-STATE bookkeeping: it is reported in `orchestrator_paths_changed`
@@ -338,23 +340,7 @@ check, early check, evidence), review leg, repair, carrier dispatch, T0 check or
 failed or settled because it ran longer than estimated: there is no owner timer, runner timer, carrier timer or sweep
 kill. `config.timeoutMs` (optional) and an early-check entry's `timeoutMs` are recorded estimates; the actual duration is
 `started_at`..envelope `ended_at` (`eval.mjs` attempt wall) and, with a measured clock, `deadline.charged_ms`. Nothing
-warns, asks for approval or interrupts on an overrun. **A confirmed stall is not an overrun** (ASTF-148, BRD 17.1, 17.3): a
-live worker attempt (engine recovery: `reconcile`, `resume`, `drive`) or a live supervisor agent or engine op is cancelled only when its
-group is positively identified as ours (`groupIdentity` verified, checked again at the moment of the signal; anything else is never signalled) AND
-every operation-specific progress signal has been unchanged for the quiet window (`STALL_QUIET_MS`): the CPU time of the work in its process tree
-(the groups its members started, found by parentage; the durable launcher's own sampler is not work and is excluded), the owned paths (the engine's
-snapshot; the supervisor's modified and untracked files by size and mtime), and for an engine op the engine's records and its live workers. Any
-change restarts the window, an unreadable signal is never a stall, and a gap between observations of more than half the window (a sleeping host)
-restarts it too; the observation persists on the attempt or op. A cancelled worker is `no_progress`, its locks released, and it takes the node's
-existing one retry (a worker that had written is the ordinary `crash_with_writes` judgment); a cancelled supervisor op also cancels the groups its
-members started, then is reconciled from the engine's own record before anything replays (took effect: `ran`; no effect: `held` on the existing
-exponential pacing; an agent leg: `failed`, retried on the provider pacing). A cancelled engine op records the node(s) its live workers were running (the engine's own record). The next drive carries
-`--after-stall true`: the engine counts the worker the cancel left behind as a stall of THAT node (`stalls`, never another node's), and the node's retry is routed up
-by the existing routing (high complexity, the strong tier; with no `modelMap.strong` it runs on its own route and `ESCALATION_UNAVAILABLE` is recorded); a repeat at the
-top tier fails the node (`node_failed`, the existing retry cap), so the supervisor never parks a worker-node stall. A second consecutive cancelled stall with NO attributable worker (the engine
-itself, a RED or proof runner, `init`) on an unchanged input state parks the ticket (`no_progress`, with the evidence) until that state changes: no different route exists, and
-no count ceiling exists. A group that survives the cancel (a process that cannot be signalled) is never recorded cancelled; a zombie (a dead process awaiting its parent) is not a survivor.
-A descendant detached and reparented to init before the scan is attributable only by the engine's record of its attempt, never by guesswork. Live output growth is not a signal (the durable launcher writes a command's output when it ends). Publication and merge ops keep their own settle. `reconcile --deadlines` only records the duration and settles an
+warns, asks for approval or interrupts on an overrun. **Silence is not an overrun either** (ASTF-215, D10): no live worker attempt or supervisor op is signalled, cancelled or failed because its progress signals stayed unchanged; a quiet op is only reported (`persistent_waits`, `silent`). Live output growth is not a signal (the durable launcher writes a command's output when it ends). Publication and merge ops keep their own settle. `reconcile --deadlines` only records the duration and settles an
 attempt whose boot ended (proven gone by boot identity); it measures with the real clock. Infrastructure timeouts stay, and none bounds development work: lock acquisition, connection and
 handshake (subscription check), short git/ps/sysctl reads, the 5 s post-exit result-pipe close, and the sweep's bounded
 bookkeeping subprocess. A slow attempt and a hung one cannot be told apart: a hung one keeps waiting until the owner ends
@@ -371,6 +357,8 @@ unknown identity (a dead leader with live members, a reused pid), a failed attem
 launcher's own envelope for that attempt (schema, attempt id, stdout bound to the attempt's output file, not older than the
 attempt), and only once the launcher itself is done (awaited by this engine process, or its leader pid gone or reused);
 anything else is no result (strict path), and while the launcher runs an on-disk envelope is never a reason to signal. A state holding such a note is refused by a pre-D10 engine (`legacy_state`). The timing log `<TICKET>.jsonl` stays owned by `run-log.mjs`.
+
+A node that fails (`node_failed` after the engine's one automatic retry within a drive, `MAX_RETRIES`; that ends the attempt, never the work) with no other judgment than its failure (or an inside-write-set `crash_with_writes`, ASTF-216) and no owner-class judgment on the run is re-armed by the supervisor (`mark failed->pending`, journaled) while its retries report a failure not seen before, and parked `node_failed_no_progress`, naming its reason, after two consecutive retries that do not (ASTF-210).
 
 **Stage obligations** (PR-3, S4-min: `config.stagePolicy: { version: 1 }`, opt-in, UNQUALIFIED; `scripts/stage-obligations.mjs`).
 The stage policy is ONE visible `stage-policy-v1: <json>` line of the approved narrative (never inside an HTML comment or
@@ -555,6 +543,12 @@ already handed over under Owner Merge is the owner's (its work tree is cleaned a
 **DAG** (`ship-ticket-engine-dag-v1`, `{schema, config, nodes}`). Unknown fields
 are refused, never dropped.
 
+- Concurrency bounds (ASTF-212): with no `config.width` the engine runs every ready, non-conflicting node. The bounds are the provider (a 429
+  or quota reply cools the route and the node goes to an eligible one, never a node failure), the OS (a spawn that fails with EMFILE or EAGAIN
+  returns no pid and is an infra retry), declared resource conflicts and write ownership; `config.width` is optional owner configuration for a
+  known native limit. `config.hostClaimRequired` still needs an explicit width. Known limit: attempt-level write ownership excludes live
+  siblings' declared write paths, so a stray write by one concurrent worker into a sibling's declared file is not attributed to the writer
+  (any width above 1; declared conflicts still serialize).
 - `config`: `provider`, `modelMap`, `permissionMode` (claude default `auto`; `bypassPermissions` and `plan` are refused), `billing`, `width`,
   `memoryBudgetMb` (legacy, accepted and ignored: no memory veto, ASTF-129), `timeoutMs` (optional duration estimate, recorded normalized to
   1 s..1 h; never a limit), `budget` (`{ticket_tokens, phase_tokens}`: token ESTIMATES, passive telemetry, see Token telemetry), `candidateExclusions` (exactly
@@ -635,7 +629,7 @@ fact); a requirement that cannot be met safely blocks only its ticket. The engin
 writes no authority line itself. `authority_model` is a state flag, not a policy version: a state without
 it (a run initialized before ASTF-133) keeps the earlier rule (any non-empty label), and a new run's rules
 are those of the engine copy it pinned at init (ASTF-131). In-scope security remediation and additive
-controls are the Factory's since ASTF-134; the owner stop for a moved base (the table below) moves to the Factory in ASTF-135.
+controls are the Factory's since ASTF-134; a moved base is the Factory's (ASTF-135).
 
 **Policy version (S-27 minimum).** `init` records two more state fields. `policy_version` is
 the run's semantics version: `1` for the engine as it was before the field existed, `2` with
@@ -943,7 +937,7 @@ New codes: `identity_changed` (the remote names another repository, another host
 `base_unverified`, `base_remote_unavailable`, `base_moved_remote` (a rewind below the freeze sha)
 and `base_moved_local`. Every refusal is a judgment point and none latches. The gate records only
 its `GATE` line: no freeze, SHIP_READY, review record, proof or security record. To recover,
-restore the URL and retry. A `base_moved_remote` after the freeze needs an owner RETRY (the new
+restore the URL and retry. A `base_moved_remote` after the freeze needs a factory RETRY (the new
 original review freezes the head as it is then). A moved merge base needs a new run.
 
 The load invariant `identity_state_missing` is one-way. The policy flag and `config.repoIdentity`
@@ -1146,20 +1140,31 @@ stop (D11). Token usage
 never gates anything, a correction round included (see Token telemetry). The Factory makes routine corrections
 as an edit plus a gate re-run; a failed pre-review proof is corrected through a recorded deviation
 ([prove.md](prove.md)). REVIEW
-keeps one repair and one confirmation per review execution (`rounds.review_repairs[<review_execution>]`).
-Beyond them, or after a terminal failure, is `round_limit`: a new original review needs a RUN-STATE `RETRY`,
-which the Factory writes under the same progress rule (`authorized_by` `factory:bounded-retry`, never the
-owner's name) when the cause is a review FAIL that stays inside the approved scope. Each new original review
-spends one second-reviewer run of the cap. A counter moves only when the dispatch is actually
+counts its repairs per review execution (`rounds.review_repairs[<review_execution>]`, telemetry: ASTF-215 retired
+`round_limit`): each repair gets one confirmation, a failed one opens the next repair while no finding has failed
+three times, and the third occurrence goes to the RCA. After a terminal failure on a supervised run the supervisor records a factory
+corrective deviation whose work is followed by the original review that deviation authorizes (ASTF-216 E2; no RETRY is written). The
+engine still accepts a RUN-STATE `RETRY` for a new original review (`authorized_by` `factory:bounded-retry` under the same progress
+rule, never the owner's name, when the cause is a review FAIL inside the approved scope); that route remains for an unsupervised run. Each new original review
+is counted as one second-reviewer run (telemetry, never a limit). A counter moves only when the dispatch is actually
 launched, never on a refused one; an automatic infra retry of a review repair re-dispatches
 within the round it already holds. Counters are never reset.
 
 **Who takes a judgment point.** One table, so no code is guessed. "Factory" means the orchestrator resolves
 it inside the approved scope under the corrective-iteration rule in `SKILL.md` "Bounded repair"; "Owner"
 means the ticket parks (only it and its genuine dependents) and the owner decides. The table governs: several
-engine messages and `status` stop kinds (`candidate_moved`, `confirmation_fail`, `review_fail_no_repair`,
-`review_terminal`, `rebind_*`) still say "owner RETRY" because they predate this change. A code the table does
-not list goes to the OWNER (fail closed).
+engine messages and `status` stop kinds (`rebind_*`) still say "owner RETRY" because they predate this change. On a
+supervised run the review stops `candidate_moved`, `confirmation_fail`, `review_fail_no_repair`, `review_terminal` and
+`unit_review_terminal` are one factory corrective deviation each (ASTF-216 E2, `supervisor.mjs`): its work, then the original
+review the deviation authorizes (a unit's: released by that work, `engine-unit-review.mjs` `fixId`); no RETRY is asked. Corrective
+work that left the FAILed candidate unchanged gets the next corrective deviation (a changed approach), never an owner stop. A
+failed review repair that wrote outside its write set, a failed RCA remedy's stray paths (then the next RCA supersedes it), and a `security_reapproval` latch whose whole basis is out-of-plan paths,
+are `deviation_requests` (`engine-deviation.mjs`) the supervisor records like a builder's; reassess then judges the new contract. A code the table does
+not list is a Factory defect (BRD 21.5, 21.6): the ticket is stepped, and when no step consumes the code it is parked under
+that code, recomputed every tick and named in the tick output (ASTF-216: `wave.mjs` `ownerJudgment` holds the Owner rows,
+checked before every other route). The supervisor re-arms a failed node itself (`mark failed->pending`, under the progress rule)
+when its only judgment is its failure or a `crash_with_writes` inside its write set; a crash that wrote outside it (judged by the same ownership rule as a completed attempt, recorded as the judgment's `ownership`),
+`ownership_violation`, `ownership_unavailable` and `quiescence_unknown` are never re-armed, because the mark clears them (a node's outside crash, like its ownership violation, leaves a `deviation_request` the supervisor records as a factory deviation, ASTF-216 E2).
 
 | Judgment code | Goes to | Why |
 |---|---|---|
@@ -1167,18 +1172,20 @@ not list goes to the OWNER (fail closed).
 | `ownership_violation`, `repair_outside_findings` | Factory (ASTF-133) | both come from the same outside-the-approved-write-set check. When the paths are necessary technical work for the approved objective, record a deviation (`deviate`: the node continues; a repair is replaced by the deviation's work); when they are not, revert them. Only a write that changes the business objective goes to the owner |
 | `repair_owed`, `mark_obligation_owed`, `deviation_review_missing`, `deviation_unreviewed`, `deviation_work_owed`, `deviation_work_failed`, `deviation_candidate_mismatch`, `prove_owed`, `deviation_attempts_live`, `deviation_conflict`, `deviation_replace_after_freeze`, `deviation_invalid` | Factory | ASTF-133 (ASTF-134: a deviation may also carry `controls`, an add-only addendum judged by the same rules as `SECURITY_ADDENDUM`): finish or replace the owed repair, keep the obligation, add the deviation rows, run the fresh original review the deviation authorizes (`rx-dev-<id>`, named by `next`; no RETRY), wait for the attempt, use a new id or corrective work; `deviation_candidate_mismatch`: record the later change as a deviation of its own (or revert the drift); `prove_owed`: run `gate prove` of the candidate (on an earlyChecks run `next` names it before every review, and the supervisor launches it) |
 | `rca_required` (also from a deviation's fresh original) | Factory | the RCA comes first (ASTF-137: `gate rca`, its remedy, the succession generation), then the review |
-| `deviation_outside_objective`, `objective_mismatch`, `actor_untrusted`, `deviation_path_protected`, `deviation_unsupported` | Owner | on a supervised run `deviation_outside_objective` is the same authority hand-off as every owner RETRY (a Block that releases the supervision marker; the owner's RETRY on changed work opens the next original); the deviation's purpose is outside the approved objective (BRD 7.3), it is not bound to the approved objective or a trusted actor class, it would write a protected resource, or the run predates recorded deviations |
-| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `round_limit`, `post_freeze_drift` (probe P4) | Factory | a bounded new review: write the root-cause assessment, then a `RETRY` recorded `factory:bounded-retry` under the progress rule. An in-scope security finding is the Factory's too (ASTF-134); the owner when the base moved (until ASTF-135), or when the business objective must change. A path outside every node's writes that the objective needs is a recorded technical deviation (`deviate`), after which reassess and the PR scope check treat it as in-contract. A failed security review stays with the owner regardless of the ELEVATED tier |
-| `review_terminal` (an overflow FAIL) | Factory (a security finding included, ASTF-134) | routine recovery (PO 2026-12-03): change the work, then a factory RETRY; the engine never accepts a factory re-review of the candidate that FAILed |
+| `deviation_outside_objective`, `objective_mismatch`, `actor_untrusted`, `deviation_path_protected`, `deviation_unsupported` | Owner | on a supervised run `deviation_outside_objective` is the one review stop still handed to the owner as a RETRY (a Block that releases the supervision marker; the owner's RETRY on changed work opens the next original); the deviation's purpose is outside the approved objective (BRD 7.3), it is not bound to the approved objective or a trusted actor class, it would write a protected resource, or the run predates recorded deviations |
+| `confirmation_fail`, `review_fail_no_repair`, `candidate_moved`, `post_freeze_drift` (probe P4) | Factory | on a supervised run the first three are one factory corrective deviation each (its work, then the original review it authorizes; no RETRY, ASTF-216 E2), and corrective work that changed nothing gets the next one with a changed approach; `post_freeze_drift`, and every one of them on an unsupervised run, is a bounded new review: write the root-cause assessment, then a `RETRY` recorded `factory:bounded-retry` under the progress rule. An in-scope security finding is the Factory's too (ASTF-134); the owner only when the business objective must change. A path outside every node's writes that the objective needs is a recorded technical deviation (`deviate`), after which reassess and the PR scope check treat it as in-contract. A failed security review stays with the owner regardless of the ELEVATED tier |
+| `review_terminal` (an overflow FAIL) | Factory (a security finding included, ASTF-134) | routine recovery (PO 2026-12-03): change the work; on a supervised run through a factory corrective deviation that authorizes the next original review (ASTF-216 E2), otherwise a factory RETRY; the engine never accepts a factory re-review of the candidate that FAILed |
 | `stale_candidate`, `repair_unauthorized` | Owner | the frozen candidate and its authorization are a gate-safety boundary |
 | `run_mismatch`, `approval_mismatch`, `dag_mismatch` | Owner | the approved plan or DAG changed, which is a material change |
-| unit codes `unit_review_terminal`, `unit_check_failed` (and `parent_ceiling` persisted by an older engine; D11: no count raises it now) | Factory: `unit_review_terminal` (a unit RETRY on changed work) and `unit_check_failed`: before the freeze `mark failed->pending`, after it a recorded deviation whose work changes the bound code (a run without early checks may also use an original review FAIL (a RETRY) and its repair); either is re-checked automatically, and unchanged failed work is never re-run (ASTF-133) | units are opt-in; a unit's RETRY takes an owner or factory line since ASTF-133 (never on evidence that already FAILed); a persisted `unit_invalidation_storm` is no judgment; `drive`/`resume` record its drop ([units.md](units.md)) |
+| unit codes `unit_review_terminal`, `unit_check_failed` (and `parent_ceiling` persisted by an older engine; D11: no count raises it now) | Factory: `unit_review_terminal` (on a supervised run a factory corrective deviation whose done work releases the unit once, `engine-unit-review.mjs` `fixId`, ASTF-216 E2; otherwise a unit RETRY on changed work) and `unit_check_failed`: before the freeze `mark failed->pending`, after it a recorded deviation whose work changes the bound code (a run without early checks may also use an original review FAIL (a RETRY) and its repair); either is re-checked automatically, and unchanged failed work is never re-run (ASTF-133) | units are opt-in; a unit's RETRY takes an owner or factory line since ASTF-133 (never on evidence that already FAILed); a persisted `unit_invalidation_storm` is no judgment; `drive`/`resume` record its drop ([units.md](units.md)) |
+| `security_reapproval` whose whole basis is out-of-plan paths | Factory (ASTF-216 E2) | a `deviation_request` adding exactly those paths (`engine-deviation.mjs`); the deviation clears the latch only when the node's writes then cover it, and reassess judges the new contract again (never waived). A reapproval on any other basis stays the owner's (Owner row in `wave.mjs` `ownerJudgment`) |
 | `addendum_required`, `addendum_outside_contract`, `reassess_unclassified` (an additive control or a classification inside the approved objective) | Factory (ASTF-134) | add the control: its spec (a recorded deviation when the path is outside the node's writes), a factory-class `SECURITY_ADDENDUM` or a deviation carrying `controls` naming it, its own RED, the implementation, then reassess, proof and review; an unclassified signal gets corrective work whose builder classifies it or declares its boundary. The supervisor does all of this itself from `S.security.pending` (security-risk.md section 7a); an addendum only adds (re-pointing or restating an effective pair is `addendum_conflict`) |
 | `security_rows_missing`, `security_rows_unbacked`, `security_omission_open`, `security_unjudged`, `addendum_not_owed`, `surface_inventory_incomplete` (format 3, after BUILD) | Factory (ASTF-134) | every original review and confirmation carries the reviewer's own `security_rows` for every current subject (review.md); a FAIL row is a fix finding, an open omission or gap is corrective work that declares the boundary, controls are added on the current candidate's reassessment, then implemented and proven, and the next review judges them |
 | `security_check_missing`, `security_check_unproven` | Factory (ASTF-165) | a mandatory check with no source is corrective work that adds a test running the project's tool and declares it (security-risk.md 7b); a failed, skipped or missing result is a proof failure to remediate |
-| `security_no_progress` (a supervisor Block) | Owner | the same security request ran and a later reassessment still owes it: the evidence names the deviation |
+| `security_no_progress` (a supervisor park) | Owner | the same security request ran and a later reassessment still owes it: the evidence names the deviation |
 | any other security refusal ([security-risk.md](security-risk.md)) | Owner | security exceptions are never Factory-owned; none is waived (BRD 7.4), so one that cannot be met safely blocks only its ticket |
 | `host_claims_state_missing` | Owner | a load invariant: the run's host-claim flag and its config disagree (state integrity) |
+| `adopt_red_missing`, `adopt_red_unverified`, `billing_unverified` | Owner | an adopted node's archived RED evidence is missing or does not bind this run (the owner decides how its RED is re-established); the provider subscription login is not proven (never risk API billing) |
 
 Not judgment points: `host_claim_required` is a gate-shaped refusal (`judgment_point: false`): run the command inside a claim (`host-admit.mjs run`). A host hold (`host-admit run` exit 75, reasons `held_*`) is never a Block: the supervisor retries it without a count limit, paced (60 s doubling to 30 min), and flags `long_hold` after 24 h. The supervisor claims each ticket's manifest `resources` for writing (`--resource <name>:W`) on its heavy engine commands, so two tickets that declare one resource never run heavy work on it at once; the hold's `reason` is recorded as its cause. A hold recorded with no cause (written before ASTF-185, possibly a host pressure hold, which no longer exists) is rechecked once at once, not paced (ASTF-185). A nothing-ran outcome or a publication/merge launch failure is NOT paced like a hold: it is re-launched once per tick (no backoff), its count reported (`nothing_ran`, `failures`), and never a Block (D11; `retries_exhausted` appears only in an older journal). A holder in an unknown state raises the one host-scoped `blocked.json` (`host_claim_unknown`); light work continues.
 
@@ -1220,11 +1227,23 @@ What remains: G1 an ambiguous effect is never replayed (it is re-probed read-onl
 can resolve, and an ambiguous launch with no envelope whose group is gone Block after `MAX_PROBES` with the evidence); G2 ownership is judged
 from the attempt's own snapshot; G3 nothing executes for a terminal or Blocked ticket (not even a probe); G4 every
 automatic re-attempt is bounded within one command (one infra retry) and paced across commands (one launch per tick,
-holds 60 s doubling to 30 min); G5 a finding's third failed review, or its confirmation failing a second time, leads to the RCA (`gate rca`: a recorded, digest-bound remedy the carrier carries out, then a generation that owes its one fresh review), then a Block only if the RCA is refused; a finding's identity is the reconciler's recorded `repeats`/`distinct`, so an unrelated finding never shares its count, and its `same_approach` judgment (with the successor review's `rca_verdict`) decides whether an approach changed (ASTF-137); a remedy that failed, even after editing, is recovered by a new RCA that keeps the partial work (no owner decision); every unit review is dispatched and collected by the same supervisor path (`gate unit-review`); G6 every
+holds 60 s doubling to 30 min); G5 a finding's third failed review, or its confirmation failing a second time, leads to the RCA (`gate rca`: a recorded, digest-bound remedy the carrier carries out, then a generation that owes its one fresh review), then a park when two RCAs in a row are refused for the same reason or one names no different path (ASTF-215); a finding's identity is the reconciler's recorded `repeats`/`distinct`, so an unrelated finding never shares its count, and its `same_approach` judgment (with the successor review's `rca_verdict`) decides whether an approach changed (ASTF-137); a remedy that failed, even after editing, is recovered by a new RCA that keeps the partial work (no owner decision); every unit review is dispatched and collected by the same supervisor path (`gate unit-review`); G6 every
 stop is visible with its cause. An engine stop is PARKED in the supervisor and recomputed every tick: the supervising
-agent reads `status` (judgments, node `reason`, counters), decides, and continues with `mark --node <id> --transition
-failed->pending --reason <why>` (a failed node) or `resume` (spent judgments), or hands the decision to the owner. A
-journal Block is the owner's (a new wave journal).
+agent reads `status` (judgments, node `reason`, counters) and decides; an agent never runs
+`mark` by hand on a supervised run (`supervised_run`): the supervisor re-arms a failed node itself when its only judgment is its failure or a
+`crash_with_writes` inside its write set (ASTF-216; no owner-class judgment on the run) (`mark failed->pending`, journaled) under its progress rule, and parks it `node_failed_no_progress`, naming its reason, after two
+consecutive retries that report no failure not seen before (ASTF-210). It continues with `resume` (spent judgments) or hands the decision to the owner. A
+journal Block is kept for a genuine dead end; every operator `run` re-evaluates the Blocks a later state can clear (ASTF-215). What wakes each park (ASTF-215; a park is recomputed every tick and never journaled): `proof_correction_no_effect`,
+`deviation_no_progress` and `security_no_progress` wake only when the engine state changes (a new failure, request or reassessment);
+`proof_`/`unit_correction_no_progress`, `planning_challenge_unresolved`, `recovery_no_different_path` and a repeated RCA refusal wake on such a
+change or on the operator's entry (the first tick of each `run` that holds the journal: one more round); `node_failed_no_progress` wakes on that entry (one more re-arm, ASTF-210); an unreadable reply (`*_unreadable`,
+`second_opinion_unavailable` after unreadable replies) and a terminally failed primary leg wake on that entry (one more ask, a terminal leg
+under a new generation); a missing or non-independent route (`review_route_refused`, `second_opinion_route_missing`,
+`second_opinion_not_distinct`, `reviewer_is_builder`, `planning_challenge_route_missing`) and a fallback second opinion the gate refused for
+independence (`second_opinion_unavailable` with the gate code and reasons) wake only when the owner's re-approved plan or new wave changes the
+routes (a changed manifest is `wave_plan_changed`); a gate refusal of the reviewers' artifact takes fresh legs on the paced back-off, the wait
+naming the gate code. A CI park (`ci_recovery_no_progress`, `ci_correction_red_spec`, `ci_correction_unsupported`) wakes on a new head, or the
+operator's entry re-reads the exact head's CI; `ci_external` re-reads itself on the paced back-off.
 
 **Factory defects** (BRD 22). The supervisor tells three failures apart:
 
@@ -1239,11 +1258,11 @@ The wave journal's `defects` map, also printed as `factory_defects` by `tick` an
 
 **Issue delivery** (`defect-report.mjs`). Publishing needs the user's one-time authorization (`install --report-defects`; a signed-in `gh` is not one). The orchestrator never runs that for them. Without it every report stays `pending` and `tick` says `defect_reporting: unauthorized`; no task waits. Once authorized there is no per-issue approval. At the end of every tick, one confirmed defect that a wave journal under the state directory still owes is sent to the Factory repository's GitHub Issues with the local `gh`: one issue per `id` (found by a marker in the issue list, so a lost or interrupted create is adopted), one comment per later report, built only from the fields above. A failure keeps the record `pending` and is retried at a growing interval by any later tick; it never stops or delays a task. If no tick ever runs again, the report stays in the journal. A plan edit that `init` refuses is outside this: approval is bound to the exact plan text.
 
-**Judgment points** (`status.judgments[].code`) stop the engine; the supervisor reports each as that task's actual blocker (`supervisor.mjs run` names it) and it goes to the user: `run_mismatch`, `approval_mismatch`, `dag_mismatch`,
+**Judgment points** (`status.judgments[].code`) stop the engine. On a supervised run the supervisor takes a Factory one itself (the table above) and names what it cannot consume as that task's actual blocker (`supervisor.mjs run`); only an Owner one goes to the user. The codes: `run_mismatch`, `approval_mismatch`, `dag_mismatch`,
 `crash_with_writes`, `quiescence_unknown` (on Windows for every attempt without a valid result, where descendants
 can outlive the leader: known limit N7 below),
 `ownership_violation`, `ownership_unavailable`, `post_freeze_drift`,
-`repair_outside_findings`, `repair_unauthorized`, `round_limit`,
+`repair_outside_findings`, `repair_unauthorized`,
 `red_invalidated`, `red_required`, `candidate_unavailable`, `proof_failure_unresolved`, `proof_remediation_required`,
 `proof_diagnosis_invalid` (B59: a failing proof held on unchanged code) and `repair_failed` (computed: a final-review
 repair that failed; it is terminal for its review execution. In a run since ASTF-133 a RETRY never cancels it

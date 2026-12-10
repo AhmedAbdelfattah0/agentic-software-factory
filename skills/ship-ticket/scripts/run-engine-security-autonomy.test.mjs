@@ -214,7 +214,7 @@ test('(e) after a FAILed confirmation of a security finding, a FACTORY RETRY on 
   ok(fx.gate('review', fail));
   ok(fx.cli('drive'));
   ok(fx.gate('reassess', {}));
-  const conf = { review_execution: 'rx-1', kind: 'confirmation', primary: { reviewer_identity: 'opus:review', candidate_id: fx.candidate(), checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 still open' } };
+  const conf = { review_execution: 'rx-1', kind: 'confirmation', primary: { reviewer_identity: 'opus:review', candidate_id: fx.candidate(), checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 still open' }, repair_prompt_file: fx.prompt('repair-rx-1-2') }; // ASTF-215: the brief of the repair it opens
   const c = fx.gate('review', conf);
   assert.ok([0, 2].includes(c.status), c.stdout);
   assert.equal(fx.readState().review_chain.at(-1).outcome, 'FAIL');
@@ -314,13 +314,16 @@ test('(e) supervised: a FAILed confirmation of an in-scope security finding cont
   ok(fx.gate('review', fail));
   ok(fx.cli('drive'));
   ok(fx.gate('reassess', {}));
-  fx.gate('review', { review_execution: 'rx-1', kind: 'confirmation', primary: { reviewer_identity: 'opus:review', candidate_id: fx.candidate(), checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 still open' } });
+  fx.gate('review', { review_execution: 'rx-1', kind: 'confirmation', primary: { reviewer_identity: 'opus:review', candidate_id: fx.candidate(), checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 still open' }, repair_prompt_file: fx.prompt('repair-rx-1-2') });
   assert.equal(fx.readState().review_chain.at(-1).outcome, 'FAIL');
   const { tick, Jd } = await supervise(t, fx);
   const out = await tick();
   const blocked = Jd()?.blocked?.['T-1'];
   assert.ok(!(blocked && blocked.code === 'authority_required'), `confirmation_fail of a security finding must not need an owner RETRY: ${J(blocked)} ${J(out?.tickets?.['T-1'])}`);
-  // the positive signal: ASTF-137's recovery route (an RCA agent op, then its remedy and a generation; no RETRY line) took it
-  assert.ok(out?.tickets?.['T-1']?.rca && Object.values(Jd()?.ops ?? {}).some(o => o.op === 'rca'), J(out?.tickets?.['T-1']));
+  // the positive signal (ASTF-215): the failed confirmation (the finding's second occurrence) opened the next finding-bound repair, and the
+  // supervisor drives it (no RCA yet, no RETRY line); the third occurrence would take ASTF-137's RCA route (review-repair-rounds.test.mjs)
+  assert.equal(fx.readState().review_chain.find(r => r.kind === 'confirmation')?.repair_opened, true, J(fx.readState().review_chain));
+  assert.ok(fx.readState().repairs.some(r => r.id === 'repair-rx-1-2'), J(fx.readState().repairs.map(r => [r.id, r.state])));
+  assert.ok(out?.tickets?.['T-1']?.launched?.op_id?.includes(':drive:'), J(out?.tickets?.['T-1']));
   assert.ok(!runStateEvents(fx.planFile).some(e => e.event === 'RETRY'), 'no RETRY line was needed');
 });

@@ -155,7 +155,7 @@ const S = {
     assert.deepEqual(codesOf(manifest([{ ...tk('T1'), surprise: true }]), m), ['wave_schema_invalid']);
     assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 3 }), m), [], 'ASTF-129: no host-derived 2-slot ceiling');
     assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 32 }), m), []);
-    assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 33 }), m), ['wave_heavy_slots_invalid']);
+    assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 33 }), m), [], 'ASTF-212: no fixed ceiling, only a positive integer');
     assert.deepEqual(codesOf(manifest(undefined, { heavy_slots: 0 }), m), ['wave_schema_invalid']);
     assert.deepEqual(codesOf(manifest([tk('T1', { priority: -1 })]), m), ['wave_schema_invalid']);
     assert.deepEqual(codesOf(manifest(undefined, { endpoint: 'MERGED' }), m), ['wave_schema_invalid']);
@@ -215,14 +215,32 @@ const S = {
     assert.deepEqual(d({ status: st({ schema: 'x' }) }), { state: 'corrupt', reason: 'status_schema_unknown' });
     assert.deepEqual(d({ status: st({ run_id: 'other' }) }), { state: 'corrupt', reason: 'status_run_id_mismatch' });
     assert.deepEqual(d({ status: st({ judgments: 'x' }) }), { state: 'corrupt', reason: 'status_shape_invalid' });
-    assert.deepEqual(d({ status: st({ judgments: [{ code: 'node_failed' }] }) }), { state: 'failed', reason: 'node_failed' });
-    assert.deepEqual(d({ status: st({ judgments: [{ code: 'repair_failed' }, { code: 'x' }] }) }), { state: 'failed', reason: 'repair_failed' });
+    // ASTF-210/216: a run stopped only by failed nodes or other Factory-class judgments is resumable (the supervisor steps it); one with an owner-class judgment beside them is not
+    assert.deepEqual(d({ status: st({ judgments: [{ code: 'node_failed' }] }) }), { state: 'pending', reason: 'node_failed' });
+    for (const owner of ['dag_mismatch', 'objective_mismatch', 'stale_candidate', 'security_na_disputed'])
+      assert.deepEqual(d({ status: st({ judgments: [{ code: owner, node: 'a' }, { code: 'node_failed', node: 'a' }] }) }), { state: 'failed', reason: 'node_failed' }, owner);
+    for (const factory of ['ownership_violation', 'ownership_unavailable', 'quiescence_unknown', 'repair_outside_findings', 'crash_with_writes'])
+      assert.deepEqual(d({ status: st({ judgments: [{ code: factory, node: 'a' }, { code: 'node_failed', node: 'a' }] }) }), { state: 'pending', reason: factory }, factory);
+    // E5: an owner stop the status names beside the failure is never stepped past
+    assert.deepEqual(d({ status: st({ judgments: [{ code: 'node_failed', node: 'a' }], authority_untrusted: [{}] }) }), { state: 'failed', reason: 'node_failed' });
+    assert.deepEqual(d({ status: st({ judgments: [{ code: 'node_failed', node: 'a' }], next_action: { owner: 'human', code: 'approve' } }) }), { state: 'failed', reason: 'node_failed' });
+    assert.deepEqual(d({ status: st({ judgments: [{ code: 'repair_failed' }, { code: 'x' }] }) }), { state: 'pending', reason: 'repair_failed' });
+    assert.deepEqual(d({ status: st({ judgments: [{ code: 'repair_failed' }, { code: 'run_mismatch' }] }) }), { state: 'failed', reason: 'repair_failed' });
     assert.deepEqual(d({ status: st({ judgments: [{ code: 'retry_unauthorized' }] }) }), { state: 'waiting_owner', reason: 'retry_unauthorized' });
+    // ASTF-216 (E5): an owner stop beats the resumable shortcuts (a deviation request, a failed unit check)
+    const asks = { deviation_requests: [{ node: 'a', paths: ['src/x.txt'] }] }, human = { next_action: { owner: 'human', code: 'approve' } };
+    const ov = [{ code: 'ownership_violation', node: 'a' }, { code: 'node_failed', node: 'a' }];
+    assert.deepEqual(d({ status: st({ ...asks, judgments: ov }) }), { state: 'pending', reason: 'deviation_requested' });
+    assert.deepEqual(d({ status: st({ ...asks, ...human, judgments: ov }) }), { state: 'failed', reason: 'node_failed' });
+    const units = { units: { u1: { state: 'failed', nodes: ['a'] } } }, uf = [{ code: 'unit_check_failed', node: 'u1' }, { code: 'node_failed', node: 'a' }];
+    assert.deepEqual(d({ status: st({ ...units, judgments: uf }) }), { state: 'pending', reason: 'unit_check_failed' });
+    assert.deepEqual(d({ status: st({ ...units, ...human, judgments: uf }) }), { state: 'failed', reason: 'node_failed' });
     assert.deepEqual(d({ status: st({ authority_untrusted: [{}] }) }), { state: 'waiting_owner', reason: 'authority_untrusted' });
     assert.deepEqual(d({ status: st({ next_action: { owner: 'human', code: 'approve' } }) }), { state: 'waiting_owner', reason: 'approve' });
     assert.deepEqual(d({ status: st(), shipReady: 'verified' }), { state: 'ship_ready', reason: 'ship_ready' });
     assert.deepEqual(d({ status: st(), shipReady: 'unverified' }), { state: 'corrupt', reason: 'ship_ready_unverified' });
-    assert.deepEqual(d({ status: st({ judgments: [{ code: 'drift' }] }), shipReady: 'verified' }), { state: 'waiting_owner', reason: 'drift' });
+    assert.deepEqual(d({ status: st({ judgments: [{ code: 'drift' }] }), shipReady: 'verified' }), { state: 'pending', reason: 'drift' }, 'a standing Factory judgment is stepped, never ship_ready');
+    assert.deepEqual(d({ status: st({ judgments: [{ code: 'drift' }, { code: 'approval_mismatch' }] }), shipReady: 'verified' }), { state: 'waiting_owner', reason: 'approval_mismatch' });
     assert.deepEqual(d({ status: st({ nodes: { a: { state: 'running' } } }) }), { state: 'running', reason: 'work_live' });
     assert.deepEqual(d({ status: st({ repairs: [{ id: 'r', state: 'running' }] }) }), { state: 'running', reason: 'work_live' });
     // ASTF-189: an `init`ed run nothing acted on is `initialized`; any node attempt, any started node or any repair makes it resumable
@@ -235,12 +253,15 @@ const S = {
     assert.deepEqual(d({ status: st(), gateRan: true }), { state: 'pending', reason: 'resumable' }, 'a first gate (RED) is engine work');
     assert.deepEqual(d({ status: st(), gateRan: null }), { state: 'corrupt', reason: 'state_events_unreadable' }, 'an unreadable event record is never taken for either answer');
     // ASTF-143: live work beside another state is reported; a running record whose attempt groups are all gone is work_lost
-    assert.deepEqual(d({ status: st({ nodes: { a: { state: 'failed', attempts: 1 }, b: { state: 'running', attempts: 1 } }, judgments: [{ code: 'node_failed' }] }) }),
+    assert.deepEqual(d({ status: st({ nodes: { a: { state: 'failed', attempts: 1 }, b: { state: 'running', attempts: 1 } }, judgments: [{ code: 'dag_mismatch', node: 'a' }, { code: 'node_failed', node: 'a' }] }) }),
       { state: 'failed', reason: 'node_failed', work_live: true }, 'a failed run whose sibling still runs reports that live work');
+    assert.deepEqual(d({ status: st({ nodes: { a: { state: 'failed', attempts: 1 }, b: { state: 'running', attempts: 1 } }, judgments: [{ code: 'node_failed', node: 'a' }] }) }),
+      { state: 'pending', reason: 'node_failed', work_live: true }, 'ASTF-210: so does a resumable one');
     const runningNode = st({ nodes: { a: { state: 'running', attempts: 1 } } });
     assert.deepEqual(d({ status: runningNode, workAlive: false }), { state: 'waiting_owner', reason: 'work_lost' });
     assert.deepEqual(d({ status: runningNode, workAlive: null }), { state: 'running', reason: 'work_live' }, 'unknown liveness is live');
-    assert.deepEqual(d({ status: st({ nodes: { a: { state: 'running', attempts: 1 } }, judgments: [{ code: 'node_failed' }] }), workAlive: false }), { state: 'failed', reason: 'node_failed' });
+    assert.deepEqual(d({ status: st({ nodes: { a: { state: 'running', attempts: 1 } }, judgments: [{ code: 'dag_mismatch' }, { code: 'node_failed' }] }), workAlive: false }), { state: 'failed', reason: 'node_failed' });
+    assert.deepEqual(d({ status: st({ nodes: { a: { state: 'running', attempts: 1 } }, judgments: [{ code: 'node_failed' }] }), workAlive: false }), { state: 'pending', reason: 'node_failed' });
   },
   // ASTF-142/189: whether a ticket was dispatched (journal ops), and the stacked-base gate by entry point
   dispatch_and_gate(m) {
@@ -756,6 +777,10 @@ const MUTANTS = [
   ['complete-with-failed-ticket', "states.every((s) => s === 'ship_ready' || s === 'merged')", "states.some((s) => s === 'ship_ready' || s === 'merged')", ['verdict_is_truthful']],
   ['unverified-ship-ready-trusted', "if (shipReady === 'unverified') return withLive({ state: 'corrupt', reason: 'ship_ready_unverified' });", '', ['ticket_state_from_status']],
   ['failure-hidden', "if (failed) return withLive({ state: 'failed', reason: failed });", '', ['ticket_state_from_status']],
+  ['owner-code-stepped', "const ownerStop = codes.some((c) => ownerJudgment(c) && !(c === 'security_reapproval' && latchAsked)) ||", "const ownerStop = false ||", ['ticket_state_from_status']], // ASTF-216 (E5; E2 carves out a path-only reapproval latch)
+  ['owner-stop-after-deviation-shortcut', "if (!ownerStop && asked.size &&", "if (asked.size &&", ['ticket_state_from_status']], // ASTF-216 (E5)
+  ['owner-stop-after-unit-shortcut', "if (!ownerStop && status.judgments.some((j) => j?.code === 'node_failed')", "if (status.judgments.some((j) => j?.code === 'node_failed')", ['ticket_state_from_status']], // ASTF-216 (E5)
+  ['security-refusal-factory', "(code.startsWith('security_') && !FACTORY_SECURITY.has(code))", 'false', ['ticket_state_from_status']], // ASTF-216 (E5)
   ['idle-entry-blocks-launch', "const others = entries.filter((e) => e.id !== id && isRunning(e.id));", "const others = entries.filter((e) => e.id !== id);", ['reservations']],
   ['launch-ignores-capacity', "if (others.length + 1 > slots) return 'held_slot';", '', ['reservations']],
   ['launch-ignores-owns', "return others.some((e) => ownsOf(id).some((a) => ownsOf(e.id).some((b) => ownsOverlap(a, b)))) ? 'held_reservation' : null;", 'return null;', ['reservations']],

@@ -14,7 +14,7 @@ import { isAbsolute, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { scrubbedGitEnv } from './lib/git-env.mjs';
-import { gateRed, gateReview, gateShipReady, specResults, redOwed, findingRecurrence, reviewRecordsOf, answeredGenerations } from './gate.mjs';
+import { gateRed, gateReview, gateShipReady, specResults, redOwed, reviewRecordsOf, answeredGenerations, rcaCandidates } from './gate.mjs';
 import * as io from './engine-io.mjs';
 import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
@@ -80,9 +80,12 @@ function finalReviewRefusal(S, input) {
 /** ASTF-137: the latest RCA generation has not had its review accepted yet (a base or correction generation recorded in between does not close it). */
 // ASTF-156: and a deviation carrying an RCA (a CI correction of a recurring failure) owes it too, until an accepted original covers it
 const rcaReviewOwed = (S) => openDeviations(S).some(d => d.rca) || rcaGenOwed(S);
-const rcaGenOwed = (S) => { const gens = S.succession?.generations ?? [], g = gens.filter(x => x.rca).at(-1); return Boolean(g) && !gens.some(x => x.g >= g.g && x.renewed?.review)
-  // (a RETRY or another route may have run that first review: an accepted original that recorded the verdict closes it too)
-  && !(S.review_chain ?? []).some(r => r.kind === 'original' && r.rca_verdict && (r.generation ?? 0) >= g.g); };
+// ASTF-215: only a POSITIVE verdict closes it (a review that rejected the remedy leaves the RCA owed: rca_required)
+const positive = (r) => r?.rca_verdict?.remedy_carried_out === true && r.rca_verdict.approach_changed === true;
+const rcaGenOwed = (S) => { const gens = S.succession?.generations ?? [], g = gens.filter(x => x.rca).at(-1), chain = S.review_chain ?? [];
+  return Boolean(g) && !gens.some(x => x.g >= g.g && x.renewed?.review && chain.some(r => r.kind === 'original' && r.review_execution === x.renewed.review && !(r.rca_verdict && !positive(r))))
+  // (a RETRY or another route may have run that first review: an accepted original that recorded a positive verdict closes it too)
+  && !chain.some(r => r.kind === 'original' && positive(r) && (r.generation ?? 0) >= g.g); };
 
 /** `units_consumed_stale` unless `list` names every unit exactly once with its current verified evidence id (else null). */
 function consumedRefusal(S, list, who) {
@@ -263,7 +266,7 @@ async function reviewGate(E, given, candidate) {
     const owed = classedAuthority(S) ? S.repairs.filter(r => ['pending', 'running', 'failed'].includes(r.state) && (r.kind === 'deviation' || r.review_execution === predecessor)) : [];
     if (owed.length) return gateNo('repair_owed', [`repair(s) ${owed.map(r => `${r.id} (${r.state})`).join(', ')} are owed: a RETRY would cancel them; finish them, or record a deviation that replaces a failed one, first`]);
     // ASTF-136 (BRD 12.8, 12.9): a RETRY never lets a finding past its third occurrence: the RCA (a succession generation) comes first
-    const recurring = retry ? findingRecurrence(reviewRecordsOf(S), answeredGenerations(S)).needs_rca : [];
+    const recurring = retry ? rcaCandidates(S).due : []; // ASTF-215: the third occurrence, and a finding whose RCA remedy a review rejected
     if (recurring.length) return gateNo('rca_required', [`finding ${recurring.map(k => k.key).join(', ')} failed review ${recurring[0].since_rca} times: a RETRY cannot repeat the same approach; record the RCA as a succession generation first`]);
     // ASTF-137 (BRD 12.8, 12.9): nor does a RETRY while a recorded RCA's remedy is open (pending, running, failed or done and not yet recorded as a generation)
     const openR = openRemedy(S);
@@ -296,7 +299,8 @@ async function reviewGate(E, given, candidate) {
   // W3-record: only the bound DAG's config.auditRecord sets recordVerdicts (never an input); absent, the policy is as before.
   const recording = auditOn(S) ? { recordVerdicts: true } : {};
   const v = gateReview({ ...review, state: { ...S, frozen_candidate: frozen, builders: S.builders } },
-    input.kind === 'confirmation' ? { confirmationSecondOpinion: confirmationPolicy(S, input.review_execution), ...recording } : { ...recording, secondOpinion: ob.reviewers === 2 ? 'required' : 'optional', rcaFirst: { records: reviewRecordsOf(S), generations: answeredGenerations(S) },
+    // ASTF-215: a confirmation reads the run's recurrence too: a FAIL opens the next repair, or (third occurrence) requires the RCA
+    input.kind === 'confirmation' ? { confirmationSecondOpinion: confirmationPolicy(S, input.review_execution), ...recording, rcaFirst: { records: reviewRecordsOf(S), generations: answeredGenerations(S) }, confirmationRepairs: true } : { ...recording, secondOpinion: ob.reviewers === 2 ? 'required' : 'optional', rcaFirst: { records: reviewRecordsOf(S), generations: answeredGenerations(S) },
       rcaVerdict: rcaReviewOwed(S) }); // the first original after an RCA generation, however it was authorized (the generation itself, or a RETRY) // ASTF-137: the generation an RCA's remedy opened is judged for that remedy
   if (!v.ok) return { judgment_point: false, ...v };
   const rowFail = applyDeviationRows(S, input, E.deviationRows, v); // ASTF-133: a FAIL deviation row is a FAILed original with no repair, decided here
@@ -327,7 +331,7 @@ async function reviewGate(E, given, candidate) {
   const unexamined = examRefusal(S, E.ctx.repoRoot, input, E.adversarialRows);
   if (unexamined) return unexamined;
   const exam = input.kind === 'original' && adversarialOn(S) ? structuredClone(E.adversarialRows) : null;
-  const brief = input.repair_prompt_file;
+  const brief = input.repair_prompt_file; // ASTF-215: a confirmation that opens the next repair carries its brief exactly like an original
   if (v.repair && !(nonEmpty(brief) && isAbsolute(brief) && existsSync(brief) && statSync(brief).isFile())) {
     return gateNo('repair_prompt_missing', ['an accepted FAIL opens a repair: repair_prompt_file must be the absolute path of its brief']);
   }
@@ -357,12 +361,19 @@ async function reviewGate(E, given, candidate) {
   if (input.kind === 'original' && idAt) note(S, 'BASE_FROZEN', { review_execution: input.review_execution, ...idAt.base });
   if (tk) S.test_kinds.freeze_evidence = tk.evidence_id; // informational: no decision reads it (F4/S1/S2 bind through the record)
   if (v.repair) {
-    S.repairs.push({ id: `repair-${v.repair.review_execution}`, kind: 'review', review_execution: v.repair.review_execution,
+    const repairId = nextRepairId(S, v.repair.review_execution);
+    S.repairs.push({ id: repairId, kind: 'review', review_execution: v.repair.review_execution,
       writes: [...v.repair.write_set], promptFile: brief, state: 'pending', old_candidate: candidate });
-    note(S, 'REPAIR_ENQUEUED', { review_execution: v.repair.review_execution });
+    note(S, 'REPAIR_ENQUEUED', { review_execution: v.repair.review_execution, ...(input.kind === 'confirmation' ? { repair: repairId } : {}) });
   }
   if (rowFail) return rowFail; // recorded as a FAILed original above; the gate answers with the deviation judgment
   return { judgment_point: false, ...v };
+}
+
+/** ASTF-215: the id of the next finding-bound repair of `rx`: `repair-<rx>` for the first, `repair-<rx>-<n>` for the n-th. */
+function nextRepairId(S, rx) {
+  const n = S.repairs.filter(r => r.kind === 'review' && r.review_execution === rx).length;
+  return n ? `repair-${rx}-${n + 1}` : `repair-${rx}`;
 }
 
 /**
@@ -1164,7 +1175,7 @@ async function reassessGate(E, input, candidate) {
     ? (S.security.disputed_na ?? []).filter(k => !securityEvents(S).pairs.some(p => pairKey(p) === k)) : [];
   if (disputedOwed.length) res = { ...res, outcome: 'ADD_CONTROLS', delta_pairs: [...new Set([...(res.delta_pairs ?? []), ...disputedOwed])] };
   if (res.outcome === 'REAPPROVAL') {
-    if (declarationsOnRun(S)) recordPending(S, candidate, null); // ASTF-134: the owner's (BRD 7.2): nothing for the Factory to add
+    if (declarationsOnRun(S)) recordPending(S, candidate, null); // ASTF-134: nothing for the Factory to ADD (BRD 7.2); a basis of out-of-plan paths only is answered by a factory deviation (ASTF-216 E2), any other is the owner's
     S.security.reapproval = { candidate_id: candidate, basis: res.reapproval_basis, seq: S.seq ?? 0 };
     note(S, 'SECURITY_REAPPROVAL', { candidate_id: candidate });
     return gateNo('security_reapproval', res.reasons, { judgment_point: true, outcome: res.outcome, reapproval_basis: res.reapproval_basis });
@@ -1196,7 +1207,7 @@ async function reassessGate(E, input, candidate) {
 export function securityJudgments(S) {
   if (!securityOn(S)) return [];
   const out = [];
-  if (S.security?.reapproval) out.push(judgment('security_reapproval', null, `reassessment of ${S.security.reapproval.candidate_id} needs REAPPROVAL: a new START and plan digest (WAIT_FOR_USER)`));
+  if (S.security?.reapproval) out.push(judgment('security_reapproval', null, `reassessment of ${S.security.reapproval.candidate_id} needs REAPPROVAL: a new START and plan digest (WAIT_FOR_USER), unless its whole basis is out-of-plan paths a factory deviation adds (status deviation_requests)`));
   const ev = securityEvents(S), trustedIds = new Set(ev.addenda.map(a => a.addendum_id));
   for (const c of ev.conflicts) out.push(judgment('addendum_conflict', null, `${c.addendum_id}: ${c.reason}`));
   for (const c of ev.outside) out.push(judgment('addendum_outside_contract', null, `${c.addendum_id}: ${c.reason}`));

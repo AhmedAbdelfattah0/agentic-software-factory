@@ -255,15 +255,14 @@ export const hostClaimRequiredOn = (S) => S?.config?.hostClaimRequired?.version 
 /** The host-claim weight of a `drive` of this run: min(config.width, DAG nodes). Every node counts as heavy (no per-node class). */
 export const driveWeight = (config, nodeCount) => Math.max(1, Math.min(config.width, nodeCount));
 /**
- * Phase 0 G2, plan-time and ADVISORY only (never a refusal, never state): `config.width` (default 1) below the size of the DAG's
+ * Phase 0 G2, plan-time and ADVISORY only (never a refusal, never state): an explicit `config.width` below the size of the DAG's
  * first independent wave serializes nodes the DAG allows to overlap. No host ceiling (ASTF-129): the wave is sized by the DAG's
- * conflicts alone, up to the scheduler's maximum width (32). Null when nothing is lost or the DAG cannot be scheduled (the real
+ * conflicts alone, with no maximum. Null when no width is declared (every ready node runs), when nothing is lost or the DAG cannot be scheduled (the real
  * validation reports that).
  */
-const MAX_WIDTH = 32; // harness.mjs schedule maxConcurrency range 1..32
 export function widthAdvisory(config, nodes) {
-  const width = config?.width ?? 1, cap = Math.min(MAX_WIDTH, nodes.length);
-  if (width >= cap) return null;
+  const width = config?.width, cap = nodes.length;
+  if (width === undefined || width >= cap) return null; // no width declared: nothing is held back
   try {
     const plain = nodes.map(n => ({ id: n.id, deps: n.deps, reads: n.reads, writes: n.writes, resources: n.resources, risk: n.risk,
       complexity: n.complexity, model: n.modelTier, estimatedMemoryMb: n.estimatedMemoryMb }));
@@ -277,7 +276,7 @@ function validateHostClaimRequired(c, nodeCount, bad) {
   if (!(isObj(c.hostClaimRequired) && Object.keys(c.hostClaimRequired).join() === 'version' && c.hostClaimRequired.version === 1))
     bad('config.hostClaimRequired must be exactly { version: 1 }');
   if (c.durableRun === false) bad('config.hostClaimRequired needs the durable placement (config.durableRun false is the legacy one)');
-  if (!Number.isInteger(c.width)) bad('config.hostClaimRequired needs an explicit config.width (the drive claim weight is min(width, nodes))');
+  if (!Number.isInteger(c.width)) bad('config.hostClaimRequired needs an explicit config.width (the drive claim weight is min(width, nodes); without hostClaimRequired an absent width means node count)');
 }
 /**
  * PR-4b (S3-min, P4): `config.succession` (exactly { version: 1 }, bound by the DAG digest when declared) records in-run
@@ -406,7 +405,7 @@ export function validateEngineDag(doc, { ticket } = {}) {
   only(c, CONFIG_FIELDS, 'config');
   if (typeof c.provider !== 'string') bad('config.provider required');
   if (!['subscription', 'api', undefined].includes(c.billing)) bad('config.billing must be subscription or api');
-  if (!Number.isInteger(c.width ?? 1) || (c.width ?? 1) < 1 || (c.width ?? 1) > 32) bad('config.width must be 1..32');
+  if (c.width !== undefined && !(Number.isInteger(c.width) && c.width >= 1)) bad('config.width must be a positive integer');
   // D10: config.timeoutMs is an optional duration estimate (telemetry), never a limit; a present value is a positive integer.
   if (c.timeoutMs !== undefined && (!Number.isInteger(c.timeoutMs) || c.timeoutMs < 1)) bad('config.timeoutMs must be a positive integer');
   // ASTF-129: config.memoryBudgetMb is legacy, accepted for existing DAGs and ignored (no memory veto); its old shape is still checked.
@@ -476,7 +475,7 @@ export function validateEngineDag(doc, { ticket } = {}) {
     const plain = nodes.map(n => ({ id: n.id, deps: n.deps, reads: n.reads, writes: n.writes, resources: n.resources, risk: n.risk,
       complexity: n.complexity, model: n.modelTier, estimatedMemoryMb: n.estimatedMemoryMb }));
     validateNodes({ phase: 'BUILD', nodes: plain });
-    schedule({ phase: 'BUILD', nodes: plain, maxConcurrency: c.width ?? 1 }); // cycles, width range
+    schedule({ phase: 'BUILD', nodes: plain, maxConcurrency: c.width }); // cycles, width
   } catch (e) { bad(e.message); }
   validateUnits(nodes, c, bad);
   validateSecurity(nodes, c, bad);
@@ -489,7 +488,8 @@ export function validateEngineDag(doc, { ticket } = {}) {
     bad('config.pinnedBase needs config.base to be absent, HEAD or a branch name');
   if (c.repoIdentity !== undefined && !(c.repoIdentity === true && c.pinnedBase !== undefined)) bad('config.repoIdentity must be exactly true and needs config.pinnedBase');
   return { schema: DAG_SCHEMA, nodes,
-    config: { billing: 'subscription', width: 1, modelMap: {}, riskLabels: [], testCommands: {}, ...c, candidateExclusions: [...(ex ?? pinned ?? [])] } };
+    // ASTF-212: no default width; a declared one keeps its pre-ASTF-212 key position (the recorded config's bytes do not move)
+    config: { billing: 'subscription', ...(c.width !== undefined ? { width: c.width } : {}), modelMap: {}, riskLabels: [], testCommands: {}, ...c, candidateExclusions: [...(ex ?? pinned ?? [])] } };
 }
 
 /**

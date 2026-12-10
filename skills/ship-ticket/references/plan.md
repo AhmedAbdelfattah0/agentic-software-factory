@@ -111,7 +111,7 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
 3. Write ONE unified plan file. It holds: the batch header (tickets, dependencies
    and file or resource conflicts between them, the dependency order (waves are labels),
    the delivery choice (`owner` for Manual or `automatic` for Automatic, asked
-   once, with no per-class scope), the cap, and the model
+   once, with no per-class scope), and the model
    routing for builders, primary reviewer,
    second opinion and orchestrator); each ticket's staged plan embedded verbatim,
    byte for byte, then a technical Appendix, the last part of the unified plan, holding the table of
@@ -125,7 +125,7 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
 4. After the one approval the Factory, without asking again, reads the APPROVED
    unified file back from disk (not the scratchpad draft) and records its path
    and digest as the plan's own record. Per ticket it then does the following: create
-   the worktree and branch by code (`scripts/workspace.mjs prepare --repo <caller checkout> --worktree <abs path> --branch <branch> --base <remote/base> [--require <merge sha>]... [--no-fetch]`: native `git worktree add` on the freshly fetched base, or the task's existing workspace adopted as it is when it is on its prerequisite revision; the caller's checkout, uncommitted and ignored files, existing branches and other workspaces are never touched, and a refusal names why), extract the ticket's section byte for byte from the
+   the worktree and branch by code (`scripts/workspace.mjs prepare --repo <caller checkout> --worktree <abs path> --branch <branch> --base <remote/base> [--require <merge sha>]... [--no-fetch]`: native `git worktree add` on the freshly fetched base, or the task's existing workspace adopted as it is when it is on its prerequisite revision; the caller's checkout, uncommitted and ignored files, existing branches and other workspaces are never touched, and a refusal names why), prepare it natively with the project's own commands ([execution-harness.md](execution-harness.md); agents do the rest), extract the ticket's section byte for byte from the
    approved file to `.specs/plans/<KEY>.md`, check that `brief.mjs plan-digest` of
    the extract equals both the digest table and the retained staged draft, run
    `debate-retain` (only for a plan that carries `debate_policy: 2`), append START (below) and run `start-check` (for every plan). No new script is
@@ -500,6 +500,8 @@ the same contract ID and digest.
 all nodes whose dependencies are complete form the ready set. Dispatch every
 material ready node concurrently when its file ownership and exclusive resources
 do not conflict. Do not hold a ready node for another node it does not depend on.
+
+Use the project's own isolation (database slots, per-ticket stacks) and declare an exclusive resource only for something genuinely shared. Proof commands carry project-native defaults rather than requiring an environment variable with no fallback, but a default is acceptable only when it resolves to an isolated local target for THIS ticket (its own slot or stack); when a variable selects a shared database or service, require explicit configuration, and migrations or changes against a genuinely shared target use the exclusive-resource declaration.
 
 Every file has one owner. Shared schema/generator outputs, lockfiles, route
 registries and integration seams belong to the orchestrator unless the DAG names

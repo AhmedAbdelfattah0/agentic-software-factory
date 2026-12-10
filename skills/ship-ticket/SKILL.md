@@ -195,8 +195,9 @@ Every writing subagent receives an ownership packet: approved plan and contract
 IDs, owned paths, forbidden shared paths, dependencies, required tests, exclusive
 resources and completion schema. Tell it that other workers are active, that it
 must not revert their work, and that it must stop and report rather than edit
-outside ownership. Workers do not commit, switch branches, install dependencies,
-run whole-repo formatters/generators, or change an approved integration contract.
+outside ownership. Workers do not commit or switch branches (one shared worktree
+and index), change an approved integration contract, or stop or drop a service
+another ticket uses. They install dependencies and run the tests they need.
 The orchestrator owns shared seams, barriers, reconciliation and Git operations.
 
 ### Never wait on a notification alone
@@ -311,11 +312,10 @@ the turn still ends only in the states of the continuation table.
 - Runtime attacks target only a local disposable instance. Never production or
   shared staging.
 - Provision, test and clean up through the repository's own commands (its
-  database-slot, test and teardown scripts), not a replacement script of your
-  own. When a temporary directory is needed, create it with `mktemp -d` and
+  database-slot, test and teardown scripts). When a temporary directory is needed, create it with `mktemp -d` and
   remove only what you created; never `rm -rf` a path built from variables.
-- One ticket produces one branch, one final commit and one PR, with no
-  exception: a batch of N tickets is N branches, N commits and N PRs.
+- One ticket produces one branch and one PR, with no
+  exception: a batch of N tickets is N branches and N PRs.
 - Preserve user work. Never reset, stash, overwrite or delete unrelated changes.
 - After REVIEW passes, candidate bytes do not change. The execution record and
   predeclared session-log entry may be appended before the commit because they are
@@ -394,7 +394,7 @@ Design Contract gates still refuse that). No mandatory gate changes at any level
 If the independent primary route is absent, follow the capability procedure in
 the review reference before REVIEW begins. Missing Codex falls back to a fresh Fable session; if neither can run, use
 **WAIT_FOR_USER** — the second opinion is mandatory. Missing concurrency only
-serializes the two reviews. Before the first ticket of an extended run starts, verify that permissions are pre-granted and, when any task owes two reviews (everything except an explicit low-complexity STANDARD task, ASTF-139), that a second reviewer can run (Codex, else the owner-authorized Fable exception, counted in the cap); otherwise do not start.
+serializes the two reviews. Before the first ticket of an extended run starts, verify that permissions are pre-granted and, when any task owes two reviews (everything except an explicit low-complexity STANDARD task, ASTF-139), that a second reviewer can run (Codex, else the owner-authorized Fable exception, counted as telemetry); otherwise do not start.
 
 ## Security sensitivity
 
@@ -441,7 +441,7 @@ PROVE and REVIEW have separate limits:
 keeps correcting while each round makes progress. Progress means strictly FEWER
   failures, or a failure set not seen in an earlier round; an oscillation
   (A, then B, then A again) is not progress. It stops and returns to the owner when
-  two consecutive rounds show no progress, or the second-reviewer cap is spent,
+  two consecutive rounds show no progress,
   or the fix would change the approved business objective (requirements, product
   behaviour), security guarantees or an owner-reserved decision. A necessary
   technical deviation inside the objective (a file outside the write set, a
@@ -455,19 +455,23 @@ keeps correcting while each round makes progress. Progress means strictly FEWER
   stop (D11: counters are telemetry). No signature
   bookkeeping, no notes file and no per-class caps apply; these are instructions,
   not engine checks.
-- REVIEW may apply at most one consolidated candidate repair batch followed by
-  one targeted confirmation per review execution (engine-enforced). A
-  confirmation finding never opens another repair cycle inside that execution. A
+- REVIEW applies one consolidated candidate repair batch, then one targeted
+  confirmation of it by an independent reviewer that built nothing (engine-enforced:
+  one confirmation per repair, on the candidate that repair produced). A failed
+  confirmation opens the next finding-bound repair over the original write set
+  inside the same review execution while no finding has failed one approach three
+  times; at the third occurrence no repair opens and the RCA with a changed
+  approach comes first (ASTF-215, BRD 12.8-12.10). No count of repairs stops it. A
   new original review after a review FAIL that stays inside the approved scope is
   a Factory `RETRY` under the corrective-iteration rule, with the root-cause
   assessment written first ([references/review.md](references/review.md)); its `authorized_by` is `factory:<detail>`
   (ASTF-133: `owner` or `factory`, optionally `:<detail>`; any other label authorizes nothing; the engine accepts a factory RETRY as routine recovery (probe P4 drift, security remediation, an overflow FAIL) and refuses one that would re-review work that already FAILed (change the work first); no class waives a requirement, BRD 7.4).
   An overflow FAIL (`review_terminal`) is routine recovery: change the work, then a factory `RETRY`. Since ASTF-134
   (PO 2026-12-03) in-scope security remediation is the Factory's too: a FAIL carrying a security finding is repaired and
-  confirmed like any other, a failed confirmation of it gets a factory `RETRY` on changed work, and an additional control
+  confirmed like any other, a failed confirmation of it gets factory corrective work (on a supervised run a factory deviation that authorizes the next original review, ASTF-216 E2; otherwise a factory `RETRY` on changed work), and an additional control
   is an additive `SECURITY_ADDENDUM` (factory class) or, in a supervised run, a factory deviation carrying `controls`
   (builders declare new boundaries in their report; [references/security-risk.md](references/security-risk.md) section 7a). A waiver or removal of a control is never accepted from anyone
-  (BRD 7.4). A `RETRY` for a moved base still stops for the owner until ASTF-135 (base and drift recovery); an
+  (BRD 7.4). A moved base is the Factory's to recover (rebase then factory `RETRY`, or the ASTF-135 base generation on a succession run), never an owner stop; an
   in-scope post-freeze drift `RETRY` is already the Factory's (`factory:bounded-retry`, probe P4).
 
 Read-only checks and execution-record appends do not spend either limit. A Design
@@ -679,9 +683,8 @@ At the full-stack join, verify the contract digest is unchanged, every changed
 path has exactly one owner, generated clients/types are current, and both provider
 and consumer conformance checks pass. Only then run real endpoint integration,
 end-to-end checks, and attacks. A change of the pinned Integration Contract artifact (its digest) pauses
-both sides and returns to PLAN approval through `ExitPlanMode`; it is never repaired independently by one
-worker. A recorded deviation (`run-engine.mjs deviate`) changes write sets, approaches and corrective work,
-never that pinned artifact.
+both sides; the Factory records it as a deviation (`run-engine.mjs deviate`) over the contract artifact path with the new digest in the reason, and both sides re-run provider and consumer conformance before the join. It is never repaired independently by one
+worker; only a change of the approved business objective goes to the owner.
 
 Continue until implementation is complete. Report progress without yielding.
 
@@ -747,17 +750,20 @@ only one reviewer reported then get one bounded challenge exchange before repair
 The orchestrator runs the independent reviewers itself: it opens a shell, calls
 the Codex CLI (else Fable) and a separate subagent with the standard brief, triages findings
 by evidence, fixes, then runs the targeted confirmation. If the confirmation
-fails: STOP automatic repair and write the root-cause assessment. An in-scope,
-non-security confirmation FAIL gets a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule; the round total is telemetry)
-under the corrective-iteration rule, and so does in-scope post-freeze drift (probe P4; ASTF-133). An overflow FAIL is routine recovery too (change the work, then a
-factory RETRY). An in-scope security finding is the Factory's as well (ASTF-134); a moved base or an ownership conflict still stops for the owner until ASTF-135; the engine never accepts a factory RETRY of work that
-already FAILed. There is
-no third repair cycle inside one review execution (see
-[references/review.md](references/review.md) "Two-cycle limit").
+fails, the engine opens the next finding-bound repair while no finding has failed
+three times; at the third occurrence STOP automatic repair of that approach and
+write the root-cause assessment (the RCA). A confirmation FAIL that opens no
+further repair (a failure outside the repaired findings' write set) gets Factory corrective work: on a supervised run one factory deviation whose
+work is followed by the original review it authorizes (ASTF-216 E2, no RETRY), otherwise a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule; the round total is telemetry)
+under the corrective-iteration rule; in-scope post-freeze drift keeps the Factory `RETRY` (probe P4; ASTF-133). An overflow FAIL is routine recovery too (change the work
+the same way). An in-scope security finding is the Factory's as well (ASTF-134); a moved base is recovered by the Factory (ASTF-135); the engine never accepts a factory RETRY of work that
+already FAILed. A finding's third occurrence opens no further repair inside one
+review execution (see [references/review.md](references/review.md) "Two-cycle limit").
 
 Reconcile once, after the challenge exchange on one-reviewer findings. A clean primary PASS with every finding settled continues directly to SHIP. Accepted
 findings receive one consolidated repair batch and one targeted confirmation by
-the primary reviewer. A material elevated-review disagreement gets the same
+the primary reviewer; a failed confirmation opens the next batch while no finding
+has failed three times. A material elevated-review disagreement gets the same
 targeted confirmation without inventing a repair. Confirmation PASS continues;
 any required further candidate change is **FAIL**.
 
@@ -786,13 +792,18 @@ governed by the agreed width, ownership and dependencies, never by token cost or
     ([references/cross-model.md](references/cross-model.md)).
 
   Never let a subagent inherit the main model by default.
-- **Concurrency.** Engine runs: the plan's `config.width` (1..32, default 1) and ownership conflicts; nothing
-  else (no memory, CPU or host-pressure check). Hand-run schedules and non-DAG subagents: `maxConcurrency`, default
-  3 (fixed, never the CPU count). A `host-admit.mjs run` hold (exit 75) is a resource conflict: wait for the other claim
+- **Concurrency.** Engine runs: with no `config.width` every ready, non-conflicting node runs at once; the real
+  bounds are the provider (429 or quota: the route cools, the node is retried elsewhere, never failed), the OS
+  (descriptors, processes: a failed spawn is an infra retry), declared resource conflicts and write ownership. An
+  operator may set `config.width` to a known native limit (a positive integer, no ceiling). No memory, CPU or
+  host-pressure check. Known limit: attempt-level write ownership excludes the live siblings' declared write paths,
+  so a stray write by one concurrent worker into a sibling's declared file is not attributed to the writer (at any
+  width above 1; declared conflicts still serialize). Hand-run schedules and non-DAG subagents: `maxConcurrency`,
+  absent means no limit (never the CPU count). A `host-admit.mjs run` hold (exit 75) is a resource conflict: wait for the other claim
   ([execution-harness.md](references/execution-harness.md)).
 - **Survey and planning.** Use one survey agent. The reciprocal Planning Debate
-  is the default for every implementation plan, STANDARD and ELEVATED alike;
-  risk classification alone never skips it. `SKIPPED` needs an explicit owner
+  is the default for every plan except a recorded explicit low complexity with STANDARD severity and no sensitivity fact (risk label, high-complexity node, security pair) (BRD 4.4, 5.7; ASTF-139);
+  any other risk classification keeps it. `SKIPPED` needs an explicit owner
   exception frozen in the plan ([references/cross-model.md](references/cross-model.md)
   "PLAN debate"). The REVIEW second opinion is never skipped (see REVIEW).
 - **Owner instructions.** An explicit human instruction on parallelism or
@@ -899,9 +910,9 @@ This list is the single owner of the stop points, by category: a stop named in a
 reference (a gate or engine refusal, an owner-authority event) belongs to one of
 these categories and still stops. Use **WAIT_FOR_USER** only for:
 
-- **plan approval and material scope change:** the one native plan approval, or a
+- **plan approval and business-objective change:** the one native plan approval, or a
   change of the approved business objective (requirements, product behaviour, external
-  permissions). A technical path outside the Design Contract that the objective needs is a
+  permissions; that ticket only, independent work continues). A technical path, contract or approach change the objective needs is a
   recorded deviation (`run-engine.mjs deviate`), never a stop by itself;
 - **security or assurance exceptions:** an explicit [NN] waiver, no safe local environment for
   required attacks, an
@@ -912,11 +923,12 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
 - **engine and gate safety refusals:** a nonzero `ship-ready-check` (a gate
   failure and forgery detection, never a bounded-repair case), a REPAIR the ledger does not
   authorize, an engine judgment point the judgment-code table sends to the owner (the
-  table governs; a code it does not list goes to the owner; the listed Factory
+  table governs; a code it does not list is a Factory defect (BRD 21.5, 21.6): the ticket is stepped, or parked under that code and named in the tick output; the listed Factory
   codes are resolved in scope), or an unresolved
   `strong` model ([references/execution-harness.md](references/execution-harness.md));
-- **a reopened session:** unfinished work from an ended session waits for the user's explicit
-  resume (Resume; never inside an execution already running);
+- **an owner stop:** a wave whose status shows `wave_stop` (the owner's `supervisor.mjs stop`)
+  waits for the user's explicit resume (Resume). A reopened session with no stop recorded
+  never waits: it runs `supervisor.mjs run` itself;
 - **destructive or shared-state actions:** squashing, resetting or deleting work
   you did not create (unknown WIP history), a force-push, deleting a remote
   branch, changing shared staging or a shared database, or a production-changing
@@ -934,7 +946,7 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
 - **explicit owner authority:** missing acceptance criteria or unresolved
   product behavior, a live blocker or ownership conflict (a path another Factory ticket of the
   batch reserves only holds this ticket, `held_reservation`, never an owner stop; including another
-  actor changing the worktree or a base move that overlaps owned paths and is not an earlier ticket of the approved batch in the approved merge order, or that introduces a material scope, security or contract conflict), an
+  actor changing the worktree or a base move that overlaps owned paths and is not an earlier ticket of the approved batch in the approved merge order, and resolving it needs a change of the approved business objective), an
   unproven subscription-billing route, or credentials, permissions and external
   authority only the user can provide.
 
@@ -943,8 +955,7 @@ whether the cause is the work, the run data or the gate. Fix the work or the run
 data inside the approved plan and retry under the corrective-iteration rule in
 "Bounded repair" (all failures first, one consolidated batch, continue while each
 round makes progress). Never bypass or waive a gate. STOP and return to the
-owner for an owner-reserved class (security, approval, an ownership write that changes the
-business objective (a necessary technical one is a recorded deviation), a drift, security or base `RETRY`, any security review or finding), for any category listed above, when the cause
+owner for an owner-reserved class (a change of the approved business objective, whose necessary technical changes are recorded deviations; a mandatory-check waiver is never accepted and in-scope security findings are the Factory's), for any category listed above, when the cause
 is the gate itself, a nonzero `ship-ready-check`, or when two consecutive rounds show no progress (a round count alone never stops it). The
 judgment-code table in [references/execution-harness.md](references/execution-harness.md)
 says which codes go to the owner.
@@ -993,7 +1004,7 @@ The engine enforces the deviation's write set and the independent review of the 
 
 Use **FAIL** for:
 
-- two consecutive correction rounds show no progress, or the second-reviewer cap is spent;
+- two consecutive correction rounds show no progress;
 - REVIEW confirmation fails or requests another candidate change and the
   corrective-iteration rule does not allow a Factory `RETRY` (a residual
   within the plan's recorded ship threshold is a follow-up, not a failure);
@@ -1018,18 +1029,28 @@ message look like completion.
 
 ## Resume
 
-- **Reopened session** (BRD 18.3): the earlier session ended and the user has not
-  said to resume. First run `run-engine.mjs list --repo <repo>` (read-only; for a
-  plan approved but never started by any `run`, read its RUN-STATE). Tell the user in plain language what
-  is unfinished, then **WAIT_FOR_USER** for an explicit resume. Start no `run`, edit
-  nothing and change nothing outside until then. A request that itself says to
-  resume or continue that work is the resume. Never ask them to repeat the task or
-  to approve an approved plan again.
+- **Reopened session** (BRD 18.3, ASTF-218): a reopened session reports the state.
+  First run `run-engine.mjs list --repo <repo>` and `supervisor.mjs status --wave <manifest>`
+  (both read-only; for a plan approved but never started by any `run`, read its RUN-STATE)
+  and tell the user in plain language what is unfinished. If an owner stop is recorded
+  (`wave_stop` in the status), **WAIT_FOR_USER**: start no `run`, edit nothing and change
+  nothing outside until the owner asks to resume. Otherwise the work is already resuming:
+  report, never wait, and run `supervisor.mjs run --wave <manifest>` yourself (on any OS; it
+  repeats no stage). A crash, an interrupted
+  process, a host's kill or signal (SIGTERM, SIGHUP, SIGKILL, a SIGINT with no terminal) or a
+  reboot is no stop; a deliberate Ctrl-C of `run` at a terminal is the owner's stop. The wave's LaunchAgents resume
+  it between sessions: macOS only, only after login, and only for a run pinned
+  to a Factory copy at or after ASTF-218; on any other host the session's `run` is the
+  resume. Never ask the user to repeat the task or to approve an approved plan again.
+- **The user says stop:** run `supervisor.mjs stop --wave <manifest>` (an owner stop, like
+  a deliberate Ctrl-C of `run` at a terminal; it kills nothing already running). Its `owner_stopped` result is **WAIT_FOR_USER**: never
+  run `run` again until the user asks to resume. A result saying the pinned copy cannot
+  honor stop means the wave was NOT stopped: tell the user.
 - **Active execution** (BRD 18.4): a lost notification, a context compaction, an
   interrupted subagent or process inside the session that is already executing is
   recovered at once, with no question.
 - To resume: run `supervisor.mjs run --wave <manifest>` again (the command `list`
-  prints). It reconciles the journal, the engine state, Git, the PR, CI and delivery,
+  prints); it also clears a recorded `wave_stop`. It reconciles the journal, the engine state, Git, the PR, CI and delivery,
   reuses approvals and completed work, never starts a second writer, repeats no
   stage and reports every ticket's state ([references/sprint.md](references/sprint.md)
   "Operator view").
@@ -1054,7 +1075,7 @@ message look like completion.
   reconsider the approach. A revised plan goes back through the one native
   approval (changed plan, below); a change beyond the approved scope needs the
   owner. This adds no repair batch or review round.
-- Failed REVIEW: preserve its event. A `RETRY` (the Factory's under the corrective-iteration rule, in-scope drift and in-scope security remediation included; until ASTF-135 the owner's for a moved base) reuses the approved
+- Failed REVIEW: preserve its event. A `RETRY` (the Factory's under the corrective-iteration rule, in-scope drift, a moved base and in-scope security remediation included) reuses the approved
   plan when scope is unchanged, reruns affected PROVE evidence, and starts one new
   bounded REVIEW execution with a new `review_execution` ID and predecessor under
   the same workflow run. The ID itself never authorizes retry. It does not replay

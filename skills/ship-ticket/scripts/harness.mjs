@@ -82,7 +82,7 @@ function conflicts(a, b) {
 export function validateNodes(input) {
   assert(input && typeof input === 'object' && !Array.isArray(input), 'input must be an object');
   assert(PHASES.includes(input.phase), 'PLAN is protected: harness supports UNDERSTAND, BUILD, PROVE, REVIEW, SHIP, REPAIR only');
-  assert(Array.isArray(input.nodes) && input.nodes.length <= 100, 'nodes must be an array of at most 100');
+  assert(Array.isArray(input.nodes), 'nodes must be an array');
   const ids = new Set();
   const nodes = input.nodes.map(node => {
     assert(node && typeof node === 'object' && !Array.isArray(node), 'node must be an object');
@@ -257,13 +257,12 @@ export function availableMemoryBytes(probe = {}) {
  * pressure veto; a node's estimatedMemoryMb is reported, never enforced, and a
  * legacy `memoryBudgetMb` input is ignored).
  */
-/** The width of a schedule whose caller sets none: a fixed 3, never derived from the CPU count (ASTF-129). */
-export const DEFAULT_MAX_CONCURRENCY = 3;
+// ASTF-212 (owner decision 4): a caller that sets no maxConcurrency gets no limit; the DAG's own conflicts bound the wave.
 
 export function schedule(input) {
   const nodes = validateNodes(input);
-  const width = input.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY;
-  assert(Number.isInteger(width) && width >= 1 && width <= 32, 'maxConcurrency must be 1..32');
+  const width = input.maxConcurrency ?? Math.max(1, nodes.length);
+  assert(Number.isInteger(width) && width >= 1, 'maxConcurrency must be a positive integer');
   const prefix = input.groupPrefix ?? null;
   assert(prefix === null || (typeof prefix === 'string' && SAFE_ID.test(prefix) && prefix.length <= 128),
     'groupPrefix must be a safe run-scoped ID');

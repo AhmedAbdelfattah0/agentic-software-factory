@@ -516,10 +516,9 @@ developing:
 
 | Current behavior described below | BRD requirement |
 |---|---|
-| REVIEW accepts at most one consolidated repair batch and one targeted confirmation; a failed confirmation is the result | §12.8–12.12: per underlying finding, at most two repair rounds with the same approach; the third occurrence triggers root cause analysis and a changed approach; genuinely new findings continue to be fixed |
 | PROVE returns to the owner after two rounds with no progress, or when a fix would change security guarantees | §7.5, §17.4, §17.10: change the approach or escalate the model; involve the owner only for a genuine external blocker |
-| An Integration Contract drift returns to human approval; an explicitly authorized retry gets a new REVIEW execution ID. ASTF-133's recorded deviations cover a write set, an approach and corrective work, not a change of the pinned Integration Contract artifact, whose digest the BUILD join verifies | §7.1, §7.2, §18.7: technical adjustments, security remediation and recovery need no routine approval |
-| Reciprocal PLAN debate is the default for every plan, skipped only with an owner exception | §4.4, §5.7: debate depends on task classification. The Engine now treats only a recorded explicit low complexity with STANDARD severity as light (no planning debate, one independent review); everything else, including a missing or unreadable record, keeps the debate (ASTF-139) |
+| An Integration Contract drift is a recorded technical deviation, never a re-approval; an explicitly authorized retry gets a new REVIEW execution ID. ASTF-133's recorded deviations cover a write set, an approach and corrective work; a contract change is recorded over the artifact path with the new digest in its reason, and the BUILD join still verifies the digest and both conformance checks | §7.1, §7.2, §18.7: technical adjustments, security remediation and recovery need no routine approval |
+| Reciprocal PLAN debate is the default, skipped for an explicit low + STANDARD task with no sensitivity fact (risk label, high-complexity node, security pair); an owner exception cannot skip a classification-required debate (BRD 4.4, 7.4), and whether the engine refuses one is remaining implementation scope | §4.4, §5.7: debate depends on task classification. The Engine now treats only a recorded explicit low complexity with STANDARD severity as light (no planning debate, one independent review); everything else, including a missing or unreadable record, keeps the debate (ASTF-139) |
 | The user may waive cross-model planning; `code-quality` records user waivers of `[NN]` rules (the engine's security and test-kind waivers and its unit clear were removed in ASTF-133; their legacy lines authorize nothing) | §7.4, §25 item 32: no waiver may bypass a mandatory requirement |
 | The loss of a concurrency capability serializes work (in the "progress never yields" note) | §6.3, §6.5, §8.2: wait only for a genuine dependency or conflict, never for host load or memory; losing a capability is a declared degradation of parallelism, not a requirement |
 | Orchestrator checks outside the engine, a hand-written `SHIP_READY`, and headless fallbacks | §9.1, §21.1: every task runs under the Engine with no engine-less or degraded route (Jira ASTF-182) |
@@ -571,11 +570,11 @@ joins and barriers.
 
 For full-stack work, PLAN drafts one Integration Contract and concurrently checks
 it from frontend-consumer and backend-provider perspectives before the host and
-counterpart debate the whole plan (every implementation plan, STANDARD or ELEVATED). Human approval pins that contract. BUILD materializes its source
+counterpart debate the whole plan (every plan owed a debate). Human approval pins that contract. BUILD materializes its source
 artifact, then frontend and backend workers depend on the same contract ID—not on
 each other's implementation—and run concurrently. The join verifies the digest,
 ownership, generated output, provider conformance and consumer conformance before
-real integration. Contract drift returns to approval.
+real integration. Contract drift is a recorded technical deviation, never a re-approval; the join still verifies the digest and both conformance checks.
 
 **Three rules the bounded workflow exists to protect.** *Coverage and redundancy
 are different decisions*: every applicable rule, owned screen, trust boundary and
@@ -591,9 +590,11 @@ comes from the changed trust boundaries.
 *Review is bounded*: PROVE finishes formatters, generators, tests, docs and
 evidence before REVIEW. A clean candidate needs one primary workflow plus the
 mandatory second opinion, concurrent when resources allow. Accepted findings
-form at most one consolidated repair batch and only that repair's affected closure
-receives one targeted confirmation. A failed confirmation is the result, never a
-new review cycle. The exhaustive prose inventory, copied byte preimages,
+form one consolidated repair batch and only that repair's affected closure
+receives one targeted confirmation by a reviewer that built nothing. A failed
+confirmation opens the next finding-bound repair over the original write set while
+no finding has failed one approach three times; the third occurrence goes to the RCA
+(ASTF-215, BRD 12.8-12.10), never a new full review cycle. The exhaustive prose inventory, copied byte preimages,
 many-to-many repair packet and unconditional clean-candidate signing dispatch were
 deleted because they made workflow bookkeeping cost more than code review.
 
@@ -650,9 +651,9 @@ second-opinion work is stopped because it ran longer than estimated, so no deadl
 preflighted; only infrastructure timeouts (locks, connection and handshake, short git/ps reads) remain. A slow reviewer
 and a hung one cannot be told apart; the round keeps waiting. A missing Codex second opinion falls back to Fable.
 
-In PROVE, the Factory collects all failures first, fixes them in one consolidated batch inside the approved scope and re-runs the chain, continuing while each round makes progress (the round total is reported, never a stop); it returns to the owner only after two rounds with no progress, or when a fix would change requirements, scope, security guarantees or an owner-reserved decision. REVIEW may use one repair batch and
-one targeted confirmation. Read-only checks and compact append-only execution
-events spend neither limit. A necessary technical path outside the Design Contract, a replaced
+In PROVE, the Factory collects all failures first, fixes them in one consolidated batch inside the approved scope and re-runs the chain, continuing while each round makes progress (the round total is reported, never a stop); it returns to the owner only after two rounds with no progress, or when a fix would change requirements, scope, security guarantees or an owner-reserved decision. REVIEW repairs and confirms per finding
+(each repair batch gets one targeted confirmation; a finding's third occurrence goes to the RCA). Read-only checks and compact append-only execution
+events spend neither. A necessary technical path outside the Design Contract, a replaced
 approach or corrective work the plan omitted is a recorded technical deviation
 (`run-engine.mjs deviate`, ASTF-133): engine state bound to the approved objective, a trusted actor
 class and the candidate, never an edit of the plan, START or DAG, and reviewed with a mandatory
@@ -677,7 +678,7 @@ detectors, the command selection, and any wave partitioning all derive from the
 repository — they must never harden into fixed globs or an assumed runner.
 
 **`ship-ticket` selects the opposite-model counterpart from the host.** Claude
-uses Codex; Codex uses Claude. The reciprocal PLAN debate is the default for every implementation plan, STANDARD or ELEVATED
+uses Codex; Codex uses Claude. The reciprocal PLAN debate is the default for every plan except a recorded explicit low + STANDARD one with no sensitivity fact (risk label, high-complexity node, security pair; ASTF-139)
 (`SKIPPED` only with an explicit owner exception frozen in the plan; Fable stands
 in as the declared substitute carrier, `carrier.degraded: true`, when Codex is
 unavailable): the host drafts and responds, the counterpart challenges and checks

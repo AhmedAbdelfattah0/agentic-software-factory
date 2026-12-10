@@ -56,7 +56,7 @@ import { defaultRecovery, suppliedPin, sameFileAt, hasFileAt } from './engine-ba
 import { succeed as succeedGeneration, headOid, transitionPhase } from './engine-succession.mjs'; // PR-4b
 import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal, stageBindingRefusal } from './stage-obligations.mjs';
 import { heavyCommand, checkHostClaim } from './engine-host-claim.mjs'; // PR-2: the CLI entry check only (main), never the library
-import { supervisedRefusal } from './engine-supervised.mjs'; // ASTF-152: the CLI entry check only (main): a supervised run's state-changing commands are the supervisor's
+import { supervisedRefusal, SUPERVISOR_ENV } from './engine-supervised.mjs'; // ASTF-152: the CLI entry check only (main): a supervised run's state-changing commands are the supervisor's
 import { identityStateHolds, bindIdentity } from './engine-identity.mjs';
 import { canonicalIdentity } from './gate.mjs';
 import { debateEvidence } from './brief.mjs';
@@ -380,8 +380,9 @@ function view(E, transient = []) {
   const S = E.S;
   const failed = Object.entries(S.nodes).filter(([, n]) => n.state === 'failed')
     .map(([id, n]) => judgment('node_failed', id, n.reason ?? 'terminal failure; an explicit mark failed->pending is required'));
-  // A failed final-review (or PROVE) repair is terminal for its execution: only an owner RETRY of the
-  // review continues (it cancels the repair). A failed unit repair is unit_review_terminal already.
+  // A failed final-review (or PROVE) repair is terminal for its execution: in a classed run a deviation replaces it (carrying its
+  // obligation; the supervisor records it, ASTF-216 E2), in an older run a RETRY of the review continues (it cancels the repair).
+  // A failed unit repair is unit_review_terminal already.
   const failedRepairs = S.repairs.filter(r => r.state === 'failed' && r.kind !== 'unit-review' && r.kind !== 'rca') // (a failed RCA remedy is recovered by a new RCA: ASTF-137)
     .map(r => (r.kind === 'deviation' ? deviationWorkFailed(r) : judgment('repair_failed', r.id, `${r.reason ?? 'terminal failure'}; `
       + (classedRun(S) ? `continuing needs a deviation that replaces ${r.id} (a RETRY never cancels an owed repair)` : `continuing needs a RUN-STATE RETRY linked to review ${r.review_execution}`))));
@@ -901,7 +902,7 @@ export async function drive(ctx) {
     const transient = verifyBinding(E);
     if (transient.length) return { ...view(E, transient), outcome: 'judgment' };
     await deliver(E);
-    const live = await reconcile(E, 0, { afterStall: ctx.afterStall ?? null });
+    const live = await reconcile(E, 0);
     transient.push(...drift(E));
     unitDrift(E);
     reconcileReviews(E); // idempotent: also recovers a crash between a unit re-check and its binding
@@ -945,6 +946,11 @@ export async function mark(ctx) {
     const n = S.nodes[ctx.node];
     const [from, to] = MARKS[ctx.transition];
     if (!n || n.state !== from) throw coded('mark_refused', `node ${ctx.node} is not ${from}`);
+    // ASTF-216 (E5): the SUPERVISOR's re-arm (its wave id in the env) never passes an untrusted authority line observed under this lock:
+    // that line is the owner's stop. The owner's own mark is unchanged (a forged line authorizes nothing; the owner may re-run the node)
+    const untrusted = (S.authority?.untrusted ?? []).map(u => JSON.parse(u.line)).filter(e => !RETIRED_AUTHORITY_EVENTS.includes(e?.event));
+    if (ctx.transition === 'failed->pending' && untrusted.length && process.env[SUPERVISOR_ENV])
+      throw coded('authority_untrusted', `${untrusted.length} RUN-STATE authority line(s) appeared while dispatched work could run and are not trusted: the owner re-appends them before node ${ctx.node} is re-armed`);
     // ASTF-133 (BRD 7.4): cancelling never drops an owed obligation in a classed run (a deviation replaces the approach instead)
     if (to === 'cancelled' && classedRun(S) && ((n.redSpecs ?? []).length || n.unit !== undefined || (securityOn(S) && (S.config.controlCoverage ?? []).some(p => p.node === ctx.node))))
       throw coded('mark_obligation_owed', `node ${ctx.node} owes RED, unit or security evidence: a cancellation would drop it; record a deviation that replaces its approach instead`);
@@ -1424,13 +1430,12 @@ export async function main(argv) {
     if (extra.length || !flags.repo || !flags.ticket || !flags.dag) throw new Error('Usage: run-engine.mjs preflight --repo <dir> --ticket <key> --dag <file> [--plan <file>]');
     return preflight({ repoRoot: resolve(flags.repo), ticket: flags.ticket, dagFile: resolve(flags.dag), ...(flags.plan ? { planFile: resolve(flags.plan) } : {}) });
   }
-  const allowed = ['repo', 'ticket', 'run-id', 'dag', 'until', 'node', 'transition', 'reason', 'input', 'unit', 'retire', 'from', 'deadlines', 'after-stall', 'review-routes', 'head'];
+  const allowed = ['repo', 'ticket', 'run-id', 'dag', 'until', 'node', 'transition', 'reason', 'input', 'unit', 'retire', 'from', 'deadlines', 'review-routes', 'head'];
   const unknown = Object.keys(flags).filter(k => !allowed.includes(k));
   if (unknown.length || !flags.repo || !flags.ticket || !flags['run-id'] || (cmd === 'gate') !== Boolean(flags.input)) throw new Error('Usage: run-engine.mjs init|status|drive|resume|mark|rebind|archive|adopt --repo <dir> --ticket <key> --run-id <id> [--dag <file>] [--until <node>] [--node <id> --transition <t> --reason <text>]\n       run-engine.mjs rebind --repo <dir> --ticket <key> --run-id <id> --reason <text>\n       run-engine.mjs archive ... [--retire true] | adopt ... --from <archive dir>\n       run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]');
   const ctx = { repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'],
     ...(flags.dag ? { dagFile: resolve(flags.dag) } : {}), ...(flags.until ? { until: flags.until } : {}),
-    ...(flags['review-routes'] && cmd === 'drive' ? { reviewRoutes: String(flags['review-routes']).split(',').filter(Boolean) } : {}),
-    ...(flags['after-stall'] && cmd === 'drive' ? { afterStall: new Set(String(flags['after-stall']).split(',').filter(Boolean)) } : {}) }; // ASTF-148: the supervisor cancelled this run's last drive as a confirmed stall
+    ...(flags['review-routes'] && cmd === 'drive' ? { reviewRoutes: String(flags['review-routes']).split(',').filter(Boolean) } : {}) };
   // ASTF-152: a state-changing command of a run a supervisor manages is refused unless the supervisor issued it (typed, names the holder)
   const held = supervisedRefusal({ repoRoot: ctx.repoRoot, ticket: ctx.ticket, runId: ctx.runId, cmd });
   if (held) {

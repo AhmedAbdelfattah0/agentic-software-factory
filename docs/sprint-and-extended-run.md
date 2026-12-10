@@ -31,10 +31,10 @@ flowchart TB
   use); or an explicit ticket list or existing waves. Tickets with an open pull request and parked
   tickets are excluded, each with a reason.
 - **Waves are presentation labels, not an approval boundary or an execution barrier.** One unified plan and one native approval cover the batch; the Factory writes each ticket's plan file and START afterwards without asking again. Dependencies are validated and readiness is computed across the whole approved batch, so a ticket waits only for its declared dependencies, never for its wave. Three to four tickets per wave is a presentation target; there is no per-wave count of ELEVATED tickets. Tickets that share a file, function, table or migration object, verified from the code, are ordered by a declared dependency.
-- **One question list.** Every product question, guess, merge-mode question, cap and the
+- **One question list.** Every product question, guess, merge-mode question and the
   second-reviewer check go to the owner once, before any plan approval.
 - **No queue file.** The approved plan, the wave manifest, the wave journal and the engine state are the record; `supervisor.mjs status --wave <manifest>` prints the operator view derived from them (read-only). The journal is never an approval: plan approvals, digests and engine state stay authoritative.
-- **Cap.** Counted separately in tickets and second-reviewer runs. The orchestrator keeps the count. Wall-clock duration is telemetry only (D10): elapsed hours never stop or park an extended run.
+- **Counts, not a cap.** Tickets and second-reviewer runs are counted separately as telemetry; no count limits how many start. The orchestrator keeps the count. Wall-clock duration is telemetry only (D10): elapsed hours never stop or park an extended run.
 - **Merge is always opt-in.** The delivery choice is made once at the start of every run, in the
   unified plan: Manual (Owner Merge, the default) or Automatic (Automatic Merge). There is no per-class
   scope; the repository's native policy (branch protection, required checks, deployment environments)

@@ -44,7 +44,7 @@ const alive = (pgid) => { try { process.kill(-pgid, 0); return true; } catch (e)
  * built per call from greenWorld with the LIVE head (refs/heads/<branch>), base tip (refs/heads/main) and their merge base, the recorded PR
  * number and this repository slug. ci.json: { branch, mode: 'green' | 'red', garbage: n, fail: n } — `garbage` answers the next n check-runs reads
  * with bytes that are not JSON (exit 0: a status command whose output is malformed) while the remote jobs are already terminal; `fail`
- * makes the next n check-runs calls themselves fail (exit 1, no output).
+ * makes the next n check-runs calls themselves fail (exit 1, no output); `prFail` the next n PR reads.
  * Every invocation is appended to gh-calls.jsonl on entry.
  */
 const GH = (root, bare, git, helperUrl) => `#!${process.execPath}
@@ -70,6 +70,10 @@ if (a[0] === 'pr' && a[1] === 'merge') { process.stderr.write('fake gh: a merge 
 if (a[0] !== 'api') { process.stderr.write('fake gh: not served'); process.exit(2); }
 const cf = path.join(R, 'ci.json'), ci = JSON.parse(fs.readFileSync(cf, 'utf8'));
 const p = a[a.length - 1];
+if (/\\/pulls\\/\\d+$/.test(p) && ci.prFail > 0) { // the PR read fails (ASTF-175)
+  ci.prFail -= 1; ci.prFailed = (ci.prFailed || 0) + 1; fs.writeFileSync(cf, JSON.stringify(ci));
+  process.stderr.write('fake gh: connection reset by peer\\n'); process.exit(1);
+}
 if (/\\/check-runs(\\?|$)/.test(p) && ci.fail > 0) { // the gh call itself fails: a non-zero exit, nothing on stdout
   ci.fail -= 1; ci.failed = (ci.failed || 0) + 1; fs.writeFileSync(cf, JSON.stringify(ci));
   process.stderr.write('fake gh: connection reset by peer\\n'); process.exit(1);
@@ -87,6 +91,7 @@ import(${JSON.stringify(helperUrl)}).then(({ greenWorld, fakeGh, HEAD, BASE, MB,
   W = JSON.parse(JSON.stringify(W).split(HEAD).join(head).split(BASE).join(base).split(MB).join(mb).split(REPO).join(${JSON.stringify(REPO_SLUG)}));
   const pr = st.prs.find((x) => x.headRefName === ci.branch);
   W.pr.number = pr ? pr.number : 0; W.pr.head.ref = ci.branch;
+  if (ci.mergeable) W.pr.mergeable_state = ci.mergeable; // an owner merge precondition beside the CI answer
   const live = path.join(R, 'ci-live.json'); fs.writeFileSync(live, JSON.stringify(W));
   const r = fakeGh(live)(a); process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exitCode = r.status ?? 1;
 });
@@ -326,9 +331,9 @@ test('ASTF-175 BRD 24.4 Independent Review negative control (24.7): a review of 
 // ------------------------------------------------------------------------------------------------- T2: ASTF-168 host-entry case (unreadable CI status)
 
 /** A world whose CI status read answers malformed bytes `n` times while the remote jobs are already terminal green; a peer runs meanwhile. */
-async function unreadableCi(t, n) {
+async function unreadableCi(t, n, extra = {}) {
   let clock = 1_000_000_000;
-  const w = acceptanceWave(t, { ci: { mode: 'green', garbage: n }, peer: 'late', now: () => (clock += 10 * 60_000) }); // pacing is virtual: never a real wait
+  const w = acceptanceWave(t, { ci: { mode: 'green', garbage: n, ...extra }, peer: 'late', now: () => (clock += 10 * 60_000) }); // pacing is virtual: never a real wait
   w.passingReview('T-1', 'rx-1', w.predicted(RED_DONE));
   await w.run((J) => validations(w).some((x) => x.state === 'recorded'), 60);
   w.addPeer(); // the independent ticket starts only now, after the first unreadable CI read
@@ -352,7 +357,7 @@ test('ASTF-175 BRD 24.6 External integration failure (ASTF-168 host entry): a CI
   assert.equal(readFileSync(join(w.other.repo, 'src', 'b.txt'), 'utf8'), 'b1\n');
 });
 
-test('ASTF-175 BRD 24.6 + 24.4 Manual Delivery (ASTF-168 host entry, REQUIRED continuation): after N unreadable CI status reads, valid green evidence for the exact head continues the normal path to SHIPPED with no owner step, and the unreadable reads stay bounded', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-175 BRD 24.6 + 24.4 Manual Delivery (ASTF-168 host entry, REQUIRED continuation): after N unreadable CI status reads, valid green evidence for the exact head continues the normal path to SHIPPED with no owner step, re-read each tick until it reads', { skip: SKIP, timeout: 900000 }, async (t) => {
   const N = 3;
   const w = await unreadableCi(t, N);
   // the status command answers malformed output N times, then valid JSON (the remote jobs were terminal green all along)
@@ -361,49 +366,68 @@ test('ASTF-175 BRD 24.6 + 24.4 Manual Delivery (ASTF-168 host entry, REQUIRED co
   const rec = w.J().ship_ready['T-1'];
   const reads = validations(w).map((x) => [x.gen, x.result?.outcome ?? x.state, (x.result?.failures ?? []).map((f) => f.code)]);
   assert.ok(w.ciState().garbled >= 1, 'the malformed output was really served');
-  assert.ok(validations(w).length <= N + 2, `the unreadable reads are bounded: ${JSON.stringify(reads)}`);
+  assert.ok(validations(w).length <= N + 2, `one re-read per unreadable answer, no extra validations: ${JSON.stringify(reads)}`);
   assert.deepEqual([rec?.merge, rec?.shipped], ['awaiting_owner_merge', true], `valid evidence continues the normal path to SHIPPED with no owner step; got record ${JSON.stringify(rec)}, CI reads ${JSON.stringify(reads)}, garbled ${w.ciState().garbled}, last tick ${JSON.stringify(out?.tickets?.['T-1'])}`);
   assert.equal(merges(w), 0);
 });
 
-/** The recorded CI validations of the PUBLISHED head (gen h<head>.v*), and those whose answer arrived but could not be parsed (no exit/timeout). */
-const headValidations = (w, head) => validations(w).filter((x) => x.gen.startsWith(`h${head}.v`));
+/** A recorded CI validation whose answer arrived but could not be parsed (no exit/timeout). */
 const unreadableAnswer = (x) => x.state === 'recorded' && (x.result?.failures ?? []).some((f) => f.code === 'ci_unreadable' && !/\b(exit|timeout)\b/.test(String(f.detail ?? '')));
 
-test('ASTF-175 BRD 24.6 External integration failure (ASTF-168 host entry, bounded re-read): a CI status that stays unreadable on EVERY poll is read exactly 8 times (CI_UNREADABLE_READS), then handed to the owner (awaiting_owner_merge, not SHIPPED, naming ci_unreadable); never merged, never SHIPPED', { skip: SKIP, timeout: 900000 }, async (t) => {
-  const w = await unreadableCi(t, 1000);
-  await w.run((J) => Boolean(J.ship_ready['T-1']) || Boolean(J.blocked['T-1']), 40);
-  for (let i = 0; i < 3; i++) await w.run(() => true, 1); // later ticks add no read and change no record
+test('ASTF-215: an unreadable CI answer beside an owner merge precondition (mergeable_state:blocked) is still re-read, never a terminal hand-off for it', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = await unreadableCi(t, 1000, { mergeable: 'blocked' });
+  const unread = () => validations(w).filter(unreadableAnswer).length;
+  await w.run((J) => unread() > 4 || Boolean(J.blocked['T-1']) || J.ship_ready['T-1']?.merge === 'awaiting_owner_merge', 40);
   const J = w.J(), rec = J.ship_ready['T-1'];
-  assert.equal(J.blocked['T-1'], undefined, JSON.stringify(J.blocked));
-  const head = rec?.publication?.pushed?.oid;
-  assert.ok(head, `the hand-off names the published head: ${JSON.stringify(rec)}`);
-  const v = headValidations(w, head), reads = v.map((x) => [x.gen, x.state, (x.result?.failures ?? []).map((f) => `${f.code}:${f.detail}`)]);
-  assert.equal(v.filter(unreadableAnswer).length, 8, `exactly 8 unreadable reads of the head: ${JSON.stringify(reads)}`);
-  assert.equal(v.length, 8, `no read beyond the 8th: ${JSON.stringify(reads)}`);
-  assert.equal(w.ciState().garbled, 8, 'the status command really answered malformed output 8 times');
-  assert.deepEqual([rec.merge, rec.shipped], ['awaiting_owner_merge', false], `the owner's hand-off, never SHIPPED: ${JSON.stringify(rec)}`);
-  assert.ok(rec.validation?.failures?.some((f) => f.code === 'ci_unreadable'), `the hand-off names ci_unreadable: ${JSON.stringify(rec.validation)}`);
-  assert.equal(merges(w), 0, 'never merged');
+  assert.ok(unread() > 4, `re-read: ${unread()} ${JSON.stringify(rec)}`);
+  assert.ok(validations(w).some((x) => (x.result?.failures ?? []).some((f) => f.code === 'mergeable_state:blocked')), 'the precondition was really read beside it');
+  assert.notEqual(rec?.merge, 'awaiting_owner_merge', `no hand-off while the CI answer is unreadable: ${JSON.stringify(rec)}`);
+  assert.equal(J.blocked['T-1'], undefined);
 });
 
-test('ASTF-175 BRD 24.6 External integration failure (ASTF-168 host entry, failed gh call): a CI status call that itself exits non-zero (no JSON at all) is handed to the owner at once: one validation, awaiting_owner_merge, not SHIPPED, never merged', { skip: SKIP, timeout: 900000 }, async (t) => {
+/** ASTF-175: T-1's provider reads fail (`ci`); after its first validation the independent T-2 starts. Ticks while `failing()` holds, asserting
+ * T-1 is never recorded or Blocked meanwhile (a failed read is never handed to the owner); then until T-1 is recorded. */
+async function failedReads(t, ci, failing) {
   let clock = 1_000_000_000;
-  const w = acceptanceWave(t, { ci: { mode: 'green', garbage: 0, fail: 1000 }, now: () => (clock += 10 * 60_000) }); // pacing is virtual: never a real wait
+  const w = acceptanceWave(t, { ci: { mode: 'green', garbage: 0, ...ci }, peer: 'late', now: () => (clock += 10 * 60_000) }); // pacing is virtual: never a real wait
   w.passingReview('T-1', 'rx-1', w.predicted(RED_DONE));
-  await w.run((J) => Boolean(J.ship_ready['T-1']) || Boolean(J.blocked['T-1']), 60);
-  for (let i = 0; i < 3; i++) await w.run(() => true, 1);
-  const J = w.J(), rec = J.ship_ready['T-1'];
-  assert.equal(J.blocked['T-1'], undefined, JSON.stringify(J.blocked));
-  const head = rec?.publication?.pushed?.oid;
-  assert.ok(head, `the hand-off names the published head: ${JSON.stringify(rec)}`);
-  const v = headValidations(w, head);
-  assert.equal(v.length, 1, `one validation, no re-read of a failed call: ${JSON.stringify(v.map((x) => [x.gen, x.result?.failures]))}`);
-  assert.ok(v[0].result.failures.some((f) => f.code === 'ci_unreadable' && /\bexit 1\b/.test(String(f.detail))), `the failed call is named (exit): ${JSON.stringify(v[0].result.failures)}`);
-  assert.equal(w.ciState().failed, 1, 'the gh call really failed once');
-  assert.deepEqual([rec.merge, rec.shipped], ['awaiting_owner_merge', false], JSON.stringify(rec));
-  assert.ok(rec.validation?.failures?.some((f) => f.code === 'ci_unreadable'), JSON.stringify(rec.validation));
+  await w.run((J) => validations(w).some((x) => x.state === 'recorded'), 60);
+  w.addPeer();
+  let peerWhileWaiting = false;
+  for (let i = 0; i < 60 && failing(w); i++) {
+    await w.run(() => true, 1);
+    assert.deepEqual([w.J().ship_ready['T-1'], w.J().blocked['T-1']], [undefined, undefined], 'never a hand-off or a Block on a failed read');
+    if (w.S2()?.nodes?.b?.state === 'done') peerWhileWaiting = true;
+  }
+  const waited = w.J().ci_recovery?.['T-1'];
+  for (let i = 0; i < 20 && !w.J().ship_ready['T-1']; i++) await w.run(() => true, 1);
+  return { w, waited, peerWhileWaiting, rec: w.J().ship_ready['T-1'] };
+}
+const resumed = ({ w, rec, waited }) => {
+  assert.deepEqual([rec?.merge, rec?.shipped, w.J().blocked['T-1']], ['awaiting_owner_merge', true, undefined], `resumed to SHIPPED with no owner step: ${JSON.stringify(rec)}`);
+  assert.equal(waited?.code, 'provider_read_failed', JSON.stringify(waited));
   assert.equal(merges(w), 0, 'never merged');
+};
+
+test('ASTF-175 BRD 24.6 External integration failure (PO 2026-12-09): a CI status unparsable on 14 consecutive polls (beyond the retired bound of 8) is re-read with back-off, never handed off, never SHIPPED, never merged; the independent ticket is built WHILE it waits; valid evidence then resumes to SHIPPED with no owner step', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const r = await failedReads(t, { garbage: 14 }, (w) => w.ciState().garbled < 14);
+  assert.equal(r.w.ciState().garbled, 14);
+  assert.ok(r.waited.checks >= 13 && /failed \(ci_unreadable\)/.test(r.waited.reason), `every read re-read, the failing read named: ${JSON.stringify(r.waited)}`);
+  assert.ok(validations(r.w).some((x) => (x.result?.failures ?? []).some((f) => f.code === 'ci_unreadable' && /not_json/.test(f.detail))), 'the raw answer is in the validation record');
+  assert.ok(r.peerWhileWaiting, 'the independent ticket was built while T-1 waited');
+  resumed(r);
+});
+
+test('ASTF-175 BRD 24.6 External integration failure (PO 2026-12-09: failed gh commands): a CI status call that exits non-zero is re-read with back-off, never handed off, and resumes to SHIPPED once it works', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const r = await failedReads(t, { fail: 4 }, (w) => (w.ciState().failed ?? 0) < 4);
+  assert.match(r.waited.reason, /failed \(ci_unreadable\)/, 'the failing read is named');
+  resumed(r);
+});
+
+test('ASTF-175 BRD 24.6 External integration failure (PO 2026-12-09): a failed PR read (pr_unreadable) is re-read with back-off, never handed off, and resumes to SHIPPED once it works', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const r = await failedReads(t, { prFail: 4 }, (w) => (w.ciState().prFailed ?? 0) < 4);
+  assert.match(r.waited.reason, /failed \(pr_unreadable\)/, 'the failing read is named');
+  resumed(r);
 });
 
 // ------------------------------------------------------------------------------------------------- T4: ASTF-168 recovery with an independent task
@@ -416,6 +440,8 @@ test('ASTF-175 BRD 24.6 Interrupted execution + 24.4 Parallel Execution (ASTF-16
   const cand2 = w.passingReview('T-2', 'rx-1', w.predicted({ 'src/b.txt': 'b1\n' }, w.other, '.specs/plans/T-2.md'));
   await (await w.fx.runModule('supervisor.mjs')).tick(w.opts, w.deps); // T-1's drive (its worker hangs); T-2's init
   await waitFor(() => { try { return w.S().attempts.some((x) => x.pgid && x.status === 'launched'); } catch { return false; } }, 'the worker launched', { ms: 60000 });
+  // `launched` is recorded when the supervisor spawns the worker, before the fake CLI has started; the worker (hang: true) blocks only after it logs its run, so kill mid-build, not mid-spawn
+  await waitFor(() => runs('a') >= 1, 'the worker started (its run is logged)', { ms: 30000 });
   const drive = w.ops('T-1').find((x) => x.op === 'drive'), worker = w.S().attempts.find((x) => x.status === 'launched');
   for (const g of [drive.pgid, worker.pgid]) try { process.kill(-g, 'SIGKILL'); } catch { /* gone */ }
   await waitFor(() => !alive(worker.pgid) && !alive(drive.pgid), 'both groups gone', { ms: 30000 });
@@ -517,9 +543,10 @@ test('ASTF-175 BRD 24.6 Verification failures (ASTF-203, opt-in units, no effect
   const dev = unitDevs()[0].id;
   w.fx.behave({ unknown: { write: { 'src/a.txt': 'a1\n' } }, a: { write: { 'src/a.txt': 'a1\n' } }, b: { write: { 'src/b.txt': 'b1\n' } } }); // the correction rewrites the same bytes
   const open = () => (w.S().repairs ?? []).some((r) => r.kind === 'deviation' && r.deviation === dev && ['pending', 'running'].includes(r.state));
-  await step(() => !open() && last()?.decisions?.['T-1'] === 'waiting_owner', 60);
+  await step(() => !open() && last()?.tickets?.['T-1']?.parked === 'unit_check_failed', 60);
   assert.equal(open(), false, 'the correction\'s work was carried out (no longer pending or running)');
-  assert.equal(last()?.decisions?.['T-1'], 'waiting_owner', `the ticket stops at the engine's named stop: ${JSON.stringify(last()?.tickets)}`);
+  // ASTF-216 (BRD 21.5, 21.6): unit_check_failed is a Factory-class judgment: the ticket is stepped and parks under the engine's code, never the owner's
+  assert.deepEqual([last()?.tickets?.['T-1']?.parked, last()?.decisions?.['T-1'] === 'waiting_owner'], ['unit_check_failed', false], `the ticket stops at the engine's named stop: ${JSON.stringify(last()?.tickets)}`);
   assert.ok((w.fx.cli('status').out?.judgments ?? []).some((j) => j.code === 'unit_check_failed'), 'the engine names unit_check_failed');
   assert.equal(w.J().blocked['T-1'], undefined, 'not a journal Block: the engine\'s own judgment is the stop');
   await step(() => false, 15); // more ticks: no loop, no second correction of the same evidence
@@ -530,7 +557,7 @@ test('ASTF-175 BRD 24.6 Verification failures (ASTF-203, opt-in units, no effect
   assert.equal(w.S().ship_ready, undefined, 'T-1 is not SHIP_READY on failing checks');
 });
 
-test('ASTF-175 BRD 24.6 + 12.8-12.12 Verification failures (ASTF-203, opt-in units, no progress): corrections that keep changing bytes but leave the SAME unit check failing are Blocked unit_correction_no_progress after 2 + (nodes of the unit) corrections, never before; no owner step, and the independent peer reaches SHIP_READY', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-175 BRD 24.6 + 12.8-12.12 Verification failures (ASTF-203, opt-in units, no progress): corrections that keep changing bytes but leave the SAME unit check failing park unit_correction_no_progress (never a Block) after 2 + (nodes of the unit) corrections, never before; no owner step, and the independent peer reaches SHIP_READY', { skip: SKIP, timeout: 900000 }, async (t) => {
   const { w, step, unitDevs, ownerSteps, last } = await unitCorrectionWorld(t);
   // each correction writes NEW bytes that still do not name the rule: every round has fresh evidence and the same failing check
   let seen = 0;
@@ -544,10 +571,11 @@ test('ASTF-175 BRD 24.6 + 12.8-12.12 Verification failures (ASTF-203, opt-in uni
     w.fx.behave({ unknown: { write: { 'src/a.txt': bytes } }, a: { write: { 'src/a.txt': bytes } }, b: { write: { 'src/b.txt': 'b1\n' } } });
   };
   each();
-  await step(() => Boolean(w.J().blocked['T-1']), 80, each);
-  const b = w.J().blocked['T-1'], devs = unitDevs();
-  assert.equal(b?.code, 'unit_correction_no_progress', `Blocked for no progress: ${JSON.stringify({ blocked: w.J().blocked, devs, atDev, out: last()?.tickets })}`);
-  assert.equal(devs.length, 2 + 1, `the block comes after 2 + 1 (one node) corrections, never before: ${JSON.stringify(devs.map((d) => [d.id, d.reason]))}`);
+  await step(() => Boolean(w.J().blocked['T-1']) || last()?.tickets?.['T-1']?.parked === 'unit_correction_no_progress', 80, each);
+  const devs = unitDevs();
+  assert.equal(last()?.tickets?.['T-1']?.parked, 'unit_correction_no_progress', `parked for no progress: ${JSON.stringify({ blocked: w.J().blocked, devs, atDev, out: last()?.tickets })}`);
+  assert.equal(w.J().blocked['T-1'], undefined);
+  assert.equal(devs.length, 2 + 1, `the park comes after 2 + 1 (one node) corrections, never before: ${JSON.stringify(devs.map((d) => [d.id, d.reason]))}`);
   assert.ok(devs.every((d) => d.reason === 'unit u1 check failed: unit'), JSON.stringify(devs.map((d) => d.reason)));
   assert.equal(new Set(devs.map((d) => d.id)).size, devs.length, 'each correction is of fresh evidence');
   assert.deepEqual(atDev.map(([, code]) => code), devs.map(() => null), `no correction was recorded on a Blocked ticket: ${JSON.stringify(atDev)}`);

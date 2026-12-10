@@ -22,6 +22,7 @@ import { EVIDENCE_MARK, keptBody, evidenceOf, authorOf, factoryEvidence, publish
 import { mutationTest, importMutant, runMutantAsync, classify } from './lib/mutation.test-helper.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+const GH_HELPER_URL = pathToFileURL(join(HERE, 'merge-ops.test-helper.mjs')).href; // the fake gh's read-only `gh api` world (ASTF-175)
 const POSIX = process.platform !== 'win32';
 const SKIP = POSIX ? false : 'process groups and the durable launcher are POSIX here';
 const BRANCH = 'feature/T-1';
@@ -53,7 +54,26 @@ if (a[0] === 'pr' && a[1] === 'create') {
   save(); process.stdout.write('https://github.com/' + owner + '/' + name + '/pull/' + n + '\\n'); process.exit(0);
 }
 if (a[0] === 'pr' && a[1] === 'edit') { const p = st.prs.find((x) => x.number === Number(a[2])); p.body = fs.readFileSync(flag('body-file'), 'utf8'); save(); process.exit(0); }
+// ASTF-175: read-only \`gh api\` calls are answered by merge-ops.test-helper.mjs's fakeGh (as publish-ops.test.mjs wires it) over a world built per
+// call from greenWorld with the live head of the PR the call names, the base tip and their merge base. Its CI is EMPTY (never green), so the Owner
+// Merge validation settles for real as the owner's hand-off (never SHIPPED): a failed read would instead be the parked re-read wait.
+if (a[0] === 'api') {
+  const p = a[a.length - 1], prsNow = st.prs.map((x) => ({ ...x, live: head(x.headRefName) }));
+  const n = /\\/pulls\\/(\\d+)/.exec(p), shas = p.match(/[0-9a-f]{40}/g) || [];
+  const pr = (n && prsNow.find((x) => x.number === Number(n[1]))) || prsNow.find((x) => x.live && shas.includes(x.live)) || prsNow[0];
+  const base = head('main'), hd = (pr && pr.live) || base, mb = (spawnSync(${JSON.stringify(git)}, ['--git-dir', ${JSON.stringify(bare)}, 'merge-base', base, hd], { encoding: 'utf8' }).stdout || '').trim();
+  import(${JSON.stringify(GH_HELPER_URL)}).then(({ greenWorld, fakeGh, HEAD, BASE, MB, REPO }) => {
+    let Wd = greenWorld({ check_runs: [], runs: [], jobs: {} });
+    Wd = JSON.parse(JSON.stringify(Wd).split(HEAD).join(hd).split(BASE).join(base).split(MB).join(mb).split(REPO).join('acme/widget'));
+    Wd.pr.number = pr ? pr.number : 0; Wd.pr.head.ref = pr ? pr.headRefName : 'none';
+    if (pr) { Wd.pr.state = pr.state === 'OPEN' ? 'open' : 'closed'; Wd.pr.merged = pr.state === 'MERGED'; Wd.pr.base.ref = pr.baseRefName || Wd.pr.base.ref; }
+    const lw = ${JSON.stringify(store)} + '.gh-api-world.' + process.pid + '.json'; fs.writeFileSync(lw, JSON.stringify(Wd));
+    const r = fakeGh(lw)(a); fs.rmSync(lw, { force: true }); fs.rmSync(lw + '.calls.jsonl', { force: true });
+    process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exitCode = r.status ?? 1;
+  });
+} else {
 save(); process.stderr.write('fake gh: not served'); process.exit(1);
+}
 `;
 
 /**
@@ -459,12 +479,13 @@ test('ASTF-173 the inherited PR closed after the take-over: no second PR is open
 
 const KEEP_HAND = /keep what their edits intend and everything the failure does not require changing.*never revert, regenerate or rewrite those files/;
 
-test('ASTF-173 a check that fails on the kept hand bytes gets targeted corrections that must keep them; corrections that change nothing Block by name; nothing is rebuilt or published', { skip: SKIP, timeout: 900000 }, async (t) => {
+test('ASTF-173 a check that fails on the kept hand bytes gets targeted corrections that must keep them; corrections that change nothing park by name (never a Block); nothing is rebuilt or published', { skip: SKIP, timeout: 900000 }, async (t) => {
   const failsOnHand = { cmd: process.execPath, args: ['-e', "process.exit(require('fs').readFileSync('src/a.txt', 'utf8').includes('edited by hand') ? 1 : 0)"] };
   const { h, s, attempts0 } = await takeOver(t, { moved: false, config: { testCommands: { proof: failsOnHand, unit: PASS_CMD } } });
   s.passing('original', 'rx-1', predicted(h, s, {}));
-  await s.run((o) => Boolean(s.journal()?.blocked['T-1']));
-  assert.equal(s.J().blocked['T-1'].code, 'proof_correction_no_effect', JSON.stringify(s.J().blocked));
+  const out = await s.run((o) => Boolean(s.journal()?.blocked['T-1']) || o?.tickets?.['T-1']?.parked === 'proof_correction_no_effect');
+  assert.equal(out.tickets['T-1'].parked, 'proof_correction_no_effect', JSON.stringify({ blocked: s.J().blocked, out: out.tickets }));
+  assert.equal(s.J().blocked['T-1'], undefined);
   const S = s.S();
   assert.ok(S.deviations.length >= 1, 'a correction was tried');
   for (const d of S.deviations) assert.match(readFileSync(d.brief, 'utf8'), KEEP_HAND);

@@ -39,6 +39,7 @@ const REAL_GIT = (SKIP ? '' : spawnSync('sh', ['-c', 'command -v git'], { encodi
 const X = 'a'.repeat(64);
 const IDENTITY = 'github.com/acme/widget';
 const URL = 'https://github.com/acme/widget.git';
+const GH_HELPER_URL = pathToFileURL(join(HERE, 'merge-ops.test-helper.mjs')).href; // the fake gh's read-only `gh api` world (ASTF-175)
 const live = (o) => o.state !== 'recorded';
 /** D10: an op's envelope counts only once its launcher leader is gone (engine-attempts.mjs workerResult). */
 const leaderAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
@@ -101,6 +102,27 @@ const log = (e) => fs.appendFileSync(path.join(W, 'effects.jsonl'), JSON.stringi
 const [c1, c2] = a;
 log({ kind: 'gh:call', argv: a }); // ASTF-155: EVERY invocation, logged on entry (an out-of-scope call is visible)
 if (c1 === 'pr' && c2 === 'merge') { log({ kind: 'gh:merge', argv: a }); process.stderr.write('fake gh: merge is never expected here'); process.exit(1); }
+// ASTF-175: read-only \`gh api\` calls are answered by merge-ops.test-helper.mjs's fakeGh (as acceptance-single-task.test.mjs wires it) over a
+// world built per call from greenWorld with the LIVE head of the PR the call names (its number, or a head sha in the path), the base tip
+// (refs/heads/main) and their merge base, the stored PR number and this repository. Its CI is reported but EMPTY (no check run, no workflow
+// run: never green), so an Owner Merge validation settles for real (the owner's hand-off, never SHIPPED); \`pub.ci_green\` keeps greenWorld's CI
+if (c1 === 'api') {
+  const g = (args) => (spawnSync(${JSON.stringify(realGit)}, ['--git-dir', path.join(W, 'remote.git'), ...args], { encoding: 'utf8' }).stdout || '').trim();
+  const p = a[a.length - 1], prsNow = st.prs.map((x) => ({ ...x, live: g(['rev-parse', '--verify', '--quiet', 'refs/heads/' + x.headRefName]) }));
+  const n = /\\/pulls\\/(\\d+)/.exec(p), shas = p.match(/[0-9a-f]{40}/g) || [];
+  const pr = (n && prsNow.find((x) => x.number === Number(n[1]))) || prsNow.find((x) => x.live && shas.includes(x.live)) || prsNow[0];
+  const base = g(['rev-parse', 'refs/heads/main']), head = (pr && pr.live) || base, mb = g(['merge-base', base, head]);
+  import(${JSON.stringify(GH_HELPER_URL)}).then(({ greenWorld, fakeGh, HEAD, BASE, MB, REPO }) => {
+    let Wd = greenWorld({ ...(pub.ci_green ? {} : { check_runs: [], runs: [], jobs: {} }), ...(pub.gh_world || {}) }); // \`gh_world\`: world overrides (ASTF-175)
+    Wd = JSON.parse(JSON.stringify(Wd).split(HEAD).join(head).split(BASE).join(base).split(MB).join(mb).split(REPO).join('acme/widget'));
+    Wd.pr.number = pr ? pr.number : 0; Wd.pr.head.ref = pr ? pr.headRefName : 'none';
+    if (pr) { Wd.pr.state = pr.state === 'OPEN' ? 'open' : 'closed'; Wd.pr.merged = pr.state === 'MERGED'; Wd.pr.base.ref = pr.baseRefName || Wd.pr.base.ref; } // the stored PR's state and base
+    const lw = path.join(W, 'gh-api-world.' + process.pid + '.json'); fs.writeFileSync(lw, JSON.stringify(Wd));
+    const r = fakeGh(lw)(a); fs.rmSync(lw, { force: true }); fs.rmSync(lw + '.calls.jsonl', { force: true });
+    process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exitCode = r.status ?? 1;
+  });
+  return;
+}
 if (c1 !== 'pr') { process.stderr.write('fake gh: only pr list|create|edit'); process.exit(2); }
 const moveHead = (head) => { // a cooperating process fast-forwards the remote branch to an UNREVIEWED commit U
   // an explicit identity: commit-tree in the bare remote must not depend on the host's git config or identity auto-detection
@@ -362,6 +384,9 @@ test('Owner Merge + publication: adopt the SHIP commit, push it once (non-force)
   assert.deepEqual(J.blocked, {});
   const P = J.ship_ready.T1;
   assert.equal(P.merge, 'awaiting_owner_merge');
+  // ASTF-175: the validation really read the PR (no read failure) and holds the owner's hand-off for the one real cause: no CI reported
+  const fcodes = (P.validation?.failures ?? []).map((f) => f.code);
+  assert.ok(P.shipped === false && !fcodes.some((c) => /_unreadable$/.test(c)) && fcodes.some((c) => ['ci_not_green', 'required_check_missing'].includes(c)), `the PR was read; the missing CI is the cause: ${JSON.stringify(P.validation)}`);
   assert.equal(P.publication.commit, w.commit);
   assert.deepEqual(P.publication.pushed, { remote: 'origin', ref: 'refs/heads/feat/T1', oid: w.commit });
   assert.equal(P.publication.pr.number, 100);
@@ -1094,6 +1119,14 @@ function verdict(w, J, label) {
     assert.equal(J.ship_ready.T1.publication.pr.number, ghState(w.dir).prs[0].number, label);
     return 'published';
   }
+  // ASTF-175: a kill inside the merge validation leaves a published PR whose validation did not run (`nothing_ran`): that is the paced re-check
+  // wait (`ci_recovery`, provider_read_failed), no longer the owner's hand-off. The publication itself is complete and exactly once.
+  const pr = Object.values(J.ops).find((o) => o.op === 'pr');
+  if (!J.blocked.T1 && J.ci_recovery?.T1?.code === 'provider_read_failed' && pr?.state === 'recorded' && pr.result?.outcome === 'published') {
+    assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), w.commit, label);
+    assert.equal(ghState(w.dir).prs.length, 1, label);
+    return 'published';
+  }
   assert.equal(J.blocked.T1?.code, 'ambiguous_unresolved', `${label}: ${JSON.stringify(J.blocked.T1 ?? J.ship_ready.T1)}`);
   assert.equal(J.ops[J.blocked.T1.op_id].state, 'ambiguous', `${label}: the uncertain op is preserved, never replayed`);
   return 'ambiguous';
@@ -1760,6 +1793,29 @@ for (const [label, config, github] of [['named base (unpinned)', { base: 'main' 
   });
 }
 
+// ------------------------------------------------------------------------------------------------- ASTF-175: a failed read releases the slot
+
+test('ASTF-175: a failed provider read (the rules read fails), alone or BESIDE a CI run still in progress, is the parked re-read wait: with ONE slot, independent T2 is built while T1 still waits; never a hand-off', { skip: SKIP, timeout: 300000 }, async (t) => {
+  for (const running of [false, true]) {
+    const w = pubWorld(t, { keys: ['T1', 'T2'], slots: 1, pub: { gh_world: { fail: { 'repos/acme/widget/rules/branches/': true }, ...(running ? { runs: [{ id: 900, run_attempt: 1, status: 'in_progress' }] } : {}) } } });
+    let t2 = { state: 'waiting_owner', reason: 'owner_stop' };
+    const over = { readTicket: (x) => (x.key === 'T1' ? { state: 'ship_ready', reason: 'ship_ready' } : t2) };
+    const step = async () => { await waitLive(w.dir); const r = await tick(opts(w.dir), worldDeps(w.dir, over)); await waitLive(w.dir); return r; };
+    const ops = (k) => Object.values(journal(w.dir).ops).filter((o) => o.ticket === k).length;
+    await step();
+    t2 = { state: 'pending', reason: 'resumable' }; // T2 (independent) is ready from now on
+    let last = null;
+    for (let i = 0; i < 40 && ops('T2') === 0; i++) {
+      last = (await step()).out;
+      assert.equal(journal(w.dir).ship_ready.T1, undefined, `a failed read is never a hand-off: ${JSON.stringify(journal(w.dir).ship_ready.T1)}`);
+    }
+    assert.ok(ops('T2') > 0, `T2 took the slot T1's wait released (running: ${running}): ${JSON.stringify(last)}`);
+    assert.deepEqual([journal(w.dir).ship_ready.T1, journal(w.dir).ci_recovery?.T1?.code], [undefined, 'provider_read_failed'], JSON.stringify(journal(w.dir).ci_recovery));
+    const v = Object.values(journal(w.dir).ops).filter((o) => o.ticket === 'T1' && o.op === 'merge.validate' && o.state === 'recorded').at(-1);
+    assert.ok(['rules_unreadable', ...(running ? ['ci_runs_in_progress'] : [])].every((c) => v.result.failures.some((f) => f.code === c)), `the causes were present: ${JSON.stringify(v.result.failures)}`);
+  }
+});
+
 // ------------------------------------------------------------------------------------------------- ASTF-143: the slot until SHIPPED
 
 /**
@@ -1784,6 +1840,7 @@ async function slotUntilShipped(t, tk) {
       shipped = true;
       // this world's fake gh cannot show green CI, so the hand-off is recorded without SHIPPED (merge-ops.test.mjs covers SHIPPED)
       assert.deepEqual([rec.merge, rec.shipped], ['awaiting_owner_merge', false], `the Owner Merge hand-off record: ${JSON.stringify(rec.validation)}`);
+      assert.ok(!(rec.validation?.failures ?? []).some((f) => /_unreadable$/.test(f.code)) && rec.validation.failures.some((f) => ['ci_not_green', 'required_check_missing'].includes(f.code)), `the PR was read; no CI is the cause: ${JSON.stringify(rec.validation)}`);
       assert.ok(ops('T2') > 0, `the slot released by the record goes to ready T2 in the same tick: ${JSON.stringify(r.out)}`);
     } else {
       assert.deepEqual([r.out.slots.held_by, r.out.held?.T2, ops('T2')], [['T1'], 'held_slot', 0], `T1 publishes inside its slot; T2 waits: ${JSON.stringify(r.out)}`);

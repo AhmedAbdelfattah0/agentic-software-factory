@@ -321,7 +321,8 @@ test('D10 (d) the attempt, runner, carrier, sweep and supervisor paths carry no 
   assert.match(run, /armAttempt\(S, a, estimate,/, 'the estimate is recorded');
   assert.doesNotMatch(run, /setTimeout|killGroup|taskkill|timedOut/);
   const settle = body(attempts, 'export async function settle(');
-  assert.match(settle, /^E, a, \{ wait = 0, owned = false, bootEnded = false, afterStall = null \} = \{\}\)/, 'settle takes no timeout or deadline flag (afterStall is the supervisor\'s cancel declaration, not a limit)');
+  assert.match(settle, /^E, a, \{ wait = 0, owned = false, bootEnded = false \} = \{\}\)/, 'settle takes no timeout, deadline or stall flag');
+  assert.match(settle, /if \(!env && alive === true\) return 'live';/, 'ASTF-215: a live group is never ended for silence');
   assert.match(settle, /retireOrLeave\(S, a, E\.alive, 'exited', how, \(\) => completedValid\(E, a, env\)\)/);
   assert.doesNotMatch(settle, /timed_out|late_envelope|deadlineWins/);
   assert.match(settle, /workerResult\(a, how\)/, 'settle obtains the worker result only through workerResult');
@@ -354,6 +355,7 @@ test('D10 (d) the attempt, runner, carrier, sweep and supervisor paths carry no 
   assert.doesNotMatch(supSweep, /killGroup|process\.kill|timed_out: \{/); // `r.timed_out` is the bounded reconcile subprocess (infrastructure)
   assert.match(supSweep, /charged_ms: seen\.charged_ms, estimate_ms: rec\.limit_ms/);
   assert.doesNotMatch(sup, /process\.exit\(70\)/, 'no in-process tick bound');
+  assert.doesNotMatch(sup, /SIGSTOP|process\.kill\(|cancelStalled|after-stall/, 'ASTF-215: the supervisor never ends a live op for silence');
 
   assert.doesNotMatch(body(src('fast-checks.mjs'), 'function runOne('), /setTimeout/);
   for (const f of SOURCES) {

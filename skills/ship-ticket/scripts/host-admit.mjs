@@ -14,7 +14,7 @@
  *     stderr; the command's stdout/stderr are inherited and its exit code is mirrored. A HOLD (nothing started) also prints
  *     its line on stdout, so a caller that keeps only stdout can read the hold's `reason` (ASTF-185).
  *     ENGINE COMMANDS (`node .../run-engine.mjs <cmd> ...`): class, weight and run binding are DERIVED
- *     (engine-host-claim.mjs: drive = min(config.width, DAG nodes), gate red|prove|ship-ready = 1, the rest light), so
+ *     (engine-host-claim.mjs: drive = min(config.width, DAG nodes), no width = node count, gate red|prove|ship-ready = 1, the rest light), so
  *     --class/--weight are refused for them; the command finds its claim through AI_SKILLS_HOST_CLAIM_OP and the run-engine
  *     CLI entry refuses a heavy command of a config.hostClaimRequired run without one (host_claim_required).
  *     A standalone heavy suite: `run --class heavy -- npm test`.
@@ -51,7 +51,7 @@ export function parseRunArgs(argv) {
     const [k, v] = [flags[i], flags[i + 1]];
     if (v === undefined) return null;
     if (k === '--class' && out.cls === null && ['heavy', 'light'].includes(v)) out.cls = v;
-    else if (k === '--weight' && out.weight === null && /^[1-9]\d?$/.test(v)) out.weight = Number(v);
+    else if (k === '--weight' && out.weight === null && /^[1-9]\d*$/.test(v) && Number.isSafeInteger(Number(v))) out.weight = Number(v);
     else if (k === '--op-id' && out.opId === null) out.opId = v;
     else if (k === '--resource') { const m = /^(.+):(R|W)$/.exec(v); if (!m) return null; out.resources.push({ resource: m[1], mode: m[2] }); }
     else if (k === '--container-owner' && out.owner === null) out.owner = v;

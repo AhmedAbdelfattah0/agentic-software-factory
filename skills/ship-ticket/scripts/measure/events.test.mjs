@@ -922,6 +922,9 @@ test('T-C2 / T-C3 / T-C6: with every event kind added (and an events-only ticket
   // D9 (round 1): the second intended difference, shared with T-C1 (the split_session prescription was removed).
   const { withoutSplitSession } = await import('../legacy-golden.capture.test-helper.mjs');
   assert.ok(withoutSplitSession(expected) > 0, 'the base capture fired split_session (the transform is not vacuous)');
+  // ASTF-215 (BRD 12.8): the third intended difference, shared with T-C1 (brief_too_weak fires above two REVIEW repairs)
+  const { withBriefTooWeakAboveTwo } = await import('../legacy-golden.capture.test-helper.mjs');
+  assert.ok(withBriefTooWeakAboveTwo(expected) > 0, 'the base capture fired brief_too_weak (the transform is not vacuous)');
   assert.equal(JSON.stringify(got, null, 1), JSON.stringify(expected, null, 1));
   // The control: the injected rows really reach the CLIs and would move the legacy figures if they were not stripped.
   const rows = injected.T1.flatMap((r) => (typeof r === 'string' ? r.split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [r])).filter((r) => r.run_id === 'run-1');

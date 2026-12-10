@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-// FR-4a wording pins for the two-cycle review limit in references/review.md.
+// FR-4a wording pins for the two-cycle review limit in references/review.md (per finding and approach since ASTF-215).
 // Kept apart from review-wording.test.mjs, which another unit owns.
 const text = readFileSync(fileURLToPath(new URL('../references/review.md', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
 const flat = (s) => s.replace(/\s+/g, ' ');
@@ -23,17 +23,19 @@ test('a cycle is counted per implementation revision, not per reviewer', () => {
 
 test('cycle 1 yields ONE consolidated repair plan; cycle 2 is an independent review of the repair', () => {
   assert.ok(section.includes('one consolidated repair plan'));
-  assert.ok(section.includes('independent review of the consolidated repair'));
+  assert.ok(section.includes('independent review of each consolidated repair'));
 });
 
-test('a qualifying Major or Blocker after cycle 2 stops automatic repair and opens a Root-Cause / Architecture Assessment', () => {
-  assert.ok(section.includes('qualifying Major or Blocker'));
-  assert.ok(section.includes('STOP automatic repair'));
+test('ASTF-215: the third occurrence of a finding stops automatic repair of that approach and opens a Root-Cause / Architecture Assessment', () => {
+  assert.ok(section.includes('At the third occurrence STOP automatic repair of that approach'));
+  assert.ok(section.includes('`rca_required`'));
   assert.ok(section.includes('Root-Cause / Architecture Assessment'));
 });
 
-test('no third repair cycle in one review execution; the Factory resumes on progress and the owner decides when none is made', () => {
-  assert.ok(section.includes('There is no third repair cycle inside one review execution'));
+test('ASTF-215: a failed confirmation opens the next repair inside the execution; the Factory resumes on progress and the owner decides when none is made', () => {
+  assert.ok(section.includes('A confirmation FAIL opens the next finding-bound repair over the original write set'));
+  assert.ok(section.includes('A failed confirmation is not terminal while its findings have failed fewer than three times'));
+  assert.ok(!section.includes('There is no third repair cycle inside one review execution'));
   assert.ok(section.includes('the Factory resumes on its own'));
   assert.ok(section.includes('Owner approval is required when two consecutive rounds show no progress'));
   assert.ok(section.includes('a revised plan returns to the owner'));
@@ -50,14 +52,16 @@ test('a provider refusal is recorded as provider_refused and the brief is never 
   assert.ok(section.includes('Never reword, split or re-scope a brief to pass a provider safeguard'));
 });
 
-test('at most two cycles per implementation attempt, in force from 2026-11-23', () => {
-  assert.ok(section.includes('at most two cycles per implementation attempt'));
+test('ASTF-215: the limit is per finding and approach, not a count of cycles; in force from 2026-11-23', () => {
+  assert.ok(section.includes('The limit is per finding and approach (BRD 12.8), never a count of cycles per execution'));
+  assert.ok(!section.includes('at most two cycles per implementation attempt'));
   assert.ok(section.includes('In force from 2026-11-23'));
 });
 
-test('cycle 2 is the targeted confirmation, not a new full review or any number of repair batches', () => {
-  assert.ok(section.includes('the targeted confirmation above, the independent review of the consolidated repair'));
-  assert.ok(section.includes('It is not a new full review, and it does not allow any number of repair batches'));
+test('ASTF-215: each repair gets its own targeted confirmation, never a new full review, by a reviewer that built nothing', () => {
+  assert.ok(section.includes('the targeted confirmation above, the independent review of each consolidated repair'));
+  assert.ok(section.includes('It is not a new full review'));
+  assert.ok(section.includes('each repair gets its own targeted confirmation, by a reviewer that built nothing, on the candidate that repair produced'));
 });
 
 test('an implementation attempt is never reset by a commit or new head', () => {
@@ -74,7 +78,8 @@ test('a same-class failed confirmation, even a Minor or a failed check, counts a
 
 test('manual versus engine enforcement is stated and no non-existent check is promised', () => {
   assert.ok(section.includes('**Manual versus engine today.**'));
-  for (const c of ['`round_limit`', '`confirmation_spent`', '`retry_unauthorized`']) assert.ok(section.includes(c), c);
+  for (const c of ['`chain_broken`', '`rca_required`', '`retry_unauthorized`']) assert.ok(section.includes(c), c);
+  assert.ok(section.includes('ASTF-215 retired `round_limit` and `confirmation_spent`'));
   assert.ok(section.includes('Until FR-4c, writing the assessment'));
   assert.ok(section.includes('nothing checks that the assessment file exists'));
   assert.ok(!section.includes('The engine checks that the assessment exists'));

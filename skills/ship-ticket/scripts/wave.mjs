@@ -9,7 +9,7 @@
  * are later units), and imports no engine/gate/carrier module: the CLI reads state only through `run-engine.mjs status`.
  *
  * MANIFEST `.specs/plans/<WAVE-ID>.wave.json`, schema `ship-ticket-wave-v2` (or `-v1`, Manual only: ASTF-154), closed keys:
- *   { schema, wave_id, endpoint:'SHIP_READY', release_mode?:'manual', heavy_slots:1..32 (agreed slots), merge_strategy?, width_reason?,
+ *   { schema, wave_id, endpoint:'SHIP_READY', release_mode?:'manual', heavy_slots:positive integer (agreed slots), merge_strategy?, width_reason?,
  *     tickets:[{ key, plan, run_id, worktree, branch, deps[], dep_mode:'merged', resources[],
  *                priority?:uint (higher first, default 0), owns?:[repo-relative path], owner_required?:boolean, wave?:label,
  *                dag?:path (ASTF-144: the bound DAG file the supervisor passes to the engine's own `init`, which refuses an unapproved or unbound one),
@@ -104,8 +104,6 @@ export const WIDTH_REASON_MAX = 500;
 export const DEP_MODES = Object.freeze(['merged']);
 /** ASTF-143 (PO 2026-12-03): accepted by the closed schema only so validation names it (`wave_dep_mode_retired`), never run. */
 export const RETIRED_DEP_MODES = Object.freeze(['ship_ready']);
-/** The agreed slots of a wave: the same 1..32 range as `config.width` (ASTF-129: no host-derived heavy-slot ceiling). */
-export const HEAVY_SLOTS_MAX = 32;
 /** PINNED: an eligible node passed over for this many admission rounds is promoted ahead of every priority (WA-15). */
 export const STARVATION_BOUND = 4;
 export const RESOURCE_PREFIXES = Object.freeze(['port:', 'db:', 'cache:', 'docker:', 'fixture:', 'generator:', 'lock:']);
@@ -240,7 +238,6 @@ export function validateManifest(m) {
   if (m.width_reason !== undefined && !safeReason(m.width_reason)) add('wave_width_reason_invalid', `width_reason must be one line of 1..${WIDTH_REASON_MAX} characters`);
   for (const p of routeProblems(m.review_routes)) add('wave_review_routes_invalid', p);
   for (const p of deploymentProblems(m)) add('wave_deployment_invalid', p);
-  if (m.heavy_slots > HEAVY_SLOTS_MAX) add('wave_heavy_slots_invalid', `heavy_slots must be 1..${HEAVY_SLOTS_MAX}`);
   if (m.tickets.length === 0) add('wave_empty', 'a wave needs at least one ticket');
   const keys = new Set(), dupKeys = new Set();
   for (const t of m.tickets) { if (keys.has(t.key)) dupKeys.add(t.key); keys.add(t.key); }
@@ -277,7 +274,7 @@ export function validateManifest(m) {
   if (cycle) add('wave_cycle', `dependency cycle: ${cycle.join(' -> ')}`);
   return { ok: problems.length === 0, problems };
 }
-export const MANIFEST_CODES = Object.freeze(['wave_manifest_crlf', 'wave_manifest_unreadable', 'wave_schema_invalid', 'wave_id_invalid', 'release_mode_unsupported', 'wave_heavy_slots_invalid',
+export const MANIFEST_CODES = Object.freeze(['wave_manifest_crlf', 'wave_manifest_unreadable', 'wave_schema_invalid', 'wave_id_invalid', 'release_mode_unsupported',
   'wave_empty', 'wave_ticket_duplicate', 'wave_key_invalid', 'wave_run_id_invalid', 'wave_path_unsafe', 'wave_branch_invalid', 'wave_resource_invalid', 'wave_dep_duplicate',
   'wave_cycle', 'wave_dep_unknown', 'wave_stack_unsupported', 'wave_merge_strategy_invalid', 'wave_width_reason_invalid', 'wave_review_routes_invalid', 'wave_deployment_invalid', 'wave_merge_class_invalid',
   'wave_publication_invalid', 'wave_delivery_reapproval', 'wave_label_invalid', 'wave_dep_mode_retired']);
@@ -395,6 +392,21 @@ export function checkBinding(manifest, digest, plans, { unlisted = {}, now, fact
 
 // ---- per-ticket state from the engine status (read-only) ----------------------------------------------------------------
 const FAILED_CODES = new Set(['node_failed', 'repair_failed']);
+/**
+ * ASTF-216 (BRD 7.3, 7.4, 21.5, 21.6): the judgment codes the judgment-code table (execution-harness.md "Who takes a judgment point")
+ * sends to the OWNER, plus the binding check's codes (engine-accepted.mjs BINDING, verifyBinding: an approval or security change of
+ * the approved plan) and `retry_unauthorized` (an untrusted RETRY line, like `authority_untrusted`). A security refusal the table does
+ * not list as the Factory's is the owner's too (`ownerJudgment`). Every other judgment code is the Factory's: its ticket is stepped.
+ * Private (a Set cannot be frozen): `ownerJudgment` is the only reader.
+ */
+const OWNER_JUDGMENTS = new Set(['deviation_outside_objective', 'objective_mismatch', 'actor_untrusted', 'deviation_path_protected',
+  'deviation_unsupported', 'stale_candidate', 'repair_unauthorized', 'retry_unauthorized', 'run_mismatch', 'approval_mismatch', 'dag_mismatch',
+  'authority_untrusted', 'run_state_malformed', 'security_policy_required', 'security_reapproval', 'stage_policy_mismatch', 'security_no_progress',
+  'host_claims_state_missing', 'addendum_conflict', 'plan_block_missing', 'plan_block_invalid', 'adopt_red_missing', 'adopt_red_unverified', 'billing_unverified']);
+/** The security codes the table gives the Factory (ASTF-134, ASTF-165); any other `security_*` code is a security refusal: the owner's. */
+const FACTORY_SECURITY = new Set(['security_rows_missing', 'security_rows_unbacked', 'security_omission_open', 'security_unjudged', 'security_check_missing', 'security_check_unproven']);
+/** Whether a judgment code is the owner's (a code that is not a string is never taken for the Factory's). */
+export const ownerJudgment = (code) => typeof code !== 'string' || OWNER_JUDGMENTS.has(code) || (code.startsWith('security_') && !FACTORY_SECURITY.has(code));
 const RUNNING_NODE = new Set(['running', 'launching', 'launched']);
 
 /**
@@ -422,17 +434,27 @@ export function deriveTicketState({ status = null, statusError = null, shipReady
   const withLive = (r) => (live ? { ...r, work_live: true } : r);
   // ASTF-133: a run stopped only by nodes whose builders asked for exact paths (status.deviation_requests) is resumable: the supervisor
   // records the factory deviation (stepTicket) instead of parking it as failed
+  // ASTF-216 (E5): an owner stop the status names (an owner-class judgment, an untrusted authority line, a human next action) is checked
+  // BEFORE every resumable shortcut below: none of them steps a ticket past it
+  // ASTF-216 (E2): a REAPPROVAL latch whose whole basis is out-of-plan paths is the Factory's deviation request (engine-deviation.mjs deviationRequests)
+  const latchAsked = Array.isArray(status.deviation_requests) && status.deviation_requests.some((q) => q?.cause === 'out_of_plan_path');
+  const ownerStop = codes.some((c) => ownerJudgment(c) && !(c === 'security_reapproval' && latchAsked)) || (Array.isArray(status.authority_untrusted) && status.authority_untrusted.length > 0) || status.next_action?.owner === 'human';
   const asked = new Set((Array.isArray(status.deviation_requests) ? status.deviation_requests : []).map((q) => q?.node).filter((x) => typeof x === 'string'));
-  if (asked.size && status.judgments.every((j) => asked.has(j?.node))) return withLive({ state: 'pending', reason: 'deviation_requested' });
+  if (!ownerStop && asked.size && status.judgments.every((j) => asked.has(j?.node))) return withLive({ state: 'pending', reason: 'deviation_requested' });
   // ASTF-203: a run stopped only by unit checks that failed on their still-bound work (the nodes failed by that check alone) is resumable:
   // the supervisor records the factory correction (stepTicket unitCheckStep) instead of parking it as failed
   const checked = new Set(status.judgments.filter((j) => j?.code === 'unit_check_failed' && status.units?.[j.node]?.state === 'failed').map((j) => j.node));
   const members = new Set([...checked].flatMap((u) => (Array.isArray(status.units[u].nodes) ? status.units[u].nodes : [])));
-  if (status.judgments.some((j) => j?.code === 'node_failed') && status.judgments.every((j) => (j?.code === 'unit_check_failed' && checked.has(j.node)) || (j?.code === 'node_failed' && members.has(j.node))))
+  if (!ownerStop && status.judgments.some((j) => j?.code === 'node_failed') && status.judgments.every((j) => (j?.code === 'unit_check_failed' && checked.has(j.node)) || (j?.code === 'node_failed' && members.has(j.node))))
     return withLive({ state: 'pending', reason: 'unit_check_failed' });
+  // ASTF-210/216 (BRD 17.3, 17.4, 21.5, 21.6): a run stopped only by Factory-class judgments (no owner-class code among them) is
+  // resumable: the supervisor steps it (re-arms a failed node while its retries make progress, stepTicket rearmStep; a code no step
+  // consumes is parked, recomputed every tick) instead of parking the ticket for the owner
+  // (E5: never past an owner stop, ownerStop above)
+  if (codes.length && !ownerStop) return withLive({ state: 'pending', reason: codes[0] });
   const failed = codes.find((c) => FAILED_CODES.has(c));
   if (failed) return withLive({ state: 'failed', reason: failed });
-  if (codes.length) return withLive({ state: 'waiting_owner', reason: codes[0] });
+  if (codes.length) return withLive({ state: 'waiting_owner', reason: codes.find(ownerJudgment) ?? codes[0] });
   if (status.next_action?.owner === 'human') return withLive({ state: 'waiting_owner', reason: String(status.next_action.code ?? 'owner_action') });
   if (Array.isArray(status.authority_untrusted) && status.authority_untrusted.length) return withLive({ state: 'waiting_owner', reason: 'authority_untrusted' });
   if (shipReady === 'unverified') return withLive({ state: 'corrupt', reason: 'ship_ready_unverified' });

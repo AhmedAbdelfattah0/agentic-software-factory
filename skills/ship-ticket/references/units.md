@@ -66,7 +66,7 @@ also not through unit-less nodes.
   unit's nodes; the unit's nodes return to `done` unchanged, the failed evidence stays bound, and
   `unit_check_failed` is not reported while that work is owed; the drive runs it and re-checks the
   changed unit. A correction that changes nothing the check can re-run leaves `unit_check_failed` standing (no second correction of the same
-  evidence); the same failing checks after 2 + (the unit's nodes) corrections stop the ticket (`unit_correction_no_progress`). After the freeze the nodes stay `done`
+  evidence); the same failing checks after 2 + (the unit's nodes) corrections park the ticket (`unit_correction_no_progress`). After the freeze the nodes stay `done`
   and `unit_check_failed` stands (a hand edit is `post_freeze_drift`): the next original review
   (a RETRY) that FAILs with findings to fix is accepted past the failed unit and the units that
   wait behind it, and its finding-bound repair changes the bound work, which the drive re-checks
@@ -143,7 +143,7 @@ also not through unit-less nodes.
   (its evidence went stale, even if the bytes were later restored) is refused `unit_review_open`,
   and a fresh original review of the unit is then accepted. The records are
   (`UNIT_REVIEW_CYCLE` with kind `unit_rereview|unit_repair|unit_confirmation` and its trigger:
-  stale evidence and its invalidation causes, the owner RETRY, the fixed findings, the repair).
+  stale evidence and its invalidation causes, the RETRY, the fixed findings, the repair).
   `gate review` (original and confirmation) and `gate ship-ready` refuse `unit_reviews_missing`
   until every unit has a current PASS (and `gate review` the two Wave 3 refusals below). The `drive` outcome `done` does not cover pending unit
   reviews; `status.unit_reviews_pending` is authoritative. The carrier's REPAIR authorization also
@@ -226,7 +226,7 @@ When the approved DAG splits the ticket into units and sets `config.unitReview: 
 per-unit independent review is the main code inspection. **Unit reviews do not
 replace the final review.** The final review in [review.md](review.md) is still mandatory on
 the exact assembled candidate, with the same Opus primary, the mandatory second
-opinion and the same repair and confirmation policy; a RETRY of the final review follows the judgment table in [execution-harness.md](execution-harness.md), and a unit's own RETRY stays with the owner (unit RETRY = owner). Only its scope
+opinion and the same repair and confirmation policy; a RETRY of the final review follows the judgment table in [execution-harness.md](execution-harness.md), and a unit's own RETRY takes an owner or factory line (ASTF-133). Only its scope
 changes: it is risk-focused and consumes the verified unit evidence (Final review
 on unit evidence, below). The engine never dispatches a
 reviewer: the orchestrator relays each unit review, and the engine validates and
@@ -328,7 +328,7 @@ When unit reviews exist (`config.unitReview`), the final review in [review.md](r
 mandatory and runs on the exact assembled candidate, with the same Opus primary,
 the mandatory second opinion (Codex; a fresh Fable session if it is unavailable
 or out of quota; if neither can run, stop and ask with `WAIT_FOR_USER`), and the same reconcile, one-repair, targeted-confirmation and
-RETRY policy: an owner RETRY applies to UNIT reviews and owner-reserved causes, while the final assembled review follows the Factory bounded-retry rule in the judgment table ([execution-harness.md](execution-harness.md)). Unit reviews do not replace it, and aggregated unit PASSes are
+RETRY policy: on a supervised run a terminal unit review is released by a factory corrective deviation (ASTF-216 E2), otherwise a unit's RETRY takes an owner or factory line (ASTF-133); owner-reserved causes stay with the owner, while the final assembled review follows the Factory bounded-retry rule in the judgment table ([execution-harness.md](execution-harness.md)). Unit reviews do not replace it, and aggregated unit PASSes are
 never accepted in its place.
 
 **Brief.** Give the final reviewers:

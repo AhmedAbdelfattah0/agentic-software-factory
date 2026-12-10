@@ -89,6 +89,19 @@ test('the sections come in the specified order and lint accepts the build', () =
   assert.deepEqual(result, { ok: true, problems: [], warnings: [] });
 });
 
+test('worker rules keep the shared-worktree and shared-service bans and no longer ban preparing the environment', () => {
+  const rules = build().split('## Worker rules')[1].split('## Report block')[0];
+  assert.match(rules, /Do not commit/);
+  assert.match(rules, /Never stop, reset or drop a service or data another ticket uses, and never touch production/);
+  assert.match(rules, /write outside your owned paths fails the node/);
+  assert.match(rules, /Run the tests you need/);
+  assert.match(rules, /switch branches/);
+  assert.match(rules, /approved integration contract/);
+  assert.doesNotMatch(rules, /install dependenc/i);
+  assert.doesNotMatch(rules, /formatter or generator/i);
+  assert.doesNotMatch(rules, /never the whole suite/i);
+});
+
 for (const name of REQUIRED_SECTIONS) {
   test(`lint fails and names the section when "${name}" is missing`, () => {
     const text = build();

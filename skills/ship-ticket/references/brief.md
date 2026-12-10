@@ -39,8 +39,7 @@ In this order: Task (the node's row from the plan's DAG table), Approved plan an
 (the node's `writes`), Forbidden paths (`othersOwned`, plus the rule that other workers are active and
 nothing outside ownership may be edited), Dependencies and reads, Exclusive resources, Required tests
 (`redSpecs`, `checks`, and the evidence kinds the node's risk labels require), Reuse inventory, Acceptance
-ids, Notes, Worker rules (no commit, no branch switch, no install, no whole-repository formatter, no
-contract change) and Report block.
+ids, Notes, Worker rules (no commit, no branch switch, no contract change, no stopping a service another ticket uses, never production) and Report block.
 
 The Report block is a fenced `ship-ticket-report` example with exactly the keys `tests`, `red_seen`,
 `blockers` and `needs_outside_ownership`; with `--t0` there is a fifth key `t0` (`{result, checks:[{name, result}]}`),
@@ -55,18 +54,17 @@ Put these in every brief's Notes, or point the worker here. They are first-pass 
   production files or 500 lines, 6 acceptance criteria, 1 new semantic mechanism, a contract and its
   calculation kept apart, output that stands alone. If your node is well past them, say so in the report
   (`blockers`); the DAG file is plan-bound; the engine's recorded deviations change what a run writes, never a worker.
-- **Reuse before implementation.** Before building generic infrastructure, evaluate the native API, an
+- **Prefer reuse before implementation.** Before building generic infrastructure, evaluate the native API, an
   in-repo module and a mature library, in that order. Custom code needs a one-line justification in the
   report and the Reuse inventory.
-- **Verify the invariant, not the instance.** When a defect class could recur (an escape, a path check, an
+- **Prefer verifying the invariant, not the instance.** When a defect class could recur (an escape, a path check, an
   ordering rule), write one generic test over all surfaces plus a mutation check that makes it fail, not a
   patch for the case a reviewer cited.
-- **Decode strictly.** Never decode on-disk names or git output lossily (no replacement characters); fail
-  on invalid bytes.
-- **Tests do not time.** No wall-clock assertions, no sleeps as synchronisation, no shared temp names, no
+- **Prefer strict decoding:** fail on invalid bytes rather than decoding lossily (no replacement characters) on-disk names or git output.
+- **Tests should not time (see `references/prove.md`).** Avoid wall-clock assertions, no sleeps as synchronisation, no shared temp names, no
   dependence on scheduler order: use injected clocks, barriers, readiness files written after the guarded
   state exists, and a unique temp directory per test. See `references/prove.md` (Test reliability and evidence).
-- **Run targeted checks while building** and leave the ticket's task-specific proof to final verification; the project's full suite is its CI's job, not the builder's.
+- **Run the checks you need while building**; the ticket's task-specific proof is final verification.
 - **Stay inside the plan, with judgment.** Do not add assertions, tests or files the plan does not call for,
   and do not widen scope speculatively. A test the work genuinely needs (acceptance, quality, security or
   VAPT) is added and reported with its reason; this never forbids necessary engineering initiative.
@@ -83,8 +81,8 @@ Put these in every brief's Notes, or point the worker here. They are first-pass 
 Record the base SHA at `init`; leave `config.base` as is. At BUILD start, before freeze
 and before SHIP run
 `node scripts/base-drift.mjs check --repo <R> --base <SHA> --target <ref> --dag <dag.json>`.
-Exit 1 (overlap): when the overlapping change is an earlier ticket of the same approved batch, in the approved merge order, rebase, re-run the affected gates and re-record the base SHA (Factory work, before the review freeze only; after an approved sibling merges, rebase BEFORE `init` so `init` records the new base). Any overlap with work OUTSIDE the batch (intended: conservative), or a rebase that introduces a material scope, security or contract conflict, is `WAIT_FOR_USER`; after the user accepts the move, re-record the base SHA.
-A base that moves after the review freeze changes the merge base and the engine refuses the old review (`review_base_moved`); that still needs an owner `RETRY` (known friction).
+Exit 1 (overlap): when the overlapping change is an earlier ticket of the same approved batch, in the approved merge order, rebase, re-run the affected gates and re-record the base SHA (Factory work, before the review freeze only; after an approved sibling merges, rebase BEFORE `init` so `init` records the new base). An overlap with work OUTSIDE the batch goes to the owner only when resolving it needs a change of the approved business objective; a contract or approach conflict from a rebase is a recorded technical deviation, not a stop. Re-record the base SHA after the move.
+A base that moves after the review freeze changes the merge base and the engine refuses the old review (`base_moved_local` / `base_moved_remote`); the Factory recovers it (rebase, then `RETRY`).
 Exit 3 (git or input failure): fix the input and rerun; not a user decision.
 
 ## Check a brief

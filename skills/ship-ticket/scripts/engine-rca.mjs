@@ -3,10 +3,10 @@
  * remedy it names, recorded by the engine (`gate rca`) and carried out through the existing repair queue and carrier.
  *
  *   - ONE RCA answers every finding owed one (third occurrence, or a confirmation that failed a second time). Machine checks only, on
- *     recorded facts: it states a cause, a remedy and its verification (three different statements); its evidence cites a failed record
- *     or the key of EACH finding it answers (a path is no evidence); its remedy adds at least one word of its own to every approach recorded
- *     for them and to every earlier remedy (a floor against restatement, nothing more); the paths it may change are contained in the approved
- *     writes. Whether the approach really changed is shown by the successor's review, which is told what the RCA promised, never by a similarity score.
+ *     recorded facts: it states a cause, a remedy and its verification; its evidence cites a failed record or the key of EACH finding it
+ *     answers (a path is no evidence); a repair approach is recorded for each of them; the paths it may change are contained in the approved
+ *     writes. Whether the approach really changed is judged by the successor's independent review, which is told what the RCA promised
+ *     (rca_verdict), never by a word comparison or a similarity score (ASTF-215 removed the wording floors).
  *   - The record is bound by a digest to ONE repair of kind `rca` (id `rca-<digest8>`, the existing S.repairs entry is the state:
  *     no other store), whose brief is written from the record. A finding whose earlier occurrences an RCA already answered
  *     (a repeat) is diagnosed by the strong tier (the supervisor routes its RCA agent there); its remedy is NOT routed to the review tier, because the model that builds
@@ -25,10 +25,6 @@ const text = (v) => typeof v === 'string' && v.trim().length > 0;
 const norm = (s) => String(s ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 const digestOf = (rca) => 'sha256:' + createHash('sha256').update(JSON.stringify(rca, Object.keys(rca).sort())).digest('hex');
 const SAFE_REL = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\0]+$/;
-const STOP = new Set(['a', 'an', 'the', 'to', 'of', 'in', 'on', 'and', 'or', 'it', 'is', 'for', 'by', 'at', 'with', 'then', 'instead']);
-const tokens = (s) => new Set(norm(s).split(' ').filter((w) => w && !STOP.has(w)));
-/** A remedy restates a recorded approach when it adds no word of its own to it (after normalization): the same repair in fewer or the same words is no change (BRD 12.10). A floor, never a judgment of meaning. */
-const restates = (remedy, approach) => { const x = tokens(remedy), y = tokens(approach); return x.size > 0 && [...x].every((w) => y.has(w)); };
 
 /** The generations of a run, oldest first. */
 const generationsOf = (S) => S?.succession?.generations ?? [];
@@ -49,7 +45,7 @@ export function rcaGate(E, input, candidate) {
   if (S.freeze && !successionOn(S)) return no('rca_needs_succession', ['the review froze the candidate and the run has no config.succession: the remedy could not be recorded as a generation']);
   const open = openRemedy(S);
   // a remedy that failed (the carrier, an infra failure, no change) is superseded by a new RCA that knows it failed, routed one tier up (BRD 12.12, 17.3)
-  if (open?.outside && S.judgments.some((j) => j.node === open.id)) return no('rca_remedy_outside', [`remedy ${open.id} wrote outside its approved paths (${open.outside.join(', ')}): an out-of-scope write is the owner's (the standing ownership judgment), never superseded`]);
+  if (open?.outside && S.judgments.some((j) => j.node === open.id)) return no('rca_remedy_outside', [`remedy ${open.id} wrote outside its approved paths (${open.outside.join(', ')}): a recorded deviation covers them first (the supervisor records it from status deviation_requests, ASTF-216), then a new RCA supersedes it`]);
   if (open && open.state !== 'failed') return no('rca_pending', [`remedy ${open.id} (${open.state}) is not yet consumed: one remedy at a time`]);
   // ONE RCA answers every finding now owed one (a partial RCA would leave the generation refused and no way to record the rest)
   const chosen = due;
@@ -61,7 +57,6 @@ export function rcaGate(E, input, candidate) {
   const paths = [...new Set((Array.isArray(input.paths) ? input.paths : []).map((p) => (typeof p === 'string' ? p.replace(/\/+$/, '') : p)))]; // one spelling: the carrier reads the stored path literally
   if (!paths.length || !paths.every((p) => typeof p === 'string' && SAFE_REL.test(p))) gaps.push('paths names the relative paths the remedy may change');
   if (gaps.length) return no('incomplete_contract', gaps);
-  if ([[input.cause, input.remedy], [input.remedy, input.verification], [input.cause, input.verification]].some(([a, b]) => norm(a) === norm(b))) return no('rca_not_substantive', ['the cause, the remedy and its verification must be three different statements']);
   // every finding this RCA answers is cited by the evidence (one finding's diagnosis never answers another's)
   // a finding is cited by its OWN key on a token boundary (rx-1:F1 is not rx-1:F10); a record id is shared by every finding that failed in it, so it cites only the unattributed identity
   const esc = (f) => f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -71,9 +66,10 @@ export function rcaGate(E, input, candidate) {
   // the approach the RCA must differ from is a RECORDED one: an RCA of findings whose repair approach was never recorded has nothing to be compared with
   const unrecorded = chosen.filter((k) => !k.approaches.length);
   if (unrecorded.length) return no('rca_not_substantive', [`no repair approach is recorded for ${unrecorded.map((k) => k.key).join(', ')}: the reconciliation rows of a fix finding record their planned repair in approach (BRD 12.8, 12.10)`]);
-  // a restatement is no change (BRD 12.10): the remedy differs from every approach recorded for these findings and every earlier remedy
+  // the approaches already tried, for the remedy's brief (do not repeat). ASTF-215 (G16): whether the remedy really is a changed approach
+  // (BRD 12.10) is judged by the independent reviewer of the generation that follows (gate.mjs rca_verdict: a review that finds the
+  // approach unchanged cannot PASS), never by comparing words here
   const before = new Set([...chosen.flatMap((k) => k.approaches), ...rcaRepairs(S).map((r) => r.rca?.remedy), ...generationsOf(S).map((g) => g.rca?.remedy)].filter(Boolean).map(norm));
-  if ([...before].some((b) => restates(input.remedy, b))) return no('rca_not_substantive', ['the remedy restates an approach already recorded for these findings or an earlier RCA\'s remedy: a changed approach is required (BRD 12.10)']);
   // the paths stay inside the approved scope: each is CONTAINED in a node's write or RED spec file (literally, as the carrier's ownership check and `succeed` read them); never a parent directory of one
   const roots = Object.values(S.nodes).flatMap((n) => [...(n.writes ?? []), ...(n.redSpecs ?? []).map((x) => (typeof x === 'string' ? x : x?.file)).filter(Boolean)]);
   const outside = paths.filter((p) => !under(p.replace(/\/$/, ''), roots));

@@ -85,8 +85,8 @@
  *     (<= 10 attempts); elsewhere it is thrown at once.
  *
  * Judgment codes (STATUS.judgments[].code): approval_mismatch, dag_mismatch, crash_with_writes,
- *   quiescence_unknown, post_freeze_drift, repair_outside_findings, repair_unauthorized,
- *   round_limit; review-2 additions are listed in run-engine-repair.test.mjs.
+ *   quiescence_unknown, post_freeze_drift, repair_outside_findings, repair_unauthorized
+ *   (round_limit retired by ASTF-215); review-2 additions are listed in run-engine-repair.test.mjs.
  *
  * State fields written by `gate` (engine reads them; only the labelled defensive test seeds them):
  *   freeze: null | { candidate, seq }                               REVIEW freeze
@@ -573,51 +573,24 @@ function stalledWorker(t, write = {}, config) {
 const attemptsOf = (fx) => JSON.parse(readFileSync(fx.stateFile(), 'utf8')).attempts;
 const groupGone = (pgid) => { try { process.kill(-pgid, 0); return false; } catch (e) { return e.code === 'ESRCH'; } };
 
-test('ASTF-148 a worker whose every signal stays silent for the quiet window is cancelled (no_progress), its locks released, then recovered once', { skip: POSIX_ONLY }, async (t) => {
-  const { fx, finishFlag } = stalledWorker(t);
+test('ASTF-215 (D10) a worker whose every signal stays silent far past the old quiet window is never signalled: it stays live and completes once', { skip: POSIX_ONLY }, async (t) => {
+  const { fx, finishFlag } = stalledWorker(t, { 'src/a.txt': 'partial' });
   await (await fx.engine()).init(fx.ctx());
   crashAt(fx, 'after-release');
   assert.ok(await waitUntil(() => fx.runs('a').length === 1, HANDSHAKE_BOUND_MS), 'released worker started');
   const pgid = attemptsOf(fx)[0].pgid;
   t.after(() => { try { process.kill(-pgid, 'SIGKILL'); } catch { /* gone */ } });
   let now = 1_000_000;
-  const over = { progressClock: () => now, stallQuietMs: 60_000, groupCpu: () => '0:00.10' };
-  assert.equal((await (await fx.engine()).resume(fx.ctx(over))).nodes.a.state, 'running', 'first observation: live');
-  now += 25_000; await (await fx.engine()).resume(fx.ctx(over));
-  now += 25_000;
-  assert.equal((await (await fx.engine()).resume(fx.ctx(over))).nodes.a.state, 'running', 'silent but inside the window: never cancelled');
-  now += 25_000; // the silence has now been observed for longer than the window
-  const r = await (await fx.engine()).resume(fx.ctx(over));
-  assert.equal(r.nodes.a.state, 'pending', 'cancelled and re-queued');
-  const [a1] = attemptsOf(fx);
-  assert.equal(a1.status, 'no_progress');
-  assert.equal(groupGone(pgid), true, 'its verified group is gone');
-  assert.deepEqual(JSON.parse(readFileSync(fx.stateFile(), 'utf8')).locks, {}, 'owned locks released');
+  const over = { progressClock: () => now, stallQuietMs: 1000, groupCpu: () => '0:00.10' }; // ignored seams: no quiet window exists any more
+  for (let i = 0; i < 8; i++) { now += 10 * 60_000; assert.equal((await (await fx.engine()).resume(fx.ctx(over))).nodes.a.state, 'running', `silent observation ${i}`); }
+  assert.equal(groupGone(pgid), false, 'never signalled for its silence');
+  assert.equal(attemptsOf(fx)[0].status, 'launched', 'no no_progress status, no judgment');
   writeFileSync(finishFlag, '');
+  assert.ok(await waitUntil(() => groupGone(pgid), HANDSHAKE_BOUND_MS), 'the worker ends by itself');
   const done = await (await fx.engine()).drive(fx.ctx(over));
-  assert.equal(done.nodes.a.state, 'done', 'recovered from the engine state, completed once');
-  assert.equal(done.nodes.a.retries, 1);
-  assert.equal(fx.runs('a').length, 2, 'the cancelled run and its one retry');
-});
-
-test('ASTF-148 a cancelled stall that had written is a judgment point like any dead writer: failed, never silently re-run', { skip: POSIX_ONLY }, async (t) => {
-  const { fx } = stalledWorker(t, { 'src/a.txt': 'partial' });
-  await (await fx.engine()).init(fx.ctx());
-  crashAt(fx, 'after-release');
-  assert.ok(await waitUntil(() => fx.runs('a').length === 1, HANDSHAKE_BOUND_MS), 'released worker started');
-  const pgid = attemptsOf(fx)[0].pgid;
-  t.after(() => { try { process.kill(-pgid, 'SIGKILL'); } catch { /* gone */ } });
-  let now = 1_000_000;
-  const over = { progressClock: () => now, stallQuietMs: 1000, groupCpu: () => '0:00.10' };
-  await (await fx.engine()).resume(fx.ctx(over));
-  for (let i = 0; i < 2; i++) { now += 400; await (await fx.engine()).resume(fx.ctx(over)); }
-  now += 400;
-  const r = await (await fx.engine()).resume(fx.ctx(over));
-  assert.equal(r.nodes.a.state, 'failed');
-  assert.equal(attemptsOf(fx)[0].status, 'no_progress');
-  assert.ok(codes(r).includes('crash_with_writes'));
-  assert.equal(groupGone(pgid), true);
-  assert.equal(fx.runs('a').length, 1, 'never re-run automatically');
+  assert.equal(done.nodes.a.state, 'done');
+  assert.equal(done.nodes.a.retries ?? 0, 0);
+  assert.equal(fx.runs('a').length, 1, 'completed once');
 });
 
 test('ASTF-148 a slow worker that makes progress (CPU time, or an owned path) is never cancelled, however long it takes', { skip: POSIX_ONLY }, async (t) => {
@@ -664,79 +637,26 @@ test('ASTF-148 an unreadable signal is never a stall, and a group that cannot be
   assert.equal((await (await fx.engine()).resume(fx.ctx(over({ groupCpu: () => '0:00.10' })))).nodes.a.state, 'running');
 });
 
-// ASTF-148 (BRD 17.4, 17.6): the supervisor cancelled the last drive as a confirmed stall and ended its whole tree (`drive --after-stall`): the worker it left
-// behind is that stall, counted against ITS node, and the retry is routed up by the existing routing, never the same tier again.
+// ASTF-215: the supervisor no longer cancels a drive; a worker group ended from outside (no envelope, no writes) is an ordinary abandoned attempt.
 const STRONG = 'claude-opus-5-5';
-async function leftByACancelledDrive(t, config) {
-  const { fx, finishFlag } = stalledWorker(t, {}, config);
+const stateOf = (fx) => JSON.parse(readFileSync(fx.stateFile(), 'utf8'));
+test('ASTF-215 a worker group ended from outside with no envelope and no writes is an ordinary abandoned attempt: re-run once on its own route, not counted, not escalated', { skip: POSIX_ONLY }, async (t) => {
+  const { fx, finishFlag } = stalledWorker(t, {}, { modelMap: { strong: STRONG } });
   await (await fx.engine()).init(fx.ctx());
   crashAt(fx, 'after-release');
   assert.ok(await waitUntil(() => fx.runs('a').length === 1, HANDSHAKE_BOUND_MS), 'released worker started');
   const pgid = attemptsOf(fx)[0].pgid;
   t.after(() => { try { process.kill(-pgid, 'SIGKILL'); } catch { /* gone */ } });
-  process.kill(-pgid, 'SIGKILL'); // the supervisor ended the tree
-  assert.ok(await waitUntil(() => groupGone(pgid), HANDSHAKE_BOUND_MS), 'the cancelled worker group is gone');
-  return { fx, finishFlag, pgid };
-}
-const stateOf = (fx) => JSON.parse(readFileSync(fx.stateFile(), 'utf8'));
-
-test('ASTF-148 after a supervisor-cancelled drive the leftover worker is a stall of its node: counted, its retry routed up to the strong tier, completed once', { skip: POSIX_ONLY }, async (t) => {
-  const { fx, finishFlag } = await leftByACancelledDrive(t, { modelMap: { strong: STRONG } });
+  process.kill(-pgid, 'SIGKILL');
+  assert.ok(await waitUntil(() => groupGone(pgid), HANDSHAKE_BOUND_MS), 'the worker group is gone');
   writeFileSync(finishFlag, '');
-  const r = await (await fx.engine()).drive(fx.ctx({ afterStall: new Set([attemptsOf(fx)[0].attempt_id]) }));
-  assert.equal(r.nodes.a.state, 'done');
-  assert.equal(r.nodes.a.retries, 1);
-  const S = stateOf(fx);
-  assert.equal(S.nodes.a.stalls, 1, 'counted against its own node');
-  assert.deepEqual(S.attempts.map((a) => a.status).slice(0, 1), ['no_progress']);
-  assert.notEqual(S.attempts[0].model, STRONG, 'the first attempt ran on the node\'s own route');
-  assert.equal(S.attempts[1].model, STRONG, 'the retry is routed up, not the same tier again');
-});
-
-test('ASTF-148 a node whose ordinary retry an earlier provider error spent still gets the escalated retry for its FIRST stall (BRD 17.6)', { skip: POSIX_ONLY }, async (t) => {
-  const { fx, finishFlag } = await leftByACancelledDrive(t, { modelMap: { strong: STRONG } });
-  const S0 = stateOf(fx); S0.nodes.a.retries = 1; writeFileSync(fx.stateFile(), JSON.stringify(S0)); // the one ordinary retry is already used
-  writeFileSync(finishFlag, '');
-  const r = await (await fx.engine()).drive(fx.ctx({ afterStall: new Set([attemptsOf(fx)[0].attempt_id]) }));
-  assert.equal(r.nodes.a.state, 'done', 'not failed while a stronger model is available');
-  assert.equal(stateOf(fx).attempts[1].model, STRONG);
-});
-
-test('ASTF-148 the same leftover worker NOT named by the supervisor\'s cancel declaration is an ordinary abandoned attempt: not counted, not escalated', { skip: POSIX_ONLY }, async (t) => {
-  const { fx, finishFlag } = await leftByACancelledDrive(t, { modelMap: { strong: STRONG } });
-  writeFileSync(finishFlag, '');
-  const r = await (await fx.engine()).drive(fx.ctx({ afterStall: new Set(['att-some-other-attempt']) })); // a declaration naming other attempts blames nothing here
+  const r = await (await fx.engine()).drive(fx.ctx());
   assert.equal(r.nodes.a.state, 'done');
   assert.equal(r.nodes.a.retries ?? 0, 0);
   const S = stateOf(fx);
   assert.equal(S.nodes.a.stalls ?? 0, 0);
+  assert.equal(S.attempts[0].status, 'abandoned');
   assert.equal(S.attempts[1].model, S.attempts[0].model, 'same route');
-});
-
-test('ASTF-148 with no stronger route to resolve, the stalled node\'s retry runs on its own route and the unavailable escalation is recorded', { skip: POSIX_ONLY }, async (t) => {
-  const { fx, finishFlag } = await leftByACancelledDrive(t); // modelMap {}: no strong model to route up to
-  writeFileSync(finishFlag, '');
-  const r = await (await fx.engine()).drive(fx.ctx({ afterStall: new Set([attemptsOf(fx)[0].attempt_id]) }));
-  assert.equal(r.nodes.a.state, 'done', 'never failed for want of a stronger model');
-  assert.equal(r.nodes.a.retries, 1);
-  assert.match(readFileSync(fx.stateFile(), 'utf8'), /ESCALATION_UNAVAILABLE/);
-});
-
-test('ASTF-148 a node whose retry on the stronger tier stalls too FAILS visibly (node_failed), the existing retry cap: never an endless cancel and relaunch', { skip: POSIX_ONLY }, async (t) => {
-  const { fx } = await leftByACancelledDrive(t, { modelMap: { strong: STRONG } });
-  const hooks = { async boundary(name) { if (name === 'after-release') throw new Error('stop after the retry is released'); } };
-  await assert.rejects((await fx.engine()).drive(fx.ctx({ afterStall: new Set([attemptsOf(fx)[0].attempt_id]), hooks })), /stop after the retry is released/);
-  const retry = attemptsOf(fx).at(-1);
-  assert.equal(retry.model, STRONG);
-  t.after(() => { try { process.kill(-retry.pgid, 'SIGKILL'); } catch { /* gone */ } });
-  assert.ok(await waitUntil(() => fx.runs('a').length === 2, HANDSHAKE_BOUND_MS), 'the retried worker started'); // else the kill can beat its start record
-  process.kill(-retry.pgid, 'SIGKILL'); // the supervisor ended the retry's tree as well
-  assert.ok(await waitUntil(() => groupGone(retry.pgid), HANDSHAKE_BOUND_MS));
-  const r = await (await fx.engine()).drive(fx.ctx({ afterStall: new Set([retry.attempt_id]) }));
-  assert.equal(r.nodes.a.state, 'failed');
-  assert.equal(stateOf(fx).nodes.a.stalls, 2);
-  assert.ok(codes(r).includes('node_failed'), 'a visible judgment, with the cause');
-  assert.equal(fx.runs('a').length, 2, 'no third run');
 });
 
 test('AC4 a provider error with proven quiescence and no writes retries once, then fails', { skip: POSIX_ONLY }, async (t) => {
@@ -850,7 +770,7 @@ test('a PASS review opens no REPAIR, even when the run log has a REVIEW start', 
  * purpose: the supported path (gate review -> repair) is covered end to end by R9 in
  * run-engine-repair.test.mjs, and these prove `authorize` still fails closed on anything else.
  */
-test('defensive: a legacy record, a spent REVIEW repair and a removed PROVE-kind repair are refused before any spawn', async (t) => {
+test('defensive: a legacy record and a removed PROVE-kind repair are refused before any spawn; a REVIEW repair is never refused by its round count (ASTF-215)', async (t) => {
   const seeded = async (chain, rounds, repairs) => {
     const fx = fixture(t, { nodes: STAGED, behaviour: STAGED_BEHAVIOUR });
     await (await fx.engine()).init(fx.ctx());
@@ -867,8 +787,10 @@ test('defensive: a legacy record, a spent REVIEW repair and a removed PROVE-kind
   assert.ok(codes(legacy.r).includes('repair_unauthorized'), JSON.stringify(legacy.r.judgments));
   const canonical = [{ review_execution: 'review-1', kind: 'original', outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', paths: ['src/a.txt'] }], write_set: ['src/a.txt'] }];
   const spent = await seeded(canonical, { prove_repair_batches: 0, review_repairs: { 'review-1': 1 } }, review);
-  assert.ok(codes(spent.r).includes('round_limit'));
-  assert.equal(spent.r.rounds.review_repairs['review-1'], 1, 'counters are never reset');
+  // ASTF-215: no count refuses a repair the canonical FAIL record authorizes: it passes authorization and waits only on the freeze binding
+  // (this seeded run froze no candidate), the check every review repair keeps
+  assert.deepEqual(codes(spent.r), ['post_freeze_drift'], JSON.stringify(spent.r.judgments)); // ASTF-215: no count refuses a repair the canonical FAIL record authorizes
+  assert.ok(spent.r.rounds.review_repairs['review-1'] >= 1, 'counters are never reset (telemetry)');
   const prove = await seeded([], { prove_repair_batches: 2, review_repairs: {} },
     (pf) => [{ id: 'repair-1', kind: 'prove', writes: ['src/a.txt'], promptFile: pf, state: 'pending' }]);
   assert.ok(codes(prove.r).includes('repair_unauthorized'), JSON.stringify(prove.r.judgments));

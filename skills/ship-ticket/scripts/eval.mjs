@@ -206,7 +206,8 @@ function reviewRounds(run) {
   });
 }
 
-const CYCLE_LIMIT = 2;
+/** ASTF-215 (BRD 12.8): an original plus two targeted confirmations (two repair rounds of one finding) is within policy; more is flagged (telemetry only). */
+const CYCLE_LIMIT = 3;
 const CYCLE_KINDS = new Set(['original', 'confirmation']);
 const gapOf = (a, b) => (Number.isFinite(a) && Number.isFinite(b) && b >= a ? b - a : UNKNOWN);
 
@@ -248,17 +249,22 @@ function reviewCycles(state, chain, rounds) {
     const lastRecord = a.records.at(-1);
     const lastCycle = cycles.at(-1);
     const rx = lastRecord?.review_execution;
-    const failedRepair = stateRepairs.some((r) => r?.kind === 'review' && r.review_execution === rx && r.state === 'failed') || judgments.some((j) => j?.code === 'repair_failed' && j.node === `repair-${rx}`);
+    // ASTF-215: the repairs of rx are repair-<rx> and repair-<rx>-<n>; round_limit is read only from runs recorded before it was retired
+    const ofRx = (node) => typeof node === 'string' && (node === `repair-${rx}` || (node.startsWith(`repair-${rx}-`) && /^[0-9]+$/.test(node.slice(`repair-${rx}-`.length))));
+    const failedRepair = stateRepairs.some((r) => r?.kind === 'review' && r.review_execution === rx && r.state === 'failed') || judgments.some((j) => j?.code === 'repair_failed' && ofRx(j.node));
+    const repairOpen = stateRepairs.some((r) => r?.kind === 'review' && r.review_execution === rx && ['pending', 'running', 'intent'].includes(r.state));
     let terminal = UNKNOWN;
     if (!lastRecord) terminal = UNKNOWN;
-    else if (lastRecord.kind === 'repair') terminal = judgments.some((j) => j?.code === 'round_limit' && j.node === `repair-${rx}`) ? 'round_limit' : 'awaiting_confirmation';
+    else if (lastRecord.kind === 'repair') terminal = judgments.some((j) => j?.code === 'round_limit' && ofRx(j.node)) ? 'round_limit' : 'awaiting_confirmation';
     else if (lastCycle?.outcome === 'PASS') terminal = 'pass';
     else if (lastCycle?.outcome === 'FAIL') {
-      if (lastCycle.kind === 'confirmation') terminal = 'confirmation_fail';
+      if (lastCycle.kind === 'confirmation') terminal = Array.isArray(lastRecord.rca_required) && lastRecord.rca_required.length ? 'rca_required'
+        : lastRecord.repair_opened ? (failedRepair ? 'repair_failed' : repairOpen ? 'repair_open' : UNKNOWN) : 'confirmation_fail';
       else if (lastCycle.overflow === true) terminal = 'overflow';
-      else if (judgments.some((j) => j?.code === 'round_limit' && j.node === `repair-${rx}`)) terminal = 'round_limit';
+      else if (Array.isArray(lastRecord.rca_required) && lastRecord.rca_required.length) terminal = 'rca_required';
+      else if (judgments.some((j) => j?.code === 'round_limit' && ofRx(j.node))) terminal = 'round_limit';
       else if (failedRepair) terminal = 'repair_failed';
-      else if (stateRepairs.some((r) => r?.kind === 'review' && r.review_execution === rx && ['pending', 'running', 'intent'].includes(r.state))) terminal = 'repair_open';
+      else if (repairOpen) terminal = 'repair_open';
       else terminal = Array.isArray(lastRecord.fix_findings) && lastRecord.fix_findings.length === 0 ? 'fail_no_repair' : UNKNOWN;
     }
     // Time between cycles, only where the run log carries closed round intervals (never invented).
@@ -390,8 +396,9 @@ export function suggest(metrics, raw = {}) {
     out.push({ rule: 'parity_probe_first', message: 'Review took more than 1.2x the build on a UI ticket: run the parity probe first.',
       evidence: { review_to_build_ratio: metrics.review_to_build_ratio } });
   }
-  if (known(metrics.review_repairs) && metrics.review_repairs > 1) {
-    out.push({ rule: 'brief_too_weak', message: 'More than one REVIEW repair was needed: the brief was too weak.',
+  // ASTF-215 (BRD 12.8): two repair rounds of a finding are within policy; a third repair means the repairs did not hold
+  if (known(metrics.review_repairs) && metrics.review_repairs > 2) {
+    out.push({ rule: 'brief_too_weak', message: 'More than two REVIEW repairs were needed (BRD 12.8 allows two per finding and approach): the brief was too weak.',
       evidence: { review_repairs: metrics.review_repairs } });
   }
   return out;

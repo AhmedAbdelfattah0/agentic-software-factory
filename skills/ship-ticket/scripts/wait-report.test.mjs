@@ -26,6 +26,7 @@ test('ASTF-198: a live process alone is not progress: a quiet operation is named
 test('ASTF-198: the causes a tick states: unconcluded CI keeps its own name, a slot or dependency hold is not a wait of this ticket', () => {
   assert.equal(causeOf({ waiting: 'ci_runs_in_progress', cause: 'ci_running' }).code, 'ci_running');
   assert.equal(causeOf({ parked: 'ci_pending', cause: 'ci_running' }).code, 'ci_running');
+  assert.equal(causeOf({ parked: 'ci_external', cause: 'provider_read_failed', reason: 'pr_unreadable: exit 1' }).code, 'provider_read_failed', 'ASTF-175: a failed read is never told to re-run the checks');
   assert.equal(causeOf({ waiting: 'base_conflict_deviation', code: 'lock_held' }).code, 'base_sync');
   assert.equal(causeOf({ held: 'admission' }).code, 'admission');
   assert.equal(causeOf({ held: 'held_slot' }), null);

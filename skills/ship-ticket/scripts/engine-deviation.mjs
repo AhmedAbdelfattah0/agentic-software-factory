@@ -26,7 +26,7 @@
 import { omits } from './gate.mjs'; // ASTF-164
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute, posix, join } from 'node:path';
-import { findingRecurrence, reviewRecordsOf, answeredGenerations } from './gate.mjs';
+import { rcaCandidates } from './gate.mjs';
 import { createHash } from 'node:crypto';
 import { note, judgment, under, overlap, isObj, normDigest } from './engine-dag.mjs';
 import { actorClass, classedAuthority, securityEvents } from './engine-authority.mjs';
@@ -201,6 +201,17 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
     Object.assign(r, { state: 'replaced', reason: `replaced by deviation ${d.id}` });
     takeJudgments(id);
   }
+  // ASTF-216 (E2): a failed RCA remedy's out-of-scope judgment whose stray paths THIS deviation grants is taken, as a covered latch is (retained)
+  // (its edits are then all authorized: no drift, as for a remedy that wrote only inside its paths, engine-attempts.mjs record). Only a remedy
+  // that still holds its judgment: a later, unrelated deviation never clears it again or rebinds drift on its behalf
+  for (const r of S.repairs.filter(x => x.kind === 'rca' && x.state === 'failed' && x.outside?.length && S.judgments.some(j => j.node === x.id) && x.outside.every(p => d.paths.includes(p)))) {
+    takeJudgments(r.id);
+    if (fingerprints) for (const [id, x] of Object.entries(S.nodes)) {
+      if (!x.fps) continue;
+      const now = fingerprints(Object.keys(x.fps)), drifted = Object.keys(x.fps).filter(p => x.fps[p] !== now[p]);
+      if (drifted.length && drifted.every(p => (r.changed ?? []).includes(p))) { retained.push({ node: id, fps: x.fps, rebound: drifted }); x.fps = now; }
+    }
+  }
   if (S.security?.reapproval && latchCovered(S, n.writes)) {
     retained.push({ reapproval: S.security.reapproval });
     delete S.security.reapproval;
@@ -307,7 +318,7 @@ export function deviationAuthorization(S, candidate) {
   if (standing) return no('deviation_outside_objective', [`review ${standing.review_execution} judged deviation(s) ${standing.deviation_failed.join(', ')} outside the approved objective: only the owner's RETRY opens the next original`], { judgment_point: true });
   const owed = (S.repairs ?? []).filter(r => ['pending', 'running', 'failed'].includes(r.state));
   if (owed.length) return no('repair_owed', [`repair(s) ${owed.map(r => `${r.id} (${r.state})`).join(', ')} are owed before the fresh original review of deviation(s) ${open.map(d => d.id).join(', ')}`]);
-  const rca = findingRecurrence(reviewRecordsOf(S), answeredGenerations(S)).needs_rca;
+  const rca = rcaCandidates(S).due; // ASTF-215: the third occurrence, and a finding whose RCA remedy a review rejected
   if (rca.length) return no('rca_required', [`finding ${rca.map(k => k.key).join(', ')} failed review ${rca[0].since_rca} times: the RCA (a succession generation) comes first; a deviation never opens a review past it`]);
   const bound = open.filter(d => d.bound).sort((a, b) => a.bound.seq - b.bound.seq).at(-1)?.bound?.candidate ?? null;
   if (!bound || candidate !== bound) return no('deviation_candidate_mismatch', [`the work tree is ${candidate}, the deviations ${open.map(d => d.id).join(', ')} are bound to ${bound ?? '(no completed candidate)'}: a change after the deviation is recorded by a deviation of its own`]);
@@ -504,6 +515,18 @@ export function deviationRequests(S) {
     const q = n?.deviation_request;
     if (n?.state === 'failed' && isObj(q) && Array.isArray(q.paths) && q.paths.length && q.paths.every(exactRel)) out.push({ node: id, paths: [...q.paths], cause: q.cause, ...(q.owned ? { owned: true } : {}) });
   }
+  // ASTF-216 (E2, BRD 7.1, 7.2): a failed repair that wrote outside its write set is replaced by a deviation carrying its obligation and
+  // brief with those paths; a security REAPPROVAL latch whose whole basis is out-of-plan paths is answered by a deviation adding them
+  // (recordDeviation clears only a latch the node's writes then cover; reassess runs again on the new contract, never waived)
+  const nodeOf = (paths) => Object.keys(S.nodes).find(id => (S.nodes[id].writes ?? []).some(w => paths.some(p => under(p, [w]) || posix.dirname(p) === posix.dirname(w)))) ?? Object.keys(S.nodes)[0];
+  for (const r of S.repairs ?? []) {
+    const q = r?.deviation_request;
+    if (r?.state === 'failed' && r.kind !== 'rca' && isObj(q) && q.paths?.length && q.paths.every(exactRel) && typeof r.promptFile === 'string') out.push({ node: nodeOf(r.writes ?? q.paths), paths: [...q.paths], cause: q.cause, replaces: r.id, brief: r.promptFile });
+    // an RCA remedy's stray writes: a paths-only request (the remedy itself is superseded by the next RCA, engine-rca.mjs, once they are covered)
+    else if (r?.state === 'failed' && r.kind === 'rca' && r.outside?.length && r.outside.every(exactRel) && S.judgments.some(j => j.node === r.id)) out.push({ node: nodeOf(r.outside), paths: [...r.outside], cause: 'repair_outside_findings' });
+  }
+  const basis = S.security?.reapproval?.basis;
+  if (Array.isArray(basis) && basis.length && basis.every(b => b?.kind === 'out-of-plan-path' && exactRel(b.path))) out.push({ node: nodeOf(basis.map(b => b.path)), paths: uniq(basis.map(b => b.path)), cause: 'out_of_plan_path' });
   return out;
 }
 
