@@ -451,7 +451,7 @@ async function deviateStep(J, ctx, t, S, ask) {
   // Codex 4: the builder asks again for paths it already owns (a recorded deviation did not help): no deviation can, so this ticket parks
   // (ASTF-215: recomputed every tick from the engine's request, so a changed request resumes it)
   if (ask.owned) return { parked: 'deviation_no_progress', reason: `node ${ask.node} again needs ${ask.paths.join(', ')}, which it already owns: a deviation cannot resolve it` };
-  const id = `dev-${ask.node}-${createHash('sha256').update(JSON.stringify(ask.replaces || ask.remedy ? [ask.paths, ask.replaces ?? ask.remedy] : ask.paths)).digest('hex').slice(0, 12)}`;
+  const id = `dev-${ask.node}-${createHash('sha256').update(JSON.stringify(ask.replaces ? [ask.paths, ask.replaces] : ask.paths)).digest('hex').slice(0, 12)}`;
   const repo = ctx.repo(t), opOf = (k) => J.op(opId(repo, t.key, 'deviate', k ? `${id}.r${k}` : id));
   // the same request already recorded once and still present: the deviation did not resolve it, so this ticket parks naming it (ASTF-215)
   let k = 0, last = null;

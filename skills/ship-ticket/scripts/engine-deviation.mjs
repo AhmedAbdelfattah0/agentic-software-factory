@@ -523,7 +523,7 @@ export function deviationRequests(S) {
     const q = r?.deviation_request;
     if (r?.state === 'failed' && r.kind !== 'rca' && isObj(q) && q.paths?.length && q.paths.every(exactRel) && typeof r.promptFile === 'string') out.push({ node: nodeOf(r.writes ?? q.paths), paths: [...q.paths], cause: q.cause, replaces: r.id, brief: r.promptFile });
     // an RCA remedy's stray writes: a paths-only request (the remedy itself is superseded by the next RCA, engine-rca.mjs, once they are covered)
-    else if (r?.state === 'failed' && r.kind === 'rca' && r.outside?.length && r.outside.every(exactRel) && S.judgments.some(j => j.node === r.id)) out.push({ node: nodeOf(r.outside), paths: [...r.outside], cause: 'repair_outside_findings', remedy: r.id }); // the remedy names its own deviation (a later remedy's stray is a new one)
+    else if (r?.state === 'failed' && r.kind === 'rca' && r.outside?.length && r.outside.every(exactRel) && S.judgments.some(j => j.node === r.id)) out.push({ node: nodeOf(r.outside), paths: [...r.outside], cause: 'repair_outside_findings' });
   }
   const basis = S.security?.reapproval?.basis;
   if (Array.isArray(basis) && basis.length && basis.every(b => b?.kind === 'out-of-plan-path' && exactRel(b.path))) out.push({ node: nodeOf(basis.map(b => b.path)), paths: uniq(basis.map(b => b.path)), cause: 'out_of_plan_path' });

@@ -1750,7 +1750,7 @@ for (const exit of [0, 1, 'crash']) test(`ASTF-137, ASTF-216 (E2): a remedy that
   assert.equal(gateRca(fx, RCA2).out.code, 'rca_remedy_outside', 'no new RCA supersedes it while its stray paths are uncovered');
   // ASTF-216 (E2): the stray paths are a Factory deviation request; the deviation covers them and takes the remedy's judgment (retained)
   const q = fx.cli('status').out.deviation_requests;
-  assert.deepEqual(q, [{ node: 'impl', paths: ['src/elsewhere.mjs'], cause: 'repair_outside_findings', remedy: id }], J(q)); // the remedy names its own deviation
+  assert.deepEqual(q, [{ node: 'impl', paths: ['src/elsewhere.mjs'], cause: 'repair_outside_findings' }], J(q));
   const file = join(fx.root, 'dev-stray.json');
   writeFileSync(file, J({ id: 'dev-stray', objective: stateOf(fx).plan_digest, authorized_by: 'factory:supervisor', reason: 'the remedy needs src/elsewhere.mjs', node: q[0].node, paths: q[0].paths }));
   ok(fx.cli('deviate', { input: file }));
