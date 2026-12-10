@@ -925,8 +925,9 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
   table governs; a code it does not list is a Factory defect (BRD 21.5, 21.6): the ticket is stepped, or parked under that code and named in the tick output; the listed Factory
   codes are resolved in scope), or an unresolved
   `strong` model ([references/execution-harness.md](references/execution-harness.md));
-- **a reopened session:** unfinished work from an ended session waits for the user's explicit
-  resume (Resume; never inside an execution already running);
+- **an owner stop:** a wave whose status shows `wave_stop` (the owner's `supervisor.mjs stop`)
+  waits for the user's explicit resume (Resume). A reopened session with no stop recorded
+  never waits: it runs `supervisor.mjs run` itself;
 - **destructive or shared-state actions:** squashing, resetting or deleting work
   you did not create (unknown WIP history), a force-push, deleting a remote
   branch, changing shared staging or a shared database, or a production-changing
@@ -1027,18 +1028,28 @@ message look like completion.
 
 ## Resume
 
-- **Reopened session** (BRD 18.3): the earlier session ended and the user has not
-  said to resume. First run `run-engine.mjs list --repo <repo>` (read-only; for a
-  plan approved but never started by any `run`, read its RUN-STATE). Tell the user in plain language what
-  is unfinished, then **WAIT_FOR_USER** for an explicit resume. Start no `run`, edit
-  nothing and change nothing outside until then. A request that itself says to
-  resume or continue that work is the resume. Never ask them to repeat the task or
-  to approve an approved plan again.
+- **Reopened session** (BRD 18.3, ASTF-218): a reopened session reports the state.
+  First run `run-engine.mjs list --repo <repo>` and `supervisor.mjs status --wave <manifest>`
+  (both read-only; for a plan approved but never started by any `run`, read its RUN-STATE)
+  and tell the user in plain language what is unfinished. If an owner stop is recorded
+  (`wave_stop` in the status), **WAIT_FOR_USER**: start no `run`, edit nothing and change
+  nothing outside until the owner asks to resume. Otherwise the work is already resuming:
+  report, never wait, and run `supervisor.mjs run --wave <manifest>` yourself (on any OS; it
+  repeats no stage). A crash, an interrupted
+  process, a host's kill or signal (SIGTERM, SIGHUP, SIGKILL, a SIGINT with no terminal) or a
+  reboot is no stop; a deliberate Ctrl-C of `run` at a terminal is the owner's stop. The wave's LaunchAgents resume
+  it between sessions: macOS only, only after login, and only for a run pinned
+  to a Factory copy at or after ASTF-218; on any other host the session's `run` is the
+  resume. Never ask the user to repeat the task or to approve an approved plan again.
+- **The user says stop:** run `supervisor.mjs stop --wave <manifest>` (an owner stop, like
+  a deliberate Ctrl-C of `run` at a terminal; it kills nothing already running). Its `owner_stopped` result is **WAIT_FOR_USER**: never
+  run `run` again until the user asks to resume. A result saying the pinned copy cannot
+  honor stop means the wave was NOT stopped: tell the user.
 - **Active execution** (BRD 18.4): a lost notification, a context compaction, an
   interrupted subagent or process inside the session that is already executing is
   recovered at once, with no question.
 - To resume: run `supervisor.mjs run --wave <manifest>` again (the command `list`
-  prints). It reconciles the journal, the engine state, Git, the PR, CI and delivery,
+  prints); it also clears a recorded `wave_stop`. It reconciles the journal, the engine state, Git, the PR, CI and delivery,
   reuses approvals and completed work, never starts a second writer, repeats no
   stage and reports every ticket's state ([references/sprint.md](references/sprint.md)
   "Operator view").

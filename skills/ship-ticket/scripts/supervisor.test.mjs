@@ -142,7 +142,10 @@ test('journal: every authority event, a retired one included, is refused anywher
 test('supervisor source: no RUN-STATE writer, and only the allowed engine commands are ever launched (§14.4 #13)', () => {
   const src = readFileSync(join(HERE, 'supervisor.mjs'), 'utf8') + readFileSync(join(HERE, 'supervisor-journal.mjs'), 'utf8');
   for (const w of ['appendRunStateOnce', 'eventLine', 'runStateAppendOnly', 'workerRunStateAppend', 'appendFileSync']) assert.ok(!src.includes(w), `no RUN-STATE writer: ${w}`);
-  assert.ok(!/spawnSync\(\s*'launchctl'|spawn\(\s*'launchctl'/.test(src), 'never runs launchctl');
+  // ASTF-218 (owner decision 3 supersedes H3 for one action): launchctl is run in ONE place, the default of resumeJobs (the wave's own jobs)
+  assert.equal((src.match(/spawnSync\(\s*'launchctl'|spawn\(\s*'launchctl'/g) ?? []).length, 1, 'launchctl is run in one place');
+  assert.match(src, /const realLaunchctl = \(args\) => spawnSync\('launchctl', args/, 'and only as the default launchctl of resumeJobs');
+  assert.equal((src.match(/realLaunchctl/g) ?? []).length, 2, 'used only as that default');
   // ASTF-133 (BRD 9.8, 21.5): gate prove is launched on an earlyChecks run (its pre-review step); a deliberate change of this pin
   assert.deepEqual(ENGINE_COMMANDS, ['init', 'drive', 'gate red', 'gate reassess', 'gate prove', 'gate ship-ready', 'gate review', 'gate unit-review', 'reconcile']);
   const t = { key: 'T1', worktree: '/w', run_id: 'r' };
