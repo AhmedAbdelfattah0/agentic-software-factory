@@ -450,7 +450,7 @@ async function deviateStep(J, ctx, t, S, ask) {
   // Codex 4: the builder asks again for paths it already owns (a recorded deviation did not help): no deviation can, so this ticket parks
   // (ASTF-215: recomputed every tick from the engine's request, so a changed request resumes it)
   if (ask.owned) return { parked: 'deviation_no_progress', reason: `node ${ask.node} again needs ${ask.paths.join(', ')}, which it already owns: a deviation cannot resolve it` };
-  const id = `dev-${ask.node}-${createHash('sha256').update(JSON.stringify(ask.replaces ? [ask.paths, ask.replaces] : ask.paths)).digest('hex').slice(0, 12)}`;
+  const id = `dev-${ask.node}-${createHash('sha256').update(JSON.stringify(ask.replaces || ask.remedy ? [ask.paths, ask.replaces ?? ask.remedy] : ask.paths)).digest('hex').slice(0, 12)}`;
   const repo = ctx.repo(t), opOf = (k) => J.op(opId(repo, t.key, 'deviate', k ? `${id}.r${k}` : id));
   // the same request already recorded once and still present: the deviation did not resolve it, so this ticket parks naming it (ASTF-215)
   let k = 0, last = null;
@@ -2759,7 +2759,7 @@ async function stepTicket(J, ctx, t) {
     if ((S.deviations ?? []).some((d) => d.id === id)) return { parked: code, deviation: id };
     const nodes = Object.keys(S.nodes ?? {}).filter((x) => !u || S.nodes[x].unit === u), paths = (last.findings ?? []).flatMap((f) => f.paths ?? []);
     const node = nodes.find((x) => (S.nodes[x].writes ?? []).some((w) => paths.some((p) => p === w || p.startsWith(`${w.replace(/\/$/, '')}/`)))) ?? nodes[0];
-    return factoryDeviation(J, ctx, t, S, id, node, `${again ? `The corrective work of deviation ${again} left the work unchanged, so it cannot be reviewed again: find why and take a different approach. ` : ''}Independent review ${last.review_execution} of this work ended ${last.outcome === 'PASS' ? code : 'FAIL'}. ${code === 'candidate_moved' ? 'The work changed after its accepted review: check the change and correct only a real defect; changing nothing is a valid result.' : 'Correct what it found.'} Stay inside the approved objective and plan (${t.plan}); do not edit the plan, and never weaken, skip or delete a check.\nReview record: ${JSON.stringify(last)}\n`,
+    return factoryDeviation(J, ctx, t, S, id, node, `${again ? `The corrective work of deviation ${again} left the work unchanged, so it cannot be reviewed again: find why and take a different approach. ` : ''}Independent review ${last.review_execution} of this work ended ${last.outcome === 'PASS' ? code : 'FAIL'}. ${code === 'candidate_moved' ? 'The work changed after its accepted review: check the change and correct only a real defect; changing nothing is a valid result.' : 'Correct what it found.'} Stay inside the approved objective and plan (${t.plan}); do not edit the plan, and never weaken, skip or delete a check.\nReview record: ${boundedDiagnosis(JSON.stringify(last), t.worktree, Infinity)}\n`,
       `review stop ${code} (${last.review_execution}): corrective work inside the approved objective`);
   };
   // ASTF-137: a pending remedy is carried out by `drive` whatever else the engine's `next` is stopped on (a unit's terminal judgment, say)
