@@ -40,6 +40,9 @@ test('ASTF-216: a crash that wrote only its own paths is judged `ownership: insi
   assert.equal(j.ownership, 'inside');
   const { marks } = await tickOver(t, fx);
   assert.deepEqual(marks, ['a']);
+  // an older record with no verdict is ambiguous: it stays parked
+  fx.editState((s) => { delete s.judgments.find((x) => x.code === 'crash_with_writes').ownership; });
+  assert.deepEqual((await tickOver(t, fx)).marks, []);
 });
 
 test('ASTF-216 (E2): a killed writer whose stray write is a DESCENDANT of an exact deviation grant is `outside` and never re-armed', { skip: SKIP, timeout: 120000 }, async (t) => {
@@ -56,9 +59,8 @@ test('ASTF-216 (E2): a killed writer whose stray write is a DESCENDANT of an exa
   assert.match(j.reason, /changed outside its write set: .*src\/newdir\/x\.txt/);
   const { marks, out } = await tickOver(t, fx);
   assert.deepEqual(marks, [], `never re-armed: ${JSON.stringify(out)}`);
-  // an older record with no verdict is ambiguous: it stays parked too
-  fx.editState((s) => { delete s.judgments.find((x) => x.code === 'crash_with_writes').ownership; s.judgments.find((x) => x.code === 'crash_with_writes').reason = 'changed: src/a.txt'; });
-  assert.deepEqual((await tickOver(t, fx)).marks, []);
+  // ASTF-216 E2: the stray path is a deviation request the supervisor records as a factory deviation (not a re-arm)
+  assert.ok((fx.readState().deviations ?? []).some((d) => d.paths.includes('src/newdir/x.txt')), JSON.stringify(fx.readState().deviations));
 });
 
 test('ASTF-216 (E5): the engine refuses the SUPERVISOR\'s `mark failed->pending` while an untrusted authority line stands (checked under its lock); the owner\'s own mark is unchanged', { skip: SKIP, timeout: 120000 }, async (t) => {
