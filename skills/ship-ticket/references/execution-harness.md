@@ -1150,13 +1150,18 @@ within the round it already holds. Counters are never reset.
 **Who takes a judgment point.** One table, so no code is guessed. "Factory" means the orchestrator resolves
 it inside the approved scope under the corrective-iteration rule in `SKILL.md` "Bounded repair"; "Owner"
 means the ticket parks (only it and its genuine dependents) and the owner decides. The table governs: several
-engine messages and `status` stop kinds (`candidate_moved`, `confirmation_fail`, `review_fail_no_repair`,
-`review_terminal`, `rebind_*`) still say "owner RETRY" because they predate this change. A code the table does
+engine messages and `status` stop kinds (`rebind_*`) still say "owner RETRY" because they predate this change. On a
+supervised run the review stops `candidate_moved`, `confirmation_fail`, `review_fail_no_repair`, `review_terminal` and
+`unit_review_terminal` are one factory corrective deviation each (ASTF-216 E2, `supervisor.mjs`): its work, then the original
+review the deviation authorizes (a unit's: released by that work, `engine-unit-review.mjs` `fixId`); no RETRY is asked. Corrective
+work that left the FAILed candidate unchanged gets the next corrective deviation (a changed approach), never an owner stop. A
+failed review repair that wrote outside its write set, a failed RCA remedy's stray paths (then the next RCA supersedes it), and a `security_reapproval` latch whose whole basis is out-of-plan paths,
+are `deviation_requests` (`engine-deviation.mjs`) the supervisor records like a builder's; reassess then judges the new contract. A code the table does
 not list is a Factory defect (BRD 21.5, 21.6): the ticket is stepped, and when no step consumes the code it is parked under
 that code, recomputed every tick and named in the tick output (ASTF-216: `wave.mjs` `ownerJudgment` holds the Owner rows,
 checked before every other route). The supervisor re-arms a failed node itself (`mark failed->pending`, under the progress rule)
 when its only judgment is its failure or a `crash_with_writes` inside its write set; a crash that wrote outside it (judged by the same ownership rule as a completed attempt, recorded as the judgment's `ownership`),
-`ownership_violation`, `ownership_unavailable` and `quiescence_unknown` are never re-armed, because the mark clears them.
+`ownership_violation`, `ownership_unavailable` and `quiescence_unknown` are never re-armed, because the mark clears them (a node's outside crash, like its ownership violation, leaves a `deviation_request` the supervisor records as a factory deviation, ASTF-216 E2).
 
 | Judgment code | Goes to | Why |
 |---|---|---|

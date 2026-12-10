@@ -436,7 +436,9 @@ export function deriveTicketState({ status = null, statusError = null, shipReady
   // records the factory deviation (stepTicket) instead of parking it as failed
   // ASTF-216 (E5): an owner stop the status names (an owner-class judgment, an untrusted authority line, a human next action) is checked
   // BEFORE every resumable shortcut below: none of them steps a ticket past it
-  const ownerStop = codes.some(ownerJudgment) || (Array.isArray(status.authority_untrusted) && status.authority_untrusted.length > 0) || status.next_action?.owner === 'human';
+  // ASTF-216 (E2): a REAPPROVAL latch whose whole basis is out-of-plan paths is the Factory's deviation request (engine-deviation.mjs deviationRequests)
+  const latchAsked = Array.isArray(status.deviation_requests) && status.deviation_requests.some((q) => q?.cause === 'out_of_plan_path');
+  const ownerStop = codes.some((c) => ownerJudgment(c) && !(c === 'security_reapproval' && latchAsked)) || (Array.isArray(status.authority_untrusted) && status.authority_untrusted.length > 0) || status.next_action?.owner === 'human';
   const asked = new Set((Array.isArray(status.deviation_requests) ? status.deviation_requests : []).map((q) => q?.node).filter((x) => typeof x === 'string'));
   if (!ownerStop && asked.size && status.judgments.every((j) => asked.has(j?.node))) return withLive({ state: 'pending', reason: 'deviation_requested' });
   // ASTF-203: a run stopped only by unit checks that failed on their still-bound work (the nodes failed by that check alone) is resumable:

@@ -45,7 +45,7 @@ export function rcaGate(E, input, candidate) {
   if (S.freeze && !successionOn(S)) return no('rca_needs_succession', ['the review froze the candidate and the run has no config.succession: the remedy could not be recorded as a generation']);
   const open = openRemedy(S);
   // a remedy that failed (the carrier, an infra failure, no change) is superseded by a new RCA that knows it failed, routed one tier up (BRD 12.12, 17.3)
-  if (open?.outside && S.judgments.some((j) => j.node === open.id)) return no('rca_remedy_outside', [`remedy ${open.id} wrote outside its approved paths (${open.outside.join(', ')}): an out-of-scope write is the owner's (the standing ownership judgment), never superseded`]);
+  if (open?.outside && S.judgments.some((j) => j.node === open.id)) return no('rca_remedy_outside', [`remedy ${open.id} wrote outside its approved paths (${open.outside.join(', ')}): a recorded deviation covers them first (the supervisor records it from status deviation_requests, ASTF-216), then a new RCA supersedes it`]);
   if (open && open.state !== 'failed') return no('rca_pending', [`remedy ${open.id} (${open.state}) is not yet consumed: one remedy at a time`]);
   // ONE RCA answers every finding now owed one (a partial RCA would leave the generation refused and no way to record the rest)
   const chosen = due;

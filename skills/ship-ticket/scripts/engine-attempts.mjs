@@ -217,7 +217,7 @@ function recordOutcome(E, a, item, env) {
   if (outside.length) {
     item.state = 'failed'; item.reason = 'wrote outside its write set: ' + outside.join(', ');
     pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason); // a write outside its authority is the owner's, for a remedy too: never recovered or rebound
-    if (a.kind === 'node' && S.authority_model === 2) item.deviation_request = { paths: outside, cause: 'ownership_violation' }; // ASTF-133: what a deviation would add
+    if (S.authority_model === 2) item.deviation_request = { paths: outside, cause: a.kind === 'node' ? 'ownership_violation' : 'repair_outside_findings' }; // ASTF-133: what a deviation would add (ASTF-216 E2: a repair's too)
     return;
   }
   if (env.exit_code === 0 && !env.spawn_error && providerOk(a.provider, out)) {
@@ -497,6 +497,7 @@ export async function settle(E, a, { wait = 0, owned = false, bootEnded = false 
     if (item.kind === 'rca') { item.changed = changed; if (outsideCrash.length) item.outside = outsideCrash; else rebindFps(E, changed); } // only a wholly authorized set of edits is no drift (a rebind refreshes the whole node)
     const prior = S.judgments.find(j => j.code === 'crash_with_writes' && j.node === a.node), priorInside = !prior || prior.ownership === 'inside';
     if (outsideCrash.length) pushJudgment(S, 'crash_with_writes', a.node, `changed outside its write set: ${outsideCrash.join(', ')}`);
+    if (outsideCrash.length && a.kind === 'node' && S.authority_model === 2) item.deviation_request = { paths: outsideCrash, cause: 'crash_with_writes' }; // ASTF-216 (E2): as an ownership violation
     else failJudgment(S, item, 'crash_with_writes', a.node, `changed: ${changed.join(', ')}`);
     // ASTF-216: the structured ownership verdict a supervisor re-arm requires ('inside' only when every crash recorded on it wrote inside)
     const j = S.judgments.find(x => x.code === 'crash_with_writes' && x.node === a.node);
