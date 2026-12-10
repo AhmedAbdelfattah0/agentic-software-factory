@@ -1321,7 +1321,10 @@ test('install/uninstall: print by default; --write touches only two LaunchAgents
   const plutil = spawnSync('plutil', ['-lint', ...w.out.jobs.map((j) => j.path)], { encoding: 'utf8' });
   if (plutil.status !== null && process.platform === 'darwin') assert.equal(plutil.status, 0, plutil.stdout + plutil.stderr);
   writeFileSync(join(home, 'Library', 'LaunchAgents', 'other.plist'), 'x');
-  installPlan({ manifestPath: join(dir, 'manifest.json'), stateDir: join(dir, 'journal'), home, remove: true, write: true }, worldDeps(dir));
+  const dryU = installPlan({ manifestPath: join(dir, 'manifest.json'), stateDir: join(dir, 'journal'), home, remove: true }, worldDeps(dir));
+  assert.match(dryU.out.note, /^nothing was removed/, 'a dry uninstall says so');
+  const u = installPlan({ manifestPath: join(dir, 'manifest.json'), stateDir: join(dir, 'journal'), home, remove: true, write: true }, worldDeps(dir));
+  assert.match(u.out.note, /^the two plists were removed[^]*launchctl was not run/, 'the note says what uninstall did (never "nothing was written")');
   assert.deepEqual(readdirSync(join(home, 'Library', 'LaunchAgents')), ['other.plist'], 'uninstall removes only its own two labels');
   assert.ok(plistXml({ waveId: 'W', job: 'tick', manifestPath: '/m', stateDir: '/s', home: '/h', workdir: '/w' }).includes('<string>/m</string>'));
 });
@@ -2165,7 +2168,7 @@ test('ASTF-128: the primary reviewer identity is stamped from its launch, never 
   // blind initial reviews: neither initial prompt names a peer finding or artifact; only the reconcile prompt carries them
   for (const leg of ['review.primary', 'review.second']) {
     const prompt = readFileSync(J.ops[`rtest:T1:${leg}:rx-1`].files.prompt, 'utf8');
-    assert.doesNotMatch(prompt, /primary-claude|second-codex|"outcome"|"findings"/, `${leg} prompt is blind to the peer review`);
+    assert.doesNotMatch(prompt, /primary-claude|second-codex|"outcome":"|"findings":\[/, `${leg} prompt is blind to the peer review`); // D3: the brief names the fields ("outcome": "PASS" | ...), never a peer's values
   }
   assert.match(readFileSync(J.ops['rtest:T1:review.reconcile:rx-1'].files.prompt, 'utf8'), /"outcome"/, 'only the reconcile leg sees both artifacts');
   // the provider reports it served another model than the primary's requested one: refused before any gate review

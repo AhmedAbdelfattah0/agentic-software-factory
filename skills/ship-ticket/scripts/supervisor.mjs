@@ -106,7 +106,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSyn
 import { spawn, spawnSync } from 'node:child_process';
 import { scrubbedGitEnv, strictGitEnv } from './lib/git-env.mjs';
 import { createHash } from 'node:crypto';
-import { sameReviewer, builtBy, canonicalProvider, reviewPair } from './gate.mjs';
+import { sameReviewer, builtBy, canonicalProvider, reviewPair, ARTIFACT_BRIEF, CONTRACT } from './gate.mjs';
 import { recompute, obligations } from './engine-classification.mjs'; // ASTF-139: the review count follows the recorded classification
 import { basename, dirname, join, resolve, isAbsolute, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1395,6 +1395,25 @@ const SCOPE_BRIEF_SECOND = SCOPE_COMMON + 'leave it out of your findings and rep
   + '{ "path", "reason" (what the problem is), "pre_existing": true } each; the Factory lists it in the pull request for its own follow-up item. The pull '
   + 'request may be public: for a security vulnerability the reason names only its class, never how to exploit it.';
 
+/** The review procedure of THIS copy, by absolute path: a reviewer launched in the target work tree cannot resolve a skill-relative one. */
+const REVIEW_PROCEDURE = (() => { const p = fileURLToPath(new URL('../references/review.md', import.meta.url)); return existsSync(p) ? p : 'the ship-ticket review procedure (references/review.md)'; })();
+/** What refused reviews found, in the shape `leg` replies with: its own artifact's fields and, for the primary, its rows beside them. */
+export const carriedFor = (leg, c) => {
+  if (leg !== 'primary') { const { route: _r, reviewer_identity: _i, ...so } = isObj(c?.second_opinion) ? c.second_opinion : {}; return so; }
+  const { reviewer_identity: _i, ...p } = isObj(c?.primary) ? c.primary : {};
+  return { ...p, ...Object.fromEntries(['security_rows', 'deviation_rows', 'adversarial_rows'].filter((k) => c?.[k] !== undefined).map((k) => [k, c[k]])) };
+};
+/**
+ * D3: a reply in the gate's own input envelope ({ "<key>": artifact, ...its rows }) IS that artifact with its rows beside it, so it is
+ * lifted to the flat artifact the brief asks for. Nothing else is normalized: a reply with artifact fields at the top level, or whose
+ * envelope and rows clash on a field, goes to the gate as it is (and is refused there with its reasons).
+ */
+export const liftEnvelope = (a, key) => {
+  if (!isObj(a) || !isObj(a[key]) || Object.keys(a).some((k) => CONTRACT.includes(k) || k === 'checked_findings')) return a;
+  const { [key]: inner, ...rest } = a;
+  return Object.keys(rest).some((k) => Object.hasOwn(inner, k)) ? a : { ...inner, ...rest };
+};
+
 export function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], rcaNote = null, asm = null, reval = []) {
   // UNQUALIFIED: the reviewer brief text. The gate (gate review) validates every field of what comes back.
   const unitLine = facts.unit ? ` This is the review of UNIT ${facts.unit} only (its evidence is the candidate above; its writes: ${JSON.stringify(facts.writes ?? [])}): review that unit, and keep every repair write set inside those writes.` : '';
@@ -1412,10 +1431,12 @@ export function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier 
         + (kind === 'original' ? ` On every "fix" row give "approach" (the planned repair, in a few words). Earlier fix findings of this run: ${JSON.stringify(earlier)}. A fix finding whose paths intersect one of them MUST say "repeats": "<its identity>" (the same underlying finding, however it is worded) or "distinct": true (another defect). The same underlying defect as an earlier one says "repeats" even when the code moved to another path. An earlier finding with no approach is a reopened rejection that was never repaired. A repeated finding ALSO says "same_approach": true|false: is your planned repair the SAME approach as the earlier repair(s) of that finding listed above (a rewording of the same fix is the same), or a materially different one? Give the reason in "evidence".` : '')
         + `\nDisputed findings: ${JSON.stringify((asm?.disputed ?? []).map((x) => ({ ...x.finding, source: x.source })))}`
         + `\nEach reviewer's coverage of the disputed places (outcome, reviewed_paths, reasoned_exclusions): ${JSON.stringify(Object.fromEntries(Object.entries(artifacts ?? {}).map(([k, a]) => [k, { reviewer: a.reviewer_identity, outcome: a.outcome, reviewed_paths: a.reviewed_paths ?? null, reasoned_exclusions: a.reasoned_exclusions ?? null }])))}`
-      : `Review per references/review.md. Reply with ONLY the JSON ${leg === 'primary' ? 'primary' : 'second_opinion'} artifact of gate review for candidate ${facts.candidate_id}.${leg === 'primary' ? ' When parity is triggered add "graded_artifacts": { "parity": "<digest of the graded parity artifact>" } to it (and "repair_ownership" when the run has a repair ownership); the engine reads them from your artifact.' : ''}`
+      // the reviewer runs in the target work tree: the procedure is named by this copy's own path, and the artifact's shape is given here (the gate's brief)
+      : `Review per ${REVIEW_PROCEDURE}. Reply with ONLY the JSON ${leg === 'primary' ? 'primary' : 'second_opinion'} artifact of gate review for candidate ${facts.candidate_id}. ${ARTIFACT_BRIEF[kind === 'confirmation' ? 'confirmation' : leg === 'primary' ? 'original' : 'second']}${leg === 'primary' ? ' When parity is triggered add "graded_artifacts": { "parity": "<digest of the graded parity artifact>" } to it (and "repair_ownership" when the run has a repair ownership); the engine reads them from your artifact.' : ''}`
         + (leg === 'primary' && reval.length ? ` ASTF-140 (BRD 11.5, 12.7): these findings were REJECTED by the review the repair answers. A rejection can rest on code the repair did not write: re-assess each against the repaired candidate and add "revalidated_rejections": [{ "finding_id", "source", "holds": true (the rejection still stands) | false (the finding now stands), "evidence" }] to your artifact, and list in "failed_findings" every repaired finding whose fix did not hold (an empty array when all held): ${JSON.stringify(reval)}` : '')
         + (rcaNote ? ` This candidate is the outcome of ${Array.isArray(rcaNote) ? `${rcaNote.length} recorded root-cause remedies` : 'a recorded root-cause remedy'} (BRD 12.9-12.12). Judge, in addition to the full review, ${Array.isArray(rcaNote) ? 'EVERY remedy below (one verdict covering all: true only when each holds)' : 'the remedy below'} and record it in your artifact as rca_verdict = { remedy_carried_out: boolean (carried out as recorded, by the changed work you read), approach_changed: boolean (a MATERIALLY different approach from the failed repairs: a reworded, padded or relocated restatement is not a change), evidence: string (what in the work shows it) }. A verdict of false on either means this review FAILs, with its finding: ${JSON.stringify(rcaNote)}` : ''),
-    ...(leg !== 'reconcile' && facts.refused ? [`The gate refused the previous review of this execution (${facts.refused.code}: ${JSON.stringify(facts.refused.reasons)}): return a complete, consistent artifact. What it found below is carried into this review by the supervisor: do not drop it, and make your verdict, findings and rows consistent with it (a FAIL row needs your FAIL and a finding to fix). ${JSON.stringify(facts.refused.carried)}${facts.refused.unverified_claims_to_reexamine ? ` Claims the engine did not accept, to examine again yourself: ${JSON.stringify(facts.refused.unverified_claims_to_reexamine)}` : ''}`] : []),
+    // the refusal's reasons in full, and what it found in the shape this leg replies with (never the gate's envelope, which a reviewer copies)
+    ...(leg !== 'reconcile' && facts.refused ? [`The gate refused the previous review of this execution (${facts.refused.code}: ${JSON.stringify(facts.refused.reasons)}; "primary.<field>" and "second_opinion.<field>" name a field of the reviewer's own flat artifact): return a complete, consistent artifact of the shape above. What it found below is carried into this review by the supervisor: do not drop it, and make your verdict, findings and rows consistent with it (a FAIL row needs your FAIL and a finding to fix). ${JSON.stringify(carriedFor(leg, facts.refused.carried))}${facts.refused.unverified_claims_to_reexamine ? ` Claims the engine did not accept, to examine again yourself: ${JSON.stringify(facts.refused.unverified_claims_to_reexamine)}` : ''}`] : []),
     ...(leg !== 'reconcile' && facts.hand_head ? [`A person's hand edits are committed at ${facts.hand_head}. Compare the candidate with it (git diff ${facts.hand_head}): corrections must be targeted; a hand change that was dropped, reverted or rewritten without need is a FAIL finding.`] : []),
     // ASTF-133: the primary reviewer judges each recorded deviation's purpose against the approved objective (review.md "Deviation rows")
     ...(leg === 'primary' && kind === 'original' && facts.deviations?.length ? [`Recorded technical deviations (add deviation_rows [{ id, outcome: PASS | FAIL, evidence }] to your artifact, one row each): ${JSON.stringify(facts.deviations)}`] : []),
@@ -1844,7 +1865,7 @@ function secondVerdict(o) {
   if (r.outcome !== 'ran') return { why: r.code ?? r.outcome ?? 'unknown' };
   const st = launchStamp(o);
   if (st.mismatch) return st;
-  const art = agentJson(o);
+  const art = liftEnvelope(agentJson(o), 'second_opinion'); // D3: as the primary's
   if (!isObj(art)) return { why: 'no JSON artifact (unavailable, usage limit or unreadable)' };
   return { usable: true, artifact: { ...art, route: st.identity, reviewer_identity: st.identity } };
 }
@@ -1900,6 +1921,15 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   if (earlier.some((x) => x === null)) return { blocked: await J.block(t.key, 'review_refused', `a refused review of ${rx} found problems in a form that cannot be carried over: its input is kept on the op`, { op_id: refused.at(-1).op_id, gate_code: refused.at(-1).result.code }) };
   const opx = refused.length ? `${keyed}.f${refused.length}` : keyed;
   if (refused.length) {
+    // D3 (ASTF-215's progress rule): the same artifact refusal twice in a row (code and every reason) shows the fresh reviewers, told
+    // exactly why, could not answer it: the ticket parks naming the refusal, and the operator's entry asks once more. Not once the
+    // next legs were launched (a live or recorded fresh leg is collected as ever), and never a prove_required re-proof.
+    const prev = refused.at(-2), last = refused.at(-1), fullReasons = (o) => readJsonFile(o.files.out)?.reasons ?? null;
+    if (prev && !ctx.deps.newRun && ARTIFACT_REFUSALS.has(last.result.code) && last.result.code === prev.result.code && !J.op(opId(repo, t.key, `${prefix}.primary`, opx))
+      && sameContent(fullReasons(last), fullReasons(prev))) {
+      return { parked: 'review_refused_unchanged', gate_code: last.result.code, reasons: refusalReasons(last), op_id: last.op_id,
+        reason: `the gate refused the reviewers' artifact of ${rx} again for the same reasons (${last.result.code}: ${refusalReasons(last).join('; ')}) although the fresh reviewers were told them; asked again on the next run` };
+    }
     const wait = refused.length > 1 && !J.op(opId(repo, t.key, `${prefix}.primary`, opx)) ? providerWait(ctx, refused.length - 1, endedAt(refused.at(-1)), 'review_refused') : null;
     if (wait) return { ...wait, gate_code: refused.at(-1).result.code ?? null, reasons: refusalReasons(refused.at(-1)) }; // the wait names what the gate refused
     // ASTF-166 (BRD 10.4): an adversarial row the engine could not accept (unsupported, unbacked, no usable probe) names its
@@ -2032,7 +2062,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   if (P.failed.length) await J.unblocked(t.key, { code: 'review_leg_failed', op_id: p.op_id, attempts_failed: P.failed.length });
   const pst = launchStamp(p);
   if (pst.mismatch) return { blocked: await J.block(t.key, PROVENANCE_MISMATCH, `${p.op_id}: ${pst.mismatch}`, { op_id: p.op_id }) };
-  const pRaw = agentJson(p);
+  const pRaw = liftEnvelope(agentJson(p), 'primary'); // D3: the gate's envelope the reviewer may copy is lifted; nothing else is reshaped
   if (!isObj(pRaw)) return { parked: 'review_leg_unreadable', op_id: p.op_id, reason: 'a review leg left no JSON artifact' };
   const { deviation_rows: devRows, security_rows: secRows, adversarial_rows: advRows, ...pArt } = pRaw; // ASTF-133: the primary's deviation rows are the gate's top-level deviation_rows
   const rows = { ...(!unit && kind === 'original' && (S?.deviations ?? []).length && devRows !== undefined ? { deviation_rows: devRows } : {}),
@@ -2098,7 +2128,8 @@ const refusedReviews = (J, repo, t, prefix, opx) => {
 /** The collect op used a fallback second opinion (not one of the approved `second` legs). */
 const fallbackSecond = (o, prefix) => Boolean(o.second_opinion_op) && !o.second_opinion_op.includes(`:${prefix}.second:`);
 const endedAt = (o) => { try { return statSync(o.files.out).mtimeMs; } catch { return NaN; } };
-const refusalReasons = (o) => { const r = readJsonFile(o.files.out)?.reasons; return Array.isArray(r) ? r.slice(0, 10) : []; };
+// D3: every reason of a contract refusal reaches the retry (a whole missing contract is 13 fields, plus the wrapper note); the bound only keeps a prompt finite
+const refusalReasons = (o) => { const r = readJsonFile(o.files.out)?.reasons; return Array.isArray(r) ? r.slice(0, 40) : []; };
 /** Anything negative in a review value: a FAIL, a finding, overflow, a negative verdict flag. */
 const NEGATIVE_WHEN = { holds: false, remedy_carried_out: false, approach_changed: false, overflow: true };
 const negative = (v, k) => (v === 'FAIL' || (Object.hasOwn(NEGATIVE_WHEN, k ?? '') && v === NEGATIVE_WHEN[k]) || ((k === 'findings' || k === 'failed_findings') && v !== undefined && (!Array.isArray(v) || v.length > 0))
@@ -3103,6 +3134,9 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       if (JSON.stringify(syncFailed) !== syncSeen) await J.commit();
       if (stackOf(decisions).length) { nodes = buildNodes(); ({ decisions, ready } = evaluateReadiness(nodes)); }
       out.decisions = Object.fromEntries(Object.entries(decisions).map(([k, d]) => [k, d.state]));
+      // D1: a ticket not stepped for its own state names the concrete cause its read gave (a dirty work tree, an unreadable status, ...)
+      const causes = Object.entries(decisions).filter(([k, d]) => ['corrupt', 'waiting_owner', 'failed'].includes(d.state) && typeof nodeStates[k]?.reason === 'string' && nodeStates[k].reason !== d.state);
+      if (causes.length) out.decision_causes = Object.fromEntries(causes.map(([k]) => [k, nodeStates[k].reason]));
       for (const [k, fault] of readinessFaults) out.tickets[k] = await factoryFault(J, k, fault, 'readiness');
       // what the supervisor could not bring onto its merged dependency stays named (a ticket whose branch diverged is the owner's)
       const stack = stackOf(decisions);
@@ -3518,7 +3552,7 @@ async function runTicks({ manifestPath, stateDir, jobs }, depsIn) {
       : silent(k).length ? { unsettled: silent(k).map((o) => ({ op: o.op_id, pgid: o.pgid, note: o.last_probe })) }
       : rec(k) && rec(k).shipped !== true ? { merge: rec(k).merge ?? null, validation: rec(k).validation ?? null, reasons: rec(k).reasons ?? null, failures: rec(k).failures ?? null }
         : waits(k) ? { held: parkedOf(k) === 'ci_pending' || r.out.tickets?.[k]?.waiting === 'ci_runs_in_progress' ? 'ci_pending' : parkedOf(k) === 'ci_external' ? 'ci_external' : parkedOf(k) === 'environment_fault' ? 'environment' : parkedOf(k) === 'ci_correction_transient' ? 'ci_correction' : selfEnding(parkedOf(k)) ? 'provider' : 'admission', retry_after_ms: r.out.tickets?.[k]?.retry_after_ms ?? null }
-        : decided(k) && !parkedOf(k) && !slotHold(k) ? { decision: decided(k) }
+        : decided(k) && !parkedOf(k) && !slotHold(k) ? { decision: decided(k), ...(r.out.decision_causes?.[k] ? { cause: r.out.decision_causes[k] } : {}) }
         : slotHold(k) && !parkedOf(k) ? { held: slotHold(k) }
         : parkedOf(k) ? { parked: r.out.tickets[k].parked, reason: r.out.tickets[k].reason ?? null, cause: r.out.tickets[k].cause ?? null, ...(r.out.tickets[k].retry_after_ms ? { retry_after_ms: r.out.tickets[k].retry_after_ms } : {}),
           waiting: Object.values(doc?.ops ?? {}).filter((o) => o.ticket === k && o.wait?.cause).map((o) => ({ op: o.op, cause: o.wait.cause })) }
@@ -3657,10 +3691,15 @@ export function installPlan({ manifestPath, stateDir, home = homedir(), remove =
     owner_commands: jobs.map((j) => remove ? `launchctl bootout ${domain}/${j.label}` : `launchctl bootstrap ${domain} ${j.path}`),
     note: write && !remove
       ? 'written, not bootstrapped now: but launchd loads every plist in ~/Library/LaunchAgents at the NEXT LOGIN (RunAtLoad), so a written plan ACTIVATES then; remove it with uninstall --write true if that is not intended. LaunchAgents run only while the owner is logged in (Option A)'
-      : 'nothing was written or bootstrapped: writing (--write true) activates the jobs at the next login (RunAtLoad); `run` writes and bootstraps them itself (ASTF-218). LaunchAgents run only while the owner is logged in (Option A)' } };
+      : write ? 'the two plists were removed, so nothing starts them at the next login; launchctl was not run: a job launchd has loaded keeps running until it is booted out (owner_commands)'
+        : remove ? 'nothing was removed: --write true removes the two plists; a loaded job is booted out with owner_commands'
+          : 'nothing was written or bootstrapped: writing (--write true) activates the jobs at the next login (RunAtLoad); `run` writes and bootstraps them itself (ASTF-218). LaunchAgents run only while the owner is logged in (Option A)' } };
 }
 
 const LAUNCHCTL_ABSENT = 113;
+/** D2: launchd finishes a `bootout` after the command returns; a `bootstrap` of the same label before then fails (5: Input/output error). */
+const BOOTOUT_SETTLE_MS = 5000, BOOTOUT_POLL_MS = 100;
+const napSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const realLaunchctl = (args) => spawnSync('launchctl', args, { encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
 /**
  * ASTF-218 (owner decision 3, supersedes H3 for this one action): the wave's two LaunchAgents as the automatic resume of its
@@ -3674,7 +3713,7 @@ const realLaunchctl = (args) => spawnSync('launchctl', args, { encoding: 'utf8',
  * job fails until the next `run` rewrites and reloads it. The jobs of a wave that never finishes stay until `uninstall --write true`
  * plus `launchctl bootout gui/<uid>/<label>` (the owner's way out). Only a pinned copy at or after ASTF-218 registers them.
  */
-export function resumeJobs({ manifestPath, stateDir, home = homedir(), launchctl = realLaunchctl, platform = process.platform, uid = process.getuid?.(), envPath = process.env.PATH }, deps = {}) {
+export function resumeJobs({ manifestPath, stateDir, home = homedir(), launchctl = realLaunchctl, platform = process.platform, uid = process.getuid?.(), envPath = process.env.PATH, nap = napSync }, deps = {}) {
   const domain = `gui/${uid}`;
   const unavailable = { auto_resume: 'unavailable', reason: `automatic resume is unavailable on this OS (${platform}: no launchd): after a crash or a reboot, run the wave again` };
   const said = (r) => String(r?.stderr || r?.error?.message || `exit ${r?.status}`).trim().split('\n')[0].slice(0, 200);
@@ -3693,6 +3732,8 @@ export function resumeJobs({ manifestPath, stateDir, home = homedir(), launchctl
         const st = state(j.label);
         if (st === 'loaded' && before.get(j.path) === j.xml) { already.push(j.label); continue; }
         if (st === 'loaded') { const out = launchctl(['bootout', `${domain}/${j.label}`]); if (out?.status !== 0) { if (before.get(j.path) !== null) writeFileSync(j.path, before.get(j.path), { mode: 0o644 }); failed.push(`${j.label} (changed, reload): ${said(out)}`); continue; } } // the loaded job's bytes back: a later register sees the change again // a changed job (another node, copy or state dir) is reloaded
+        // D2: the bootout is asynchronous in launchd: wait (bounded) until the label is gone before bootstrapping it again
+        if (st === 'loaded') for (let waited = 0; waited < BOOTOUT_SETTLE_MS && state(j.label) === 'loaded'; waited += BOOTOUT_POLL_MS) nap(BOOTOUT_POLL_MS);
         const r = launchctl(['bootstrap', domain, j.path]);
         if (r?.status !== 0) failed.push(`${j.label}: ${said(r)}`);
       }
@@ -3745,9 +3786,12 @@ function handoverTarget(manifestPath, deps) {
   return { found };
 }
 const handoverArgv = (found, cmd, manifestPath, stateDir) => [join(found.dir, 'scripts', 'supervisor.mjs'), cmd, '--wave', manifestPath, '--state-dir', stateDir];
-function handoverResult(stdout, status, signal, found, cmd) {
+function handoverResult(stdout, status, signal, found, cmd, forwarded = null) {
   let out = null;
   try { out = JSON.parse(stdout); } catch { /* reported below */ }
+  if (!out && forwarded) { // a pinned run ended by the signal this process forwarded to it: the stop or interruption it asked for, not a failed handover
+    return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'interrupted', signal: forwarded, reason: `this run was ended by ${forwarded}, forwarded to the pinned supervisor at ${found.dir}; the wave's state and evidence are kept: run the wave again to resume` } };
+  }
   return out ? { code: typeof status === 'number' ? status : 2, out }
     : { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'handover_failed', reason: `the pinned supervisor at ${found.dir} gave no result (exit ${status ?? signal})${cmd === 'run' ? '; a run pinned to a copy older than this command cannot take it over'
       : cmd === 'stop' ? '; a pinned copy older than ASTF-218 cannot honor stop: this wave was NOT stopped' : ''}` } };
@@ -3766,12 +3810,13 @@ async function waveRuntimeRun(manifestPath, stateDir, deps = {}) {
   child.stdout.on('data', (d) => { if (stdout.length < OUTPUT_CAP * 16) stdout += d; });
   // a terminal Ctrl-C reaches the child twice (its process group and this forward): harmless, the child (stdin not a terminal) installs no SIGINT handler.
   // ASTF-218: here, with a terminal on stdin, Ctrl-C is the owner's stop: recorded first, then forwarded; any other signal is only forwarded
+  let forwarded = null; // the first signal this process received (set before any await): the child's end is then that stop, not a failed handover
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'], forward = (sig) => { try { child.kill(sig); } catch { /* already gone */ } };
   const said = (x) => { if (x?.code !== 0) process.stderr.write(`supervisor: ${x?.out?.reason ?? x?.out?.code ?? 'the stop was NOT recorded'}\n`); }; // the owner is told the wave was NOT stopped
-  const handlers = signals.map((sig) => { const f = () => (sig === 'SIGINT' && isatty(0) ? recordWaveStop({ manifestPath, stateDir }).catch((e) => ({ out: { reason: e.message } })).then(said).finally(() => forward(sig)) : forward(sig)); process.on(sig, f); return [sig, f]; });
+  const handlers = signals.map((sig) => { const f = () => (forwarded ??= sig, sig === 'SIGINT' && isatty(0) ? recordWaveStop({ manifestPath, stateDir }).catch((e) => ({ out: { reason: e.message } })).then(said).finally(() => forward(sig)) : forward(sig)); process.on(sig, f); return [sig, f]; });
   try {
     const [status, signal] = await new Promise((resolveExit) => { child.once('error', () => resolveExit([null, 'spawn_error'])); child.once('close', (c, sg) => resolveExit([c, sg])); });
-    return handoverResult(stdout, status, signal, h.found, 'run');
+    return handoverResult(stdout, status, signal, h.found, 'run', forwarded);
   } finally { for (const [sig, f] of handlers) process.removeListener(sig, f); }
 }
 

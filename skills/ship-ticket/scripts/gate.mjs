@@ -395,8 +395,28 @@ export async function gateRed(input, deps) {
 // ---------------------------------------------------------------------------
 // gateReview
 
-const CONTRACT = ['reviewer_identity', 'candidate_id', 'reviewed_paths', 'reasoned_exclusions', 'coverage_partitions',
+export const CONTRACT = ['reviewer_identity', 'candidate_id', 'reviewed_paths', 'reasoned_exclusions', 'coverage_partitions',
   'acceptance_criteria', 'rule_rows', 'parity_outcome', 'attack_review_outcome', 'security_outcome', 'findings', 'overflow', 'outcome'];
+/**
+ * The artifact a dispatched reviewer replies with, spelled as this gate reads it (contractGaps, confirmationOk and the second
+ * opinion's check below; references/review.md "Output contract"). A reviewer runs in the target work tree, where the skill's
+ * references cannot be read, so its brief carries the shape itself. The reviewer identity (and a second opinion's route) is
+ * stamped by the Factory from the launch, never taken from the reply.
+ */
+const FLAT = 'Reply with ONE flat JSON object that IS the artifact: its fields at the top level, never wrapped in a "primary", "second_opinion" or any other key';
+const FINDING = '{ "id", "severity": "blocker" | "major" | "minor" | "info", "path" (or "paths": [...]; a finding to fix needs one), "evidence" (quoted), "consequence", "fix" }';
+export const ARTIFACT_BRIEF = Object.freeze({
+  original: `${FLAT}. Fields: "candidate_id": the candidate above; "reviewed_paths": ["<path>", ...] (at least one); "reasoned_exclusions": [{ "path", "reason" }] ([] when none); `
+    + '"coverage_partitions": [{ "identity": "<what this part covers>", "owned": ["<path or rule>", ...], "outcome": "PASS" | "FAIL" }] (at least one); '
+    + '"acceptance_criteria": [{ "criterion", "outcome": "PASS" | "FAIL" | "NOT_APPLICABLE", "evidence" }] (at least one); "rule_rows": [{ "subject_id", "outcome": "PASS" | "FAIL" | "NOT_APPLICABLE", "evidence" }] (at least one); '
+    + `"parity_outcome", "attack_review_outcome", "security_outcome": each "PASS" | "FAIL" | "NOT_TRIGGERED"; "findings": [${FINDING}] ([] when none); "overflow": true | false; "outcome": "PASS" | "FAIL" `
+    + '(PASS only with no FAIL row, no finding to fix and no overflow). Every other field asked below (security_rows, adversarial_rows, deviation_rows, graded_artifacts, ...) is a top-level field of this same object.',
+  second: `${FLAT}. Fields: "candidate_id": the candidate above; "findings": [${FINDING}] ([] when none); "overflow": true | false; "outcome": "PASS" | "FAIL" (a FAIL names at least one finding; overflow is never a PASS); "reasoned_exclusions" when asked below.`,
+  confirmation: `${FLAT}. Fields: "candidate_id": the candidate above; "checked_findings": ["<id of every fixed finding you checked>"]; "failed_findings": ["<id of each fix that did not hold>"] ([] when all held); `
+    + '"outcome": "PASS" | "FAIL"; "evidence": what you examined. Every other field asked below is a top-level field of this same object.',
+});
+/** A reply wrapped in the gate's own envelope key is named as such (its fields are then all "missing"); it is never unwrapped. */
+const WRAPPED = 'the artifact is wrapped in a "primary" or "second_opinion" key: reply with its fields at the top level of one JSON object';
 const ARRAYS = new Set(['reviewed_paths', 'reasoned_exclusions', 'coverage_partitions', 'acceptance_criteria', 'rule_rows', 'findings']);
 const OUTCOMES = new Set(['PASS', 'FAIL']);
 const TRIGGERED = new Set(['PASS', 'FAIL', 'NOT_TRIGGERED']);
@@ -608,7 +628,7 @@ function contractGaps(p) {
     if (p[f] === undefined || p[f] === null) gaps.push(`missing primary.${f}`);
     else if (ARRAYS.has(f) && !Array.isArray(p[f])) gaps.push(`primary.${f} must be an array`);
   }
-  if (gaps.length) return gaps;
+  if (gaps.length) return isObj(p.primary) || isObj(p.second_opinion) ? [WRAPPED, ...gaps] : gaps;
   if (!nonEmpty(p.reviewer_identity) || !nonEmpty(p.candidate_id)) gaps.push('primary.reviewer_identity and primary.candidate_id must be non-empty');
   if (typeof p.overflow !== 'boolean') gaps.push('primary.overflow must be boolean');
   if (!OUTCOMES.has(p.outcome)) gaps.push('primary.outcome must be PASS or FAIL');
@@ -855,7 +875,7 @@ const confirmationOk = (c) => isObj(c) && nonEmpty(c.reviewer_identity) && nonEm
 function confirm(input, state, rx, chain, secondOpinion = 'none', recording = {}, rcaFirst = null) {
   const p = input.primary;
   if (!confirmationOk(p)) {
-    return no('incomplete_contract', ['confirmation needs reviewer_identity, candidate_id, checked_findings, outcome and evidence']);
+    return no('incomplete_contract', [...(isObj(p?.primary) || isObj(p?.second_opinion) ? [WRAPPED] : []), 'confirmation needs reviewer_identity, candidate_id, checked_findings, outcome and evidence']);
   }
   const mine = chain.filter((r) => r.review_execution === rx);
   const original = mine.find((r) => r.kind === 'original' && r.outcome === 'FAIL');

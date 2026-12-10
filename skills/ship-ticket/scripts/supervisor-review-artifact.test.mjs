@@ -1,0 +1,67 @@
+// D3 (installed-product acceptance): a dispatched reviewer runs in the target work tree, where the skill's references/review.md
+// cannot be read by a relative path. Its brief must carry the artifact's exact shape (the gate's ARTIFACT_BRIEF), the retry after
+// a refusal must show what was carried in the reviewer's own flat shape (never the gate's { "primary": ... } envelope, which a
+// reviewer copies), and a reply in that envelope is lifted to the flat artifact; nothing else is reshaped.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ARTIFACT_BRIEF, CONTRACT, gateReview } from './gate.mjs';
+import { reviewPrompt, liftEnvelope, carriedFor } from './supervisor.mjs';
+
+const T = { key: 'K-1', run_id: 'run-1' };
+const C = 'c'.repeat(64);
+const named = (text, field) => text.includes(`"${field}"`);
+
+// built ONLY from the field names the original brief gives (the identity is stamped by the Factory from the launch)
+const flatPrimary = () => ({ candidate_id: C, reviewed_paths: ['src/a.mjs'], reasoned_exclusions: [], coverage_partitions: [{ identity: 'all', owned: ['src/'], outcome: 'PASS' }],
+  acceptance_criteria: [{ criterion: 'AC1', outcome: 'PASS', evidence: 'test a' }], rule_rows: [{ subject_id: 'UNIVERSAL', outcome: 'PASS', evidence: 'read' }],
+  parity_outcome: 'NOT_TRIGGERED', attack_review_outcome: 'NOT_TRIGGERED', security_outcome: 'NOT_TRIGGERED', findings: [], overflow: false, outcome: 'PASS' });
+
+test('D3 every leg\'s brief names the exact fields the gate reads, and an artifact built from it alone passes the real gate', () => {
+  const prompt = (leg, kind) => reviewPrompt(T, leg, kind, 'rx-1', { candidate_id: C });
+  const original = prompt('primary', 'original');
+  const missing = CONTRACT.filter((f) => f !== 'reviewer_identity' && !named(original, f));
+  assert.deepEqual(missing, [], 'the original primary prompt names every contract field');
+  assert.match(original, /never wrapped in a "primary"/);
+  assert.doesNotMatch(original, /Review per references\/review\.md/, 'never a path the reviewer cannot resolve from the target work tree');
+  for (const k of Object.keys(flatPrimary())) assert.ok(named(ARTIFACT_BRIEF.original, k), k);
+  for (const f of ['candidate_id', 'findings', 'overflow', 'outcome']) assert.ok(named(prompt('second', 'original'), f), `second opinion: ${f}`);
+  for (const f of ['candidate_id', 'checked_findings', 'failed_findings', 'outcome', 'evidence']) assert.ok(named(prompt('primary', 'confirmation'), f), `confirmation: ${f}`);
+  assert.ok(prompt('primary', 'confirmation').includes(ARTIFACT_BRIEF.confirmation) && !prompt('primary', 'confirmation').includes(ARTIFACT_BRIEF.original));
+  assert.ok(prompt('second', 'confirmation').includes(ARTIFACT_BRIEF.confirmation), 'a second confirmation has the confirmation shape');
+
+  const state = { frozen_candidate: C, review_chain: [], builders: [] };
+  const so = { route: 'codex:m', reviewer_identity: 'codex:m', candidate_id: C, findings: [], overflow: false, outcome: 'PASS' };
+  const v = gateReview({ kind: 'original', review_execution: 'rx-1', primary: { ...flatPrimary(), reviewer_identity: 'claude:m' }, second_opinion: so, reconciliation: { dispositions: [] }, state });
+  assert.equal(v.ok, true, JSON.stringify(v));
+  // the gate's envelope as a reply: refused, and the first reason says why (never unwrapped by the gate)
+  const nested = gateReview({ kind: 'original', review_execution: 'rx-1', primary: { primary: flatPrimary(), reviewer_identity: 'claude:m' }, second_opinion: so, reconciliation: { dispositions: [] }, state });
+  assert.equal(nested.code, 'incomplete_contract');
+  assert.match(nested.reasons[0], /wrapped in a "primary"/);
+});
+
+test('D3 a reply in the gate\'s envelope is lifted to the flat artifact; any other shape goes to the gate unchanged', () => {
+  const rows = { security_rows: [{ subject: 'omissions', outcome: 'PASS', evidence: 'x' }] };
+  assert.deepEqual(liftEnvelope({ primary: flatPrimary(), ...rows }, 'primary'), { ...flatPrimary(), ...rows });
+  assert.deepEqual(liftEnvelope({ second_opinion: { candidate_id: C, findings: [], overflow: false, outcome: 'PASS' } }, 'second_opinion'), { candidate_id: C, findings: [], overflow: false, outcome: 'PASS' });
+  const flat = { ...flatPrimary(), ...rows };
+  assert.equal(liftEnvelope(flat, 'primary'), flat, 'a flat artifact is the artifact');
+  const half = { primary: flatPrimary(), outcome: 'FAIL' };
+  assert.equal(liftEnvelope(half, 'primary'), half, 'artifact fields beside the envelope: not reshaped');
+  const clash = { primary: { ...flatPrimary(), ...rows }, security_rows: [] };
+  assert.equal(liftEnvelope(clash, 'primary'), clash, 'a field in both places is never merged');
+  assert.equal(liftEnvelope({ primary: flatPrimary() }, 'second_opinion').primary !== undefined, true, 'only the leg\'s own key');
+  for (const x of [null, [], 'text', { primary: 'x' }]) assert.equal(liftEnvelope(x, 'primary'), x);
+});
+
+test('D3 the retry after a refusal names every reason and shows what was carried in the reviewer\'s flat shape, never the gate envelope', () => {
+  const reasons = CONTRACT.map((f) => `missing primary.${f}`);
+  const carried = { primary: { reviewer_identity: 'claude:m', outcome: 'FAIL', findings: [{ id: 'F1', severity: 'major', path: 'a' }] }, second_opinion: { route: 'codex:m', reviewer_identity: 'codex:m', outcome: 'FAIL', findings: [{ id: 'S1' }] },
+    security_rows: [{ subject: 'check:sast', outcome: 'FAIL', evidence: 'stub' }] };
+  const p = reviewPrompt(T, 'primary', 'original', 'rx-1', { candidate_id: C, refused: { code: 'incomplete_contract', reasons, carried } });
+  for (const r of reasons) assert.ok(p.includes(r), r);
+  const shown = JSON.stringify(carriedFor('primary', carried));
+  assert.ok(p.includes(shown));
+  assert.deepEqual(JSON.parse(shown), { outcome: 'FAIL', findings: carried.primary.findings, security_rows: carried.security_rows });
+  assert.doesNotMatch(p, /\{"primary":/, 'never the gate\'s envelope');
+  assert.deepEqual(carriedFor('second', carried), { outcome: 'FAIL', findings: [{ id: 'S1' }] }, 'the second opinion sees its own carried artifact');
+});

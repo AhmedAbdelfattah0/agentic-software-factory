@@ -135,7 +135,9 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
 
 The single approval never waives a security check or a per-ticket review; each
 ticket keeps its own tests, independent review and gates. Every approved task, one or N, executes through the same
-supervisor entry, `scripts/supervisor.mjs run --wave <manifest>` (BRD 9.1: a single task is a batch of one);
+supervisor entry, `scripts/supervisor.mjs run --wave <manifest>` (BRD 9.1: a single task is a batch of one).
+Commit what you saved in the ticket's work tree (the plan extract, its DAG and, when saved there, the manifest) on its branch before
+`run`: a ticket not started yet whose work tree has uncommitted files is never started (`waiting:corrupt`, cause `worktree_dirty`);
 `scripts/wave.mjs verify|status --wave <manifest>` and `scripts/host-admit.mjs` are helpers. For ONE task, before the plan is
 presented run `scripts/wave.mjs one --ticket <KEY> --run-id <id> --repo <worktree> --branch <branch> --dag <repo-relative DAG>
 --second-opinion <provider:model>[,...] [--merge owner|automatic]` (add `--tracker-sync false` for a Markdown document or direct request, and put the `tracker_note` it prints, "No tracker item is closed for <KEY>: its source has none (tracker_sync false).", in the owner-facing delivery text of the plan, so the approval covers it; a batch plan states it for each such ticket): name the second-opinion route for EVERY task, also one recorded light (a light task never launches it, but a risk raise after START, BRD 4.1, then owes two reviews, and the Factory never invents a route: without one that task is Blocked `second_opinion_route_missing`). It prints the one-ticket manifest, its file name and the

@@ -487,6 +487,15 @@ process.stdin.on('end', () => {
     const disputed = JSON.parse(/Disputed findings: (\[[^\n]*\])/.exec(prompt)[1]);
     out = { kind, review_execution: rx, reconciliation: { dispositions: disputed.map((f) => ({ finding_id: f.id, source: f.source, disposition: 'fix', approach: 'declare and control it', distinct: true, evidence: 'undeclared boundary' })) } };
   }
+  // D3: a primary that knows only the fields its brief names (the review procedure is not readable from the target work tree)
+  if (kind === 'original' && leg === 'primary' && fs.existsSync(path.join(root, 'schema-from-prompt')))
+    for (const k of ${JSON.stringify(['candidate_id', 'reviewed_paths', 'reasoned_exclusions', 'coverage_partitions', 'acceptance_criteria', 'rule_rows', 'parity_outcome', 'attack_review_outcome', 'security_outcome', 'findings', 'overflow', 'outcome'])}) if (!prompt.includes('"' + k + '"')) delete out[k];
+  // D3: a primary that copies the gate's envelope it was shown: { "primary": artifact, ...its rows }
+  if (kind === 'original' && leg === 'primary' && fs.existsSync(path.join(root, 'nest-always'))) {
+    const { security_rows, adversarial_rows, deviation_rows, reviewer_identity, ...inner } = out;
+    out = { primary: inner, ...(security_rows ? { security_rows } : {}), ...(adversarial_rows ? { adversarial_rows } : {}), ...(deviation_rows ? { deviation_rows } : {}) };
+  }
+  if (leg === 'primary' && fs.existsSync(path.join(root, 'prompts'))) fs.appendFileSync(path.join(root, 'prompts'), prompt + '\n=====\n');
   process.stdout.write(provider === 'codex' ? JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(out) } }) + '\n'
     : JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify(out) }));
 });
@@ -715,23 +724,51 @@ test('C6 supervised: a review the gate refuses is collected again by fresh revie
   assert.deepEqual(Jd().blocked, {});
 });
 
-test('C7 supervised: reviews refused again and again are paced, never a permanent Block, and the run ships once one is complete', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+test('C7 supervised: reviews refused again and again are paced, never a permanent Block; the same refusal twice parks naming it, the operator\'s entry asks once more, and the run ships once one is complete', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
   const fx = secRun(t, quiet, { runners: [] });
   writeFileSync(join(fx.root, 'drop-rows-always'), '');
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const { until, tick, Jd, trail } = await supervise(t, fx);
+  const { until, tick, Jd, trail, parked } = await supervise(t, fx);
   const refusedOps = () => Object.values(Jd()?.ops ?? {}).filter(o => o.op === 'review' && o.result?.code === 'security_rows_missing').length;
   assert.ok(await until(() => refusedOps() >= 2, 40), `two refusals: ${trail()}`);
+  await tick();
+  // D3: the fresh reviewers were told the reasons and the gate refused for exactly the same ones: a park naming them, no third leg
+  assert.equal(parked(), 'review_refused_unchanged', trail());
+  assert.match(J(trail()), /review_refused_unchanged[^]*the gate refused the reviewers' artifact[^]*security_rows_missing/, 'the park names the refusal');
+  fx.clockOffset = 24 * 3600 * 1000; // no pacing ends this park: only a changed refusal or the operator's entry
   for (let i = 0; i < 3; i++) await tick();
-  assert.equal(refusedOps(), 2, `the third review waits its pace: ${trail()}`);
+  assert.equal(refusedOps(), 2, `parked, never relaunched by time alone: ${trail()}`);
+  assert.equal(parked(), 'review_refused_unchanged');
   assert.deepEqual(Jd().blocked, {});
   assert.ok(!shipped(fx));
-  fx.clockOffset = 24 * 3600 * 1000; // a third and later refusal must not latch the review either
-  assert.ok(await until(() => refusedOps() >= 3, 40), `a third review: ${trail()}`);
+  fx.newRun = true; await tick(); fx.newRun = false; // the operator's entry: one more ask
+  assert.ok(await until(() => refusedOps() >= 3, 40), `a third review on the operator's entry: ${trail()}`);
   assert.deepEqual(Jd().blocked, {});
   rmSync(join(fx.root, 'drop-rows-always'));
+  fx.newRun = true; await tick(); fx.newRun = false;
   fx.clockOffset = 72 * 3600 * 1000;
   assert.ok(await until(() => shipped(fx)), `ships once a review is complete: ${trail()}`);
+});
+
+test('C17 supervised (D3): a reviewer that knows only what its brief names returns a complete artifact the real gate accepts, with no refusal', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: [] });
+  writeFileSync(join(fx.root, 'schema-from-prompt'), '');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  assert.ok(await until(() => shipped(fx), 40), `the supervised run ships: ${trail()}`);
+  assert.deepEqual(Object.values(Jd().ops).filter(o => o.op === 'review' && o.result?.code === 'incomplete_contract').map(o => o.op_id), [], 'no contract refusal');
+  assert.deepEqual(Jd().blocked, {});
+});
+
+test('C18 supervised (D3): a primary that replies in the gate\'s envelope ({ "primary": artifact, ...rows }) is lifted to its flat artifact and accepted, never refused in a loop', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: [] });
+  writeFileSync(join(fx.root, 'nest-always'), '');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  assert.ok(await until(() => shipped(fx), 40), `the supervised run ships: ${trail()}`);
+  assert.deepEqual(Object.values(Jd().ops).filter(o => o.op === 'review' && o.result?.outcome !== 'collected' && o.state === 'recorded').map(o => [o.op_id, o.result?.code]), [], 'no refused collection');
+  const rec = fx.readState().review_chain.find(r => r.kind === 'original');
+  assert.equal(rec.outcome, 'PASS', J(rec));
 });
 
 test('C8 supervised: a FAIL row of a refused review is carried into the fresh one and repaired, never reviewed away', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
