@@ -165,7 +165,8 @@ const confirmSo = (fx, outcome) => ({ route: 'codex', reviewer_identity: 'codex:
 
 test('4507607914 a supplied second-opinion confirmation is honoured: its FAIL makes the confirmation FAIL', { skip: WIN_SKIP }, (t) => {
   const fx = repaired(t);
-  const c = fx.gate('review', { ...confirmReview('rx-1', fx.candidate()), second_opinion: confirmSo(fx, 'FAIL') });
+  // ASTF-215: a failed confirmation opens the next finding-bound repair, so it carries that repair's brief
+  const c = fx.gate('review', { ...confirmReview('rx-1', fx.candidate()), second_opinion: confirmSo(fx, 'FAIL'), repair_prompt_file: fx.prompt('repair-rx-1-2') });
   ok(c);
   assert.deepEqual([c.out.record.outcome, c.out.record.second_opinion_outcome], ['FAIL', 'FAIL']);
   const ship = fx.gate('ship-ready', {});

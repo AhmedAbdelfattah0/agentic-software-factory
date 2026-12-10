@@ -162,3 +162,25 @@ export function withoutSplitSession(expected) {
   walk(expected);
   return dropped;
 }
+
+/**
+ * ASTF-215 (BRD 12.8): brief_too_weak fires above two REVIEW repairs, not one. Applied to a structuredClone of the base golden: a
+ * suggestion fired on two or fewer drops (with its fired count); one above two keeps it with the new message. Returns how many
+ * suggestions it reworded or dropped, so a caller can assert the transform is not vacuous.
+ */
+export function withBriefTooWeakAboveTwo(expected) {
+  let changed = 0;
+  const walk = (x) => {
+    if (Array.isArray(x)) return x.forEach(walk);
+    if (!x || typeof x !== 'object') return;
+    if (Array.isArray(x.suggestions)) x.suggestions = x.suggestions.flatMap((sg) => (sg.rule !== 'brief_too_weak' ? [sg] : (changed++, sg.evidence.review_repairs > 2
+      ? [{ ...sg, message: 'More than two REVIEW repairs were needed (BRD 12.8 allows two per finding and approach): the brief was too weak.' }] : [])));
+    Object.values(x).forEach(walk);
+  };
+  walk(expected);
+  for (const doc of [expected.library, expected]) {
+    const fired = doc?.cross_run?.suggestions_fired;
+    if (fired && Array.isArray(doc.runs)) { const n = doc.runs.flatMap((r) => r.suggestions ?? []).filter((sg) => sg.rule === 'brief_too_weak').length; if (n) fired.brief_too_weak = n; else delete fired.brief_too_weak; }
+  }
+  return changed;
+}

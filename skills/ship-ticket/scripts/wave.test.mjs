@@ -777,7 +777,7 @@ const MUTANTS = [
   ['complete-with-failed-ticket', "states.every((s) => s === 'ship_ready' || s === 'merged')", "states.some((s) => s === 'ship_ready' || s === 'merged')", ['verdict_is_truthful']],
   ['unverified-ship-ready-trusted', "if (shipReady === 'unverified') return withLive({ state: 'corrupt', reason: 'ship_ready_unverified' });", '', ['ticket_state_from_status']],
   ['failure-hidden', "if (failed) return withLive({ state: 'failed', reason: failed });", '', ['ticket_state_from_status']],
-  ['owner-code-stepped', "const ownerStop = codes.some(ownerJudgment) ||", "const ownerStop = false ||", ['ticket_state_from_status']], // ASTF-216 (E5)
+  ['owner-code-stepped', "const ownerStop = codes.some((c) => ownerJudgment(c) && !(c === 'security_reapproval' && latchAsked)) ||", "const ownerStop = false ||", ['ticket_state_from_status']], // ASTF-216 (E5; E2 carves out a path-only reapproval latch)
   ['owner-stop-after-deviation-shortcut', "if (!ownerStop && asked.size &&", "if (asked.size &&", ['ticket_state_from_status']], // ASTF-216 (E5)
   ['owner-stop-after-unit-shortcut', "if (!ownerStop && status.judgments.some((j) => j?.code === 'node_failed')", "if (status.judgments.some((j) => j?.code === 'node_failed')", ['ticket_state_from_status']], // ASTF-216 (E5)
   ['security-refusal-factory', "(code.startsWith('security_') && !FACTORY_SECURITY.has(code))", 'false', ['ticket_state_from_status']], // ASTF-216 (E5)

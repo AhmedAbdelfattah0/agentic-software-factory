@@ -65,8 +65,10 @@ for (const [label, repair] of [
     const fx = built(t, repair);
     ok(fx.gate('review', examine(fx, [row(PROBE)])));
     ok(fx.cli('drive'));
-    fx.gate('review', confirmReview('rx-1', fx.candidate()));
-    assert.equal(fx.readState().review_chain.at(-1).outcome, 'FAIL', 'the engine overrides the reviewer PASS');
+    // ASTF-215: the overridden FAIL opens the next finding-bound repair, so the confirmation carries that repair's brief
+    fx.gate('review', { ...confirmReview('rx-1', fx.candidate()), repair_prompt_file: fx.prompt('repair-rx-1-2') });
+    const conf = fx.readState().review_chain.findLast((r) => r.kind === 'confirmation');
+    assert.equal(conf?.outcome, 'FAIL', 'the engine overrides the reviewer PASS');
     assert.notEqual(fx.gate('ship-ready', {}).status, 0);
   });
 }

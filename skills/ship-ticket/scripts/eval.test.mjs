@@ -555,20 +555,8 @@ test('T-C1 legacy golden: eval, run-summary and run-log summary output for old l
   assert.ok(withoutSplitSession(expected) > 0, 'the base capture fired split_session (the transform is not vacuous)');
   // ASTF-215 (BRD 12.8): the third intended difference. brief_too_weak fires above two REVIEW repairs, not one: a capture that fired on
   // two or fewer drops that suggestion (and its fired count); one above two keeps it with the new message. Nothing else changes.
-  let reworded = 0, dropped215 = 0;
-  const walk215 = (x) => {
-    if (Array.isArray(x)) return x.forEach(walk215);
-    if (!x || typeof x !== 'object') return;
-    if (Array.isArray(x.suggestions)) x.suggestions = x.suggestions.flatMap((sg) => (sg.rule !== 'brief_too_weak' ? [sg] : sg.evidence.review_repairs > 2
-      ? [(reworded++, { ...sg, message: 'More than two REVIEW repairs were needed (BRD 12.8 allows two per finding and approach): the brief was too weak.' })] : (dropped215++, [])));
-    Object.values(x).forEach(walk215);
-  };
-  walk215(expected);
-  for (const doc of [expected.library, expected]) {
-    const fired = doc?.cross_run?.suggestions_fired;
-    if (fired && Array.isArray(doc.runs)) { const n = doc.runs.flatMap((r) => r.suggestions ?? []).filter((sg) => sg.rule === 'brief_too_weak').length; if (n) fired.brief_too_weak = n; else delete fired.brief_too_weak; }
-  }
-  assert.ok(reworded + dropped215 > 0, 'the base capture fired brief_too_weak (the transform is not vacuous)');
+  const { withBriefTooWeakAboveTwo } = await import('./legacy-golden.capture.test-helper.mjs');
+  assert.ok(withBriefTooWeakAboveTwo(expected) > 0, 'the base capture fired brief_too_weak (the transform is not vacuous)');
   assert.equal(JSON.stringify(got, null, 1), JSON.stringify(expected, null, 1));
   // The fixtures really exercise the figures (a golden of unknowns would pass vacuously).
   const t1 = got.library.runs.find((r) => r.ticket === 'T1');
