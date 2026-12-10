@@ -543,9 +543,10 @@ test('ASTF-175 BRD 24.6 Verification failures (ASTF-203, opt-in units, no effect
   const dev = unitDevs()[0].id;
   w.fx.behave({ unknown: { write: { 'src/a.txt': 'a1\n' } }, a: { write: { 'src/a.txt': 'a1\n' } }, b: { write: { 'src/b.txt': 'b1\n' } } }); // the correction rewrites the same bytes
   const open = () => (w.S().repairs ?? []).some((r) => r.kind === 'deviation' && r.deviation === dev && ['pending', 'running'].includes(r.state));
-  await step(() => !open() && last()?.decisions?.['T-1'] === 'waiting_owner', 60);
+  await step(() => !open() && last()?.tickets?.['T-1']?.parked === 'unit_check_failed', 60);
   assert.equal(open(), false, 'the correction\'s work was carried out (no longer pending or running)');
-  assert.equal(last()?.decisions?.['T-1'], 'waiting_owner', `the ticket stops at the engine's named stop: ${JSON.stringify(last()?.tickets)}`);
+  // ASTF-216 (BRD 21.5, 21.6): unit_check_failed is a Factory-class judgment: the ticket is stepped and parks under the engine's code, never the owner's
+  assert.deepEqual([last()?.tickets?.['T-1']?.parked, last()?.decisions?.['T-1'] === 'waiting_owner'], ['unit_check_failed', false], `the ticket stops at the engine's named stop: ${JSON.stringify(last()?.tickets)}`);
   assert.ok((w.fx.cli('status').out?.judgments ?? []).some((j) => j.code === 'unit_check_failed'), 'the engine names unit_check_failed');
   assert.equal(w.J().blocked['T-1'], undefined, 'not a journal Block: the engine\'s own judgment is the stop');
   await step(() => false, 15); // more ticks: no loop, no second correction of the same evidence
