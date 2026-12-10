@@ -468,7 +468,7 @@ keeps correcting while each round makes progress. Progress means strictly FEWER
   (ASTF-133: `owner` or `factory`, optionally `:<detail>`; any other label authorizes nothing; the engine accepts a factory RETRY as routine recovery (probe P4 drift, security remediation, an overflow FAIL) and refuses one that would re-review work that already FAILed (change the work first); no class waives a requirement, BRD 7.4).
   An overflow FAIL (`review_terminal`) is routine recovery: change the work, then a factory `RETRY`. Since ASTF-134
   (PO 2026-12-03) in-scope security remediation is the Factory's too: a FAIL carrying a security finding is repaired and
-  confirmed like any other, a failed confirmation of it gets a factory `RETRY` on changed work, and an additional control
+  confirmed like any other, a failed confirmation of it gets factory corrective work (on a supervised run a factory deviation that authorizes the next original review, ASTF-216 E2; otherwise a factory `RETRY` on changed work), and an additional control
   is an additive `SECURITY_ADDENDUM` (factory class) or, in a supervised run, a factory deviation carrying `controls`
   (builders declare new boundaries in their report; [references/security-risk.md](references/security-risk.md) section 7a). A waiver or removal of a control is never accepted from anyone
   (BRD 7.4). A moved base is the Factory's to recover (rebase then factory `RETRY`, or the ASTF-135 base generation on a succession run), never an owner stop; an
@@ -753,9 +753,10 @@ by evidence, fixes, then runs the targeted confirmation. If the confirmation
 fails, the engine opens the next finding-bound repair while no finding has failed
 three times; at the third occurrence STOP automatic repair of that approach and
 write the root-cause assessment (the RCA). A confirmation FAIL that opens no
-further repair (a failure outside the repaired findings' write set) gets a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule; the round total is telemetry)
-under the corrective-iteration rule, and so does in-scope post-freeze drift (probe P4; ASTF-133). An overflow FAIL is routine recovery too (change the work, then a
-factory RETRY). An in-scope security finding is the Factory's as well (ASTF-134); a moved base is recovered by the Factory (ASTF-135); the engine never accepts a factory RETRY of work that
+further repair (a failure outside the repaired findings' write set) gets Factory corrective work: on a supervised run one factory deviation whose
+work is followed by the original review it authorizes (ASTF-216 E2, no RETRY), otherwise a Factory `RETRY` (`factory:bounded-retry`, bounded by the progress rule; the round total is telemetry)
+under the corrective-iteration rule; in-scope post-freeze drift keeps the Factory `RETRY` (probe P4; ASTF-133). An overflow FAIL is routine recovery too (change the work
+the same way). An in-scope security finding is the Factory's as well (ASTF-134); a moved base is recovered by the Factory (ASTF-135); the engine never accepts a factory RETRY of work that
 already FAILed. A finding's third occurrence opens no further repair inside one
 review execution (see [references/review.md](references/review.md) "Two-cycle limit").
 

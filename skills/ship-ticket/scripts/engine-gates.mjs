@@ -1175,7 +1175,7 @@ async function reassessGate(E, input, candidate) {
     ? (S.security.disputed_na ?? []).filter(k => !securityEvents(S).pairs.some(p => pairKey(p) === k)) : [];
   if (disputedOwed.length) res = { ...res, outcome: 'ADD_CONTROLS', delta_pairs: [...new Set([...(res.delta_pairs ?? []), ...disputedOwed])] };
   if (res.outcome === 'REAPPROVAL') {
-    if (declarationsOnRun(S)) recordPending(S, candidate, null); // ASTF-134: the owner's (BRD 7.2): nothing for the Factory to add
+    if (declarationsOnRun(S)) recordPending(S, candidate, null); // ASTF-134: nothing for the Factory to ADD (BRD 7.2); a basis of out-of-plan paths only is answered by a factory deviation (ASTF-216 E2), any other is the owner's
     S.security.reapproval = { candidate_id: candidate, basis: res.reapproval_basis, seq: S.seq ?? 0 };
     note(S, 'SECURITY_REAPPROVAL', { candidate_id: candidate });
     return gateNo('security_reapproval', res.reasons, { judgment_point: true, outcome: res.outcome, reapproval_basis: res.reapproval_basis });
@@ -1207,7 +1207,7 @@ async function reassessGate(E, input, candidate) {
 export function securityJudgments(S) {
   if (!securityOn(S)) return [];
   const out = [];
-  if (S.security?.reapproval) out.push(judgment('security_reapproval', null, `reassessment of ${S.security.reapproval.candidate_id} needs REAPPROVAL: a new START and plan digest (WAIT_FOR_USER)`));
+  if (S.security?.reapproval) out.push(judgment('security_reapproval', null, `reassessment of ${S.security.reapproval.candidate_id} needs REAPPROVAL: a new START and plan digest (WAIT_FOR_USER), unless its whole basis is out-of-plan paths a factory deviation adds (status deviation_requests)`));
   const ev = securityEvents(S), trustedIds = new Set(ev.addenda.map(a => a.addendum_id));
   for (const c of ev.conflicts) out.push(judgment('addendum_conflict', null, `${c.addendum_id}: ${c.reason}`));
   for (const c of ev.outside) out.push(judgment('addendum_outside_contract', null, `${c.addendum_id}: ${c.reason}`));

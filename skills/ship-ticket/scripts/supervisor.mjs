@@ -257,8 +257,9 @@ export function engineArgv(sub, t, extra = []) {
 }
 
 /**
- * The supervisor never writes an authority event. Every path that would need one (an owner RETRY of a terminal review, a
- * security waiver an RCA proposes, ...) ends here: refused, the ticket alone is Blocked. Independent tickets continue.
+ * The supervisor never writes an authority event. Every path that would need one (an owner RETRY: since ASTF-216 E2 only
+ * `deviation_outside_objective` among the review stops, the rest are factory corrective deviations; a new original after one already
+ * ran; a security waiver an RCA proposes, ...) ends here: refused, the ticket alone is Blocked. Independent tickets continue.
  */
 export async function requestAuthority(J, key, event, why) {
   await J.block(key, 'authority_required', `${why}: ${event} is an owner authority event; the supervisor never writes one`, { needs: event, authority_refused: true });

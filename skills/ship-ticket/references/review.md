@@ -685,8 +685,8 @@ further repair: it takes the route of a FAIL with nothing to repair (the RCA pat
 including a failed check, is that finding's second occurrence, and the next review that fails it again is its third:
 only the third requires the structured Root-Cause / Architecture Assessment (the RCA below), never another patch of the same approach. At the third occurrence STOP automatic repair of that approach: the
 confirmation record carries `rca_required` and no further repair opens until the RCA records a changed approach. For
-a ticket run the Factory resumes on its own, through the RCA route below (or, for a new original review, by writing the
-assessment and then a `RETRY` with `authorized_by` `factory:bounded-retry`, never the owner's name), while the correction stays inside the approved scope and each round
+a ticket run the Factory resumes on its own, through the RCA route below (or, for a new original review, on a supervised run through a
+factory corrective deviation that authorizes it, ASTF-216 E2; otherwise by writing the assessment and then a `RETRY` with `authorized_by` `factory:bounded-retry`, never the owner's name), while the correction stays inside the approved scope and each round
 makes progress: strictly fewer findings, or a finding set not seen in an earlier round (an oscillation is not
 progress). A Factory retry is allowed after the first no-progress round; stop after two CONSECUTIVE no-progress rounds. Each new original review is counted as one second-reviewer run (telemetry, never a limit); token usage never gates it
 ([execution-harness.md](execution-harness.md) "Token telemetry"). The
@@ -711,9 +711,9 @@ only) a carried-out remedy releases the unit it answered once, without a generat
 Owner approval is required when two consecutive rounds
 show no progress, when the fix would change requirements,
 scope, security guarantees or an owner-reserved decision (a revised plan returns to the owner). In-scope security remediation is the Factory's (ASTF-134): a FAIL
-carrying a security finding is repaired, confirmed and, after a failed confirmation, re-reviewed on changed work under
-a factory `RETRY`; a waiver of a security finding or control is never accepted (BRD 7.4). A path outside the
-approved writes is stopped by the existing downstream scope gates, not by an owner RETRY. An overflow FAIL (`review_terminal`) is routine: change the work, then a factory RETRY. An
+carrying a security finding is repaired, confirmed and, after a failed confirmation, re-reviewed on changed work (a factory
+corrective deviation on a supervised run, ASTF-216 E2; a factory `RETRY` otherwise); a waiver of a security finding or control is never accepted (BRD 7.4). A path outside the
+approved writes is stopped by the existing downstream scope gates, not by an owner RETRY. An overflow FAIL (`review_terminal`) is routine: change the work (a factory corrective deviation on a supervised run, otherwise a factory RETRY). An
 in-scope post-freeze drift `RETRY` is the Factory's (`factory:bounded-retry`, probe P4; ASTF-133). For Factory-dev
 PRs, owner approval is required before resuming with a revised plan or an explicitly justified corrective strategy.
 Never waive a failing

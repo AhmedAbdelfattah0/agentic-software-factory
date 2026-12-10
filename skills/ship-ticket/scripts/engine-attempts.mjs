@@ -204,7 +204,8 @@ function recordOutcome(E, a, item, env) {
     failJudgment(S, item, 'ownership_unavailable', a.node, item.reason);
     return;
   }
-  // a remedy's write outside its authority is the owner's whatever the provider's exit: checked before success or failure is read
+  // a remedy's write outside its authority is judged whatever the provider's exit (checked before success or failure is read); a recorded
+  // factory deviation covering its stray paths resolves it (ASTF-216 E2), never a recovery or rebind of the remedy itself
   const stray = item.kind === 'rca' ? changed.filter(p => !under(p, a.allowed)) : [];
   if (stray.length) {
     item.state = 'failed'; item.reason = 'wrote outside its write set: ' + stray.join(', '); item.outside = stray;
@@ -216,7 +217,7 @@ function recordOutcome(E, a, item, env) {
   const outside = changed.filter(p => !owns(S, p, a.allowed, a.kind === 'repair' ? a.node : null, a.kind === 'node' ? a.node : null)); // ASTF-156: a deviation's work owns its named paths exactly
   if (outside.length) {
     item.state = 'failed'; item.reason = 'wrote outside its write set: ' + outside.join(', ');
-    pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason); // a write outside its authority is the owner's, for a remedy too: never recovered or rebound
+    pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason); // a write outside its authority stands judged, for a remedy too: never recovered or rebound; a recorded deviation covers it (ASTF-216 E2)
     if (S.authority_model === 2) item.deviation_request = { paths: outside, cause: a.kind === 'node' ? 'ownership_violation' : 'repair_outside_findings' }; // ASTF-133: what a deviation would add (ASTF-216 E2: a repair's too)
     return;
   }

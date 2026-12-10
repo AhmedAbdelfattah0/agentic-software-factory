@@ -1781,9 +1781,9 @@ When the user reopens the Factory after a previous session ended, the Factory mu
 
 It must display a readable summary of the previous state.
 
-Previously authorized work interrupted by an unexpected crash, a process interruption or a machine reboot must resume without waiting for the user (Product Owner decision, ASTF-218): a reopened session resumes it itself, and between sessions the host's scheduler resumes it where the host provides one (on macOS a per-user LaunchAgent, which runs only after the owner logs in and only for a run on a Factory version that supports it).
+Previously authorized work interrupted by an unexpected crash, a process interruption or a machine reboot must resume automatically, without waiting for the user (Product Owner decision, ASTF-218).
 
-The Factory must wait for a simple explicit resume instruction only when the owner intentionally stopped that execution with the Factory's stop command or a deliberate interrupt (Ctrl-C) at the terminal running it; the stop is respected until the owner requests resumption. Any other signal, a host's kill or an interruption is not a stop.
+The Factory must wait for a simple explicit resume instruction only when the owner intentionally stopped that execution: the Factory's stop command or a deliberate terminal interrupt (Ctrl-C). The stop is respected until the owner requests resumption; any other interruption is not a stop.
 
 The user must not be required to repeat the original task descriptions or approve already approved plans again.
 
@@ -1823,7 +1823,7 @@ Routine recovery and plan adjustments must not require renewed approval.
 
 - Execution can be interrupted and reopened without losing approved plans.
 - The Factory displays the previous execution state.
-- Reopened execution waits for explicit resume only after an intentional owner stop; interrupted authorized work resumes automatically (ASTF-218).
+- Interrupted authorized work resumes automatically after a crash, interruption or reboot; execution waits for explicit resume only after an intentional owner stop (ASTF-218).
 - Internal active-session interruptions recover automatically.
 - Actual Git and delivery state is reconciled before continuing.
 - Completed operations are not duplicated unnecessarily.
@@ -2514,7 +2514,7 @@ The following requirements apply across all Factory capabilities and take preced
 
 22. Automatic delivery requires explicit opt-in.
 
-23. Reopening a previous execution requires explicit resume only after an intentional owner stop; a crash, interruption or reboot resumes automatically (ASTF-218).
+23. A previous execution resumes automatically after a crash, interruption or reboot; explicit resume is required only after an intentional owner stop (ASTF-218).
 
 24. Factory updates require explicit authorization.
 
