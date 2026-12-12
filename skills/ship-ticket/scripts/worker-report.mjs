@@ -44,7 +44,8 @@ const nonBlank = (v) => typeof v === 'string' && v.trim().length > 0;
 const str = (v) => nonBlank(v) && v.length <= 512;
 const relPath = (p) => str(p) && !p.startsWith('/') && !/^[A-Za-z]:/.test(p) && !/[\\*?[\]{}\u0000-\u001f\u007f]/.test(p) && !p.split('/').some(x => x === '..' || x === '.' || !x);
 const exactKeys = (o, want, optional = []) => Object.keys(o).every(k => want.includes(k) || optional.includes(k)) && want.every(k => Object.hasOwn(o, k));
-const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+// Boundary names are data, not file or deviation ids. Pair ids split at the final colon.
+const boundaryId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(value);
 const CONTROL = /^VAPT-[A-Z]+-[0-9]{2}$/;
 /** Why a `security` declaration is malformed (null when well formed): { surfaces?, classifications?, controls? }, nothing else. */
 function securityProblem(sec) {
@@ -52,13 +53,13 @@ function securityProblem(sec) {
   const extra = Object.keys(sec).filter(k => !['surfaces', 'classifications', 'controls', 'checks'].includes(k));
   if (extra.length) return `unknown key(s) ${extra.join(', ')}: a declaration only adds surfaces, classifications, controls and checks`;
   for (const k of Object.keys(sec)) if (!Array.isArray(sec[k]) || sec[k].length > 50) return `${k} must be an array (at most 50 entries)`;
-  for (const s of sec.surfaces ?? []) if (!obj(s) || !exactKeys(s, ['boundary_id', 'kind', 'path', 'principals']) || !SAFE_ID.test(s.boundary_id) || !str(s.kind) || !relPath(s.path)
+  for (const s of sec.surfaces ?? []) if (!obj(s) || !exactKeys(s, ['boundary_id', 'kind', 'path', 'principals']) || !boundaryId(s.boundary_id) || !str(s.kind) || !relPath(s.path)
     || !Array.isArray(s.principals) || !s.principals.length || !s.principals.every(str)) return 'a surface is { boundary_id, kind, path, principals[] }';
   for (const c of sec.classifications ?? []) if (!obj(c) || !exactKeys(c, ['signal_id'], ['reason', 'facts', 'evidence', 'no_boundary']) || !str(c.signal_id)
     || (c.no_boundary !== undefined && (!str(c.no_boundary) || !nonBlank(c.reason)))
     || (c.reason !== undefined && !nonBlank(c.reason)) || (c.facts !== undefined && !obj(c.facts)) || (c.evidence !== undefined && !obj(c.evidence))
     || (c.reason === undefined && !Object.keys(c.facts ?? {}).length)) return 'a classification is { signal_id, reason?, facts?, evidence?, no_boundary? } with a reason or cited facts (no_boundary needs a reason)';
-  for (const c of sec.controls ?? []) if (!obj(c) || !exactKeys(c, ['boundary', 'control', 'specs']) || !SAFE_ID.test(c.boundary) || !CONTROL.test(c.control)
+  for (const c of sec.controls ?? []) if (!obj(c) || !exactKeys(c, ['boundary', 'control', 'specs']) || !boundaryId(c.boundary) || !CONTROL.test(c.control)
     || !Array.isArray(c.specs) || !c.specs.length || !c.specs.every(x => obj(x) && exactKeys(x, ['file', 'name']) && relPath(x.file) && str(x.name))) return 'a control is { boundary, control, specs: [{ file, name }] }';
   for (const c of sec.checks ?? []) if (!obj(c) || !exactKeys(c, ['category', 'specs']) || !['sca', 'secrets', 'sast'].includes(c.category)
     || !Array.isArray(c.specs) || !c.specs.length || !c.specs.every(x => obj(x) && exactKeys(x, ['file', 'name']) && relPath(x.file) && str(x.name))) return 'a check is { category: sca | secrets | sast, specs: [{ file, name }] }';
