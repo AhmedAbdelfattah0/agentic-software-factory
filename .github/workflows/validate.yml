@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # One definition for local and GitHub verification: the npm scripts in package.json (npm run verify = validate, behaviour, exhaustive, mutation).
+  # One definition for local and GitHub verification: the npm scripts in package.json (npm run verify = validate, replay, behaviour, exhaustive, mutation).
   validate:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -26,8 +26,10 @@ jobs:
           node-version: '22'
       - name: Validate every skill (the library validator)
         run: npm run verify:validate
+      - name: Replay engineering outputs through the Factory
+        run: npm run verify:replay
 
-  # Behavioural verification of every test file (node --test over a glob: a new test file is covered with no list to
+  # Remaining regression tests and failure replays (node --test over a glob: a new test file is covered with no list to
   # keep in step). The library CLI links, copies and updates skill directories and the execution harness spawns and
   # kills real child processes and resolves Windows .cmd shims, so this runs on every OS on Node 22, the supported
   # floor. Test-effectiveness (mutation) checks are skipped here and run in the `mutation` job.

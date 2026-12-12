@@ -340,37 +340,6 @@ async function unreadableCi(t, n, extra = {}) {
   return w;
 }
 
-test('ASTF-175 BRD 24.6 External integration failure (ASTF-168 host entry): a CI status read whose output is not JSON is named unreadable (not pending), never authorizes delivery or a merge, and an independent task keeps running', { skip: SKIP, timeout: 900000 }, async (t) => {
-  const w = await unreadableCi(t, 1000);
-  for (let i = 0; i < 6; i++) await w.run(() => true, 1);
-  const v = validations(w).filter((x) => x.state === 'recorded');
-  assert.ok(v.length >= 1);
-  for (const x of v) {
-    const codes = x.result.failures.map((f) => f.code);
-    assert.ok(codes.includes('ci_unreadable'), `the unreadable read is named as such: ${codes}`);
-    assert.ok(!codes.includes('ci_runs_in_progress'), `never read as CI in progress: ${codes}`);
-  }
-  assert.notEqual(w.J().ship_ready['T-1']?.shipped, true, 'never SHIPPED on unreadable evidence');
-  assert.equal(merges(w), 0);
-  assert.ok(w.ciState().garbled >= 1, 'the status command really answered malformed output');
-  assert.equal(w.S2()?.nodes?.b?.state, 'done', 'the independent ticket, started after the unreadable read, was built meanwhile');
-  assert.equal(readFileSync(join(w.other.repo, 'src', 'b.txt'), 'utf8'), 'b1\n');
-});
-
-test('ASTF-175 BRD 24.6 + 24.4 Manual Delivery (ASTF-168 host entry, REQUIRED continuation): after N unreadable CI status reads, valid green evidence for the exact head continues the normal path to SHIPPED with no owner step, re-read each tick until it reads', { skip: SKIP, timeout: 900000 }, async (t) => {
-  const N = 3;
-  const w = await unreadableCi(t, N);
-  // the status command answers malformed output N times, then valid JSON (the remote jobs were terminal green all along)
-  let out = null;
-  for (let i = 0; i < 30 && !(w.J().ship_ready['T-1']?.shipped === true); i++) out = await w.run(() => true, 1);
-  const rec = w.J().ship_ready['T-1'];
-  const reads = validations(w).map((x) => [x.gen, x.result?.outcome ?? x.state, (x.result?.failures ?? []).map((f) => f.code)]);
-  assert.ok(w.ciState().garbled >= 1, 'the malformed output was really served');
-  assert.ok(validations(w).length <= N + 2, `one re-read per unreadable answer, no extra validations: ${JSON.stringify(reads)}`);
-  assert.deepEqual([rec?.merge, rec?.shipped], ['awaiting_owner_merge', true], `valid evidence continues the normal path to SHIPPED with no owner step; got record ${JSON.stringify(rec)}, CI reads ${JSON.stringify(reads)}, garbled ${w.ciState().garbled}, last tick ${JSON.stringify(out?.tickets?.['T-1'])}`);
-  assert.equal(merges(w), 0);
-});
-
 /** A recorded CI validation whose answer arrived but could not be parsed (no exit/timeout). */
 const unreadableAnswer = (x) => x.state === 'recorded' && (x.result?.failures ?? []).some((f) => f.code === 'ci_unreadable' && !/\b(exit|timeout)\b/.test(String(f.detail ?? '')));
 
@@ -388,11 +357,8 @@ test('ASTF-215: an unreadable CI answer beside an owner merge precondition (merg
 /** ASTF-175: T-1's provider reads fail (`ci`); after its first validation the independent T-2 starts. Ticks while `failing()` holds, asserting
  * T-1 is never recorded or Blocked meanwhile (a failed read is never handed to the owner); then until T-1 is recorded. */
 async function failedReads(t, ci, failing) {
-  let clock = 1_000_000_000;
-  const w = acceptanceWave(t, { ci: { mode: 'green', garbage: 0, ...ci }, peer: 'late', now: () => (clock += 10 * 60_000) }); // pacing is virtual: never a real wait
-  w.passingReview('T-1', 'rx-1', w.predicted(RED_DONE));
-  await w.run((J) => validations(w).some((x) => x.state === 'recorded'), 60);
-  w.addPeer();
+  const w = await unreadableCi(t, 0, ci);
+  assert.deepEqual([w.J().ship_ready['T-1'], w.J().blocked['T-1']], [undefined, undefined]);
   let peerWhileWaiting = false;
   for (let i = 0; i < 60 && failing(w); i++) {
     await w.run(() => true, 1);
@@ -411,7 +377,14 @@ const resumed = ({ w, rec, waited }) => {
 
 test('ASTF-175 BRD 24.6 External integration failure (PO 2026-12-09): a CI status unparsable on 14 consecutive polls (beyond the retired bound of 8) is re-read with back-off, never handed off, never SHIPPED, never merged; the independent ticket is built WHILE it waits; valid evidence then resumes to SHIPPED with no owner step', { skip: SKIP, timeout: 900000 }, async (t) => {
   const r = await failedReads(t, { garbage: 14 }, (w) => w.ciState().garbled < 14);
+  // ASTF-168: inspect the whole prefix before the first good answer, including the first read.
   assert.equal(r.w.ciState().garbled, 14);
+  const reads = validations(r.w);
+  assert.ok(reads.length <= 14 + 2, 'no duplicate validation loop');
+  const bad = reads.filter(unreadableAnswer);
+  assert.equal(bad.length, 14, 'every malformed response was classified as unreadable');
+  for (const x of bad) assert.ok(!x.result.failures.some(f => f.code === 'ci_runs_in_progress'));
+  assert.equal(readFileSync(join(r.w.other.repo, 'src', 'b.txt'), 'utf8'), 'b1\n');
   assert.ok(r.waited.checks >= 13 && /failed \(ci_unreadable\)/.test(r.waited.reason), `every read re-read, the failing read named: ${JSON.stringify(r.waited)}`);
   assert.ok(validations(r.w).some((x) => (x.result?.failures ?? []).some((f) => f.code === 'ci_unreadable' && /not_json/.test(f.detail))), 'the raw answer is in the validation record');
   assert.ok(r.peerWhileWaiting, 'the independent ticket was built while T-1 waited');

@@ -378,12 +378,20 @@ test('R8 the CLI refuses empty coverage/criteria/rules and an outcome outside it
 // ------------------------------------------------------------------ R9 repair -> confirmation through the CLI
 
 test('R9 end to end via CLI: FAIL review -> finding-bound REPAIR -> repair record -> targeted confirmation -> SHIP_READY', { skip: WIN_SKIP }, async (t) => {
-  const fx = fixture(t, { commit: true, config: { testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } } },
-    behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
+  const fx = fixture(t, { commit: true, narrativeExtra: 'Unknown refund replies stay pending. Display status only.\n', config: { testCommands: { proof: { cmd: process.execPath, args: ['-e', "const s = require('fs').readFileSync('src/a.txt','utf8'); if (!['paid', 'pending'].includes(s)) process.exit(1)"] } } },
+    behaviour: { a: { write: { 'src/a.txt': 'paid' } }, fix: { write: { 'src/a.txt': 'pending' } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
   const c1 = fx.candidate();
-  const fail = fx.gate('review', failReview('rx-1', c1, 'src/a.txt', fx.prompt('fix')));
+  // Recorded response to an indeterminate provider result. The project format check
+  // passes, yet review catches the false success. A second demand invents scope.
+  assert.equal(readFileSync(join(fx.repo, 'src/a.txt'), 'utf8'), 'paid');
+  const review = failReview('rx-1', c1, 'src/a.txt', fx.prompt('fix'));
+  review.primary.findings[0].fix = 'Keep the unknown reply pending';
+  review.primary.findings.push({ id: 'F2', severity: 'minor', path: 'docs/in.txt', fix: 'Require a new payment provider' });
+  review.reconciliation.dispositions.push({ finding_id: 'F2', source: 'primary', disposition: 'reject — factually wrong',
+    evidence: 'The approved task covers status display only and requires no provider change' });
+  const fail = fx.gate('review', review);
   ok(fail);
   assert.deepEqual(fx.cli('status').out.repairs, [{ id: 'repair-rx-1', state: 'pending' }], 'the accepted FAIL enqueued its repair');
 
@@ -391,7 +399,7 @@ test('R9 end to end via CLI: FAIL review -> finding-bound REPAIR -> repair recor
   ok(repaired);
   assert.equal(repaired.out.repairs[0].state, 'done');
   assert.equal(fx.runs('fix').length, 1);
-  assert.equal(readFileSync(join(fx.repo, 'src', 'a.txt'), 'utf8'), 'fixed');
+  assert.equal(readFileSync(join(fx.repo, 'src', 'a.txt'), 'utf8'), 'pending');
   assert.equal(repaired.out.rounds.review_repairs['rx-1'], 1);
   assert.deepEqual(repaired.out.confirmation, { review_execution: 'rx-1', closure: ['a'] });
   const c2 = fx.candidate();
@@ -405,7 +413,12 @@ test('R9 end to end via CLI: FAIL review -> finding-bound REPAIR -> repair recor
   refused(fx.gate('ship-ready', {}), 'prove_required'); // ASTF-126: the repaired candidate is not proven yet
   ok(fx.gate('prove', {}));
   refused(fx.gate('ship-ready', {}), 'review_not_accepted');
-  ok(fx.gate('review', confirmReview('rx-1', c2)));
+  const confirmation = confirmReview('rx-1', c2);
+  refused(fx.gate('review', confirmation), 'incomplete_contract');
+  confirmation.primary.revalidated_rejections = [{ finding_id: 'F2', source: 'primary', holds: true,
+    evidence: 'The corrected status still uses the existing provider contract' }];
+  ok(fx.gate('review', confirmation));
+  assert.equal(readFileSync(join(fx.repo, 'docs/in.txt'), 'utf8'), 'input v1');
   const ship = fx.gate('ship-ready', {});
   ok(ship);
   assert.equal(ship.out.code, 'ship_ready');
@@ -625,7 +638,7 @@ test('R16 init refuses candidateExclusions other than the exact pinned pair', as
 
 // ------------------------------------------------------------------ R17 CI matrix
 
-test('R17 every tracked test file runs in the one verification definition (the verify:behaviour globs), local and CI', () => {
+test('R17 every tracked test file runs in the one verification definition (behaviour and engineering replay), local and CI', () => {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
   const scripts = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).scripts;
   // the globs are the definition: a test file under either root is run with no list to keep in step
@@ -634,14 +647,17 @@ test('R17 every tracked test file runs in the one verification definition (the v
   const GLOBS = '"skills/**/*.test.mjs" "scripts/*.test.mjs"';
   for (const i of [1, 2, 3]) assert.equal(scripts[`verify:behaviour:shard${i}`], `node --test --test-shard=${i}/3 ${GLOBS}`, `shard ${i} is the definition with its shard flag`);
   const yml = readFileSync(join(root, '.github', 'workflows', 'validate.yml'), 'utf8');
+  assert.equal(scripts['verify:replay'], 'node --test "scripts/replay/*.test.mjs"');
+  assert.ok(scripts.verify.split(' && ').includes('npm run verify:replay'));
+  assert.match(yml, /^ +run: npm run verify:replay$/m);
   assert.ok(yml.includes('npm run verify:behaviour:shard${{ matrix.shard }}'), 'CI runs the shard scripts');
   assert.ok(yml.includes("shard: ['1', '2', '3']"), 'CI runs every shard');
   assert.ok(!/^\s+(exclude|include):/m.test(yml.slice(yml.indexOf('behaviour:'), yml.indexOf('scope:'))), 'no matrix exclude/include can drop a shard');
   // a test file the globs cannot reach (another extension, another directory) would never run and never fail
   const tracked = spawnSync('git', ['ls-files', '--', '*.test.mjs', '*.test.cjs', '*.test.js'], { cwd: root, encoding: 'utf8' });
   assert.equal(tracked.status, 0, tracked.stderr);
-  const unreached = tracked.stdout.split('\n').filter(Boolean).filter((f) => !f.startsWith('.specs/') && !(/^skills\/.+\.test\.mjs$/.test(f) || /^scripts\/[^/]+\.test\.mjs$/.test(f)));
-  assert.deepEqual(unreached, [], 'test files outside the verify:behaviour globs');
+  const unreached = tracked.stdout.split('\n').filter(Boolean).filter((f) => !f.startsWith('.specs/') && !(/^skills\/.+\.test\.mjs$/.test(f) || /^scripts\/(?:replay\/)?[^/]+\.test\.mjs$/.test(f)));
+  assert.deepEqual(unreached, [], 'test files outside behaviour and replay');
 });
 
 // ------------------------------------------------------------------ also-fix items
