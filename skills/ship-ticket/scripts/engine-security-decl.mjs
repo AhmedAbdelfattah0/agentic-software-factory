@@ -68,15 +68,15 @@ export function recordDeclaration(S, a, item, out) {
  */
 export function reconsiderClassification({ S, P }) {
   const p = S.security?.pending;
-  if (p?.kind !== 'unclassified') return false;
-  const request = securityRequest(S);
-  if (!request?.blocked || !request.deviation) return false;
-  const d = S.deviations.find(x => x.id === request.deviation);
-  const item = S.repairs.find(r => r.id === d.work);
   const a = S.attempts.at(-1);
-  if (!p.candidate_id || p.candidate_id !== d.candidate_id || item?.state !== 'done' || item.deviation !== d.id ||
+  const request = p?.kind === 'unclassified' && securityRequest(S);
+  const specs = !p && S.deviations?.at(-1)?.id.startsWith('sec-spec-') && S.deviations.at(-1);
+  const d = specs || (request?.blocked && S.deviations.find(x => x.id === request.deviation));
+  if (!d || (specs ? d.bound?.seq !== S.seq : !p.candidate_id || p.candidate_id !== d.candidate_id)) return false;
+  const item = S.repairs.find(r => r.id === d.work);
+  if (item?.state !== 'done' || item.deviation !== d.id ||
       a?.kind !== 'repair' || a.node !== item.id || a.status !== 'exited' || !a.quiesced ||
-      !S.events.some(e => e.type === 'DISPATCH' && e.seq === p.seq && e.attempt_id === a.attempt_id && e.node === a.node)) return false;
+      !S.events.some(e => e.type === 'DISPATCH' && e.seq === (specs ? d.bound.seq : p.seq) && e.attempt_id === a.attempt_id && e.node === a.node)) return false;
   if (!/^att-[a-zA-Z0-9-]+$/.test(a.attempt_id) || a.out_file !== join(P.attempts, a.attempt_id + '.out') ||
       a.envelope_file !== join(P.attempts, a.attempt_id + '.envelope.json')) return false;
   // Legacy envelopes bind the output path, not its digest. The launcher writes stdout immediately before
@@ -97,7 +97,7 @@ export function reconsiderClassification({ S, P }) {
   recordDeclaration(trial, a, item, out);
   if (!trial.events.length) return false;
   const added = trial.security.declarations.at(-1);
-  if (!added.classifications.some(c => p.signals.includes(c.signal_id)) && !added.surfaces.some(s => p.paths.includes(s.path))) return false;
+  if (specs ? !added.controls.length : !added.classifications.some(c => p.signals.includes(c.signal_id)) && !added.surfaces.some(s => p.paths.includes(s.path))) return false;
   S.security = trial.security;
   S.seq = trial.seq;
   S.events.push(...trial.events);

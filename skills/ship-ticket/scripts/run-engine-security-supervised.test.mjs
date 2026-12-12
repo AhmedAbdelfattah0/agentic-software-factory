@@ -1348,6 +1348,24 @@ test('ASTF-208: a corrected parser reconsiders only the bound classification, le
   assert.equal(S.security.pending, undefined);
   assert.equal(S.security.reassessed, undefined);
   assert.equal(securityRequest(S), null);
+  const spec = structuredClone(original);
+  delete spec.security.pending;
+  spec.events.pop();
+  spec.seq = 19;
+  spec.deviations[0].bound = { candidate: 'new', seq: 19 };
+  spec.repairs[0].deviation = spec.deviations[0].id = 'sec-spec-demo';
+  const controls = [{ boundary: 'api:demo', control: 'VAPT-WEB-01', specs: [{ file: 'tests/demo.ts', name: 'example' }] }];
+  const report = { tests: [], red_seen: [{ count: 1 }], blockers: ['incomplete'], needs_outside_ownership: [], security: { controls } };
+  const emit = () => writeFileSync(out_file, J({ type: 'item.completed', item: { type: 'agent_message',
+    text: ['```ship-ticket-report', J(report), '```'].join('\n') } }));
+  emit();
+  assert.equal(run(spec), false);
+  report.blockers = [];
+  emit();
+  assert.equal(run(spec), true);
+  assert.deepEqual(spec.security.declarations.at(-1).controls, controls);
+  assert.equal(spec.gates, undefined);
+  assert.equal(run(spec), false);
   assert.equal(run(), false);
 });
 

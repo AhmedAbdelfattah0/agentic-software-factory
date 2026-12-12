@@ -93,6 +93,12 @@ export function parseWorkerReport(text, opts = {}) {
       return { status: 'declaration', security: report.security };
     return { status: 'unstructured', failure: 'tests must be [{cmd, result:"pass"|"fail"}]' };
   }
+  // Narrative RED observations are never proof. A separate, well-formed
+  // declaration still has to pass the Engine's own baseline and candidate checks.
+  if (opts?.securityDeclaration && exactKeys(report, [...REPORT_KEYS, 'security']) &&
+      Array.isArray(report.red_seen) && !stringList(report.red_seen) &&
+      [report.blockers, report.needs_outside_ownership].every(v => Array.isArray(v) && !v.length) && !securityProblem(report.security))
+    return { status: 'declaration', security: report.security };
   for (const k of REPORT_KEYS.slice(1)) if (!stringList(report[k])) return { status: 'unstructured', failure: k + ' must be an array of strings' };
   if (keys.includes('t0')) {
     const t = report.t0;

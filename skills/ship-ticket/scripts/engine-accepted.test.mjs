@@ -1045,11 +1045,13 @@ test('ASTF-208 only a deviation that cleared security reapproval permits fresh r
   const reapproval = { seq: 0, candidate_id: X, basis: [{ kind: 'out-of-plan-path', path: 'src/test.ts' }] };
   i.S.security = { reapproval };
   i.S.events.push({ seq: 2, type: 'DEVIATION_RECORDED' });
-  i.S.deviations = [{ seq: 2, retained: [] }];
+  i.S.deviations = [{ seq: 2, candidate_id: X, retained: [] }];
   assert.equal(next().code, 'gate_refused');
   delete i.S.security.reapproval;
   assert.equal(next().code, 'gate_refused');
   i.S.deviations[0].retained.push({ reapproval });
+  assert.equal(next().command?.cmd, 'gate reassess');
+  i.candidate.candidate_id = 'b'.repeat(64);
   assert.equal(next().command?.cmd, 'gate reassess');
 });
 

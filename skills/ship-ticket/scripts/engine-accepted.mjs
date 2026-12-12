@@ -354,7 +354,7 @@ function refusalOf(S, gate, ix, X = null) {
     // never credit the old refusal or let an unrelated declaration clear it.
     || (gate === 'reassess' && e.code === 'security_reapproval' && classedAuthority(S) && securityOn(S)
       && !S.security?.reapproval && S.deviations?.some(d => d.seq > e.seq
-        && d.retained?.some(r => r.reapproval?.seq < e.seq && r.reapproval.candidate_id === X)))
+        && d.retained?.some(r => r.reapproval?.seq < e.seq && r.reapproval.candidate_id === d.candidate_id && d.candidate_id)))
     // ASTF-134: what reassess owed is answered through recorded deviations and declarations: a refusal before one is no latch
     || (gate === 'reassess' && classedAuthority(S) && securityOn(S) && ['reassess_unclassified', 'addendum_required', 'surface_inventory_incomplete', 'security_check_missing'].includes(e.code)
       && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && ['DEVIATION_RECORDED', 'SECURITY_DECLARED'].includes(x.type)))

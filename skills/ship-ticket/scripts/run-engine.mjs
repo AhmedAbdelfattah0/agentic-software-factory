@@ -1538,10 +1538,13 @@ async function handoverRuntime(ctx, { from, reason, target, check }) {
       throw coded('handover_busy', 'settle outstanding work on the original runtime first');
     if (S.runtime.digest === to) return { ticket: S.ticket, to, unchanged: true };
     const change = { from, to, reason, previous_commit: S.skill_commit, skill_commit: commitOf(dirname(fileURLToPath(import.meta.url)), skillCommit) };
-    if (S.security?.pending?.kind === 'unclassified') {
+    const last = S.deviations?.at(-1);
+    const pendingCandidate = S.security?.pending?.kind === 'unclassified' ? S.security.pending.candidate_id
+      : !S.security?.pending && last?.id.startsWith('sec-spec-') && last.bound?.seq === S.seq && last.bound.candidate;
+    if (pendingCandidate) {
       const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
       if (!c.candidate_id) throw coded('candidate_unavailable', 'cannot verify the pending classification candidate, original pin preserved');
-      if (c.candidate_id === S.security.pending.candidate_id)
+      if (c.candidate_id === pendingCandidate)
         change.reconsidered = reconsiderClassification(E);
     }
     // Older gates included protected citations in the repair. Narrow a pending or refused,
