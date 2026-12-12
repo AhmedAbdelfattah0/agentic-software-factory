@@ -1015,10 +1015,14 @@ function healIndex(s, h) {
  * -> null (nothing to create: adopt-or-park) | a parked / not_applied verdict | undefined (created; bind it)
  */
 /** B59: the live run state still proves SHIP_READY for the candidate, else a verdict that commits nothing (null when it holds). */
-function liveRefusal(s) {
+function liveRefusal(s, head) {
   let live = null;
   try { live = readRunState(s.worktree, s.ticket, import.meta.url).S; } catch (e) { return { outcome: 'not_applied', code: e.code ?? 'runtime_unavailable', reason: e.message }; }
   if (!live) return { outcome: 'not_applied', code: 'run_state_missing', reason: 'the run state is gone: nothing is committed' };
+  // A clean reviewed history may be adopted, but appending work requires a known parent.
+  // A descendant that appeared after proof is not authority to write over a moved branch.
+  if (head !== shipParent(s) && head !== verifiedScanHead(live))
+    return { outcome: 'parked', code: 'commit_unrecognized', reason: 'ticket HEAD differs from the recorded parent and the verified ticket head. Nothing was committed.' };
   const why = actRefusal(live, s.candidate);
   return why ? { outcome: 'waiting', code: 'publish_proof_not_holding', reason: `${why} (B59): nothing is committed` } : null;
 }
@@ -1129,7 +1133,7 @@ function createCommit(s) {
   if (!h.ok || !h.on_branch || !h.delta.length || typeof s.message !== 'string' || !s.message.trim()) return null;
   const facts = { delta: h.delta.slice(0, 200) };
   const park = (code, reason) => ({ outcome: 'parked', code, reason, facts });
-  const gone = liveRefusal(s); // B59: the live run state still proves SHIP_READY for X (the same preconditions as the push)
+  const gone = liveRefusal(s, h.head); // B59: the live run state still proves SHIP_READY for X (the same preconditions as the push)
   if (gone) return gone;
   const badParent = parentRefusal(s); // ASTF-135: a merge-commit parent only with exactly the merge base's tree
   if (badParent) return { outcome: 'refused', code: 'publish_parent_unrecognized', reason: badParent };
@@ -1191,7 +1195,7 @@ function createCommit(s) {
     if (sym.status !== 0 || sym.stdout.trim() !== `refs/heads/${s.branch}`) return park('awaiting_commit', `the work tree is no longer on ${s.branch}: nothing is committed`);
     const fits = syncIndex(s, h.head, oid, true);
     if (fits.status !== 0) return park('awaiting_commit', `the index cannot take the commit (locked by another Git process, or staged content that differs from the reviewed work tree): nothing is committed: ${String(fits.stderr).trim().slice(0, 200)}`);
-    const again = liveRefusal(s); // the authority is read again at the write, not only before the tree was built
+    const again = liveRefusal(s, h.head); // the authority is read again at the write, not only before the tree was built
     if (again) return again;
     const marker = pendingIndex(s);
     const before = stagedDigest(s);

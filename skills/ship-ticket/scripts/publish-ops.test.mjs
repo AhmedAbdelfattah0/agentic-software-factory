@@ -881,6 +881,18 @@ test('ASTF-153: a ticket branch that is no longer at the merge base is never wri
   assert.equal(pushes(w.dir).length, 0);
 });
 
+test('ASTF-217: a branch advancing beyond the scanned plan cannot receive an automatic commit', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  sh(w.wt, 'add', '.specs/plans/T1.md'); sh(w.wt, 'commit', '-qm', 'T1: approved plan');
+  recordRangeProof(w);
+  const other = sh(w.wt, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'external change');
+  sh(w.wt, 'update-ref', 'refs/heads/feat/T1', other);
+  await runTicks(w.dir, 3);
+  assert.equal(sh(w.wt, 'rev-parse', 'HEAD'), other);
+  assert.equal(waitCause(w.dir), 'commit_unrecognized');
+  assert.equal(pushes(w.dir).length, 0);
+});
+
 test('m3: a no_progress park on a DIRTY tree ends when the stray file is removed (the wake key covers the cause)', { skip: SKIP }, async (t) => {
   const w = pubWorld(t);
   writeFileSync(join(w.wt, 'src', 'stray.txt'), 'stray\n');
@@ -1554,6 +1566,7 @@ test('ASTF-217: the supervisor appends reviewed work to the ticket plan through 
   const w = pubWorld(t, { commit: false });
   sh(w.wt, 'add', '.specs/plans/T1.md'); sh(w.wt, 'commit', '-qm', 'T1: approved plan');
   const plan = sh(w.wt, 'rev-parse', 'HEAD');
+  recordRangeProof(w); // the plan commit is present when the mandatory scan runs
   putHook(w, 'pre-commit', 'git diff --cached --name-only > .git/hook-files');
   const r = await publishOnce(w);
   assert.equal(r.out.outcome, 'published', JSON.stringify(r.out));
