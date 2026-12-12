@@ -352,6 +352,12 @@ function refusalOf(S, gate, ix, X = null) {
     || (gate === 'reassess' && classedAuthority(S) && securityOn(S) && ['reassess_unclassified', 'addendum_required', 'surface_inventory_incomplete', 'security_check_missing'].includes(e.code)
       && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && ['DEVIATION_RECORDED', 'SECURITY_DECLARED'].includes(x.type)))
     || ((gate === 'ship-ready' || gate === 'prove') && e.code === 'security_check_unproven' && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && x.type === 'DEVIATION_RECORDED')) // ASTF-165
+    // A direct ship attempt can precede the supervisor's preflight. Only accepted assurance answers a recorded shortfall.
+    || (gate === 'ship-ready' && e.code === 'planning_debate_missing'
+      && events.some(x => x.seq > e.seq && x.type === 'PLANNING_CHALLENGE_RECORDED' && x.verdict === 'AGREE'))
+    || (gate === 'ship-ready' && e.code === 'second_review_missing'
+      && events.some(x => x.seq > e.seq && x.type === 'GATE' && x.ok && x.code === 'review_accepted')
+      && S.review_chain?.findLast(r => r.kind === 'original')?.second_opinion_route)
     // A stale ship refusal can be retried only after the corresponding gate has accepted fresh evidence.
     || (gate === 'ship-ready' && ['security_review_stale', 'reassess_stale'].includes(e.code)
       && events.some(x => x.seq > e.seq && x.type === 'GATE' && x.ok && x.code === (e.code === 'security_review_stale' ? 'review_accepted' : 'reassessed')))

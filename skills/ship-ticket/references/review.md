@@ -546,7 +546,7 @@ START and the plan stay as approved. Before the review legs, an independent conf
 verifies the `counterpart-response-v1` answer and records it (`run-engine.mjs challenge --repo --ticket --run-id --input`, with `objective`,
 `authorized_by`, `challenger`, `response`; request id `post-start-<round>`, version `v<round>`). `CHANGES_REQUESTED` leads to recorded corrective deviations for the affected nodes, then another challenge.
 The same challenger defends or concedes its findings. The supervisor can use another eligible model after failure or two unsuccessful corrections.
-Continue while the challenge makes progress. Two consecutive rounds with only previously seen standing findings park that ticket
+Continue while the challenge makes progress. After two consecutive rounds with only previously seen standing findings, diagnose the failed corrections, change approach and use an untried eligible challenger. If none remains, park that ticket
 (`planning_challenge_unresolved`). A missing independent route parks it as `planning_challenge_route_missing`. Preserve the evidence,
 resolve the blocker and resume without weakening assurance. Only a genuine change to the business objective needs renewed approval.
 
