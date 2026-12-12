@@ -22,7 +22,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, mkdtempSync, symlinkSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, mkdtempSync, symlinkSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, withOrigin, passReview, primaryReview, runStateEvents, waitUntil, asLegacyRun } from './engine-test-fixture.mjs';
@@ -1222,4 +1222,73 @@ test('F5 namespaced security reports retain classifications and controls without
   assert.deepEqual(securityRequest(S).controls, [{ ...security.controls[0], node: 'spec' }]);
   for (const boundary_id of ['../bad', 'bad\nname', ['array']])
     assert.equal(parseWorkerReport(wrap({ surfaces: [{ ...surface, boundary_id }] })).status, 'unstructured');
+});
+
+test('ASTF-208: a corrected parser reconsiders only the bound classification, leaving reassessment and review owed', async t => {
+  const { securityRequest, reconsiderClassification, declaredInputs } = await import('./engine-security-decl.mjs');
+  const attempts = mkdtempSync(join(tmpdir(), 'classification-'));
+  t.after(() => rmSync(attempts, { recursive: true, force: true }));
+  const signal_id = 'payment-or-stock-or-wallet-call@docs/platform.md';
+  const pending = { kind: 'unclassified', signals: [signal_id], paths: ['docs/platform.md'], seq: 19, candidate_id: 'c' };
+  const S = { authority_model: 2, config: { securityPolicy: 2 }, nodes: { db: { writes: pending.paths } },
+    security: { pending }, seq: 20, judgments: [{ code: 'prior' }], review_chain: [], repairs: [], deviations: [] };
+  const { id, node } = securityRequest(S);
+  const work = 'deviation-' + id;
+  S.deviations.push({ id, node, seq: 18, work, candidate_id: 'c' });
+  S.repairs.push({ id: work, deviation: id, state: 'done', writes: pending.paths });
+  const attempt_id = 'att-test', out_file = join(attempts, attempt_id + '.out'), envelope_file = join(attempts, attempt_id + '.envelope.json');
+  const envelope = { schema: 'ship-ticket-engine-envelope-v1', attempt_id, stdout_file: out_file, exit_code: 0,
+    signal: null, spawn_error: null, ended_at: new Date(Date.now() + 10000).toISOString() };
+  const a = { attempt_id, out_file, envelope_file, envelope, status: 'exited', quiesced: true, kind: 'repair',
+    node: work, provider: 'codex', started_at: new Date(Date.now() - 10000).toISOString() };
+  S.attempts = [a];
+  S.events = [{ seq: 19, type: 'DISPATCH', node: work, attempt_id }, { seq: 20, type: 'GATE', gate: 'reassess', ok: false, code: 'reassess_unclassified' }];
+  const original = structuredClone(S);
+  const run = (state = S) => reconsiderClassification({ S: state, P: { attempts } });
+  const refused = () => { assert.equal(run(), false); assert.deepEqual(S, original); };
+  const classification = { signal_id, reason: 'Documentation only.' };
+  const output = c => J({ type: 'item.completed', item: { type: 'agent_message',
+    text: ['```ship-ticket-report', J({ security: { classifications: [c] } }), '```'].join('\n') } });
+  writeFileSync(envelope_file, J(envelope));
+  refused();
+  writeFileSync(out_file, output({ ...classification, signal_id: 'other' }));
+  refused();
+  writeFileSync(out_file, output(classification));
+  const late = new Date(Date.parse(envelope.ended_at) + 10000);
+  utimesSync(out_file, late, late);
+  refused();
+  rmSync(out_file);
+  if (POSIX) {
+    const elsewhere = join(attempts, 'unbound.out');
+    writeFileSync(elsewhere, output(classification));
+    symlinkSync(elsewhere, out_file);
+    refused();
+    rmSync(out_file);
+  }
+  writeFileSync(out_file, output(classification));
+  writeFileSync(envelope_file, J({ ...envelope, exit_code: 1 }));
+  refused();
+  writeFileSync(envelope_file, J(envelope));
+  for (const change of [
+    s => s.attempts[0].quiesced = false, s => s.events[0].attempt_id = 'other',
+    s => s.repairs[0].state = 'failed', s => s.deviations[0].candidate_id = 'old',
+    s => s.security.declarations = [{ id: 'decl-' + attempt_id }], s => s.security.pending.kind = 'checks',
+    s => s.attempts[0].out_file = envelope_file
+  ]) {
+    const copy = structuredClone(S);
+    change(copy);
+    const before = structuredClone(copy);
+    assert.equal(run(copy), false);
+    assert.deepEqual(copy, before);
+  }
+  assert.equal(run(), true);
+  assert.deepEqual(declaredInputs(S).classifications, [classification]);
+  assert.deepEqual(S.events.slice(0, -1), original.events);
+  assert.deepEqual(S.events.at(-1), { seq: 21, type: 'SECURITY_DECLARED', id: 'decl-' + attempt_id, source: work });
+  assert.deepEqual(S.judgments, original.judgments);
+  assert.deepEqual(S.review_chain, []);
+  assert.equal(S.security.pending, undefined);
+  assert.equal(S.security.reassessed, undefined);
+  assert.equal(securityRequest(S), null);
+  assert.equal(run(), false);
 });

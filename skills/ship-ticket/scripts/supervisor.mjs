@@ -115,7 +115,7 @@ import { homedir, tmpdir } from 'node:os';
 import { isatty } from 'node:tty';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
-import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
+import { ownDigest, readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
 import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap, releasedTickets, DEFAULT_STATE_DIR, ownerJudgment } from './wave.mjs';
 import { readRun, nextStep, ARTIFACT_REFUSALS, PROOF_RED } from './engine-accepted.mjs';
 import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
@@ -4255,6 +4255,37 @@ export async function recordOwnerDecision({ manifestPath, stateDir = DEFAULT_STA
   }, { hooks: deps.hooks });
 }
 
+// A correction is an explicit maintenance operation on a stopped wave. No new START,
+// dispatch or resume. A retry after interruption visits the same immutable destination.
+async function handoverWave(manifestPath, stateDir, from, reason) {
+  const refuse = (code, detail) => ({ code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, reason: detail } });
+  const p = defaultDeps().readManifest(manifestPath);
+  if (!p.ok || !/^sha256:[0-9a-f]{64}$/.test(from ?? '') || !reason?.trim())
+    return refuse('handover_refused', 'supply the bound wave, --from sha256:<runtime digest> and --reason <verified correction and evidence impact>');
+  const wave = p.manifest.wave_id, paths = journalPaths(stateDir, wave);
+  if (!existsSync(paths.file)) return refuse('handover_refused', 'no existing wave journal');
+  return withJournal(paths, wave, async J => {
+    if (J.doc.binding?.manifest_digest !== p.digest) return refuse('wave_plan_changed', 'the manifest differs from the bound wave');
+    if (!J.doc.wave_stop || Object.values(J.doc.ops).some(o => o.state !== 'recorded'))
+      return refuse('handover_busy', 'stop the wave and allow outstanding operations to settle on the original runtime');
+    const to = 'sha256:' + ownDigest(import.meta.url), changes = [];
+    // Validate every run before moving any. A partly moved wave stays stopped and this same command
+    // can finish it after interruption, even while ordinary execution correctly refuses mixed pins.
+    const tickets = p.manifest.tickets.filter(t => existsSync(t.worktree) && enginePaths(t.worktree, t.key));
+    for (const t of tickets) {
+      const marker = writeMarker(enginePaths(t.worktree, t.key).dir, { ticket: t.key, runId: t.run_id, waveId: wave, journal: paths.file });
+      if (marker?.conflict) return refuse('supervised_run', t.key + ' belongs to ' + marker.conflict.journal);
+    }
+    for (const check of tickets.length > 1 ? [true, false] : [false]) for (const t of tickets) {
+      const r = spawnSync(process.execPath, [RUN_ENGINE, 'handover', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id,
+        '--from', from, '--reason', reason, '--target', to, '--check', String(check)], { encoding: 'utf8', env: { ...process.env, [SUPERVISOR_ENV]: wave } });
+      if (r.status !== 0) return refuse('handover_failed', t.key + ': ' + (r.stderr || r.stdout || r.error?.message || r.signal));
+      if (!check) changes.push(JSON.parse(r.stdout));
+    }
+    return { code: 0, out: { schema: SUPERVISOR_SCHEMA, outcome: 'handed_over', wave_id: wave, wave_stop: J.doc.wave_stop, changes } };
+  });
+}
+
 /**
  * `jobsHost` (ASTF-218): the authority to touch the wave's LaunchAgents, given ONLY by the entrypoint block below (the real CLI) or by
  * a test that injects its own launchctl, home, platform and uid; never inferred from the dependencies.
@@ -4264,9 +4295,10 @@ export async function main(argv, deps = {}, { jobsHost = null } = {}) {
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) {
     const k = rest[i]?.startsWith('--') ? rest[i].slice(2) : null;
-    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !['wave', 'state-dir', 'write', 'ticket', 'format', 'decision'].includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
+    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !(cmd === 'handover' ? ['wave', 'state-dir', 'from', 'reason'] : ['wave', 'state-dir', 'write', 'ticket', 'format', 'decision']).includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
     flags[k] = rest[i + 1];
   }
+  if (cmd === 'handover' && flags.wave) return handoverWave(resolve(flags.wave), flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), flags.from, flags.reason);
   if (cmd === 'owner-decision' && flags.wave && flags.ticket && flags.decision) return recordOwnerDecision({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket, decision: flags.decision }, deps);
   if (cmd === 'tracker-done' && flags.wave && flags.ticket) return trackerDone({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket }, deps);
   if (!['run', 'status', 'tick', 'sweep', 'install', 'uninstall', 'stop'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true') || (flags.format !== undefined && (cmd !== 'status' || flags.format !== 'text')))

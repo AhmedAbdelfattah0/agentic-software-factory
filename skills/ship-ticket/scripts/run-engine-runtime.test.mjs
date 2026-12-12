@@ -584,3 +584,62 @@ test('a state that may exist but cannot be examined (a directory on the way deni
   } finally { chmodSync(runDir, 0o755); } // before the fixture's cleanup
 });
 const resolvePinnedFor = (fx) => resolvePinnedFn(fx.repo, 'T-1', pathToFileURL(join(SCRIPTS, 'run-engine.mjs')).href);
+
+test('ASTF-208: stopped wave takes a correction in place without a new START, worktree or drive', { skip: WIN_SKIP }, async t => {
+  const { parseManifest } = await import('./wave.mjs');
+  const { journalPaths, withJournal } = await import('./supervisor-journal.mjs');
+  const L = library(t, 'link'), fx = fixture(t, { commit: true }), mark = join(fx.root, 'b-ran');
+  const cli = (cmd, flags) => engineCli(L.engine, fx, cmd, mark, flags);
+  assert.equal(cli('init', { dag: fx.dagFile }).status, 0);
+  assert.equal(cli('drive').status, 0);
+  const old = fx.readState(), before = evidence(fx);
+  assert.equal(old.nodes.a.state, 'done');
+  const second = fixture(t, { commit: true });
+  const id = 'W-C', file = join(fx.root, id + '.wave.json'), state = join(fx.root, 'journal'), paths = journalPaths(state, id);
+  const manifest = JSON.stringify({ schema: 'ship-ticket-wave-v2', wave_id: id, endpoint: 'SHIP_READY', heavy_slots: 1,
+    tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, branch: 'topic', deps: [], dep_mode: 'merged', resources: [] },
+      { key: 'T-2', plan: '.specs/plans/T-2.md', run_id: 'run-2', worktree: second.repo, branch: 'topic2', deps: [], dep_mode: 'merged', resources: [] }] });
+  writeFileSync(file, manifest);
+  const parsed = parseManifest(manifest);
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  mkdirSync(paths.dir, { recursive: true });
+  await withJournal(paths, id, async J => { J.doc.binding = { manifest_digest: parsed.digest }; await J.commit(); });
+  const head = L.publishB();
+  assert.equal(L.cli(['update']).status, 0);
+  const move = (from = old.runtime.digest) => spawnSync(process.execPath, [join(dirname(L.engine), 'supervisor.mjs'), 'handover', '--wave', file, '--state-dir', state,
+    '--from', from, '--reason', 'B changes diagnostics only, all prior evidence remains applicable'], { encoding: 'utf8', env: fx.env });
+  assert.match(move().stdout, /handover_busy/);
+  await withJournal(paths, id, async J => { J.doc.wave_stop = { at: Date.now() }; await J.commit(); });
+  const { writeMarker, releaseMarker } = await import('./engine-supervised.mjs');
+  const foreign = join(fx.root, 'other-journal.json'), dir = dirname(fx.stateFile());
+  writeFileSync(foreign, JSON.stringify({ wave_id: id }));
+  writeMarker(dir, { ticket: 'T-1', runId: 'run-1', waveId: id, journal: foreign });
+  assert.match(move().stdout, /supervised_run/);
+  releaseMarker(dir, 'T-1', foreign);
+  const { durablePaths } = await import('./lib/run-placement.mjs');
+  const other = durablePaths(second.repo, 'T-2');
+  mkdirSync(other.dir, { recursive: true });
+  writeFileSync(other.state, JSON.stringify({ ...old, ticket: 'T-2', run_id: 'wrong-run' }));
+  assert.match(move().stdout, /T-2: run-engine: runtime_unavailable/);
+  assert.deepEqual(evidence(fx), before, 'a refusal on the second ticket leaves the first on its original pin');
+  rmSync(other.state);
+  assert.equal(move('sha256:' + '0'.repeat(64)).status, 2);
+  assert.deepEqual(evidence(fx), before);
+  const r = move();
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const now = fx.readState();
+  assert.equal(now.skill_commit, head);
+  assert.notEqual(now.runtime.digest, old.runtime.digest);
+  for (const key of ['run_id','plan_digest','dag_digest','authority','nodes','attempts','gates','policy_version']) assert.deepEqual(now[key], old[key], key);
+  assert.equal(now.events.at(-1).type, 'RUNTIME_HANDOVER');
+  assert.equal(now.events.at(-1).from, old.runtime.digest);
+  assert.equal(evidence(fx).plan, before.plan);
+  assert.ok(JSON.parse(readFileSync(paths.file)).wave_stop);
+  assert.equal(move().status, 0);
+  assert.equal(fx.readState().seq, now.seq);
+  const resumed = engineCli(L.engine, { ...fx, env: { ...fx.env, AI_SKILLS_SUPERVISOR: id } }, 'resume', mark);
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.match(ranB(mark), /B-resume/);
+  assert.equal(fx.readState().attempts.length, old.attempts.length);
+  assert.equal(pinnedDigest(join(runtimeRoot(fx.repo), old.runtime.digest.slice(7))), old.runtime.digest.slice(7));
+});

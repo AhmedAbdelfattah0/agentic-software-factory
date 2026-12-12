@@ -22,7 +22,7 @@ import { SUPERVISOR_ENV } from './provider-env.mjs';
 
 export { SUPERVISOR_ENV };
 /** The engine commands that change a run's state (everything else reads, or is the supervisor's own bounded recovery pass). */
-export const STATE_CHANGING = Object.freeze(['init', 'drive', 'resume', 'gate', 'mark', 'rebind', 'archive', 'adopt', 'succeed', 'deviate', 'challenge']);
+export const STATE_CHANGING = Object.freeze(['init', 'drive', 'resume', 'gate', 'mark', 'rebind', 'archive', 'adopt', 'handover', 'succeed', 'deviate', 'challenge']);
 /** `dir` is the run's directory (enginePaths(...).dir). */
 export const markerPath = (dir, ticket) => join(dir, `${ticket}.supervised.json`);
 

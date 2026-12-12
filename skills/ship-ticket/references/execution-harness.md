@@ -756,6 +756,19 @@ started on.
   is published only into an absent path (a temporary directory, then one rename); when two
   processes race, the loser verifies the winner's copy. Old versions are not removed: about 3.4 MB
   per version per repository.
+- **Continue after a verified Factory correction.** Ordinary installation and resume keep the original pin.
+  When explicitly authorized to apply a compatible correction to interrupted work, keep the wave, journal,
+  worktrees, databases and evidence. Stop the affected wave with `supervisor.mjs stop --wave <manifest>`
+  and let outstanding operations settle. Read the original digest with `run-engine.mjs runtime`. Check the
+  correction against the run's policy and the evidence it touches. From the verified installation run
+  `supervisor.mjs handover --wave <manifest> --from sha256:<original digest> --reason "<fix and evidence impact>"`.
+  Use the original `--state-dir` if specified. The command verifies the old and new copies and records each
+  change under the existing locks. It leaves the wave stopped. After interruption repeat that command
+  with the same installation. Resume with `supervisor.mjs run --wave <manifest>` only when authorized.
+  A recovered classification remains an untrusted claim for fresh reassessment and independent review.
+  Retain applicable results. If a correction invalidates proof or review, use the affected gate's normal
+  invalidation and verification path before relying on those results. Do not transfer incompatible evidence
+  or routinely archive, replan or repeat completed engineering work for a runtime fix.
 - **Install side (`scripts/cli.mjs`).**
   - A copy promotion records the hash it is about to land (`pending`) in the manifest, written
     atomically, before the swap, and does not start if that write fails. An update killed after
