@@ -968,7 +968,7 @@ function hostTool(t, name, cmd = name) {
 }
 const parkedOnTool = (outs) => outs.includes('proof_command_unavailable');
 
-test('U1 supervised: a scanner missing from the host is named as the external prerequisite after bounded runs, and an operator run after installing it ships', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+test('U1 supervised: a scanner missing from the host is named as the external prerequisite after bounded runs, and a normal tick after installing it ships', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
   const fx = hostTool(t, 'astf205-scanner');
   ok(fx.cli('init', { dag: fx.dagFile }));
   const { until, tick, Jd, trail } = await supervise(t, fx);
@@ -981,7 +981,7 @@ test('U1 supervised: a scanner missing from the host is named as the external pr
   assert.ok(!shipped(fx));
   assert.deepEqual(Jd().blocked, {});
   fx.install('exit 0');
-  fx.newRun = true; await tick(); fx.newRun = false;
+  await tick(); // no owner intervention
   assert.ok(await until(() => shipped(fx)), `ships once the tool is there: ${trail()}`);
 });
 

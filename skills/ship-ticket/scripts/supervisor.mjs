@@ -142,7 +142,7 @@ import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunc
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult, boundedDiagnosis } from './engine-attempts.mjs';
-import { failureSignature } from './engine-prove.mjs'; // ASTF-210: the proof correction's own normalisation of a failure
+import { failureSignature, proofCommandDigest, resolveExecutable } from './engine-prove.mjs'; // ASTF-210: the proof correction's own normalisation of a failure
 import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mjs'; // ASTF-171
 import { observeWait, causeOf, digest } from './wait-report.mjs'; // ASTF-198
 import { factsOf, reportOf, renderOutcome, renderStatus, renderSummary, eventsOf } from './status-report.mjs'; // ASTF-169
@@ -1519,16 +1519,22 @@ export function repoStart(t, S, x) {
   return neverStarted(x) && ['ENOENT', 'ENOTDIR', 'EACCES', 'ENOEXEC'].includes(startCode(x)) && typeof cmd === 'string'
     && (process.platform === 'win32' ? /[\\/]/ : /\//).test(cmd) && !isAbsolute(cmd) && inWorktree(t, cmd);
 }
-/**
- * ASTF-205: a start failure no code change answers, retried like any environmental failure, then held until an operator `run`, the
- * prerequisite named meanwhile: never a Block, never passed. The supervisor counts the reruns it launched itself, in its journal, per
- * gate and candidate; nothing is reconstructed from the engine's history.
- */
+// An installed or repaired executable can unblock a parked gate without changing the candidate.
+// Compare only failed commands against the Engine's recorded inputs. A new fingerprint permits
+// running the real proof, never credit for it or a retry on an unrelated PATH change.
+function toolsRestored(ctx, t, S, f) {
+  return f.failed.every(({ name }) => {
+    const c = S.config.testCommands?.[name];
+    if (!c || !f.commands?.[name]) return false;
+    const exe = resolveExecutable(c.cmd, ctx.deps.env ?? process.env, t.worktree);
+    return exe && proofCommandDigest(S, c, exe) !== f.commands[name];
+  });
+}
 export async function startStep(J, ctx, t, S, key, rerun) {
   const f = S?.proof_failures?.at(-1);
   if (!PROOF_RED.has(key.code) || f?.candidate_id !== key.candidate_id || !f.failed.length || !f.failed.every(neverStarted)) return null;
   const id = `${t.key}:${key.gate}:${key.candidate_id}`, done = J.doc.start_reruns?.[id] ?? 0;
-  if (done < ENVIRONMENT_RETRIES - 1 || ctx.deps.newRun) {
+  if (done < ENVIRONMENT_RETRIES - 1 || ctx.deps.newRun || toolsRestored(ctx, t, S, f)) {
     const r = await rerun(`gate ${key.gate}`, {});
     if (r?.launched) { (J.doc.start_reruns ??= {})[id] = done + 1; await J.commit(); }
     return r;
@@ -1537,7 +1543,7 @@ export async function startStep(J, ctx, t, S, key, rerun) {
 }
 const unavailable = (S, f, reruns) => {
   const what = f.failed.map((x) => `${x.name} ${JSON.stringify(S.config.testCommands?.[x.name]?.cmd ?? null)}: ${x.error ?? x.spawn_error ?? x.error_code}`).join('; ');
-  return { parked: 'proof_command_unavailable', reruns, reason: `a mandatory check cannot start (${what}). Make that command executable on this host, then run again. Delivery stays blocked until it has run and passed.` };
+  return { parked: 'proof_command_unavailable', reruns, reason: `a mandatory check cannot start (${what}). Waiting for the required executable. A tick retries when its fingerprint changes. Delivery stays blocked until it has run and passed.` };
 };
 /**
  * ASTF-126 (BRD 9.5, 11.1, 17.10): a pre-review proof that RAN and failed is corrected by the Factory before any reviewer is
@@ -1564,7 +1570,7 @@ async function proofCorrectionStep(J, ctx, t, S, key, rerun) {
   const prep = f.failed.every((x) => repoStart(t, S, x)), sid = `${t.key}:${key.candidate_id}`, fixed = J.doc.start_fixes?.[sid] ?? 0;
   const mark = async (n) => { (J.doc.start_fixes ??= {})[sid] = n; await J.commit(); };
   if (prep && fixed >= 1 && failures.some((r) => r.candidate_id === key.candidate_id && (S.deviations ?? []).some((d) => d.id.startsWith(`${r.id}-`)))) { // a correction of this candidate is recorded: it has completed
-    if (fixed === 1 || ctx.deps.newRun) { const r = await rerun(`gate ${key.gate}`, {}); if (r?.launched) await mark(2); return r; }
+    if (fixed === 1 || ctx.deps.newRun || toolsRestored(ctx, t, S, f)) { const r = await rerun(`gate ${key.gate}`, {}); if (r?.launched) await mark(2); return r; }
     return unavailable(S, f, fixed);
   }
   // each node's own write set in turn, least-corrected first across every failure: a correction that changes bytes yields a NEW
@@ -1733,10 +1739,13 @@ async function challengeStep(J, ctx, t, S, facts) {
     }
   }
   if (!o) {
-    if (unread.length >= ENVIRONMENT_RETRIES && !ctx.deps.newRun) return { parked: 'planning_challenge_unreadable', op_id: unread.at(-1).op_id, reason: `${unread.length} challenge replies did not answer the contract; asked again on the next run` }; // ASTF-200, ASTF-215
+    // A format failure on one model says nothing about a different eligible challenger.
+    const remaining = pool.filter(c => !unread.some(x => x.route.provider === c.provider && x.route.modelMap.strong === c.model));
+    if (!remaining.length && unread.length >= ENVIRONMENT_RETRIES && !ctx.deps.newRun) return { parked: 'planning_challenge_unreadable', op_id: unread.at(-1).op_id, reason: `${unread.length} challenge replies did not answer the contract; asked again on the next run` }; // ASTF-200, ASTF-215
     const w = prior && !stale(prior) ? providerWait(ctx, k, prior.result.at, 'challenge') : null; // a superseded answer is no failure: asked again at once
     if (w) return w;
-    const c = pool[(at + k) % pool.length];
+    const routes = unread.length >= ENVIRONMENT_RETRIES && remaining.length ? remaining : pool;
+    const c = routes[(at + k) % routes.length];
     const request = { v: 1, request_id: challengeRequestId(round), plan_version: `v${round}`, plan_digest: S.plan_digest };
     return { dispatched: [await launch(J, ctx, t, { op: 'challenge', gen: `v${round}.r${k}`, bound: AGENT_BOUND_MS, route: routeOf(S, c), requested: { provider: c.provider, model: c.model }, nodeId: 'planning-challenge', record: { asked },
       prompt: `You are the independent planning challenger (BRD 5.7). The run's risk rose after it started. Challenge the approved plan ${t.plan} against the requirements and the changes now in the worktree: correctness, security, completeness. Do not edit anything.\n`
