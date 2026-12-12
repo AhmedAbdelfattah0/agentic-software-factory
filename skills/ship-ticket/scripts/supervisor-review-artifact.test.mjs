@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { assembleDispositions, ARTIFACT_BRIEF, CONTRACT, gateReview } from './gate.mjs';
-import { reviewPrompt, liftEnvelope, carriedFor, refusedInput, preserve, originalRepairBrief } from './supervisor.mjs';
+import { reviewPrompt, liftEnvelope, carriedFor, refusedInput, preserve, mergeEvidence, originalRepairBrief } from './supervisor.mjs';
 
 const T = { key: 'K-1', run_id: 'run-1' };
 const C = 'c'.repeat(64);
@@ -275,4 +275,87 @@ test('an invalid vote supplies neither a verdict nor missing contract fields to 
       assert.equal(gateReview(input).code, leg === 'primary' ? 'incomplete_contract' : 'second_opinion_unusable', field);
     }
   }
+});
+
+test('confirmation fallback requires complete fresh votes and carries only the earlier failed fix into repair', () => {
+  const review_execution = 'rx-1';
+  const fixed = ['F1', 'F2'];
+  const state = { frozen_candidate: C, builders: [], review_chain: [
+    { kind: 'original', review_execution, outcome: 'FAIL', fix_findings: fixed, write_set: ['src'],
+      findings: fixed.map(id => ({ id, source: 'primary', disposition: 'fix', paths: ['src/a.mjs'] })) },
+    { kind: 'repair', review_execution, new_candidate: C }] };
+  const check = { candidate_id: C, checked_findings: fixed, outcome: 'PASS', evidence: 'checked both' };
+  const clean = { kind: 'confirmation', review_execution, state, primary: { ...check, reviewer_identity: 'claude:m' },
+    second_opinion: { ...check, reviewer_identity: 'codex:m', route: 'codex:m' } };
+  const gate = input => gateReview(input, { confirmationSecondOpinion: 'required', recordVerdicts: true, confirmationRepairs: true,
+    rcaFirst: { records: state.review_chain, generations: [] } });
+  for (const leg of ['primary', 'second_opinion']) {
+    const prior = { ...clean[leg], reviewer_identity: 'codex:old', checked_findings: ['F1'], failed_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 still fails' };
+    delete prior.candidate_id;
+    const old = { ...clean, [leg]: prior };
+    const code = leg === 'primary' ? 'incomplete_contract' : 'second_opinion_unusable';
+    assert.equal(gate(old).code, code);
+    const carried = preserve({}, old);
+    for (const field of Object.keys(clean[leg])) {
+      const bad = { ...clean, [leg]: { ...clean[leg] } };
+      delete bad[leg][field];
+      assert.equal(gate(preserve(bad, carried)).code, code, field);
+    }
+    const input = preserve(clean, carried);
+    const { carried_failures, ...vote } = input[leg];
+    assert.deepEqual(vote, clean[leg]);
+    assert.equal(carried_failures[0].reviewer_identity, 'codex:old');
+    assert.equal(carried_failures[0].evidence, 'F1 still fails');
+    const result = gate(input);
+    assert.equal(result.record.primary_outcome, 'PASS');
+    assert.equal(result.record.second_opinion_outcome, 'PASS');
+    assert.equal(result.record.outcome, 'FAIL');
+    assert.deepEqual(result.record.finding_keys, ['rx-1:F1']);
+    assert.deepEqual(result.repair.write_set, ['src']);
+  }
+
+  state.review_chain[0].findings.push({ id: 'R', source: 'primary', disposition: 'reject — factually wrong', paths: ['src/a.mjs'] });
+  const rejection = { finding_id: 'R', source: 'primary', holds: false, evidence: 'the repair exposes the bug' };
+  const reopened = { ...clean, primary: { ...clean.primary, reviewer_identity: 'codex:old', outcome: 'FAIL',
+    failed_findings: [], revalidated_rejections: [rejection] } };
+  const carried = preserve({}, reopened);
+  assert.equal(gate(preserve(clean, carried)).code, 'incomplete_contract', 'a prior row cannot replace mandatory revalidation');
+  const fresh = { ...clean, primary: { ...clean.primary, revalidated_rejections: [{ ...rejection, holds: true, evidence: 'rechecked' }] } };
+  const result = gate(preserve(fresh, carried));
+  assert.equal(result.record.primary_outcome, 'PASS');
+  assert.equal(result.record.outcome, 'FAIL');
+  assert.deepEqual(result.record.finding_keys, ['rx-1:R']);
+  assert.equal(result.record.reopened_rejections[0].evidence, rejection.evidence);
+});
+
+test('successive refusals retain each reporter and adjudicate failed checks apart from current votes', () => {
+  const clean = { kind: 'original', review_execution: 'rx-1', state: { frozen_candidate: C },
+    primary: { ...flatPrimary(), reviewer_identity: 'claude:m' },
+    second_opinion: { candidate_id: C, route: 'codex:m', reviewer_identity: 'codex:m', findings: [], overflow: false, outcome: 'PASS' } };
+  const finding = id => ({ id, path: 'src/a.mjs', severity: 'major' });
+  const first = { primary: { ...clean.primary, findings: [finding('A')] } };
+  const second = { primary: { ...clean.primary, reviewer_identity: 'other:m', outcome: 'FAIL', findings: [finding('B')] } };
+  const review = (b, policy = {}) => {
+    const evidence = [first, b].reduce((acc, x) => mergeEvidence(acc, x), {});
+    const input = preserve(clean, evidence);
+    const { findings, carried_failures, ...vote } = input.primary;
+    assert.deepEqual({ ...vote, findings: [] }, clean.primary);
+    assert.equal(carried_failures.length, 2);
+    assert.deepEqual(Object.fromEntries(findings.map(f => [f.id, f.carried_from])), { A: 'claude:m', B: 'other:m' });
+    const { disputed } = assembleDispositions(input.primary, input.second_opinion);
+    const dispositions = disputed.map(({ source, finding }) => ({ source, finding_id: finding.id, disposition: 'fix', approach: 'check' }));
+    const result = gateReview({ ...input, reconciliation: { dispositions } }, { recordVerdicts: true, ...policy });
+    assert.equal(result.record.primary_outcome, 'PASS');
+    assert.equal(result.record.outcome, 'FAIL');
+    return result;
+  };
+  assert.deepEqual(review(second).repair.write_set, ['src/a.mjs']);
+  const overflow = { primary: { ...second.primary, overflow: true, acceptance_criteria: [{ criterion: 'AC1', outcome: 'FAIL', evidence: 'test' }] } };
+  assert.equal(review(overflow).code, 'review_terminal');
+  clean.primary.rca_verdict = { remedy_carried_out: true, approach_changed: true, evidence: 'rechecked' };
+  const priorDenial = { primary: { ...second.primary, rca_verdict: { ...clean.primary.rca_verdict, approach_changed: false } } };
+  const denied = review(priorDenial, { rcaVerdict: true });
+  assert.equal(denied.repair, undefined);
+  assert.ok(denied.rca_required.length);
+  assert.deepEqual(denied.record.rca_verdict, clean.primary.rca_verdict);
 });

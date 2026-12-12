@@ -625,6 +625,7 @@ export const reportedSeparately = (...artifacts) => {
     .filter((x) => { const k = `${x.path}\n${x.reason}`; return !seen.has(k) && seen.add(k); }).slice(0, REPORTED_MAX);
 };
 
+const carriedFailures = (a) => Array.isArray(a?.carried_failures) ? a.carried_failures.filter(isObj) : [];
 const secondOpinionOk = (so) => isObj(so) && nonEmpty(so.route) && nonEmpty(so.reviewer_identity) && nonEmpty(so.candidate_id) && findingsOk(so.findings)
   && typeof so.overflow === 'boolean' && OUTCOMES.has(so.outcome)
   && !(so.outcome === 'FAIL' && !so.findings.length) && !(so.outcome === 'PASS' && so.overflow);
@@ -803,11 +804,12 @@ export function gateReview(input, policy = {}) {
   const fixes = fixed.map(([f]) => f);
   // A replacement reviewer did not vote on the earlier reporter's claims. Only reconciliation
   // can turn those claims into fixes. A PASS still cannot accompany any fresh fix or failed check.
-  const freshFix = fixed.some(([f, pr]) => !nonEmpty(f.carried_from) || sameReviewer(f.carried_from, pr ? p.reviewer_identity : so.reviewer_identity));
+  const freshFix = fixes.some(f => !nonEmpty(f.carried_from));
 
-  const failed = [['parity_outcome', p.parity_outcome], ['attack_review_outcome', p.attack_review_outcome], ['security_outcome', p.security_outcome],
-    ...['coverage_partitions', 'acceptance_criteria', 'rule_rows'].flatMap((k) => p[k].map((row, i) => [`${k}[${i}]`, row?.outcome]))]
+  const failedChecks = (a) => [['parity_outcome', a.parity_outcome], ['attack_review_outcome', a.attack_review_outcome], ['security_outcome', a.security_outcome],
+    ...['coverage_partitions', 'acceptance_criteria', 'rule_rows'].flatMap((k) => (Array.isArray(a[k]) ? a[k] : []).map((row, i) => [`${k}[${i}]`, row?.outcome]))]
     .filter(([, o]) => o === 'FAIL').map(([k]) => k);
+  const failed = failedChecks(p);
   // Overflow (either reviewer) means unlisted material findings: the review cannot PASS, and a FAIL is terminal.
   const overflow = p.overflow || (hasSo && so.overflow);
   if (p.outcome === 'PASS' && (failed.length || overflow || freshFix)) {
@@ -825,8 +827,10 @@ export function gateReview(input, policy = {}) {
   // Canonical review-chain record: the engine's finding-bound REPAIR authorization and eval read exactly this.
   // A terminal (overflow) FAIL opens no ordinary repair: only an explicitly authorized retry continues.
   // Overflow reported earlier is binding on the review, independent of either current vote.
-  const terminal = overflow || p.carried_overflow === true || so?.carried_overflow === true;
-  const outcome = terminal || fixes.length ? 'FAIL' : p.outcome;
+  const priorChecks = carriedFailures(p).some(r => failedChecks(r).length);
+  const priorDenial = policy.rcaVerdict === true && carriedFailures(p).some(r => r.rca_verdict?.remedy_carried_out === false || r.rca_verdict?.approach_changed === false);
+  const terminal = overflow || [...carriedFailures(p), ...carriedFailures(so)].some(r => r.overflow === true || r.carried_overflow === true);
+  const outcome = terminal || priorChecks || priorDenial || fixes.length ? 'FAIL' : p.outcome;
   const repairable = fixes.length > 0 && !terminal;
   const findings = all.map(([f, pr]) => { const d = dispOf(f.id, pr); return { id: f.id, source: pr ? 'primary' : so.route, severity: nonEmpty(f.severity) ? f.severity : 'unknown',
     ...(nonEmpty(f.carried_from) ? { carried_from: f.carried_from } : {}),
@@ -849,7 +853,7 @@ export function gateReview(input, policy = {}) {
   const rcaFirst = repairable && policy.rcaFirst ? findingRecurrence([...policy.rcaFirst.records, { review_execution: rx, kind: 'original', outcome: 'FAIL', findings }], policy.rcaFirst.generations).needs_rca : [];
   // ASTF-215 (BRD 12.10): a review that judged the RCA's remedy not carried out, or its approach unchanged, opens no ordinary repair: the
   // finding goes back to the RCA route (a changed approach first), never to a repair of the approach the reviewer just rejected
-  const deniedRca = repairable && policy.rcaVerdict === true && !(verdict.remedy_carried_out && verdict.approach_changed);
+  const deniedRca = repairable && policy.rcaVerdict === true && (priorDenial || !(verdict.remedy_carried_out && verdict.approach_changed));
   if (deniedRca && !rcaFirst.length) rcaFirst.push(...[...new Set(findings.filter((x) => x.disposition === 'fix').map((x) => identityOf(rx, x)))].map((key) => ({ key, denied: true })));
   const repairs = repairable && !rcaFirst.length;
   const write_set = repairs ? [...new Set([...fixes.flatMap(pathsOf), ...(input.repair_ownership ?? [])])].sort() : [];
@@ -880,7 +884,7 @@ export const SUMMARY_MAX = 2000;
 /** reconciliation.summary as recorded: a string cut to SUMMARY_MAX characters, anything else null (normalized, never refused). */
 export const boundedSummary = (v) => (typeof v === 'string' ? v.slice(0, SUMMARY_MAX) : null);
 
-const confirmationOk = (c) => isObj(c) && nonEmpty(c.reviewer_identity) && nonEmpty(c.candidate_id) && Array.isArray(c.checked_findings)
+export const confirmationOk = (c) => isObj(c) && nonEmpty(c.reviewer_identity) && nonEmpty(c.candidate_id) && Array.isArray(c.checked_findings)
   && OUTCOMES.has(c.outcome) && nonEmpty(c.evidence);
 
 /**
@@ -915,7 +919,12 @@ function confirm(input, state, rx, chain, secondOpinion = 'none', recording = {}
   if (dupRows.length) return no('incomplete_contract', dupRows.map((o) => `rejected finding ${o.key} has more than one revalidated_rejections row`));
   const unrevalidated = owed.filter((o) => !(rowOf(o) && typeof rowOf(o).holds === 'boolean' && /[\p{L}\p{N}]/u.test(visible(rowOf(o).evidence))));
   if (unrevalidated.length) return no('incomplete_contract', unrevalidated.map((o) => `rejected finding ${o.key} (${o.disposition}) was rejected by the repaired review: revalidated_rejections needs { finding_id: "${o.id}", source: "${o.source}", holds: true|false, evidence }`));
-  const reopened = owed.filter((o) => rowOf(o).holds === false);
+  // A past rejection may have been reopened by a refused submission. Its evidence
+  // cannot supply the current reviewer's mandatory revalidation row above.
+  const primaryFailures = carriedFailures(p);
+  const priorRows = primaryFailures.flatMap((r) => Array.isArray(r.revalidated_rejections) ? r.revalidated_rejections : []);
+  const decision = (o) => priorRows.find((r) => r?.finding_id === o.id && r.source === o.source && r.holds === false) ?? rowOf(o);
+  const reopened = owed.filter((o) => decision(o).holds === false);
   const unchecked = (original.fix_findings ?? []).filter((id) => !p.checked_findings.includes(id));
   if (!p.checked_findings.length || unchecked.length) return no('incomplete_contract', [`confirmation must check every fixed finding: ${unchecked.join(', ') || '(none listed)'}`]);
   const b = builderOf(state, p.reviewer_identity);
@@ -939,16 +948,18 @@ function confirm(input, state, rx, chain, secondOpinion = 'none', recording = {}
     reviewer_identity: p.reviewer_identity, checked_findings: [...p.checked_findings] };
   const round = mine.filter((r) => r.kind === 'repair').length; // ASTF-215: the confirmation of the n-th repair is its own occurrence record
   if (round > 1) record.round = round;
-  if (owed.length) record.revalidated_rejections = owed.map((o) => ({ key: o.key, holds: rowOf(o).holds }));
-  if (reopened.length) { record.outcome = 'FAIL'; record.reopened_rejections = reopened.map((o) => ({ key: o.key, identity: idOf(rx, { id: o.id, source: o.source }), paths: o.paths, evidence: boundedSummary(rowOf(o).evidence) })); } // a rejection that no longer holds is a finding that stands: the confirmation fails
+  if (owed.length) record.revalidated_rejections = owed.map((o) => ({ key: o.key, holds: decision(o).holds }));
+  if (reopened.length) { record.outcome = 'FAIL'; record.reopened_rejections = reopened.map((o) => ({ key: o.key, identity: idOf(rx, { id: o.id, source: o.source }), paths: o.paths, evidence: boundedSummary(decision(o).evidence) })); } // a rejection that no longer holds is a finding that stands: the confirmation fails
   if (hasSo) Object.assign(record, { outcome: record.outcome === 'PASS' && p.outcome === 'PASS' && so.outcome === 'PASS' ? 'PASS' : 'FAIL',
     second_opinion_route: so.route, second_opinion_identity: so.reviewer_identity, second_opinion_outcome: so.outcome });
+  const carried = [...primaryFailures, ...(hasSo ? carriedFailures(so) : [])];
+  if (carried.some(r => r.outcome === 'FAIL')) record.outcome = 'FAIL';
   if (record.outcome === 'FAIL') {
     // ASTF-136: which fixes did not hold. A reviewer names them (failed_findings, among the fixes); naming none means every fix; a failure
     // that is none of the fixes (a new regression) counts against the one shared unattributed key, never against a fix that held.
     const fixIds = original.fix_findings ?? [];
-    const failing = [p, ...(hasSo ? [so] : [])].filter((r) => r.outcome === 'FAIL');
-    const named = failing.map((r) => (Array.isArray(r.failed_findings) && (r.failed_findings.length || (reopened.length && r === p)) ? r.failed_findings : fixIds)); // ASTF-140: an explicit empty list from the primary that reopened a rejection says every fix held; no list still counts them all
+    const failing = [p, ...(hasSo ? [so] : []), ...carried].filter((r) => r.outcome === 'FAIL');
+    const named = failing.map((r) => (Array.isArray(r.failed_findings) && (r.failed_findings.length || (reopened.length && (r === p || primaryFailures.includes(r)))) ? r.failed_findings : fixIds)); // ASTF-140: an explicit empty list from the primary that reopened a rejection says every fix held; no list still counts them all
     const failedIds = new Set(named.flat().filter((id) => fixIds.includes(id)));
     const strays = named.flat().some((id) => !fixIds.includes(id) && !reopened.some((o) => o.id === id)); // a failure that is none of the fixes and no reopened rejection (a new regression)
     const fixRows = (original.findings ?? []).filter((f) => f.disposition === 'fix');

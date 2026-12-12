@@ -106,7 +106,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSyn
 import { spawn, spawnSync } from 'node:child_process';
 import { scrubbedGitEnv, strictGitEnv } from './lib/git-env.mjs';
 import { createHash } from 'node:crypto';
-import { sameReviewer, builtBy, canonicalProvider, reviewPair, completeOriginal, ARTIFACT_BRIEF, CONTRACT } from './gate.mjs';
+import { sameReviewer, builtBy, canonicalProvider, reviewPair, completeOriginal, confirmationOk, ARTIFACT_BRIEF, CONTRACT } from './gate.mjs';
 import { recompute, obligations } from './engine-classification.mjs'; // ASTF-139: the review count follows the recorded classification
 import { basename, dirname, join, resolve, isAbsolute, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1402,7 +1402,7 @@ export const carriedFor = (leg, c, reviewer) => {
   const prior = leg === 'primary' ? c?.primary : c?.second_opinion;
   // A replacement must form its own assessment. The supervisor still carries the earlier claims into reconciliation.
   if (reviewer && prior?.reviewer_identity && !sameReviewer(reviewer, prior.reviewer_identity)) return {};
-  const { reviewer_identity: _i, route: _r, ...artifact } = isObj(prior) ? prior : {};
+  const { reviewer_identity: _i, route: _r, carried_failures: _reports, ...artifact } = isObj(prior) ? prior : {};
   if (Array.isArray(artifact.findings)) artifact.findings = artifact.findings.filter(f => !f.carried_from);
   if (leg !== 'primary') return artifact;
   return { ...artifact, ...Object.fromEntries(['security_rows', 'deviation_rows', 'adversarial_rows'].filter((k) => c?.[k] !== undefined).map((k) => [k, c[k]])) };
@@ -2106,6 +2106,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // Only a previously stamped gate input supplies provenance for a carried finding.
   for (const leg of Object.values(artifacts)) {
     delete leg.carried_overflow;
+    delete leg.carried_failures;
     for (const finding of list(leg.findings)) if (isObj(finding)) delete finding.carried_from;
   }
   if (facts.refused) { // ASTF-165: what the refused review(s) found goes with the fresh one (rows only for subjects still owed)
@@ -2262,30 +2263,57 @@ const notLess = (fresh, old, k) => {
 };
 /** `next` ({ primary, second_opinion, security_rows, deviation_rows }) with everything negative `old` held. */
 export const preserve = (next, old) => {
-  // Validate stamped originals before merging anything. Return the incomplete input unchanged
+  // Validate stamped reviews before merging anything. Return the incomplete input unchanged
   // for the gate to refuse. Earlier claims remain on their original refused ops.
-  const original = next.kind === 'original' || (!next.kind && (next.primary?.reviewer_identity || next.second_opinion?.reviewer_identity) && !next.primary?.checked_findings);
-  if (original && !completeOriginal(next.primary, next.second_opinion)) return next;
-  return mergeEvidence(next, old, original);
+  const so = next.second_opinion;
+  const stamped = next.primary?.reviewer_identity || so?.reviewer_identity;
+  const kind = next.kind ?? (stamped && (next.primary?.checked_findings || so?.checked_findings ? 'confirmation' : 'original'));
+  if (kind === 'original' && !completeOriginal(next.primary, so)) return next;
+  if (kind === 'confirmation' && (!confirmationOk(next.primary) || (so != null && (!confirmationOk(so) || !filled(so.route))))) return next;
+  return mergeEvidence(next, old, kind);
 };
 
 // Accumulating refused inputs is distinct from collecting a fresh review. A refusal may
 // be incomplete, but every reported defect and negative check still travels forward.
-const mergeEvidence = (next, old, original = false) => {
+export const mergeEvidence = (next, old, kind) => {
+  const original = kind === 'original';
   const out = { ...next };
   for (const k of ['primary', 'second_opinion', 'security_rows', 'deviation_rows', 'adversarial_rows']) {
     const prior = old[k], fresh = next[k];
     if (prior === undefined || !negative(prior, k)) continue;
-    if (original && k === 'second_opinion' && fresh == null) continue; // never resurrect an absent leg
-    if (fresh?.reviewer_identity && prior?.reviewer_identity && (original || !sameReviewer(fresh.reviewer_identity, prior.reviewer_identity))) {
-      const { outcome, overflow, findings, ...evidence } = prior;
-      if (list(findings).length) evidence.findings = findings.map(({ carried_from = prior.reviewer_identity, ...f }) =>
-        sameReviewer(carried_from, fresh.reviewer_identity) ? f : { ...f, carried_from });
-      if (overflow === true) evidence.carried_overflow = true;
-      // An unusable second FAIL without a finding contains no claim to transfer.
-      // Keep same-reviewer failures for adjudication on a corrected submission.
-      if (!original || (!overflow && sameReviewer(prior.reviewer_identity, fresh.reviewer_identity) && (k === 'primary' || evidence.findings))) evidence.outcome = outcome;
-      out[k] = notLess(fresh, evidence, k);
+    if (kind && k === 'second_opinion' && fresh == null) continue; // never resurrect an absent leg
+    if ((kind === 'confirmation' || (!kind && old.kind === 'confirmation')) && (k === 'primary' || k === 'second_opinion')
+      && (prior.outcome === 'FAIL' || list(prior.carried_failures).length || list(prior.revalidated_rejections).some(r => r?.holds === false))) {
+      // Keep the adverse reports separate even across multiple refused submissions.
+      const failures = [...list(fresh?.carried_failures)];
+      const reports = [...list(prior.carried_failures)];
+      if (prior.outcome === 'FAIL' || list(prior.revalidated_rejections).some(r => r?.holds === false)) {
+        reports.push({ reviewer_identity: prior.reviewer_identity, outcome: prior.outcome, evidence: prior.evidence,
+          failed_findings: failedBy(prior), revalidated_rejections: prior.revalidated_rejections });
+      }
+      for (const report of reports) if (!failures.some(f => sameContent(f, report))) failures.push(report);
+      out[k] = { ...(fresh ?? { reviewer_identity: prior.reviewer_identity }), carried_failures: failures };
+      continue;
+    }
+    if ((original || (!kind && old.kind !== 'confirmation')) && prior?.reviewer_identity && !prior.primary && !prior.second_opinion) {
+      // Preserve each refused report separately. Never reduce several votes into the first
+      // identity, or copy its failed checks onto the latest reviewer's clean rows.
+      const { carried_failures, findings, ...report } = prior;
+      if (Array.isArray(findings)) report.findings = findings.filter(f => !f.carried_from);
+      const reports = [...list(fresh?.carried_failures)];
+      for (const r of [...list(carried_failures), report]) {
+        // An unusable second FAIL without claims or overflow supplies no evidence.
+        if (k === 'second_opinion' && !list(r.findings).length && !r.overflow && !r.carried_overflow) continue;
+        if (negative(r) && !reports.some(x => sameContent(x, r))) reports.push(r);
+      }
+      if (!reports.length) continue;
+      if (!original) {
+        out[k] = fresh ? { ...fresh, carried_failures: reports } : prior;
+        continue;
+      }
+      const claims = reports.flatMap(r => list(r.findings).filter(f => !fresh.findings.some(x => sameContent(x, f)))
+        .map(f => ({ ...f, carried_from: r.reviewer_identity })));
+      out[k] = { ...fresh, findings: carryFindings(fresh.findings, claims), carried_failures: reports };
     } else out[k] = notLess(fresh, prior, k);
   }
   return out;
@@ -2377,7 +2405,7 @@ async function collect(J, ctx, t, { prefix, kind, rx, opx = rx, input, provenanc
     const S = ctx.deps.readState(t), mine = (unit ? S?.unit_reviews?.[unit]?.chain ?? [] : S?.review_chain ?? []).filter((r) => r.review_execution === rx);
     const redact = (e) => (typeof e === 'string' ? boundedDiagnosis(e, t.worktree, Infinity) : e);
     const findings = [...(mine.find((r) => r.kind === 'original')?.findings ?? []).filter((f) => f.disposition === 'fix'),
-      ...[input.primary, input.second_opinion].filter(Boolean).map((c) => ({ source: 'confirmation', id: c.reviewer_identity, outcome: c.outcome, evidence: redact(c.evidence), failed_findings: c.failed_findings, revalidated_rejections: c.revalidated_rejections }))];
+      ...[input.primary, input.second_opinion].filter(Boolean).flatMap(c => [c, ...list(c.carried_failures)]).map((c) => ({ source: 'confirmation', id: c.reviewer_identity, outcome: c.outcome, evidence: redact(c.evidence), failed_findings: c.failed_findings, revalidated_rejections: c.revalidated_rejections }))];
     const brief = opFiles(ctx.deps.runDir(t), opId(repo, t.key, prefix, opx)).brief;
     mkdirSync(dirname(brief), { recursive: true });
     if (!existsSync(brief)) writeFileSync(brief, repairBrief(t, rx, findings, [], `repair-${rx}-${mine.filter((r) => r.kind === 'repair').length + 1}`), { mode: 0o600 });
