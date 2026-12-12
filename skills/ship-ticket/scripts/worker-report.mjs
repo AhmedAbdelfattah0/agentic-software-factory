@@ -52,7 +52,7 @@ function securityProblem(sec) {
   if (!obj(sec)) return 'security must be an object';
   const extra = Object.keys(sec).filter(k => !['surfaces', 'classifications', 'controls', 'checks'].includes(k));
   if (extra.length) return `unknown key(s) ${extra.join(', ')}: a declaration only adds surfaces, classifications, controls and checks`;
-  for (const k of Object.keys(sec)) if (!Array.isArray(sec[k]) || sec[k].length > 50) return `${k} must be an array (at most 50 entries)`;
+  for (const k of Object.keys(sec)) if (!Array.isArray(sec[k])) return `${k} must be an array`;
   for (const s of sec.surfaces ?? []) if (!obj(s) || !exactKeys(s, ['boundary_id', 'kind', 'path', 'principals']) || !boundaryId(s.boundary_id) || !str(s.kind) || !relPath(s.path)
     || !Array.isArray(s.principals) || !s.principals.length || !s.principals.every(str)) return 'a surface is { boundary_id, kind, path, principals[] }';
   for (const c of sec.classifications ?? []) if (!obj(c) || !exactKeys(c, ['signal_id'], ['reason', 'facts', 'evidence', 'no_boundary']) || !str(c.signal_id)

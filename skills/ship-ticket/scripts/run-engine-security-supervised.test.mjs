@@ -102,6 +102,10 @@ test('D1 the worker report accepts an optional, strictly validated `security` de
   const good = parseWorkerReport(wrap({ security: { surfaces: [ADMIN], classifications: [{ signal_id: 'new-dependency@package.json', reason: 'a pinned parser' }],
     controls: [{ boundary: 'admin-api', control: 'VAPT-API-01', specs: [{ file: 'spec/added.test.mjs', name: 'admin-api:VAPT-API-01' }] }] } }));
   assert.equal(good.status, 'structured', J(good));
+  const controls = Array.from({ length: 193 }, (_, i) => ({ ...good.report.security.controls[0], boundary: 'service-' + i }));
+  assert.deepEqual(parseWorkerReport(wrap({ security: { controls } })).report?.security.controls, controls);
+  controls.at(-1).specs = [];
+  assert.match(parseWorkerReport(wrap({ security: { controls } })).failure, /^security_invalid/);
   assert.equal(parseWorkerReport(wrap({})).status, 'structured', 'the key stays optional');
   for (const bad of [{ security: [] }, { security: { waive: [] } }, { security: { surfaces: [{ ...ADMIN, path: '../x' }] } },
     { security: { surfaces: [{ ...ADMIN, extra: 1 }] } }, { security: { classifications: [{ signal_id: 'x' }] } },
