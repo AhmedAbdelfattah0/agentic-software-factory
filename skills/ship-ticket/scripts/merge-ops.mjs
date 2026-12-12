@@ -419,6 +419,9 @@ export function deployCoupling({ environments, workflowTexts, rules }) {
   for (const [path, text] of Object.entries(workflowTexts)) {
     const w = workflowCoupling(text);
     for (const e of w.environments) coupled.add(e);
+    // A manual or scheduled workflow cannot run in response to this merge.
+    // Retain its named environments for explicit project deployment obligations.
+    if (independentOfMerge(text)) continue;
     unknown.push(...w.unknown.map((u) => `${path}:${u}`));
   }
   if (rules.some((r) => r?.type === 'workflows')) unknown.push('org_required_workflows');
@@ -432,7 +435,7 @@ export function deployCoupling({ environments, workflowTexts, rules }) {
 export function workflowEvents(text) {
   const lines = String(text).split(/\r?\n/).map((l) => l.replace(/(^|\s)#.*$/, '$1').replace(/\s+$/, ''));
   const i0 = lines.findIndex((l) => /^on\s*:/.test(l));
-  if (i0 < 0) return null;
+  if (i0 < 0 || lines.some((l, i) => i !== i0 && /^(?:["']?on["']?|<<)\s*:/.test(l))) return null;
   const rest = lines[i0].replace(/^on\s*:/, '').trim();
   const plain = /^[A-Za-z_]+$/;
   if (rest) { const v = /^\[(.*)\]$/.test(rest) ? rest.slice(1, -1).split(',').map((x) => x.trim()) : [rest]; return v.length && v.every((x) => plain.test(x)) ? v : null; }
@@ -450,9 +453,15 @@ export function workflowEvents(text) {
 }
 /** A workflow only a person starts (`workflow_dispatch` and nothing else, read with confidence): the project's manual / per-release strategy. */
 export const manualOnly = (text) => { const e = workflowEvents(text); return Array.isArray(e) && e.length > 0 && e.every((x) => x === 'workflow_dispatch'); };
+function independentOfMerge(text) {
+  const events = workflowEvents(text);
+  if (!events?.length || events.some(e => e !== 'workflow_dispatch' && e !== 'schedule')) return false;
+  // A schedule needs a real block trigger. A bare event name supplies no schedule.
+  return !events.includes('schedule') || /^ +schedule: *\s*$(?:\n[ \t]*(?:#.*)?$)*\n +-[ \t]+cron:[ \t]+\S/m.test(text);
+}
 /**
  * ASTF-158 (BRD 16.2, 16.4): which of the coupling `candidates` a merge OWES. Dropped only on positive evidence: the approved plan does not
- * declare it AND (every workflow naming it is manual-only, i.e. the project deploys it by hand: its own release strategy; or no workflow names it and
+ * declare it AND (every workflow naming it runs independently of merges by dispatch or schedule; or no workflow names it and
  * the project has no deployment record of it at all, `history(env) === false`). Everything else, and anything unreadable, stays required.
  * -> { required, dropped: { env: reason }, named: [envs a workflow names] }
  */
@@ -462,7 +471,7 @@ export function requiredEnvironments({ candidates, workflowTexts, declared = [],
   const required = [], dropped = {};
   for (const env of candidates) {
     if (declared.includes(env)) required.push(env);
-    else if (named[env]) { if (named[env].every(manualOnly)) dropped[env] = 'manual_workflow_only'; else required.push(env); }
+    else if (named[env]) { if (named[env].every(independentOfMerge)) dropped[env] = named[env].every(manualOnly) ? 'manual_workflow_only' : 'independent_schedule'; else required.push(env); }
     else if (history(env) === false) dropped[env] = 'never_deployed';
     else required.push(env);
   }
@@ -833,9 +842,17 @@ export function requiredChecks(gh, repo, ref) {
  * workflow rule exists to detect (recorded in the protection note), never a wait (owner 2026-11-29); null (any other failure)
  * is already the caller's `rules_unreadable` wait.
  */
-export function readCoupling(gh, repo, rules, trees) {
+export function readCoupling(gh, repo, rules, trees, authorizedEnvironment) {
   const inp = readCouplingInputs(gh, repo, trees);
-  return inp.unreadable ? inp : deployCoupling({ environments: inp.environments, workflowTexts: inp.workflowTexts, rules: rules ?? [] });
+  if (inp.unreadable) return inp;
+  const c = deployCoupling({ ...inp, rules: rules ?? [] });
+  if (c.determined && authorizedEnvironment !== undefined) {
+    // A later merge-only decision grants no implicit deployment permission.
+    const { required } = requiredEnvironments({ candidates: c.obligations, workflowTexts: inp.workflowTexts, history: () => true });
+    const outside = required.filter(env => env !== authorizedEnvironment);
+    if (outside.length) return { ...c, determined: false, unknown: outside.map(env => 'outside_authorized_environment:' + env) };
+  }
+  return c;
 }
 /** The repository's environments and the workflow files of each tree (the reads under readCoupling), every body checked by shape -> { environments, workflowTexts } | { unreadable }. */
 export function readCouplingInputs(gh, repo, trees) {
@@ -988,7 +1005,7 @@ export async function runMerge(input, inputFile, io = {}) {
   if (ci.ok && failures.some((f) => f.code === 'ci_failed')) ciRead = ciEvidence(gh, input.repo, `${inputFile}.ci`, ci);
   const B = S ? recordedBase(S, input.base) : null;
   if (pr && B) {
-    const c = readCoupling(gh, input.repo, req?.rules ?? null, [...new Set([pr.base?.sha, input.head_sha].filter((x) => SHA40.test(x ?? '')))]);
+    const c = readCoupling(gh, input.repo, req?.rules ?? null, [...new Set([pr.base?.sha, input.head_sha].filter((x) => SHA40.test(x ?? '')))], input.authorized_environment);
     if (c.unreadable) failures.push(pending('deploy_coupling_unreadable', c.unreadable)); // fail closed: never assumed safe
     else if (!c.determined) failures.push(authority('deploy_coupling_undetermined', { unknown: c.unknown, coupled: c.obligations })); // never assumed obligation-free
     else obligations = c.obligations;
@@ -1405,7 +1422,7 @@ function childInput(ctx, J, t, S, pub, mode) {
   } catch { /* the child reports engine_state_unreadable / engine_state_moved: a hold, never a Block */ }
   const merged = Object.entries(J.doc.ship_ready).filter(([, r]) => r.merge === 'merged').map(([k]) => k);
   const earlier = earlierMigrations(ctx.manifest, t.key, (k) => ctx.deps.readState(ctx.ticket(k)));
-  return { schema: INPUT_SCHEMA, mode, wave_id: ctx.manifest.wave_id, ticket: { key: t.key, worktree: t.worktree, run_id: t.run_id, deps: t.deps ?? [] },
+  return { schema: INPUT_SCHEMA, mode, wave_id: ctx.manifest.wave_id, ...(ctx.authorizedEnvironment !== undefined ? { authorized_environment: ctx.authorizedEnvironment } : {}), ticket: { key: t.key, worktree: t.worktree, run_id: t.run_id, deps: t.deps ?? [] },
     classes: coverage(ctx.manifest, t, S).classes, repo: pub.repo, base: pub.base, claim: J.paths?.dir ? claimOf(J.paths.dir, pub.repo, pub.base) : null, number: pub.number, head_sha: pub.head_sha,
     state_file: file, state_sha256: digest, candidate_id: S?.ship_ready?.candidate_id ?? null, merged, earlier_migrations: earlier };
 }

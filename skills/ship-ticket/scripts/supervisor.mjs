@@ -3200,7 +3200,7 @@ async function stepTicket(J, ctx, t) {
     const choice = J.doc.owner_delivery?.[t.key];
     const automatic = choice?.decision === 'automatic-merge' && choice.digest === J.doc.binding.manifest_digest
       && choice.run_id === t.run_id && ctx.manifest.schema === WAVE_SCHEMA && !ctx.adopted.has(t.key);
-    return mergeStep(J, automatic ? { ...ctx, strategy: 'automatic', manifest: { ...ctx.manifest, merge_strategy: 'automatic' } } : ctx, t, S, p.published);
+    return mergeStep(J, automatic ? { ...ctx, strategy: 'automatic', authorizedEnvironment: choice.environment ?? null, manifest: { ...ctx.manifest, merge_strategy: 'automatic' } } : ctx, t, S, p.published);
   }
   // ---- PR-6a / PR-6b (end) ----
   // ASTF-133: deviation_outside_objective is the owner's call (BRD 7.3): the same hand-off as every owner RETRY (the Block releases the marker)
@@ -4464,7 +4464,7 @@ export async function trackerDone({ manifestPath, stateDir = DEFAULT_STATE_DIR()
  * A later explicit delivery decision is separate from readiness. It can opt a bound Owner Merge ticket into Automatic
  * before handoff, or withdraw that choice before merge dispatch. Same trust boundary as release, no deployment trigger.
  */
-export async function recordOwnerDecision({ manifestPath, stateDir = DEFAULT_STATE_DIR(), ticket, decision }, depsIn = {}) {
+export async function recordOwnerDecision({ manifestPath, stateDir = DEFAULT_STATE_DIR(), ticket, decision, environment = null }, depsIn = {}) {
   const deps = withDefaults(depsIn);
   const refuse = (code, reason) => ({ code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, ...(reason ? { reason } : {}) } });
   const delivery = ['automatic-merge', 'owner-merge'].includes(decision);
@@ -4474,23 +4474,27 @@ export async function recordOwnerDecision({ manifestPath, stateDir = DEFAULT_STA
   const t = w.manifest.tickets.find((x) => x.key === ticket);
   if (!t) return refuse('owner_decision_unknown_ticket', `${ticket} is not in this wave`);
   if (w.unbound?.[ticket]) return refuse('owner_decision_unbound', `${ticket}'s own plan binding fails (${w.unbound[ticket]}): fix it first`); // ticket-local: an unrelated unbound ticket never blocks this one
+  if (environment !== null && (decision !== 'automatic-merge' || !environment.trim() || environment !== environment.trim()))
+    return refuse('owner_decision_invalid', 'only automatic-merge can name a permitted deployment environment');
   if (delivery && (w.manifest.schema !== WAVE_SCHEMA || w.adopted.includes(ticket) || w.publication !== 'pull_request' || w.merge_strategy !== 'owner'))
     return refuse('owner_delivery_unavailable', 'requires a bound v2 Owner Merge ticket with pull request publication');
   if (!delivery && t.owner_required !== true) return refuse('owner_decision_not_gated', `${ticket} is not owner_required in the approved manifest: routine technical work needs no owner decision`);
   const paths = journalPaths(stateDir, w.manifest.wave_id);
   return withJournal(paths, w.manifest.wave_id, async (J) => {
     if (delivery) {
+      const target = handoverTarget(manifestPath, depsIn);
+      if (target) return target.refusal ?? refuse('delivery_runtime_mismatch', 'record this decision on the active pinned supervisor after runtime handover');
       const b = J.doc.binding;
       if (b?.manifest_digest !== w.digest || b.merge_strategy !== 'owner' || b.publication !== 'pull_request' || b.adopted?.includes(ticket))
         return refuse('owner_decision_unbound', 'the current wave must already be bound for Owner Merge');
       if (J.doc.ship_ready[ticket] || Object.values(J.doc.ops).some(o => o.ticket === ticket && o.op === MERGE_OP))
         return refuse('delivery_already_started', 'the ticket has a terminal record or a merge attempt');
       const prior = J.doc.owner_delivery?.[ticket];
-      if (prior?.decision !== decision || prior.digest !== w.digest || prior.run_id !== t.run_id) {
-        (J.doc.owner_delivery ??= {})[ticket] = { decision, digest: w.digest, run_id: t.run_id, at: deps.now() };
+      if (prior?.decision !== decision || prior.digest !== w.digest || prior.run_id !== t.run_id || prior.environment !== environment) {
+        (J.doc.owner_delivery ??= {})[ticket] = { decision, environment, digest: w.digest, run_id: t.run_id, at: deps.now() };
         await J.commit();
       }
-      return { code: 0, out: { schema: SUPERVISOR_SCHEMA, outcome: 'owner_delivery_recorded', ticket, decision, digest: w.digest, run_id: t.run_id } };
+      return { code: 0, out: { schema: SUPERVISOR_SCHEMA, outcome: 'owner_delivery_recorded', ticket, decision, environment, digest: w.digest, run_id: t.run_id } };
     }
     const now = J.doc.owner_release?.[ticket];
     if (now?.digest !== w.digest || now.decision !== decision) { (J.doc.owner_release ??= {})[ticket] = { digest: w.digest, decision }; await J.commit(); }
@@ -4554,14 +4558,14 @@ export async function main(argv, deps = {}, { jobsHost = null } = {}) {
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) {
     const k = rest[i]?.startsWith('--') ? rest[i].slice(2) : null;
-    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !(cmd === 'handover' ? ['wave', 'state-dir', 'from', 'reason'] : ['wave', 'state-dir', 'write', 'ticket', 'format', 'decision']).includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
+    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !(cmd === 'handover' ? ['wave', 'state-dir', 'from', 'reason'] : ['wave', 'state-dir', 'write', 'ticket', 'format', 'decision', ...(cmd === 'owner-decision' ? ['environment'] : [])]).includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
     flags[k] = rest[i + 1];
   }
   if (cmd === 'handover' && flags.wave) return handoverWave(resolve(flags.wave), flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), flags.from, flags.reason);
-  if (cmd === 'owner-decision' && flags.wave && flags.ticket && flags.decision) return recordOwnerDecision({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket, decision: flags.decision }, deps);
+  if (cmd === 'owner-decision' && flags.wave && flags.ticket && flags.decision) return recordOwnerDecision({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket, decision: flags.decision, environment: flags.environment }, deps);
   if (cmd === 'tracker-done' && flags.wave && flags.ticket) return trackerDone({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket }, deps);
   if (!['run', 'status', 'tick', 'sweep', 'install', 'uninstall', 'stop'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true') || (flags.format !== undefined && (cmd !== 'status' || flags.format !== 'text')))
-    throw Object.assign(new Error('usage: supervisor.mjs run|status|tick|sweep|install|uninstall|stop --wave <manifest> [--state-dir <dir>] [--write true] [--format text (status)] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>] | owner-decision --wave <manifest> --ticket <KEY> --decision release|revoke|automatic-merge|owner-merge [--state-dir <dir>]'), { usage: true });
+    throw Object.assign(new Error('usage: supervisor.mjs run|status|tick|sweep|install|uninstall|stop --wave <manifest> [--state-dir <dir>] [--write true] [--format text (status)] | tracker-done --wave <manifest> --ticket <KEY> [--state-dir <dir>] | owner-decision --wave <manifest> --ticket <KEY> --decision release|revoke|automatic-merge|owner-merge [--environment <name>] [--state-dir <dir>]'), { usage: true });
   const manifestPath = resolve(flags.wave);
   const stateDir = flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR();
   if (!isAbsolute(stateDir)) throw Object.assign(new Error('--state-dir must resolve to an absolute path'), { usage: true });

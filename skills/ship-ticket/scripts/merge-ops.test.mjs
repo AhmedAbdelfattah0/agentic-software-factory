@@ -723,12 +723,13 @@ test('supervisor, Automatic Merge: only the all-green ticket merges; each other 
 });
 
 test('explicit mid-run Automatic Merge stays ticket-bound and keeps proof, publication and CI gates', { skip: SKIP }, async t => {
-  const { dir } = await wave(t, [{ key: 'T1' }, { key: 'T2' }, { key: 'T3' },
+  const { dir } = await wave(t, [{ key: 'T1', world: { environments: ['staging'] } }, { key: 'T2' }, { key: 'T3' },
     { key: 'T4', state: { local_proof: { candidate_id: X, commands: [{ name: 'db', result: 'fail', exit_code: 1 }] } } },
-    { key: 'T5', world: { rules: [{ type: 'workflows' }] } }], { strategy: 'owner' });
+    { key: 'T5', world: { rules: [{ type: 'workflows' }] } },
+    { key: 'T6', world: { environments: ['production'] } }], { strategy: 'owner' });
   const m = deps(dir).readManifest();
   const choose = (ticket, decision = 'automatic-merge') => supervisorMain(['owner-decision', '--wave', opts(dir).manifestPath,
-    '--state-dir', opts(dir).stateDir, '--ticket', ticket, '--decision', decision], deps(dir));
+    '--state-dir', opts(dir).stateDir, '--ticket', ticket, '--decision', decision, ...(decision === 'automatic-merge' ? ['--environment', 'staging'] : [])], deps(dir));
   assert.equal((await choose('T1')).out.code, 'owner_delivery_unavailable', 'legacy wave');
   m.manifest.schema = 'ship-ticket-wave-v2';
   writeFileSync(opts(dir).manifestPath, JSON.stringify(m.manifest));
@@ -737,7 +738,7 @@ test('explicit mid-run Automatic Merge stays ticket-bound and keeps proof, publi
     J.doc.binding = { manifest_digest: deps(dir).readManifest().digest, merge_strategy: 'owner', publication: 'pull_request', review_routes: m.manifest.review_routes };
     await J.commit();
   });
-  for (const k of ['T1', 'T1', 'T3', 'T4', 'T5']) { const r = await choose(k); assert.equal(r.code, 0, JSON.stringify(r.out)); }
+  for (const k of ['T1', 'T1', 'T3', 'T4', 'T5', 'T6']) { const r = await choose(k); assert.equal(r.code, 0, JSON.stringify(r.out)); }
   assert.equal((await choose('T3', 'owner-merge')).code, 0);
   const J = await runWith(dir);
   assert.equal(J.binding.merge_strategy, 'owner');
@@ -745,6 +746,8 @@ test('explicit mid-run Automatic Merge stays ticket-bound and keeps proof, publi
   for (const k of ['T2', 'T3']) assert.equal(J.ship_ready[k]?.merge, 'awaiting_owner_merge');
   assert.equal(J.ship_ready.T4, undefined);
   assert.equal(J.ship_ready.T5?.merge, 'needs-owner-authority');
+  assert.equal(J.ship_ready.T6?.merge, 'needs-owner-authority');
+  assert.match(JSON.stringify(J.ship_ready.T6), /deploy_coupling_undetermined/);
   assert.deepEqual(perTicketMerges(dir), { T1: 1 });
   assert.equal((await choose('T1', 'owner-merge')).out.code, 'delivery_already_started');
 });
@@ -2681,4 +2684,17 @@ test('ASTF-169 (end to end): a green PR awaiting the owner, a failed deployment 
     assert.equal(finals.length, 1, `announced once over two runs: ${said.join('\n---\n')}`);
     assert.match(finals[0], expected);
   }
+});
+
+test('independent workflows with matrix jobs do not deploy on merge, ambiguous or mixed triggers still block', () => {
+  const timer = 'on:\n  schedule:\n    # backup\n    - cron: "17 3 * * *"\n  workflow_dispatch:\n';
+  const job = 'jobs:\n  backup:\n    strategy:\n      matrix:\n        include:\n          - environment: backup\n    environment: ${{ matrix.environment }}\n';
+  const manual = 'on:\n  workflow_dispatch:\njobs:\n  staging:\n    environment: staging\n    steps:\n      - run: npm run deploy:staging\n';
+  const read = on => deployCoupling({ environments: ['staging', 'backup'], workflowTexts: { backup: on + job, manual }, rules: [] });
+  assert.equal(read(timer).determined, true);
+  for (const on of [timer + '  push:\n', timer + 'on: push\n', 'on: workflow_run\n', 'on: workflow_call\n', 'on: schedule\n', '']) assert.equal(read(on).determined, false, on);
+  const req = (extra, declared = []) => requiredEnvironments({ candidates: ['backup', 'staging'], workflowTexts: { backup: timer + job, manual, ...extra }, declared, history: () => true });
+  assert.deepEqual(req({}).required, []);
+  assert.deepEqual(req({}, ['staging']).required, ['staging']);
+  assert.deepEqual(req({ other: 'on: push\njobs:\n  j:\n    environment: backup\n' }).required, ['backup']);
 });
