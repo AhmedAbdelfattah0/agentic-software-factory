@@ -581,7 +581,7 @@ object, and free text is never approval evidence: a non-conforming answer is rec
 as a `rejected` round with its evidence kept, and the host re-asks with a new `request_id`. The owner-approved dispositions
 are one `debate-dispositions-v1:` narrative line, never section 7 Markdown. Do not exit
 Plan Mode before the debate has been reconciled and
-`brief.mjs debate-check` accepts the frozen plan (an `UNRESOLVED` plan is presented for the owner's disposition; see
+`brief.mjs debate-check` returns `presentable: true` for the frozen plan (an `UNRESOLVED` plan is presented for the owner's disposition; see
 [references/cross-model.md](references/cross-model.md) "PLAN debate"); do not
 treat either model's agreement as human approval. No hash is restated in the approval text: the Factory reads the attestation hash from `debate-check` and records it at START. The `debate-dispositions-v1:` line must also be in the plan text itself, so a surface that shows only the plan shows it.
 Before `ExitPlanMode` on a policy-2 plan with an execution DAG, run
