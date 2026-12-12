@@ -584,3 +584,52 @@ test('ASTF-175 BRD 24.6 + 12.8-12.12 Verification failures (ASTF-203, opt-in uni
   assert.deepEqual(ownerSteps(), [], 'no owner step (no MARK, no RETRY)');
   assert.equal(w.S().ship_ready, undefined, 'T-1 is not SHIP_READY on failing checks');
 });
+
+test('ASTF-208: supervised shipping carries accepted named RED evidence for a concurrency risk', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const nodes = structuredClone(RED_NODES);
+  nodes[0].redSpecs[0].kind = 'interleaving-spec';
+  const w = acceptanceWave(t, { nodes, config: { riskLabels: ['concurrency'] }, publication: null });
+  const cand = w.passingReview('T-1', 'rx-1', w.predicted(RED_DONE));
+  await w.run(() => w.S().events.some(e => e.gate === 'ship-ready'), 60);
+  const state = w.S();
+  assert.ok(state.gates.red.r);
+  assert.equal(state.ship_ready?.candidate_id, cand, JSON.stringify(state.events.at(-1)));
+  assert.ok(state.risk_evidence.some(e => e.kind === 'interleaving-spec' && e.path === 'spec/red.test.mjs' && e.red_accepted));
+});
+
+for (const scenario of ['valid', 'ungraded', 'replaced']) test(`ASTF-208: supervised UI shipping requires reviewed parity and measurement bytes (${scenario})`, { skip: SKIP, timeout: 900000 }, async (t) => {
+  const { validateManifest } = await import('./wave.mjs');
+  const { sha } = await import('./engine-dag.mjs');
+  const parity = '.specs/design-parity/T-1.md', measured = 'measurements.json';
+  const w = acceptanceWave(t, { config: { riskLabels: ['ui'] }, publication: null,
+    base: { 'src/impl.mjs': IMPL_V1, '.gitignore': measured + '\n', [parity]: 'UI comparison', [measured]: '{"width":320}' } });
+  const ticket = w.manifest.tickets[0];
+  ticket.risk_evidence = [{ kind: 'parity-measurements', path: '../outside' }];
+  assert.equal(validateManifest(w.manifest).ok, false);
+  ticket.risk_evidence[0].path = measured;
+  assert.equal(validateManifest(w.manifest).ok, true);
+  const cand = w.passingReview('T-1', 'rx-1', w.predicted(RED_DONE));
+  if (scenario === 'ungraded') {
+    await w.run(() => w.S().events.some(e => e.gate === 'review'), 60);
+    assert.equal(w.S().events.at(-1).code, 'incomplete_contract');
+    assert.equal(w.S().ship_ready, undefined);
+    return;
+  }
+  w.art('T-1', 'primary-original', primaryReview(cand, { parity_outcome: 'PASS',
+    graded_artifacts: { parity: sha('UI comparison'), 'parity-measurements': sha('{"width":320}') } }));
+  if (scenario === 'replaced') {
+    await w.run(() => w.S().review_chain.length, 60);
+    assert.equal(w.S().ship_ready, undefined);
+    writeFileSync(join(w.fx.repo, measured), 'garbage');
+  }
+  await w.run(() => w.S().events.some(e => e.gate === 'ship-ready'), 60);
+  const state = w.S();
+  if (scenario === 'replaced') {
+    assert.equal(state.ship_ready, undefined);
+    assert.match(JSON.stringify(state.events.at(-1)), /artifact_changed/);
+    return;
+  }
+  assert.equal(state.ship_ready?.candidate_id, cand, JSON.stringify(state.events.at(-1)));
+  assert.equal(state.review_chain[0].graded_artifacts.parity, sha('UI comparison'));
+  assert.equal(state.risk_evidence.find(e => e.path === measured)?.exists, true);
+});
