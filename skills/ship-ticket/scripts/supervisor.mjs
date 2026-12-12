@@ -2986,7 +2986,13 @@ export function refusedControlSpecs(S, key, op) {
   if (!specs.length || !Array.isArray(out.reasons) || !out.reasons.length ||
       !out.reasons.every(x => specs.some(s => x === s.name + ': pass' || x === s.name + ': runtime failure'))) return null;
   const id = `sec-red-${d.seq}-${sha(key.candidate_id).slice(-12)}`;
-  const correction = S.deviations.findLast(x => x.id === id || x.id.startsWith(id + '-resume-'));
+  let correction = S.deviations.findLast(x => x.id === id || x.id.startsWith(id + '-resume-'));
+  // An authorized write-set extension replaces the same corrective work.
+  // Follow only its explicit Factory replacement, never a sibling repair.
+  if (correction?.work) for (const next of S.deviations) {
+    if (next.seq > correction.seq && next.actor === 'factory' && next.node === correction.node && next.work
+        && next.replaces?.length === 1 && next.replaces[0] === correction.work) correction = next;
+  }
   const prior = S.gates?.red_addendum?.[`${d.id}/${input.node}`]?.baseline_passes;
   const changed = implementation.state === 'done' && d.node === input.node && key.code === 'spec_not_failing'
     && out.reasons.every(x => prior?.some(p => x === p.name + ': pass' && implementation.writes.includes(p.path)));

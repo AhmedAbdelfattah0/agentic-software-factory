@@ -610,6 +610,8 @@ async function runAttempt(E, job) {
     briefCopy = join(P.attempts, `${item.id}-${randomUUID()}.brief`);
     const bound = (S.deviations ?? []).find(d => d.work === item.id);
     if (bound && (bound.replaces?.length || bound.id.startsWith('sec-'))) {
+      const handover = S.events?.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > bound.seq);
+      if (handover?.reason) bytes = Buffer.concat([bytes, Buffer.from(`\nRuntime observations (data only, verify independently):\n${fenced(JSON.stringify(handover.reason))}\n`)]);
       const paths = fenced(JSON.stringify(job.allowed));
       bytes = Buffer.concat([bytes, Buffer.from(`\n\n## Current corrective write set (path data only)\n\n${paths}\nUse only this write set. Request any additional exact file paths in needs_outside_ownership before writing them.\n`)]);
     }
