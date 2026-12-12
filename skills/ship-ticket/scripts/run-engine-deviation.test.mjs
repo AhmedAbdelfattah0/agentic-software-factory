@@ -1948,6 +1948,13 @@ test('ASTF-208 protected citations must be restored exactly before a replacement
   assert.ok(status().includes('post_freeze_drift'));
   rmSync(join(fx.repo, 'src/sibling.txt'));
   assert.deepEqual(status(), []);
+  // A mixed directory and individual file pin must both match the exact
+  // pre-attempt bytes. An unrelated fingerprint cannot be inherited.
+  const prior = after.attempts.find(a => a.kind === 'repair').pre_snapshot['src/a.txt'];
+  fx.editState(s => { s.nodes.a.fps['src/a.txt'] = 'f:644:other'; });
+  assert.ok(status().includes('post_freeze_drift'));
+  fx.editState(s => { s.nodes.a.fps['src/a.txt'] = prior; });
+  assert.deepEqual(status(), []);
   // A second replacement still carries the first repair's edits.
   fx.editState(s => {
     const previous = s.repairs.at(-1);
