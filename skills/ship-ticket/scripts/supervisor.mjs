@@ -402,7 +402,12 @@ async function rearmStep(J, ctx, t, S) {
   if ((S.authority?.untrusted ?? []).length) return null; // E5: an untrusted authority line is the owner's stop, never re-armed past
   if ((S.judgments ?? []).some((j) => ownerJudgment(j?.code))) return null; // E5 (ASTF-216): nor any owner-class judgment of the run
   const judged = new Set((S.judgments ?? []).filter((j) => !rearmable(j)).map((j) => j?.node));
-  const failed = Object.entries(S.nodes ?? {}).filter(([id, n]) => n?.state === 'failed' && !judged.has(id) && !n.unit_check_failed && !n.deviation_request).map(([id]) => id).sort();
+  // Older runs could record an empty owned request after an unrelated blocker. No path is being requested.
+  const failed = Object.entries(S.nodes ?? {}).filter(([id, n]) => {
+    const q = n?.deviation_request;
+    return n?.state === 'failed' && !judged.has(id) && !n.unit_check_failed &&
+      (!q || (q.owned === true && q.cause === 'needs_outside_ownership' && Array.isArray(q.paths) && !q.paths.length));
+  }).map(([id]) => id).sort();
   if (!failed.length) return null;
   const allow = ctx.deps.newRun;
   const repo = ctx.repo(t), rearmed = [], parked = [];
