@@ -408,8 +408,10 @@ function pinnedOlderCopy(t) {
   const pidFile = join(fx.root, 'pinned.pid'), preload = join(fx.root, 'preload.mjs'), driverFile = join(fx.root, 'driver.mjs');
   writeFileSync(preload, `import { writeFileSync, appendFileSync } from 'node:fs';
 if (/runtime.*supervisor\\.mjs$/.test(process.argv[1] ?? '') && process.argv[2] === 'stop') { process.stderr.write('supervisor: usage\\n'); process.exit(1); }
-if (/runtime.*supervisor\\.mjs$/.test(process.argv[1] ?? '')) { writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000); process.stdout.on('error', () => {});
-  process.on('SIGINT', () => { appendFileSync(${JSON.stringify(pidFile + '.sig')}, 'INT\\n'); process.exit(130); }); }\n`);
+if (/runtime.*supervisor\\.mjs$/.test(process.argv[1] ?? '')) { setInterval(() => {}, 1000); process.stdout.on('error', () => {});
+  process.on('SIGINT', () => { appendFileSync(${JSON.stringify(pidFile + '.sig')}, 'INT\\n'); process.exit(130); });
+  // Publish readiness only once the child can handle a forwarded signal.
+  writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); }\n`);
   writeFileSync(driverFile, `const { run } = await import(${JSON.stringify(new URL('./supervisor.mjs', import.meta.url).href)});
     const r = await run(${JSON.stringify(o)}); process.stdout.write(JSON.stringify(r)); process.exit(0);\n`);
   return { o, pidFile, driverFile, env: { ...process.env, NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` } };
