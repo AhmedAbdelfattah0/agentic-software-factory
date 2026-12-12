@@ -1,4 +1,5 @@
 /** ASTF-141 (BRD 4.3, 17.6-17.8): writer routing through the real engine, and delegated planning routes through the real brief CLI. */
+import { routeFailures } from './engine-attempts.mjs';
 import { planRoute } from './brief.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -26,6 +27,20 @@ test('routes are configuration: ordered alternates per tier, cooling after a fai
   assert.equal(chooseRoute(c, failed, 60_000).route.model, 'a');
   assert.deepEqual(chooseRoute(c, () => ({ n: 2, at: 0 }), 20_000), { route: null, retry_after_ms: 100_000 });
   assert.throws(() => routeCandidates('strong', { provider: 'claude', modelMap: { strong: [{ provider: 'gemini', model: 'x' }] } }), /verified adapter/);
+});
+
+test('parallel builders cannot clear a 429 with a launch or an overlapping response', () => {
+  const routes = routeCandidates('inherit', { provider: 'claude', modelMap: { inherit: ['preferred', 'alternate'] } });
+  const [preferred, alternate] = routes;
+  const failure = { ...preferred, status: 'unavailable', unavailable_at: 2000 };
+  const success = { ...preferred, status: 'exited', started_at: new Date(1500).toISOString(), envelope: { exit_code: 0 } };
+  for (const peer of [{ ...preferred, status: 'launched' }, success, { ...preferred, status: 'crashed' }]) {
+    assert.equal(chooseRoute(routes, routeFailures({ attempts: [failure, peer] }), 2100).route, alternate);
+  }
+  const attempts = [failure, { ...failure, unavailable_at: 1700 }];
+  assert.equal(chooseRoute(routes, routeFailures({ attempts }), 121900).route, alternate, 'latest refusal by time, not launch order');
+  attempts.push({ ...success, started_at: new Date(122100).toISOString() });
+  assert.deepEqual(routeFailures({ attempts })('claude:preferred'), { n: 0, at: null });
 });
 
 test('an unavailable preferred builder uses the configured alternate in the same drive, spending no retry', { skip: SKIP }, (t) => {

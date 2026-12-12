@@ -524,7 +524,7 @@ developing:
 | PROVE returns to the owner after two rounds with no progress, or when a fix would change security guarantees | §7.5, §17.4, §17.10: change the approach or escalate the model; involve the owner only for a genuine external blocker |
 | An Integration Contract drift is a recorded technical deviation, never a re-approval; an explicitly authorized retry gets a new REVIEW execution ID. ASTF-133's recorded deviations cover a write set, an approach and corrective work; a contract change is recorded over the artifact path with the new digest in its reason, and the BUILD join still verifies the digest and both conformance checks | §7.1, §7.2, §18.7: technical adjustments, security remediation and recovery need no routine approval |
 | Reciprocal PLAN debate is the default, skipped for an explicit low + STANDARD task with no sensitivity fact (risk label, high-complexity node, security pair); an owner exception cannot skip a classification-required debate (BRD 4.4, 7.4) | §4.4, §5.7: debate depends on task classification. The Engine now treats only a recorded explicit low complexity with STANDARD severity as light (no planning debate, one independent review); everything else, including a missing or unreadable record, keeps the debate (ASTF-139) |
-| The user may waive cross-model planning; `code-quality` records user waivers of `[NN]` rules (the engine's security and test-kind waivers and its unit clear were removed in ASTF-133; their legacy lines authorize nothing) | §7.4, §25 item 32: no waiver may bypass a mandatory requirement |
+| Standalone `code-quality` describes user waivers of `[NN]` rules. Factory invocations follow the spine’s Rules and deviations instead. No owner exception or legacy record waives mandatory assurance. | §7.4, §25 item 32: no waiver may bypass a mandatory requirement |
 | The loss of a concurrency capability serializes work (in the "progress never yields" note) | §6.3, §6.5, §8.2: wait only for a genuine dependency or conflict, never for host load or memory; losing a capability is a declared degradation of parallelism, not a requirement |
 | Orchestrator checks outside the engine, a hand-written `SHIP_READY`, and headless fallbacks | §9.1, §21.1: every task runs under the Engine with no engine-less or degraded route (Jira ASTF-182) |
 
@@ -612,13 +612,14 @@ The approved plan is scoped authorization for that ticket or batch (one unified 
 decisions inside it take the recommended default and are recorded, and the spine's
 "When execution may yield" list is the single owner of the stop points.
 
-*PLAN means native Plan Mode when the host provides it*: Claude uses
+*PLAN uses the host’s native approval handoff*: Claude uses
 `EnterPlanMode`/`ExitPlanMode`, which are deferred tools the orchestrator loads
 first with ToolSearch `select:EnterPlanMode,ExitPlanMode`; only `ExitPlanMode`
 approves (never chat text or `AskUserQuestion`), and research subagents work inside
 the orchestrator's Plan Mode. Codex uses the host's Plan collaboration mode and
 native final-plan handoff. If interactive Codex is in Default mode with no
-agent-callable transition, request the client's `/plan` switch before PLAN research.
+agent-callable transition, proceed with permitted read-only planning and debate.
+Request a mode switch only if the client requires it for a remaining step.
 Absence of Claude tools is not evidence that Codex is headless. A phase heading
 or a read-only prompt is not the permission mode. Headless environments retain
 the pending-plan approval fallback and never implement before approval.

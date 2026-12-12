@@ -119,7 +119,7 @@ import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedD
 import { readRun, nextStep, ARTIFACT_REFUSALS, PROOF_RED } from './engine-accepted.mjs';
 import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
-import { challengeOwed, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
+import { challengeOwed, openChallengeFindings, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
 import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDispositions, rejectionsToRevalidate, sameContent } from './gate.mjs';
 import { openRemedy, rcaRepairs } from './engine-rca.mjs';
 import { unitRemedy, fixId } from './engine-unit-review.mjs'; // ASTF-137
@@ -142,7 +142,7 @@ import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunc
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
 import { opResult, boundedDiagnosis } from './engine-attempts.mjs';
-import { failureSignature } from './engine-prove.mjs'; // ASTF-210: the proof correction's own normalisation of a failure
+import { failureSignature, proofCommandDigest, resolveExecutable } from './engine-prove.mjs'; // ASTF-210: the proof correction's own normalisation of a failure
 import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mjs'; // ASTF-171
 import { observeWait, causeOf, digest } from './wait-report.mjs'; // ASTF-198
 import { factsOf, reportOf, renderOutcome, renderStatus, renderSummary, eventsOf } from './status-report.mjs'; // ASTF-169
@@ -1519,16 +1519,22 @@ export function repoStart(t, S, x) {
   return neverStarted(x) && ['ENOENT', 'ENOTDIR', 'EACCES', 'ENOEXEC'].includes(startCode(x)) && typeof cmd === 'string'
     && (process.platform === 'win32' ? /[\\/]/ : /\//).test(cmd) && !isAbsolute(cmd) && inWorktree(t, cmd);
 }
-/**
- * ASTF-205: a start failure no code change answers, retried like any environmental failure, then held until an operator `run`, the
- * prerequisite named meanwhile: never a Block, never passed. The supervisor counts the reruns it launched itself, in its journal, per
- * gate and candidate; nothing is reconstructed from the engine's history.
- */
+// An installed or repaired executable can unblock a parked gate without changing the candidate.
+// Compare only failed commands against the Engine's recorded inputs. A new fingerprint permits
+// running the real proof, never credit for it or a retry on an unrelated PATH change.
+function toolsRestored(ctx, t, S, f) {
+  return f.failed.every(({ name }) => {
+    const c = S.config.testCommands?.[name];
+    if (!c || !f.commands?.[name]) return false;
+    const exe = resolveExecutable(c.cmd, ctx.deps.env ?? process.env, t.worktree);
+    return exe && proofCommandDigest(S, c, exe) !== f.commands[name];
+  });
+}
 export async function startStep(J, ctx, t, S, key, rerun) {
   const f = S?.proof_failures?.at(-1);
   if (!PROOF_RED.has(key.code) || f?.candidate_id !== key.candidate_id || !f.failed.length || !f.failed.every(neverStarted)) return null;
   const id = `${t.key}:${key.gate}:${key.candidate_id}`, done = J.doc.start_reruns?.[id] ?? 0;
-  if (done < ENVIRONMENT_RETRIES - 1 || ctx.deps.newRun) {
+  if (done < ENVIRONMENT_RETRIES - 1 || ctx.deps.newRun || toolsRestored(ctx, t, S, f)) {
     const r = await rerun(`gate ${key.gate}`, {});
     if (r?.launched) { (J.doc.start_reruns ??= {})[id] = done + 1; await J.commit(); }
     return r;
@@ -1537,7 +1543,7 @@ export async function startStep(J, ctx, t, S, key, rerun) {
 }
 const unavailable = (S, f, reruns) => {
   const what = f.failed.map((x) => `${x.name} ${JSON.stringify(S.config.testCommands?.[x.name]?.cmd ?? null)}: ${x.error ?? x.spawn_error ?? x.error_code}`).join('; ');
-  return { parked: 'proof_command_unavailable', reruns, reason: `a mandatory check cannot start (${what}). Make that command executable on this host, then run again. Delivery stays blocked until it has run and passed.` };
+  return { parked: 'proof_command_unavailable', reruns, reason: `a mandatory check cannot start (${what}). Waiting for the required executable. A tick retries when its fingerprint changes. Delivery stays blocked until it has run and passed.` };
 };
 /**
  * ASTF-126 (BRD 9.5, 11.1, 17.10): a pre-review proof that RAN and failed is corrected by the Factory before any reviewer is
@@ -1564,7 +1570,7 @@ async function proofCorrectionStep(J, ctx, t, S, key, rerun) {
   const prep = f.failed.every((x) => repoStart(t, S, x)), sid = `${t.key}:${key.candidate_id}`, fixed = J.doc.start_fixes?.[sid] ?? 0;
   const mark = async (n) => { (J.doc.start_fixes ??= {})[sid] = n; await J.commit(); };
   if (prep && fixed >= 1 && failures.some((r) => r.candidate_id === key.candidate_id && (S.deviations ?? []).some((d) => d.id.startsWith(`${r.id}-`)))) { // a correction of this candidate is recorded: it has completed
-    if (fixed === 1 || ctx.deps.newRun) { const r = await rerun(`gate ${key.gate}`, {}); if (r?.launched) await mark(2); return r; }
+    if (fixed === 1 || ctx.deps.newRun || toolsRestored(ctx, t, S, f)) { const r = await rerun(`gate ${key.gate}`, {}); if (r?.launched) await mark(2); return r; }
     return unavailable(S, f, fixed);
   }
   // each node's own write set in turn, least-corrected first across every failure: a correction that changes bytes yields a NEW
@@ -1665,7 +1671,7 @@ async function raisedReviewStep(J, ctx, t, S, facts) {
 /**
  * ASTF-140 (BRD 5.7, 7.1): a run whose classification rose after START owes a planning challenge of the approved objective. An independent
  * configured model challenges it; the engine verifies and records the answer; standing findings become one recorded technical deviation
- * (corrective work) and are challenged again. It parks (never Blocks) when no independent model exists or two rounds made no progress.
+ * (corrective work) and are challenged again. It parks (never Blocks) when no independent model exists or a stalled correction has exhausted the independent alternatives.
  * -> null when nothing is owed, else the tick's result.
  */
 /**
@@ -1681,9 +1687,16 @@ export function challengeStalled(rounds) {
 async function challengeStep(J, ctx, t, S, facts) {
   if (!challengeOwed({ S, ctx: { repoRoot: t.worktree } })) return null;
   const rounds = S.challenges ?? [], round = rounds.length + 1, last = rounds.at(-1);
+  const builders = facts.excluded_reviewers ?? [];
+  const eligible = distinctRoutes([...reviewRoutesOf(ctx.manifest, 'plan_challenger'), ...(ctx.secondRoutes ?? []), ...strongOf(S)]).filter((c) => !builtBy(builders, routeId(c)));
+  const open = openChallengeFindings(rounds);
+  const findings = [...open.values(), ...(last?.findings ?? []).filter(f => f.status === 'new' && !open.has(f.id))];
+  const stalled = challengeStalled(rounds);
+  const fresh = stalled ? eligible.filter(c => !rounds.some(r => sameReviewer(routeId(c), r.challenger))) : [];
+  const pool = fresh.length ? fresh : eligible;
   if (last) {
     // one correction per node the findings name (a deviation's work writes its node's files); the first node when they name none
-    const standing = new Set(last.findings.map((f) => f.id)), notes = rounds.flatMap((c) => c.findings).filter((f) => standing.has(f.id)).map((f) => f.note ?? ''); // a maintained finding keeps the files it named
+    const standing = new Set(findings.map((f) => f.id)), notes = rounds.flatMap((c) => c.findings).filter((f) => standing.has(f.id)).map((f) => f.note ?? ''); // a maintained finding keeps the files it named
     const mentions = (text, w) => text.split(/[^A-Za-z0-9._\/-]+/).some((x) => x.replace(/[.]+$/, '') === w || x.startsWith(`${w}/`));
     const named = Object.keys(S.nodes).filter((id) => (S.nodes[id].writes ?? []).some((w) => notes.some((n) => mentions(n, w.replace(/\/$/, '')))));
     for (const [i, node] of (named.length ? named : Object.keys(S.nodes).slice(0, 1)).entries()) {
@@ -1692,16 +1705,14 @@ async function challengeStep(J, ctx, t, S, facts) {
       let id = base, taken;
       for (let n = 2; (taken = (S.deviations ?? []).find((d) => d.id === id)) && !['pending', 'running', 'failed', 'done'].includes(correctionState(S, taken, last)); n++) id = `${base}-r${n}`;
       if (taken) continue;
-      // ASTF-215 (the progress rule, challengeStalled): two rounds in a row whose standing findings were all seen before park the ticket naming
-      // them; a new input (an answer that changes them) or the operator's entry (one more round) wakes it; never a Block
-      if (challengeStalled(rounds) && !ctx.deps.newRun) return { parked: 'planning_challenge_unresolved', reason: `independent challengers request the same changes after ${rounds.length - 1} corrections: ${last.findings.map((f) => f.id).join(', ')}` };
-      return factoryDeviation(J, ctx, t, S, id, node, `Correct these findings of the independent planning challenge, inside the approved objective and plan (${t.plan}). Do not edit the plan.\n${JSON.stringify(last.findings, null, 1)}\n`, `planning challenge round ${last.round} requested changes within the approved objective`);
+      // A stalled correction can change approach while an independent challenger remains untried.
+      if (stalled && !fresh.length && !ctx.deps.newRun) return { parked: 'planning_challenge_unresolved', reason: `independent challengers request the same changes after ${rounds.length - 1} corrections: ${findings.map((f) => f.id).join(', ')}` };
+      const change = stalled ? 'The same findings still stand. Diagnose why the earlier corrections failed and take a different approach.\n' : '';
+      return factoryDeviation(J, ctx, t, S, id, node, `${change}Correct these findings of the independent planning challenge, inside the approved objective and plan (${t.plan}). Do not edit the plan.\n${JSON.stringify(findings, null, 1)}\n`, `planning challenge round ${last.round} requested changes within the approved objective`);
     }
   }
-  const builders = facts.excluded_reviewers ?? [];
-  const pool = distinctRoutes([...reviewRoutesOf(ctx.manifest, 'plan_challenger'), ...(ctx.secondRoutes ?? []), ...strongOf(S)]).filter((c) => !builtBy(builders, routeId(c)));
   // the challenger that raised the findings defends or concedes them; another configured model only after a failure, or after two corrections did not settle them
-  const at = Math.max(0, pool.findIndex((c) => routeId(c) === last?.challenger)) + (rounds.length > 2 ? 1 : 0); // after two corrections (this is round 4 on)
+  const at = fresh.length ? 0 : Math.max(0, pool.findIndex((c) => routeId(c) === last?.challenger)) + (rounds.length > 2 ? 1 : 0); // after two corrections (this is round 4 on)
   if (!pool.length) return { parked: 'planning_challenge_route_missing', reason: 'this run now owes a planning challenge and no configured model is independent of its builders: the owner adds one to an approved plan or wave' }; // ASTF-215: an external wait
   const repo = ctx.repo(t);
   // the answer's content is what is verified: key order and whitespace of a model's reply are not content (as for reviewer artifacts); nothing else is repaired
@@ -1733,7 +1744,9 @@ async function challengeStep(J, ctx, t, S, facts) {
     }
   }
   if (!o) {
-    if (unread.length >= ENVIRONMENT_RETRIES && !ctx.deps.newRun) return { parked: 'planning_challenge_unreadable', op_id: unread.at(-1).op_id, reason: `${unread.length} challenge replies did not answer the contract; asked again on the next run` }; // ASTF-200, ASTF-215
+    // A format failure on one model says nothing about a different eligible challenger.
+    const allUnreadable = pool.every(c => unread.some(x => x.route.provider === c.provider && x.route.modelMap.strong === c.model));
+    if (allUnreadable && unread.length >= ENVIRONMENT_RETRIES && !ctx.deps.newRun) return { parked: 'planning_challenge_unreadable', op_id: unread.at(-1).op_id, reason: `${unread.length} challenge replies did not answer the contract; asked again on the next run` }; // ASTF-200, ASTF-215
     const w = prior && !stale(prior) ? providerWait(ctx, k, prior.result.at, 'challenge') : null; // a superseded answer is no failure: asked again at once
     if (w) return w;
     const c = pool[(at + k) % pool.length];
@@ -1741,7 +1754,7 @@ async function challengeStep(J, ctx, t, S, facts) {
     return { dispatched: [await launch(J, ctx, t, { op: 'challenge', gen: `v${round}.r${k}`, bound: AGENT_BOUND_MS, route: routeOf(S, c), requested: { provider: c.provider, model: c.model }, nodeId: 'planning-challenge', record: { asked },
       prompt: `You are the independent planning challenger (BRD 5.7). The run's risk rose after it started. Challenge the approved plan ${t.plan} against the requirements and the changes now in the worktree: correctness, security, completeness. Do not edit anything.\n`
         + `Reply with ONLY one compact JSON object, keys in this order: ${JSON.stringify({ ...request, verdict: 'AGREE | CHANGES_REQUESTED', findings: [{ id: 'C1', status: 'new | maintained | conceded | confirmed', severity: 'blocker | major | minor', note: '...' }] })}\n`
-        + `AGREE only when no blocker or major stands. Name the affected files in each note. Earlier findings (concede or confirm each once corrected, else maintain): ${JSON.stringify(last?.findings ?? [])}`
+        + `AGREE only when no blocker or major stands. Name the affected files in each note. Earlier findings (concede or confirm each once corrected, else maintain): ${JSON.stringify(findings)}`
         + (unread.length ? `\n${answerOf(unread.at(-1)) ? `Your previous reply did not answer the contract: ${((r) => r.why ?? r.code)(readAnswer(S, answerOf(unread.at(-1))))}.` : FORMAT_NOTE}` : '') })] };
   }
   if (live(o)) return { waiting: 'planning challenge live' };
@@ -2911,6 +2924,9 @@ async function stepTicket(J, ctx, t) {
     if ((S.deviations ?? []).some((d) => d.id === id)) return { parked: code, deviation: id };
     const nodes = Object.keys(S.nodes ?? {}).filter((x) => !u || S.nodes[x].unit === u), paths = (last.findings ?? []).flatMap((f) => f.paths ?? []);
     const node = nodes.find((x) => (S.nodes[x].writes ?? []).some((w) => paths.some((p) => p === w || p.startsWith(`${w.replace(/\/$/, '')}/`)))) ?? nodes[0];
+    if (code === 'security_review_stale') return factoryDeviation(J, ctx, t, S, id, node,
+      `Check the current security controls against the approved objective (${t.plan}). Correct only real defects. Do not weaken controls or edit the plan. No code change is required if the controls already hold.\n`,
+      `review ${last.review_execution} predates the current security controls: fresh independent review required`);
     return factoryDeviation(J, ctx, t, S, id, node, `${again ? `The corrective work of deviation ${again} left the work unchanged, so it cannot be reviewed again: find why and take a different approach. ` : ''}Independent review ${last.review_execution} of this work ended ${last.outcome === 'PASS' ? code : 'FAIL'}. ${code === 'candidate_moved' ? 'The work changed after its accepted review: check the change and correct only a real defect; changing nothing is a valid result.' : 'Correct what it found.'} Stay inside the approved objective and plan (${t.plan}); do not edit the plan, and never weaken, skip or delete a check.\nReview record: ${boundedDiagnosis(JSON.stringify(last), t.worktree, Infinity)}\n`,
       `review stop ${code} (${last.review_execution}): corrective work inside the approved objective`);
   };
@@ -2982,18 +2998,23 @@ async function stepTicket(J, ctx, t) {
     const bound = await bindPublishTarget(J, t, S, deps); // ASTF-152: one target rule for a batch of one and of N (a run without a pinned identity)
     if (!bound.t) return bound;
     const p = await publishStep(J, ctx, bound.t, S, n, SUP); // PR-6a: push + PR (never a merge)
+    if (p.reprove) return engineRun('gate ship-ready', {});
     return p.published ? mergeStep(J, ctx, t, S, p.published) : p;
   }
   // ---- PR-6a / PR-6b (end) ----
   // ASTF-133: deviation_outside_objective is the owner's call (BRD 7.3): the same hand-off as every owner RETRY (the Block releases the marker)
   if (n.code === 'deviation_outside_objective') return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
   // ASTF-216 (E2, BRD 7.1, 7.2): every other review stop is Factory corrective work (fix, above)
-  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'unit_review_terminal'].includes(n.code)) return fix(n.code, n.code === 'unit_review_terminal' ? n.facts?.judgments?.[0]?.node : null, null);
+  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'unit_review_terminal', 'security_review_stale'].includes(n.code)) return fix(n.code, n.code === 'unit_review_terminal' ? n.facts?.judgments?.[0]?.node : null, null);
   // (no progress is no authorization failure: corrective work that left the FAILed candidate unchanged, which the deviation's review
   // never re-reviews, gets the next corrective deviation, told to change its approach)
   if (n.code === 'retry_unauthorized' && n.phase === 'REVIEW' && openDeviations(S ?? {}).length) return fix(n.code, null, openDeviations(S).at(-1).id);
   // a rerun that refused the same way again is `no_progress`: what it reported is still corrected, or its prerequisite still named
   const gate = ['gate_refused', 'no_progress'].includes(n.code) ? n.facts?.key?.gate : null;
+  if (gate === 'ship-ready' && S && ['planning_debate_missing', 'second_review_missing'].includes(n.facts.key.code)) {
+    const raised = await raisedReviewStep(J, ctx, t, S, { excluded_reviewers: (S.builders ?? []).map(b => b.identity) });
+    if (raised) return raised;
+  }
   if (gate === 'prove' || gate === 'ship-ready') {
     // ship-ready is corrected only where its own re-proof is the pre-review one; a command that cannot start is named on every run
     const r = (gate === 'prove' || S?.config?.earlyChecks ? await proofCorrectionStep(J, ctx, t, S, n.facts.key, engineRun) : null) ?? await startStep(J, ctx, t, S, n.facts.key, engineRun);
@@ -3704,7 +3725,7 @@ async function runTicks({ manifestPath, stateDir, jobs }, depsIn) {
     const moving = open.some((k) => dl(k)?.moving); // a deployment or trigger in flight: the self-ending wait, never a stall
     same = !liveOps && !keys.some(waits) && !moving && sig === last ? same + 1 : 0;
     last = sig;
-    if (same >= (open.some((k) => dl(k)?.wait) ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return finish(2, { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, ...notes, reason: 'nothing is running and nothing moved: each ticket above names its blocker (a delivery stall names the deployment or cleanup it waits for; the tick keeps observing it); fix its cause and run again (state and evidence are kept)' }, per);
+    if (same >= (open.some((k) => dl(k)?.wait) ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return finish(2, { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, ...notes, reason: 'This run stopped with no further progress. See each ticket for its blocker and recovery action. State and evidence are preserved.' }, per);
     await sleep(Number.isFinite(depsIn.runPaceMs) ? pace : delivering ? RUN_DELIVERY_PACE_MS : pace);
   }
 }

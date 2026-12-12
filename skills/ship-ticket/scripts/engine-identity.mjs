@@ -28,7 +28,7 @@
  * its proof); a proof adding url.<other>.insteadOf <the run's URL> still reaches SHIP_READY (served by the other repository, but
  * ship_ready.base stays the freeze sha); `status` is an advisory read of the configured URL (OD-10), not the snapshot.
  */
-import { repoIdentityOn } from './engine-dag.mjs';
+import { repoIdentityOn, securityOn } from './engine-dag.mjs';
 import { underHardenedGit, hardenedGitEnv, wellFormedBase, localBaseMoved, movedRoute } from './engine-base-read.mjs';
 import { verifyBase, authGit } from './engine-base.mjs';
 import { identityRecord, validIdentityRecord } from './github-identity.mjs';
@@ -50,7 +50,11 @@ export function wellFormedFreezeBase(B, pin) {
 export function identityStateHolds(S) {
   if (!wellFormedBase(S?.base) || typeof S.base.identity !== 'string') return false;
   const frozen = S.freeze === null || (exact(S.freeze, 'base,candidate,seq') && wellFormedFreezeBase(S.freeze.base, S.base));
-  const shipped = S.ship_ready === undefined || (exact(S.ship_ready, 'base,candidate_id,seq') && wellFormedFreezeBase(S.ship_ready.base, S.base));
+  // Policy 2 also records the security results for this candidate at SHIP_READY.
+  const rows = S.ship_ready?.security_outcomes;
+  const keys = securityOn(S) && Array.isArray(rows) && rows.length && rows.every(r => r?.candidate_id === S.ship_ready.candidate_id)
+    ? 'base,candidate_id,security_outcomes,seq' : 'base,candidate_id,seq';
+  const shipped = S.ship_ready === undefined || (exact(S.ship_ready, keys) && wellFormedFreezeBase(S.ship_ready.base, S.base));
   return frozen && shipped;
 }
 

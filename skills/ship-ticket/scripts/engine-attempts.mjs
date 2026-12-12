@@ -304,10 +304,20 @@ function providerError(provider, out) {
     : (e?.is_error === true ? [e.result ?? e.error?.message] : e?.type === 'error' ? [e.message ?? e.error?.message] : []))).filter((x) => typeof x === 'string').join('\n');
 }
 
-/** The unavailability a route has shown since it last did anything else, from the engine's own attempts. */
-const routeFailures = (S) => (id) => {
+// Attempts are in launch order. A concurrent call started before a refusal cannot
+// establish recovery from it, even if that call eventually succeeds.
+export const routeFailures = (S) => (id) => {
   let n = 0, at = null;
-  for (const a of S.attempts) if (`${a.provider}:${a.model}` === id) { if (a.status === 'unavailable') { n += 1; at = a.unavailable_at; } else { n = 0; at = null; } }
+  for (const a of S.attempts) {
+    if (routeId(a) !== id) continue;
+    if (a.status === 'unavailable') {
+      n += 1;
+      at = Math.max(at ?? 0, a.unavailable_at);
+    } else if (at !== null && a.status === 'exited' && a.envelope?.exit_code === 0 && Date.parse(a.started_at) > at) {
+      n = 0;
+      at = null;
+    }
+  }
   return { n, at };
 };
 

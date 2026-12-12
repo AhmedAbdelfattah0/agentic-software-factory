@@ -76,6 +76,7 @@ test('D1: a ticket not started because its work tree is dirty ends `run` naming 
   const r = await SUP.main(['run', '--wave', opts(dir).manifestPath, '--state-dir', opts(dir).stateDir], deps);
   assert.deepEqual([r.out.outcome, r.out.tickets.T1], ['stalled', 'waiting:corrupt'], JSON.stringify(r.out));
   assert.deepEqual(r.out.reasons.T1, { decision: 'corrupt', cause: 'worktree_dirty' });
+  assert.doesNotMatch(r.out.reason, /run again/, 'wave summary leaves recovery instructions to each ticket');
   const tick = await SUP.tick(opts(dir), { ...deps });
   assert.deepEqual([tick.out.decisions.T1, tick.out.decision_causes?.T1], ['corrupt', 'worktree_dirty'], 'the tick output names it too');
 });

@@ -1106,6 +1106,24 @@ test('ASTF-135 C3: a planning challenge answered on the old base is never record
   assert.ok(used && used.seq_at >= w.S().succession.generations.at(-1).at_seq, 'the recorded answer was asked after the move, of the candidate on the new base');
 });
 
+test('ASTF-215: three unreadable planning replies cannot strand a different eligible challenger', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = driftWave(t);
+  w.manifest.review_routes.unshift(...['c1','c2','c3','c4'].map(model => ({ provider: 'codex', role: 'plan_challenger', model })));
+  let now = Date.now(); w.deps.now = () => (now += 60_000);
+  await w.run(() => w.S().nodes.a.state === 'done', 12);
+  const at = w.wtSha('HEAD').slice(0, 12);
+  const line = `risk-floor: floor=STANDARD; classes=none; claimed=STANDARD; ai=STANDARD; final=STANDARD; paths=1; matched=0; base=${at}; head=planned; declaration=none`;
+  writeFileSync(w.fx.stateFile(), JSON.stringify({ ...w.S(), classification: { complexity: 'medium', severity: 'STANDARD', base: at, line, debate_attested: false } }));
+  const legs = () => Object.values(w.J().ops).filter(o => o.op === 'challenge');
+  w.art('rca-rca', 'Not an answer');
+  await w.run(() => legs().filter(o => o.state === 'recorded').length === 3, 20);
+  assert.equal(w.S().challenges, undefined);
+  w.art('rca-rca', { v: 1, request_id: 'post-start-1', plan_version: 'v1', plan_digest: w.S().plan_digest, verdict: 'AGREE', findings: [] });
+  await w.run((J, out) => w.S().challenges?.length || out?.tickets?.['T-1']?.parked === 'planning_challenge_unreadable', 12);
+  assert.deepEqual(legs().map(o => o.route.modelMap.strong), ['c1','c2','c3','c4']);
+  assert.equal(w.S().challenges?.length, 1);
+});
+
 for (const [what, reply, told] of [['is prose', 'I agree with the plan.', /previous reply could not be read/], ['misses the contract', { verdict: 'AGREE' }, /previous reply did not answer the contract/]]) test(`ASTF-200 (BRD 17.4): a planning challenger whose reply ${what} is told why, asked three times, then the ticket parks (ASTF-215: never a Block) and the next operator run asks again`, { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = driftWave(t);
   let now = Date.now(); w.deps.now = () => (now += 60_000);

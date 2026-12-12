@@ -98,6 +98,10 @@ test('ASTF-169: known verification, security and cost are rendered; error text a
 test('ASTF-169: an on-demand report never claims the Factory is continuing; an unread requirement, an owner merge and the result summary are worded honestly', () => {
   const manifest = { wave_id: 'w', tickets: [{ key: 'A' }] };
   const of = (rec, delivery, ended) => reportOf(manifest, { ship_ready: { A: rec }, report: { A: { gated: true, objective: 'Add the export button.' } } }, { now: 0, deliveries: { A: delivery }, ended: ended ? { A: ended } : {}, wave: '/w/m.json' })[0];
+  const parked = renderOutcome(of(null, null, 'parked:proof_command_unavailable'));
+  assert.match(parked, /mandatory verification.*proof_command_unavailable/);
+  assert.match(parked, /scheduled tick can retry after the executable is restored/);
+  assert.doesNotMatch(parked, /then run again/);
   const merged = { merge: 'merged', shipped: true, deploy_obligations: ['p'] };
   for (const [rec, delivery, action] of [
     [merged, { wait: 'deployment' }, /run --wave \/w\/m\.json/],

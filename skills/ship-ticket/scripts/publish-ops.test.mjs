@@ -24,6 +24,8 @@ import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTi
 /** D11: the former count limits, kept here only so the tests prove the work goes past them. */
 const FORMER_NOTHING_RAN_LIMIT = 4;
 import { pinBaseRecord, baseCandidate } from './engine-base-read.mjs';
+import { proofInputs, sameBinding, sameInputs } from './engine-prove.mjs';
+import * as SP from './security-plan.mjs';
 import { planNarrativeDigest } from './engine-dag.mjs';
 import { planSync, applySync } from './base-recovery.mjs';
 import { durablePaths } from './lib/run-placement.mjs';
@@ -879,6 +881,18 @@ test('ASTF-153: a ticket branch that is no longer at the merge base is never wri
   assert.equal(pushes(w.dir).length, 0);
 });
 
+test('ASTF-217: a branch advancing beyond the scanned plan cannot receive an automatic commit', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  sh(w.wt, 'add', '.specs/plans/T1.md'); sh(w.wt, 'commit', '-qm', 'T1: approved plan');
+  recordRangeProof(w);
+  const other = sh(w.wt, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'external change');
+  sh(w.wt, 'update-ref', 'refs/heads/feat/T1', other);
+  await runTicks(w.dir, 3);
+  assert.equal(sh(w.wt, 'rev-parse', 'HEAD'), other);
+  assert.equal(waitCause(w.dir), 'commit_unrecognized');
+  assert.equal(pushes(w.dir).length, 0);
+});
+
 test('m3: a no_progress park on a DIRTY tree ends when the stray file is removed (the wake key covers the cause)', { skip: SKIP }, async (t) => {
   const w = pubWorld(t);
   writeFileSync(join(w.wt, 'src', 'stray.txt'), 'stray\n');
@@ -1532,6 +1546,101 @@ test('ASTF-155 pure: the PR body carries objective, changes, verification, revie
   assert.equal(planSection('## Limitations\nA\n## Next\nB', /^limitations?\b/i), 'A');
 });
 
+test('ASTF-217: two reviewed commits survive a push crash and a lost PR response on one branch and one PR', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false, extra: { 'src/test.txt': 'expected\n' }, pub: { kill_after: { push: 1 }, lost_create: true } });
+  sh(w.wt, 'add', 'src/test.txt'); sh(w.wt, 'commit', '-qm', 'T1: test');
+  sh(w.wt, 'add', '-A'); sh(w.wt, 'commit', '-qm', 'T1: implementation');
+  const tip = sh(w.wt, 'rev-parse', 'HEAD');
+  let r = await publishOnce(w);
+  assert.ok(existsSync(join(w.dir, 'killed')), JSON.stringify(r.out));
+  for (let i = 0; i < 4 && r.out.outcome !== 'published'; i++) r = await publishOnce(w);
+  assert.equal(r.out.outcome, 'published', JSON.stringify(r.out));
+  assert.equal((await publishOnce(w)).out.publication.commit, tip);
+  assert.equal(sh(w.wt, 'rev-list', '--count', `${w.base}..${tip}`), '2');
+  assert.equal(remoteHead(w), tip);
+  assert.deepEqual(prsOf(w).map((p) => p.headRefOid), [tip]);
+  assert.deepEqual([count(w.dir, 'git:push'), count(w.dir, 'gh:create')], [1, 1]);
+});
+
+test('ASTF-217: the supervisor appends reviewed work to the ticket plan through native hooks', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  sh(w.wt, 'add', '.specs/plans/T1.md'); sh(w.wt, 'commit', '-qm', 'T1: approved plan');
+  const plan = sh(w.wt, 'rev-parse', 'HEAD');
+  recordRangeProof(w); // the plan commit is present when the mandatory scan runs
+  putHook(w, 'pre-commit', 'git diff --cached --name-only > .git/hook-files');
+  const r = await publishOnce(w);
+  assert.equal(r.out.outcome, 'published', JSON.stringify(r.out));
+  assert.equal(sh(w.wt, 'rev-parse', 'HEAD^'), plan);
+  assert.equal(readFileSync(join(w.wt, '.git/hook-files'), 'utf8'), 'src/T1.txt\n');
+  assert.equal(sh(w.wt, 'status', '--porcelain'), '');
+  assert.equal(remoteHead(w), sh(w.wt, 'rev-parse', 'HEAD'));
+});
+
+test('ASTF-217: publication rejects a divergent base, an earlier closing message and an unreviewed tip', { skip: SKIP }, async (t) => {
+  for (const [kind, code] of [['orphan', 'commit_unrecognized'], ['closes', 'commit_message_closes'], ['drift', 'publish_candidate_mismatch']]) {
+    const w = pubWorld(t, { commit: false });
+    if (kind === 'orphan') sh(w.wt, 'checkout', '--orphan', 'other');
+    sh(w.wt, 'add', 'src/T1.txt');
+    sh(w.wt, 'commit', '-qm', kind === 'closes' ? 'T1: implementation\n\nFixes #12' : 'T1: implementation');
+    if (kind === 'drift') writeFileSync(join(w.wt, 'src/T1.txt'), 'unreviewed\n');
+    sh(w.wt, 'add', '-A'); sh(w.wt, 'commit', '-qm', 'T1: final');
+    if (kind === 'orphan') sh(w.wt, 'branch', '-M', 'feat/T1');
+    const r = await publishOnce(w);
+    assert.equal(r.out.ticket?.cause ?? r.out.code, code, JSON.stringify(r.out));
+    assert.deepEqual([count(w.dir, 'git:push'), count(w.dir, 'gh:create')], [0, 0]);
+    assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), null);
+  }
+});
+
+function recordRangeProof(w) {
+  const S = readState(w.dir, 'T1');
+  S.authority_model = 2;
+  S.security_checks = 1;
+  S.config.securityPolicy = 2;
+  S.config.securityChecks = { secrets: { command: 'range' } };
+  const args = ['-ec', `changes=$(git log -p ${w.base}..HEAD && git diff HEAD)
+! echo "$changes" | grep -q '^+SECRET-'`];
+  S.config.testCommands = { range: { cmd: 'sh', args } };
+  S.local_proof.inputs = proofInputs({ ctx: { repoRoot: w.wt }, S }, w.X);
+  assert.equal(S.local_proof.inputs.head, sh(w.wt, 'rev-parse', 'HEAD'));
+  const scan = spawnSync('sh', args, { cwd: w.wt });
+  assert.equal(scan.status, 0);
+  S.local_proof.commands.push({ name: 'range', result: 'pass', exit_code: scan.status });
+  writeState(w.dir, 'T1', S);
+}
+
+test('ASTF-217: transient bytes introduced after proof are not pushed even when the final reviewed tree is restored', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t);
+  recordRangeProof(w);
+  writeFileSync(join(w.wt, 'temporary.txt'), 'SECRET-test-fixture\n');
+  sh(w.wt, 'add', 'temporary.txt'); sh(w.wt, 'commit', '-qm', 'T1: first');
+  sh(w.wt, 'rm', '-q', 'temporary.txt'); sh(w.wt, 'commit', '-qm', 'T1: second');
+  const S = readState(w.dir, 'T1');
+  const now = proofInputs({ ctx: { repoRoot: w.wt }, S }, w.X);
+  assert.equal(sameBinding(S.local_proof.inputs, now), false);
+  assert.equal(sameInputs(S.local_proof.inputs, now), false);
+  const J = await runTicks(w.dir, 3);
+  const push = Object.values(J.ops).find(o => o.op === 'push');
+  assert.equal(push.wait?.cause, 'publish_history_unverified', JSON.stringify(push));
+  assert.equal(push.state, 'intent');
+  assert.deepEqual(J.blocked, {});
+  assert.deepEqual([count(w.dir, 'git:push'), count(w.dir, 'gh:create')], [0, 0]);
+  assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), null);
+});
+
+test('ASTF-217: a verified range can include earlier edits of one file, with the native pre-push range hook still enforced', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  const plan = join(w.wt, '.specs/plans/T1.md');
+  sh(w.wt, 'add', '.specs/plans/T1.md'); sh(w.wt, 'commit', '-qm', 'T1: plan');
+  recordRangeProof(w);
+  writeFileSync(plan, readFileSync(plan, 'utf8').replace('<!-- RUN-STATE:END -->', '{}\n<!-- RUN-STATE:END -->'));
+  putHook(w, 'pre-push', `git log -p ${w.base}..HEAD > .git/range\nexit 1`);
+  await runTicks(w.dir, 5);
+  assert.match(readFileSync(join(w.wt, '.git/range'), 'utf8'), /the plan/);
+  assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), null);
+  assert.equal(count(w.dir, 'gh:create'), 0);
+});
+
 test('ASTF-155 V-07: the normal SHIP handoff publishes once; a crash after the push and again after PR creation resumes to exactly one push, one PR, one commit, a verified body and the journal record', { skip: SKIP }, async (t) => {
   const w = pubWorld(t, { pub: { kill_after: { push: 1 }, lost_create: true } });
   writeFileSync(join(w.wt, '.specs', 'plans', 'T1.md'), PLAN_155); // an excluded path: the candidate is unchanged
@@ -1699,13 +1808,49 @@ test('ASTF-155: concurrent ticks on one journal never publish twice; a recorded 
 
 const SPEC_155 = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\ntest('fails on assertion', () => { assert.equal(existsSync('src/p.txt'), true); });\n`;
 const TAP_155 = { cmd: process.execPath, args: ['--test', '--test-reporter=tap', 'spec/red.test.mjs'], format: 'tap' };
-for (const [label, config, github] of [['named base (unpinned)', { base: 'main' }, 'acme/widget'], ['pinned base + repository identity', { pinnedBase: { remote: 'origin' }, repoIdentity: true }, 'acme/widget']]) {
-  test(`ASTF-155 end to end, ${label}: a real run to SHIP_READY, the one commit, a fresh drive; the real tick of a one-ticket wave publishes once through a tick crash and a lost PR response`, { skip: SKIP, timeout: 300000 }, async (t) => {
-    const fx = fixture(t, { commit: true, config: { testCommands: { unit: TAP_155 }, ...config },
+function rangeFixture() {
+  const cat = SP.loadCatalog();
+  const keys = Object.entries(cat.catalog.fact_vocabulary).filter(([, d]) => d.type === 'bool').map(([k]) => k);
+  const sel = SP.selectControls(cat, { security_policy: 2, surfaces: [], facts: Object.fromEntries(keys.map(k => [k, false])),
+    evidence: Object.fromEntries(keys.map(k => [k, 'src/r.txt: static text'])) });
+  assert.equal(sel.ok, true);
+  const scan = { cmd: 'sh', args: ['-ec', `head=$(git rev-parse HEAD)
+git log -p origin/main..$head > .git/scan
+git diff $head >> .git/scan
+if grep -q '^+SECRET-' .git/scan; then exit 1; fi
+echo "$head" >> .git/scans`] };
+  return { narrativeExtra: SP.renderSection3a(sel) + '\n\n', config: { securityPolicy: 2, catalogDigest: cat.digest, controlCoverage: [],
+    testCommands: { scan, unit: TAP_155 } } };
+}
+
+test('ASTF-217: a successful mandatory scan that changes HEAD cannot bind proof to the old history', { skip: SKIP }, (t) => {
+  const range = rangeFixture();
+  const { scan } = range.config.testCommands;
+  scan.args[1] += '\ngit -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m "concurrent commit"';
+  const fx = fixture(t, { commit: true, narrativeExtra: range.narrativeExtra, config: { ...range.config, testCommands: { scan }, pinnedBase: { remote: 'origin' } } });
+  const o = withOrigin(fx, { github: 'acme/widget' });
+  o.feature('HEAD', 'feat/T-1-widget');
+  const ok = (r) => assert.equal(r.status, 0, r.stdout + r.stderr);
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('reassess', {}));
+  const before = o.sha('HEAD');
+  const r = fx.gate('prove', {});
+  assert.equal(readFileSync(join(fx.repo, '.git/scans'), 'utf8').trim(), before);
+  assert.notEqual(o.sha('HEAD'), before);
+  assert.equal(r.out?.code, 'proof_inputs_changed', r.stdout + r.stderr);
+  assert.equal(fx.readState().local_proof.candidate_id, null);
+});
+
+for (const [label, config, rescan] of [['named base (unpinned)', { base: 'main' }], ['pinned base + repository identity', { pinnedBase: { remote: 'origin' }, repoIdentity: true }],
+  ['ASTF-217 automatic rescan', { pinnedBase: { remote: 'origin' }, repoIdentity: true }, true]]) {
+  test(`ASTF-155 end to end, ${label}: a real run to SHIP_READY, a fresh drive and publication through a tick crash and a lost PR response`, { skip: SKIP, timeout: 300000 }, async (t) => {
+    const range = rescan ? rangeFixture() : {};
+    const fx = fixture(t, { commit: true, narrativeExtra: range.narrativeExtra, config: { testCommands: { unit: TAP_155 }, ...config, ...range.config },
       nodes: [{ id: 'r', writes: ['src/r.txt'], redSpecs: [{ file: 'spec/red.test.mjs', name: 'fails on assertion' }] }, { id: 'p', deps: ['r'], writes: ['src/p.txt'] }],
       behaviour: { r: { write: { 'src/r.txt': 'r1' } }, p: { write: { 'src/p.txt': 'p1' } } } });
     mkdirSync(join(fx.repo, 'spec'), { recursive: true }); writeFileSync(join(fx.repo, 'spec', 'red.test.mjs'), SPEC_155);
-    const o = withOrigin(fx, { github }); o.feature('HEAD', 'feat/T-1-widget');
+    const o = withOrigin(fx, { github: 'acme/widget' }); o.feature('HEAD', 'feat/T-1-widget');
     const ok = (r, what) => assert.equal(r.status, 0, `${what}: ${r.stdout}${r.stderr}`);
     const nextOf = (last) => JSON.parse(spawnSync(process.execPath, [join(HERE, 'engine-accepted.mjs'), 'next', '--repo', fx.repo, '--ticket', 'T-1', '--run-id', 'run-1', '--last', last], { encoding: 'utf8', env: fx.env }).stdout);
     let k = 0;
@@ -1714,9 +1859,15 @@ for (const [label, config, github] of [['named base (unpinned)', { base: 'main' 
     let d = drive(); let n = nextOf(d);
     if (n.command?.cmd === 'gate red') ok(fx.gate('red', n.command.input), 'red');
     d = drive();
+    if (rescan) ok(fx.gate('reassess', {}), 'reassess');
     ok(fx.gate('review', passReview('rx-1', fx.candidate())), 'review');
     n = nextOf(d); ok(fx.gate('ship-ready', n.command.input), 'ship-ready');
-    // the ONE SHIP commit, then a fresh drive output (the accepted view needs one after the commit)
+    // A new intermediate blob outside both the original scan and the final reviewed tree needs a real rescan.
+    if (rescan) {
+      writeFileSync(join(fx.repo, 'src/r.txt'), 'earlier text');
+      o.git('add', 'src/r.txt'); o.git('commit', '-q', '-m', 'T-1: earlier text');
+      writeFileSync(join(fx.repo, 'src/r.txt'), 'r1');
+    }
     o.git('add', '-A'); o.git('commit', '-q', '-m', 'T-1: widget');
     const last = drive();
     assert.equal(nextOf(last).code, 'owner_publish', 'the real accepted view reaches owner_publish after the commit');
@@ -1774,7 +1925,14 @@ for (const [label, config, github] of [['named base (unpinned)', { base: 'main' 
     else assert.deepEqual(J().publish_targets?.['T-1'], { remote: 'origin', identity: 'github.com/acme/widget', base: 'main', verified: true }, 'an unpinned run: the target bound once in the wave journal');
     const head = o.sha('HEAD');
     assert.equal(spawnSync(REAL_GIT, ['--git-dir', o.origin, 'rev-parse', 'refs/heads/feat/T-1-widget'], { encoding: 'utf8' }).stdout.trim(), head, 'the remote branch is the local SHIP commit');
-    assert.equal(o.git('rev-list', '--count', `origin/main..${head}`), '1', 'exactly one commit above the base (live refs)');
+    assert.equal(o.git('rev-list', '--count', `origin/main..${head}`), rescan ? '2' : '1', 'no duplicate commit above the base');
+    if (rescan) {
+      assert.deepEqual(readFileSync(join(fx.repo, '.git/scans'), 'utf8').trim().split('\n'), [o.sha('origin/main'), head]);
+      assert.match(readFileSync(join(fx.repo, '.git/scan'), 'utf8'), /earlier text/);
+      assert.equal(fx.readState().local_proof.inputs.head, head);
+      assert.equal(Object.values(J().ops).filter(op => op.op === 'push').length, 1);
+      assert.equal(Object.values(J().ops).filter(op => op.op === 'gate.ship-ready').length, 1, 'one automatic reproof');
+    }
     const reflog = spawnSync(REAL_GIT, ['--git-dir', o.origin, 'reflog', 'show', '--format=%H', 'refs/heads/feat/T-1-widget'], { encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean);
     assert.equal(reflog.length, 1, 'the remote ref was updated exactly once (one push landed)');
     const prs = JSON.parse(readFileSync(join(W, 'gh.json'), 'utf8')).prs;
