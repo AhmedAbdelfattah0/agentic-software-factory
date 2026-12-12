@@ -350,6 +350,11 @@ function refusalOf(S, gate, ix, X = null) {
     // A corrected probe runner may re-evaluate the same independent input. No review is credited here.
     || (gate === 'review' && e.code === 'unsupported_output' && events.some(x => x.type === 'RUNTIME_HANDOVER' && x.seq > e.seq))
     || ((gate === 'prove' || (gate === 'ship-ready' && earlyChecksOn(S) && PROOF_RED.has(e.code))) && X !== null && (ix.get(`gate-${S.run_id}-${e.seq}`)?.candidate_id ?? X) !== X)
+    // A deviation retains the reapproval it actually cleared. Re-run the gate,
+    // never credit the old refusal or let an unrelated declaration clear it.
+    || (gate === 'reassess' && e.code === 'security_reapproval' && classedAuthority(S) && securityOn(S)
+      && !S.security?.reapproval && S.deviations?.some(d => d.seq > e.seq
+        && d.retained?.some(r => r.reapproval?.seq < e.seq && r.reapproval.candidate_id === X)))
     // ASTF-134: what reassess owed is answered through recorded deviations and declarations: a refusal before one is no latch
     || (gate === 'reassess' && classedAuthority(S) && securityOn(S) && ['reassess_unclassified', 'addendum_required', 'surface_inventory_incomplete', 'security_check_missing'].includes(e.code)
       && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && ['DEVIATION_RECORDED', 'SECURITY_DECLARED'].includes(x.type)))

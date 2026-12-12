@@ -1035,3 +1035,20 @@ test('ASTF-208 accepted RED rerun requires another drive, refused or unrelated j
   input.last.value.judgments.push({ code: 'ownership_violation', node: 'a' });
   assert.equal(next().code, 'drive_judgment');
 });
+
+test('ASTF-208 only a deviation that cleared security reapproval permits fresh reassessment', () => {
+  const i = crafted(refusal(1, 'reassess', 'security_reapproval'));
+  i.S.authority_model = 2;
+  i.S.config.securityPolicy = 2;
+  i.sec = { catalog_digest: 'sha256:c', addendum_set: [] };
+  const next = () => nextStep(acceptedView(i));
+  const reapproval = { seq: 0, candidate_id: X, basis: [{ kind: 'out-of-plan-path', path: 'src/test.ts' }] };
+  i.S.security = { reapproval };
+  i.S.events.push({ seq: 2, type: 'DEVIATION_RECORDED' });
+  i.S.deviations = [{ seq: 2, retained: [] }];
+  assert.equal(next().code, 'gate_refused');
+  delete i.S.security.reapproval;
+  assert.equal(next().code, 'gate_refused');
+  i.S.deviations[0].retained.push({ reapproval });
+  assert.equal(next().command?.cmd, 'gate reassess');
+});
