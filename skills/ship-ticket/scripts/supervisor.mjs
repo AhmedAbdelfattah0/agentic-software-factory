@@ -453,6 +453,9 @@ async function rearmStep(J, ctx, t, S) {
   return parked.length ? { parked: 'node_failed_no_progress', reason: `two consecutive retries reported a failure already seen, so no further retry is made: ${parked.join('; ')}. Resolve that blocker, then run again.` } : null;
 }
 
+const repairRole = 'You own the implementation repair and its focused tests. Keep supplied regression tests unchanged in the worktree. The Factory handles staging, commits, host-only proof (including Docker), independent review and protected documents. Do not perform those roles or request write access to .specs/ or .spec/. Report outstanding host checks separately, never as passed. Report any actual unresolved implementation or test failure as a blocker.';
+const protectedRequest = ask => ask?.replaces && ask.cause === 'needs_outside_ownership' && ask.paths.length && ask.paths.every(planArtifactPath);
+
 export function restoredRepair(S, root, ask) {
   if (!ask.replaces || ask.cause !== 'repair_outside_findings' || !ask.paths.length || !ask.paths.every(planArtifactPath)) return false;
   const a = S.attempts.findLast(x => x.kind === 'repair' && x.node === ask.replaces);
@@ -469,11 +472,15 @@ export function restoredRepair(S, root, ask) {
 async function deviateStep(J, ctx, t, S, ask) {
   // A restored plan citation never becomes worker-owned. Replace the failed attempt
   // under its original scope, retaining its judgment and requiring fresh review.
-  if (restoredRepair(S, t.worktree, ask)) {
+  if (protectedRequest(ask) || restoredRepair(S, t.worktree, ask)) {
     const previous = inputBytes(t, ask.brief);
-    if (!previous) return { parked: 'repair_brief_unreadable' };
-    const text = `${previous}\nThe protected artifacts have been restored. Keep valid changes and verify the repair in place. Never edit .specs/ or .spec/ (including the DAG), even when cited. Report required host evidence separately.\n${REPORT_LINES.join('\n')}\n`;
-    return factoryDeviation(J, ctx, t, S, 'restore-' + ask.replaces, ask.node, text, 'Verify the in-scope repair after restoration of protected artifacts', ask.replaces);
+    const prior = S.repairs.find(r => r.id === ask.replaces);
+    if (!previous || (prior?.brief_digest && sha(previous) !== prior.brief_digest)) return { parked: 'repair_brief_unreadable' };
+    if (protectedRequest(ask) && prior?.deviation?.startsWith('host-evidence-'))
+      return { parked: 'deviation_no_progress', reason: prior.reason };
+    const requested = protectedRequest(ask);
+    const text = `${previous}\nKeep valid changes and verify the repair in place. ${repairRole} See tmp/${t.key}/ for available host observations.\n${REPORT_LINES.join('\n')}\n`;
+    return factoryDeviation(J, ctx, t, S, (requested ? 'host-evidence-' : 'restore-') + ask.replaces, ask.node, text, 'Verify the in-scope repair without granting protected artifact ownership', ask.replaces);
   }
   // Codex 4: the builder asks again for paths it already owns (a recorded deviation did not help): no deviation can, so this ticket parks
   // (ASTF-215: recomputed every tick from the engine's request, so a changed request resumes it)
@@ -2471,9 +2478,10 @@ function repairBrief(t, rx, findings, probes = [], node = `repair-${rx}`) {
   return [`NODE=${node}`, `# ship-ticket repair brief: ${t.key} ${t.run_id}, review_execution ${rx}`,
     `Check each defect against the approved objective, acceptance criteria, owner decisions and project constraints in ${t.plan ?? `.specs/plans/${t.key}.md`} before editing. Choose a sufficient remedy independently of the suggested fix. Flag unsupported scope changes with evidence for independent confirmation. Never silently discard a finding or bypass a mandatory check.`,
     'Fix exactly these review findings inside the authorized paths. Plan artifacts under .specs/ and .spec/ are read-only citations. Report any necessary evidence update there to the orchestrator.',
+    repairRole,
     ...findings.map((f) => `- ${f.source} ${f.id}: ${JSON.stringify(f)}`),
-    // ASTF-166: the probes that showed a defect on the reviewed candidate; the repair commits them and makes them pass
-    ...probes.map((p) => `\nCommit this test unchanged as ${p.file} and fix the root cause until it passes (it fails on the reviewed code; never weaken it):\n\n\`\`\`\n${p.source}\n\`\`\``), ''].join('\n');
+    // ASTF-166: the probes that showed a defect on the reviewed candidate; the repair includes them and makes them pass
+    ...probes.map((p) => `\nWrite this test unchanged as ${p.file} and fix the root cause until it passes (it fails on the reviewed code; never weaken it):\n\n\`\`\`\n${p.source}\n\`\`\``), ''].join('\n');
 }
 
 /**
@@ -4390,10 +4398,15 @@ async function handoverWave(manifestPath, stateDir, from, reason) {
       if (r.status !== 0) return refuse('handover_failed', t.key + ': ' + (r.stderr || r.stdout || r.error?.message || r.signal));
       if (!check) changes.push(JSON.parse(r.stdout));
     }
-    // Engine handover has checked the original DAG digest again. Leave other blocks intact.
+    // Engine handover has checked the original DAG digest again. Revisit only corrected deviation refusals.
     for (const t of tickets) {
       const b = J.doc.blocked[t.key];
-      if (b?.code !== 'dag_mismatch' || J.op(b.op_id)?.op !== 'deviate') continue;
+      if (!b || J.op(b.op_id)?.op !== 'deviate') continue;
+      if (b.code !== 'dag_mismatch') {
+        if (b.code !== 'deviation_path_protected') continue;
+        const state = defaultDeps().readState(t);
+        if (!state || !protectedRequest(deviationRequest(state))) continue;
+      }
       await J.unblocked(t.key, { code: b.code, op_id: b.op_id, reevaluated: true });
       delete J.doc.blocked[t.key];
       await J.commit();
