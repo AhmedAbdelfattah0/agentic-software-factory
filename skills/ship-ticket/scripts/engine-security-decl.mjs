@@ -121,7 +121,11 @@ export function declaredInputs(S, { approved = [], input = {}, dropped = new Set
   const rejected = new Set(S?.security?.rejected ?? []);
   const taken = new Set((input.classifications ?? []).map(c => c.signal_id));
   const classifications = [];
-  for (const [source, c] of claimSources(S)) {
+  // A plain classification cannot close an inventory gap. Prefer a current,
+  // supported claim while retaining the rejection and freshness checks below.
+  const sources = claimSources(S);
+  if (claimsOn(S)) sources.sort(([, a], [, b]) => Number(!!b.no_boundary) - Number(!!a.no_boundary));
+  for (const [source, c] of sources) {
     if (taken.has(c.signal_id) || rejected.has(claimsOn(S) && c.no_boundary !== undefined ? claimId(c) : c.signal_id) || dropped.has(droppedKey('classification', c)) || stale.has(claimKey(source, c))) continue;
     taken.add(c.signal_id);
     classifications.push(c);
@@ -367,10 +371,13 @@ export function securityRequest(S) {
     const paths = [...new Set(p.paths)];
     const node = ownerOf(S, paths[0]) ?? Object.keys(S.nodes)[0];
     // ASTF-199: a rejected or outdated claim is a new request, not "no progress" on the old one
-    const again = claimsOn(S) ? [(S.security.rejected ?? []).filter(x => p.signals.includes(x.replace(/#[0-9a-f]{12}$/, ''))), p.stale ?? []] : [[], []];
+    const invalid = claimsOn(S) ? [...new Set(claimSources(S).filter(([source, c]) => c.no_boundary && p.signals.includes(c.signal_id)
+      && S.security.claims?.[claimKey(source, c)] && !S.security.cited?.[claimKey(source, c)]).map(([, c]) => c.no_boundary))] : [];
+    const again = claimsOn(S) ? [(S.security.rejected ?? []).filter(x => p.signals.includes(x.replace(/#[0-9a-f]{12}$/, ''))), p.stale ?? [], ...invalid] : [[], []];
     return ask(p.seq, `classification of ${p.signals.join(', ')} (${p.candidate_id})`, `sec-classify-${node}-${h(again.flat().length ? [p.signals, again] : p.signals)}`, { node, reason: `reassess raised signals no one classified (${p.signals.join(', ')}): the builder classifies them or declares the boundary they introduce`,
       brief_text: [`NODE=sec-classify-${node}`, '# ship-ticket security classification',
         `gate reassess raised these security signals that no surface or classification covers: ${JSON.stringify(p.signals)}.`,
+        ...(invalid.length ? [`Previous citations did not verify: ${JSON.stringify(invalid)}. Cite existing code, not a docs-only file. Check production registration and the actual implementation or declare the boundary.`] : []),
         `Examine every signal. For a signal on an already approved boundary, classify the signal by its exact signal_id with the reason and supporting facts. Repeating its surface does not classify it. For a new or changed trust boundary, declare it as a surface (boundary_id, kind, path, principals). A signal that is not a boundary gets a classification with its reason and cited facts. ${claimsOn(S) ? `${NOT_A_BOUNDARY} ` : ''}Declare them in your ship-ticket-report under "security": { "surfaces": [...], "classifications": [...] }. Never declare away a real boundary: an independent reviewer judges every declaration against the code.`, ''].join('\n') });
   }
   if (p.kind === 'checks') {

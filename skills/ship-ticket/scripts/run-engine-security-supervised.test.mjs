@@ -1350,3 +1350,25 @@ test('ASTF-208: a corrected parser reconsiders only the bound classification, le
   assert.equal(securityRequest(S), null);
   assert.equal(run(), false);
 });
+
+test('ASTF-208 rejected docs citation needs fresh code evidence and a valid claim supersedes plain classification', async () => {
+  const { securityRequest, surfaceClaims, declaredInputs } = await import('./engine-security-decl.mjs');
+  const signal_id = 'migration-or-rls-change@docs/product.md';
+  const pending = { kind: 'unclassified', signals: [signal_id], paths: ['docs/product.md'], seq: 19, candidate_id: 'c' };
+  const S = { authority_model: 2, security_applicability: 1, config: { securityPolicy: 2 }, nodes: { a: { writes: pending.paths } },
+    security: { pending, declarations: [] }, repairs: [], deviations: [] };
+  const add = c => S.security.declarations.push({ id: 'd' + S.security.declarations.length, surfaces: [], classifications: [{ signal_id, reason: 'registration checked', ...c }] });
+  const selected = () => declaredInputs(S, surfaceClaims(S, { read: () => 'bytes', cited: p => p === 'src/a.ts' })).classifications[0];
+  add({});
+  const first = securityRequest(S);
+  add({ no_boundary: 'docs/product.md' });
+  assert.equal(selected().no_boundary, undefined);
+  const correction = securityRequest(S);
+  assert.notEqual(correction.id, first.id);
+  assert.match(correction.brief_text, /docs-only/);
+  add({ no_boundary: 'docs/product.md' });
+  selected();
+  assert.equal(securityRequest(S).id, correction.id);
+  add({ no_boundary: 'src/a.ts' });
+  assert.equal(selected().no_boundary, 'src/a.ts');
+});
