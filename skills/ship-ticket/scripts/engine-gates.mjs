@@ -425,7 +425,7 @@ export async function runProof(E, { only = null, resolved = null, failures = nul
     }
     a.envelope = { exitCode: result.exitCode, timedOut: result.timedOut, ...truncation(result) };
     // args: an unlocated pass is the spec's only when the command runs exactly that file (gate.mjs soleFile).
-    if (c.format) runs.push({ format: c.format, stdout: (c.evidence ? result.report?.toString('utf8') : result.stdout) ?? '', truncated: result.truncated === true || result.timedOut === true || result.report_truncated === true, args: [...args] });
+    if (c.format) runs.push({ cmd: c.cmd, format: c.format, stdout: (c.evidence ? result.report?.toString('utf8') : result.stdout) ?? '', truncated: result.truncated === true || result.timedOut === true || result.report_truncated === true, args: [...args] });
     commands.push({ name, cmd: c.cmd, args: [...args], exit_code: result.exitCode,
       result: result.exitCode === 0 && !result.timedOut ? 'pass' : 'fail', ...(result.error ? { error: result.error } : {}), ...(result.error_code ? { error_code: result.error_code } : {}),
       ...(earlyChecksOn(E.S) ? { timed_out: result.timedOut === true, timeout_ms: timeoutMs, attempt_id: a.attempt_id } : {}) });

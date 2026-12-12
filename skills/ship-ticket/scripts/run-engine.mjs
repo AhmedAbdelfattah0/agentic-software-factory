@@ -63,7 +63,8 @@ import { debateEvidence } from './brief.mjs';
 import { recordChallenge } from './engine-challenge.mjs';
 import { bindClassification, recompute, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
 import { enginePaths, durablePaths, legacyStatesAnywhere } from './lib/run-placement.mjs';
-import { pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest, storedCatalog } from './engine-runtime.mjs'; // ASTF-131
+import { reconsiderClassification } from './engine-security-decl.mjs';
+import { resolvePinned, pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest, storedCatalog } from './engine-runtime.mjs'; // ASTF-131
 // ASTF-131: the digest of the code this process runs, taken as the module is evaluated: an update of the files after this
 // point can never pass the runtime guard or be pinned for a run this code initializes.
 registerOwn(import.meta.url);
@@ -180,7 +181,7 @@ function open(ctx, prefer) {
   const E = { ctx, P, S: null, policy: null, live: new Map(), lock: Promise.resolve(), verifyBinding: () => verifyBinding(E),
     stamps: { ev: new Map(), end: new Map() },
     alive: (pgid) => (ctx.groupAlive ?? ((g) => io.groupAlive(g, ctx.platform ?? process.platform)))(pgid),
-    load() {
+    load(handover) {
       if (!existsSync(P.state)) throw coded('no_state', `no engine state for ${ctx.ticket}; run init`);
       E.S = JSON.parse(readFileSync(P.state, 'utf8'));
       // D9: the one entry point of a stored judgment list; an older engine's token judgment never reaches a reader
@@ -191,7 +192,14 @@ function open(ctx, prefer) {
         E.S.judgments = E.S.judgments.filter(j => j?.code !== 'unit_invalidation_storm');
       }
       // ASTF-131: a pinned run is executed only by its pinned code, before anything else reads the state (runtime_mismatch)
-      checkRuntime(E.S, import.meta.url);
+      if (handover) {
+        const previous = E.S.runtime?.digest;
+        if (!previous || (previous !== handover.from && previous !== handover.to)
+            || !resolvePinned(ctx.repoRoot, ctx.ticket, import.meta.url, { rebuild: false }))
+          throw coded('runtime_mismatch', 'the stopped run does not have the expected verified pin');
+        // Only the content-addressed destination may validate and atomically commit this transition.
+        checkRuntime({ runtime: { digest: handover.to } }, import.meta.url);
+      } else checkRuntime(E.S, import.meta.url);
       // S-27-min: before any default or check, the run's policy version must be one this engine supports (fail closed).
       E.policy = runPolicy(E.S, ctx.policy);
       // S-01b2 P5r: the version 2 flag, S.test_kinds and config.testKinds come together or not at all (rev 5 section 6 row 8)
@@ -276,7 +284,7 @@ function open(ctx, prefer) {
  * again after it, so an owner line appended between commands is trusted at the next command and a
  * line appended while this command's attempts ran is not.
  */
-async function locked(ctx, fn, { load = true, waitMs, prefer, foreign = false } = {}) {
+async function locked(ctx, fn, { load = true, waitMs, prefer, foreign = false, handover } = {}) {
   const E = open(ctx, prefer);
   // S1: a durable run's lock lives in its common-dir run directory; a legacy run keeps its per-worktree lock (unchanged).
   const lockCtx = E.P.placement === 'durable' ? { ...ctx, lockFile: E.P.lock } : ctx;
@@ -287,7 +295,7 @@ async function locked(ctx, fn, { load = true, waitMs, prefer, foreign = false } 
   let out;
   try {
     if (load) {
-      E.load();
+      E.load(handover);
       // PR-2 (review round 1, Codex MAJOR-1): the CLI's host-claim authorization (main: hostClaimAuthorizer) is checked against
       // THIS locked snapshot, synchronously, before ownership, observation or any write: a refused command leaves the state
       // byte-identical. Unflagged runs and in-process callers without it are unchanged (null).
@@ -302,9 +310,9 @@ async function locked(ctx, fn, { load = true, waitMs, prefer, foreign = false } 
       if (!E.foreign) E.observe();
     }
     out = await fn(E);
-    if (E.S) { if (!E.foreign) E.observe(); await E.commit(); }
+    if (E.S && !handover?.check) { if (!E.foreign) E.observe(); await E.commit(); }
   } finally { for (const s of signals) process.off(s, onSignal); await lock.release(); }
-  if (E.S) await measure(E); // ASTF-170: telemetry never runs under the ticket lock
+  if (E.S && !handover?.check) await measure(E); // ASTF-170: telemetry never runs under the ticket lock
   return out;
 }
 
@@ -1430,7 +1438,7 @@ export async function main(argv) {
     if (extra.length || !flags.repo || !flags.ticket || !flags.dag) throw new Error('Usage: run-engine.mjs preflight --repo <dir> --ticket <key> --dag <file> [--plan <file>]');
     return preflight({ repoRoot: resolve(flags.repo), ticket: flags.ticket, dagFile: resolve(flags.dag), ...(flags.plan ? { planFile: resolve(flags.plan) } : {}) });
   }
-  const allowed = ['repo', 'ticket', 'run-id', 'dag', 'until', 'node', 'transition', 'reason', 'input', 'unit', 'retire', 'from', 'deadlines', 'review-routes', 'head'];
+  const allowed = cmd === 'handover' ? ['repo', 'ticket', 'run-id', 'from', 'reason', 'target', 'check'] : ['repo', 'ticket', 'run-id', 'dag', 'until', 'node', 'transition', 'reason', 'input', 'unit', 'retire', 'from', 'deadlines', 'review-routes', 'head'];
   const unknown = Object.keys(flags).filter(k => !allowed.includes(k));
   if (unknown.length || !flags.repo || !flags.ticket || !flags['run-id'] || (cmd === 'gate') !== Boolean(flags.input)) throw new Error('Usage: run-engine.mjs init|status|drive|resume|mark|rebind|archive|adopt --repo <dir> --ticket <key> --run-id <id> [--dag <file>] [--until <node>] [--node <id> --transition <t> --reason <text>]\n       run-engine.mjs rebind --repo <dir> --ticket <key> --run-id <id> --reason <text>\n       run-engine.mjs archive ... [--retire true] | adopt ... --from <archive dir>\n       run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]');
   const ctx = { repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'],
@@ -1444,7 +1452,7 @@ export async function main(argv) {
   }
   // PR-2: a heavy command of a run whose policy requires a host claim is refused, on the locked snapshot, without one.
   if (cmd === 'drive' || cmd === 'gate') ctx.authorize = hostClaimAuthorizer(cmd, gateKind);
-  const commands = { init: () => init({ ...ctx, pinRuntime: true }), status, drive, resume, runtime: () => runtimeInfo(ctx),
+  const commands = { init: () => init({ ...ctx, pinRuntime: true }), status, drive, resume, handover: () => handoverRuntime(ctx, flags), runtime: () => runtimeInfo(ctx),
     reconcile: () => { if (flags.deadlines !== 'true') throw new Error('Usage: run-engine.mjs reconcile --deadlines true --repo <dir> --ticket <key> --run-id <id>');
       return reconcileDeadlines(ctx); },
     mark: () => mark({ ...ctx, node: flags.node, transition: flags.transition, reason: flags.reason }),
@@ -1485,6 +1493,34 @@ export async function cli(argv) {
     const code = r?.outcome === 'judgment' || (r?.gate && (!r.ok || r.judgment_point === true)) ? 2 : 0;
     return { stdout: JSON.stringify(r, null, 2) + '\n', stderr: '', code };
   } catch (e) { return { stdout: errorOut(e), stderr: `run-engine: ${e.message}\n`, code: 1 }; }
+}
+
+// ASTF-208: no drive, provider call, gate or owner event here. The supervisor holds the stopped
+// journal. The normal lock, policy checks, authority observation and atomic snapshot remain in force.
+async function handoverRuntime(ctx, { from, reason, target, check }) {
+  if (!process.env[SUPERVISOR_ENV] || !/^sha256:[0-9a-f]{64}$/.test(from ?? '') || !reason?.trim())
+    throw coded('handover_refused', 'use supervisor handover for a stopped wave with the source digest and correction reason');
+  const to = 'sha256:' + ownDigestStrict();
+  if (target !== to) throw coded('runtime_mismatch', 'the installed correction changed during handover');
+  return locked(ctx, async E => {
+    const S = E.S;
+    const invalid = verifyBinding(E);
+    if (invalid.length) throw coded(invalid[0].code, invalid[0].reason);
+    if (S.ticket !== ctx.ticket || S.attempts.some(a => LIVE.includes(a.status) || a.leftover_process && groupIdentity(a, E.alive) !== 'gone'))
+      throw coded('handover_busy', 'settle outstanding work on the original runtime first');
+    if (S.runtime.digest === to) return { ticket: S.ticket, to, unchanged: true };
+    const change = { from, to, reason, previous_commit: S.skill_commit, skill_commit: commitOf(dirname(fileURLToPath(import.meta.url)), skillCommit) };
+    if (S.security?.pending?.kind === 'unclassified') {
+      const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
+      if (!c.candidate_id) throw coded('candidate_unavailable', 'cannot verify the pending classification candidate, original pin preserved');
+      if (c.candidate_id === S.security.pending.candidate_id)
+        change.reconsidered = reconsiderClassification(E);
+    }
+    S.runtime = { digest: to };
+    S.skill_commit = change.skill_commit;
+    note(S, 'RUNTIME_HANDOVER', change);
+    return { ticket: S.ticket, ...change };
+  }, { handover: { from, to, check: check === 'true' } });
 }
 
 /** `runtime`: the code this run is executed by (served by its pinned copy when it has one): where to run its scripts from. */

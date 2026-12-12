@@ -1899,3 +1899,16 @@ test('ASTF-156: a correction\'s named paths are EXACT for its corrective work ev
   assert.equal(S.repairs.find((r) => r.id === 'deviation-ci-dirswap')?.state, 'failed', J(S.repairs));
   assert.ok(S.judgments.some((j) => j.code === 'repair_outside_findings' && /src\/lib\/a\.txt\/x\.txt/.test(j.reason)), J(S.judgments));
 });
+
+test('ASTF-208: a different blocker after a granted deviation is not a repeated path request', { skip: WIN_SKIP }, t => {
+  const fx = extraFile(t, { a: { report: { needs_outside_ownership: ['src/extra.txt'] } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  assert.equal(fx.cli('drive').status, 2);
+  ok(deviate(fx, { id: 'dev-need', node: 'a', paths: ['src/extra.txt'] }));
+  fx.behave({ a: { write: { 'src/extra.txt': 'x' }, report: { blockers: ['host check pending'], needs_outside_ownership: [] } } });
+  assert.equal(fx.cli('drive').status, 2);
+  const a = fx.readState().nodes.a;
+  assert.equal(a.state, 'failed');
+  assert.match(a.reason, /host check pending/);
+  assert.equal(a.deviation_request, undefined);
+});

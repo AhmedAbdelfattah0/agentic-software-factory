@@ -239,7 +239,7 @@ function recordOutcome(E, a, item, env) {
       const needs = asked.filter(outsideOwnership); // D3: owned by the runtime predicate (an exact deviation path owns no descendant)
       // N7: every path already owned is a no-progress request only when a deviation of this node already added them (a repeat, the supervisor
       // Blocks it); a first such report is no request (the routine re-run stays)
-      const repeat = !needs.length && (S.deviations ?? []).some(d => d.node === a.node && asked.every(p => (d.added ?? []).includes(p))); // D3: paths a deviation ADDED
+      const repeat = asked.length > 0 && !needs.length && (S.deviations ?? []).some(d => d.node === a.node && asked.every(p => (d.added ?? []).includes(p))); // D3: paths a deviation ADDED
       if (S.authority_model === 2 && item.kind !== 'rca' && (needs.length || (a.kind === 'node' && repeat))) item.deviation_request = needs.length ? { paths: needs, cause: 'needs_outside_ownership' } : { paths: asked, cause: 'needs_outside_ownership', owned: true };
       return;
     }

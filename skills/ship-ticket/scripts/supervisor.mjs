@@ -115,10 +115,12 @@ import { homedir, tmpdir } from 'node:os';
 import { isatty } from 'node:tty';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
-import { readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
+import { ownDigest, readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
 import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap, releasedTickets, DEFAULT_STATE_DIR, ownerJudgment } from './wave.mjs';
 import { readRun, nextStep, ARTIFACT_REFUSALS, PROOF_RED } from './engine-accepted.mjs';
-import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
+import { securityEvents } from './engine-authority.mjs';
+import { pendingNa, securityPlan } from './engine-gates.mjs';
+import { securityOn, pairKey, GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
 import { challengeOwed, openChallengeFindings, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
 import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDispositions, rejectionsToRevalidate, sameContent } from './gate.mjs';
@@ -148,7 +150,7 @@ import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mj
 import { observeWait, causeOf, digest } from './wait-report.mjs'; // ASTF-198
 import { factsOf, reportOf, renderOutcome, renderStatus, renderSummary, eventsOf } from './status-report.mjs'; // ASTF-169
 import { deliverReports, reportingAuthorized } from './defect-report.mjs'; // ASTF-172
-import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
+import { SUPERVISOR_ENV, supervisedRefusal, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
 import { deviationRequest, openDeviations } from './engine-deviation.mjs'; // ASTF-133
 import { securityRequest, securitySubjects, checkResults, exactRel } from './engine-security-decl.mjs'; // ASTF-134
 // ---- PR-6b merge (begin) ----
@@ -402,7 +404,12 @@ async function rearmStep(J, ctx, t, S) {
   if ((S.authority?.untrusted ?? []).length) return null; // E5: an untrusted authority line is the owner's stop, never re-armed past
   if ((S.judgments ?? []).some((j) => ownerJudgment(j?.code))) return null; // E5 (ASTF-216): nor any owner-class judgment of the run
   const judged = new Set((S.judgments ?? []).filter((j) => !rearmable(j)).map((j) => j?.node));
-  const failed = Object.entries(S.nodes ?? {}).filter(([id, n]) => n?.state === 'failed' && !judged.has(id) && !n.unit_check_failed && !n.deviation_request).map(([id]) => id).sort();
+  // Older runs could record an empty owned request after an unrelated blocker. No path is being requested.
+  const failed = Object.entries(S.nodes ?? {}).filter(([id, n]) => {
+    const q = n?.deviation_request;
+    return n?.state === 'failed' && !judged.has(id) && !n.unit_check_failed &&
+      (!q || (q.owned === true && q.cause === 'needs_outside_ownership' && Array.isArray(q.paths) && !q.paths.length));
+  }).map(([id]) => id).sort();
   if (!failed.length) return null;
   const allow = ctx.deps.newRun;
   const repo = ctx.repo(t), rearmed = [], parked = [];
@@ -1429,6 +1436,20 @@ function reviewArtifacts(t, S) {
   if (parity) paths.parity = parity;
   return Object.keys(paths).length ? paths : undefined;
 }
+// The original primary owes control rows in addition to quality and declaration rows.
+// Use the gate's addendum-aware sets. Proof results are observations, never reviewer verdicts.
+export async function reviewControls(t, S, candidate) {
+  if (!securityOn(S)) return;
+  const events = securityEvents(S);
+  const block = t.plan && inWorktreeFile(t, t.plan)
+    ? (await securityPlan()).parsePlanSecurityBlock(readFileSync(resolve(t.worktree, t.plan), 'utf8')) : null;
+  const proof = S.local_proof?.candidate_id === candidate ? S.local_proof : null;
+  return {
+    effective: events.pairs.map(pairKey),
+    dropped: pendingNa(block, events).map(n => ({ subject_id: n.pair_id, citations: n.facts.map(f => n.evidence[f]) })),
+    ...(proof ? { commands: proof.commands?.map(({ name, result }) => [name, result]), spec_results: proof.spec_results } : {}),
+  };
+}
 export function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], rcaNote = null, asm = null, reval = []) {
   // UNQUALIFIED: the reviewer brief text. The gate (gate review) validates every field of what comes back.
   const unitLine = facts.unit ? ` This is the review of UNIT ${facts.unit} only (its evidence is the candidate above; its writes: ${JSON.stringify(facts.writes ?? [])}): review that unit, and keep every repair write set inside those writes.` : '';
@@ -1464,6 +1485,10 @@ export function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier 
     ...(leg === 'primary' && facts.security_subjects?.length ? ['Security rows: (in a confirmation, a FAIL on any surface: subject means the confirmation outcome must be FAIL) examine the code of this candidate yourself (the whole diff; for a confirmation the repair\'s changes in full context), whatever the builder declared. Judge each subject below against the code: each declared surface (is it a real boundary, correctly placed?), each declared classification (does it still hold for the code as it is now, e.g. the dependency actually in the manifest? A classification of a new-route, auth-or-middleware-change or migration-or-rls-change signal claims the file is no trust boundary: PASS only if you checked its content, who imports or registers it and its production behaviour; FAIL when it serves or changes a boundary or you cannot tell, whatever its name or folder. For a new-dependency classification, find the existing code that uses the dependency: FAIL "omissions" if it handles requests, parsing or authorization and is no approved or declared surface), "omissions" (any trust boundary nobody declared, including a second, distinct boundary in a file that already has a declared surface: a route, input, auth path or data store of its own), each "check:<sca|secrets|sast>" (read the approved config.securityChecks entry or the declared check spec: does what it runs really perform that verification on this change, or is the not-applicable reason true? A stub, a named CI job or a skipped tool is a FAIL), and each "omission:<id>" (is that earlier omission now declared and controlled in the code?). Add security_rows [{ subject, outcome: PASS | FAIL, evidence, paths? }] to your artifact, exactly one row per subject; a FAIL "omissions" row lists the undeclared boundary paths in paths. In an original review every FAIL row needs a finding to fix; the control is then added, implemented and proven before delivery.',
       `security_rows subjects: ${JSON.stringify(facts.security_subjects)}`, ...(facts.security_claims?.length ? [`No-boundary claims to verify (reason and cited code): ${JSON.stringify(facts.security_claims)}`] : []), ...(facts.security_checks?.length ? [`Security check sources: ${JSON.stringify(facts.security_checks)}`] : [])] : []),
     ...(leg !== 'reconcile' && kind === 'original' ? [leg === 'primary' ? SCOPE_BRIEF : SCOPE_BRIEF_SECOND] : []), // ASTF-180: both reviewers of an original are told its scope (a confirmation stays targeted)
+    ...(leg === 'primary' && kind === 'original' && facts.controls ? [
+      'In the same rule_rows array as any quality rows, include exactly one {subject_id, outcome, evidence} per security control below. These are separate from security_rows. Use each effective ID verbatim (PASS or FAIL, never NOT_APPLICABLE). For each dropped ID verify its cited facts (NOT_APPLICABLE with a cited path in evidence, or FAIL to dispute). Inspect the actual implementation and tests. Candidate proof results are evidence only. Keep each row concise and specific, cover every ID.',
+      JSON.stringify(facts.controls),
+    ] : []),
     // ASTF-167 (BRD 13): the quality rows the engine requires of an original primary (engine-quality.mjs), spelled exactly
     ...(leg === 'primary' && kind === 'original' && facts.quality_rows ? [QUALITY_BRIEF] : []),
     // ASTF-166 (BRD 10): the post-BUILD adversarial examination, by the independent primary reviewer on the built candidate
@@ -1937,7 +1962,8 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const released = unit && kind === 'original' ? unitRemedy(S, unit, (S?.unit_reviews?.[unit]?.chain ?? []).findLast((r) => ['original', 'confirmation'].includes(r.kind))?.review_execution) : null; // the remedy this unit review releases
   const rcaSrc = genRca ?? released?.rca ?? null;
   if (!unit) { const c = await challengeStep(J, ctx, t, S, facts); if (c) return c; } // before any review leg of this execution
-  if (!unit && S) facts = { ...facts, artifacts: reviewArtifacts(t, S) };
+  if (!unit && S) facts = { ...facts, artifacts: reviewArtifacts(t, S),
+    controls: kind === 'original' ? await reviewControls(t, S, facts.candidate_id) : undefined };
   const rcaNote = owedRemedies(S, { unit, kind, rca: rcaSrc });
   const soName = (i) => (i === 0 ? 'second' : `second-${i + 1}`);
   const soRoute = (r) => routeOf(S, r);
@@ -4255,6 +4281,37 @@ export async function recordOwnerDecision({ manifestPath, stateDir = DEFAULT_STA
   }, { hooks: deps.hooks });
 }
 
+// A correction is an explicit maintenance operation on a stopped wave. No new START,
+// dispatch or resume. A retry after interruption visits the same immutable destination.
+async function handoverWave(manifestPath, stateDir, from, reason) {
+  const refuse = (code, detail) => ({ code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, reason: detail } });
+  const p = defaultDeps().readManifest(manifestPath);
+  if (!p.ok || !/^sha256:[0-9a-f]{64}$/.test(from ?? '') || !reason?.trim())
+    return refuse('handover_refused', 'supply the bound wave, --from sha256:<runtime digest> and --reason <verified correction and evidence impact>');
+  const wave = p.manifest.wave_id, paths = journalPaths(stateDir, wave);
+  if (!existsSync(paths.file)) return refuse('handover_refused', 'no existing wave journal');
+  return withJournal(paths, wave, async J => {
+    if (J.doc.binding?.manifest_digest !== p.digest) return refuse('wave_plan_changed', 'the manifest differs from the bound wave');
+    if (!J.doc.wave_stop || Object.values(J.doc.ops).some(o => o.state !== 'recorded'))
+      return refuse('handover_busy', 'stop the wave and allow outstanding operations to settle on the original runtime');
+    const to = 'sha256:' + ownDigest(import.meta.url), changes = [];
+    // Validate every run before moving any. A partly moved wave stays stopped and this same command
+    // can finish it after interruption, even while ordinary execution correctly refuses mixed pins.
+    const tickets = p.manifest.tickets.filter(t => existsSync(t.worktree) && enginePaths(t.worktree, t.key));
+    for (const t of tickets) {
+      const held = supervisedRefusal({ repoRoot: t.worktree, ticket: t.key, runId: t.run_id, cmd: 'handover', env: {} });
+      if (held && (held.holder?.journal !== paths.file || held.holder?.wave_id !== wave)) return refuse(held.code, held.reason);
+    }
+    for (const check of tickets.length > 1 ? [true, false] : [false]) for (const t of tickets) {
+      const r = spawnSync(process.execPath, [RUN_ENGINE, 'handover', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id,
+        '--from', from, '--reason', reason, '--target', to, '--check', String(check)], { encoding: 'utf8', env: { ...process.env, [SUPERVISOR_ENV]: wave } });
+      if (r.status !== 0) return refuse('handover_failed', t.key + ': ' + (r.stderr || r.stdout || r.error?.message || r.signal));
+      if (!check) changes.push(JSON.parse(r.stdout));
+    }
+    return { code: 0, out: { schema: SUPERVISOR_SCHEMA, outcome: 'handed_over', wave_id: wave, wave_stop: J.doc.wave_stop, changes } };
+  });
+}
+
 /**
  * `jobsHost` (ASTF-218): the authority to touch the wave's LaunchAgents, given ONLY by the entrypoint block below (the real CLI) or by
  * a test that injects its own launchctl, home, platform and uid; never inferred from the dependencies.
@@ -4264,9 +4321,10 @@ export async function main(argv, deps = {}, { jobsHost = null } = {}) {
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) {
     const k = rest[i]?.startsWith('--') ? rest[i].slice(2) : null;
-    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !['wave', 'state-dir', 'write', 'ticket', 'format', 'decision'].includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
+    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !(cmd === 'handover' ? ['wave', 'state-dir', 'from', 'reason'] : ['wave', 'state-dir', 'write', 'ticket', 'format', 'decision']).includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
     flags[k] = rest[i + 1];
   }
+  if (cmd === 'handover' && flags.wave) return handoverWave(resolve(flags.wave), flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), flags.from, flags.reason);
   if (cmd === 'owner-decision' && flags.wave && flags.ticket && flags.decision) return recordOwnerDecision({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket, decision: flags.decision }, deps);
   if (cmd === 'tracker-done' && flags.wave && flags.ticket) return trackerDone({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket }, deps);
   if (!['run', 'status', 'tick', 'sweep', 'install', 'uninstall', 'stop'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true') || (flags.format !== undefined && (cmd !== 'status' || flags.format !== 'text')))

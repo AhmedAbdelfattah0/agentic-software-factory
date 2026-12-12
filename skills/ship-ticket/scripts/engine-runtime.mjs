@@ -430,14 +430,15 @@ export function pinnedEngine(argv, selfUrl, { warn = (m) => process.stderr.write
   const { cmd, repo, ticket, dag: dagFile } = argvContext(argv);
   const entry = (d) => pathToFileURL(join(d, 'scripts', 'run-engine.mjs')).href;
   if (!cmd || UNPINNED.has(cmd) || typeof repo !== 'string' || typeof ticket !== 'string') return null;
-  if (cmd === 'init') {
+  // An explicit, stopped-wave handover validates the old pin under lock from the proposed immutable copy.
+  if (cmd === 'init' || cmd === 'handover') {
     let pin;
     try {
       const self = skillDirOf(selfUrl);
       if (typeof dagFile === 'string') try { retainCatalog(resolve(repo), ticket, self, resolve(dagFile)); } catch { /* init refuses catalog_unavailable */ }
       pin = pinRuntime(resolve(repo), self, pinnedCommit(self) ?? skillCommit(join(self, 'scripts')), ownDigest(selfUrl));
     } catch (e) {
-      if (e?.code === 'runtime_source_changed') throw e;
+      if (cmd === 'handover' || e?.code === 'runtime_source_changed') throw e;
       return null; // not a repository, unwritable store: this engine's own init reports it (its pin checks the same digest)
     }
     const dir = join(pin.dir, SKILL_NAME);

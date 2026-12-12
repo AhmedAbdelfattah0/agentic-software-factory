@@ -184,7 +184,7 @@ async function runSpec(E, runner, spec, env) {
   if (!(await retireRunner(E.S, a, E.alive, result, () => E.verifyBinding()))) { a.status = 'unknown'; await E.commit(); return 'unrun'; }
   a.envelope = { exitCode: result.exitCode, timedOut: result.timedOut };
   await E.commit();
-  return specResults([spec], [{ format: runner.format, stdout: result.stdout ?? '', truncated: result.truncated === true || result.timedOut === true, args: command.args }])[0].status;
+  return specResults([spec], [{ cmd: command.cmd, format: runner.format, stdout: result.stdout ?? '', truncated: result.truncated === true || result.timedOut === true, args: command.args }])[0].status;
 }
 
 /**

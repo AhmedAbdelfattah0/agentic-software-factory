@@ -213,8 +213,12 @@ const soleOption = (a) => SOLE_OPTIONS.includes(a) || SOLE_VALUED.test(a);
  * (`--import=`, `--require=`, `-r=`, `--loader=`, another reporter, any unknown flag or a bare
  * `--flag value` attributes nothing: fail closed).
  */
-export function soleFile(args) {
+export function soleFile(args, cmd) {
   if (!Array.isArray(args)) return null;
+  // A native env invocation selecting an isolated database still runs one Node test file.
+  // Never strip general env assignments (PATH, NODE_OPTIONS, loaders) or another launcher.
+  if (cmd === 'env' && typeof args[0] === 'string' && /^DB_CONTAINER=[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(args[0])
+      && args[1] === 'node' && args[2] === '--test') args = args.slice(2);
   if (!args.every((a) => typeof a !== 'string' || !a.startsWith('-') || soleOption(a))) return null;
   const pos = args.filter((a) => typeof a !== 'string' || !a.startsWith('-'));
   if (pos.length !== 1 || typeof pos[0] !== 'string') return null;
@@ -236,7 +240,7 @@ export function specStatus(spec, parsed, run = {}) {
   if (!parsed || parsed.supported !== true || !Array.isArray(parsed.results)) return 'unparsed';
   const { hit, load } = findSpec(spec, parsed.results);
   if (!hit) return load ? 'fail' : 'missing';
-  const unattributed = hit.status === 'pass' && !hit.file && soleFile(run?.args) !== relPath(spec.file);
+  const unattributed = hit.status === 'pass' && !hit.file && soleFile(run?.args, run?.cmd) !== relPath(spec.file);
   if (unattributed) return 'missing';
   return ['pass', 'fail', 'skip'].includes(hit.status) ? hit.status : 'unparsed';
 }
