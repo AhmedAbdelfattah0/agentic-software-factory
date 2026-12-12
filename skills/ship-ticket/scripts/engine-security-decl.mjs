@@ -71,12 +71,16 @@ export function reconsiderClassification({ S, P }) {
   const a = S.attempts.at(-1);
   const request = p?.kind === 'unclassified' && securityRequest(S);
   const specs = !p && S.deviations?.at(-1)?.id.startsWith('sec-spec-') && S.deviations.at(-1);
-  const d = specs || (request?.blocked && S.deviations.find(x => x.id === request.deviation));
-  if (!d || (specs ? d.bound?.seq !== S.seq : !p.candidate_id || p.candidate_id !== d.candidate_id)) return false;
+  const last = S.deviations?.at(-1);
+  const omission = !p && last?.id.startsWith('sec-declare-') && last.bound?.candidate &&
+    last.bound.candidate === S.security?.reassessed?.candidate_id && openOmissions(S).find(o =>
+      last.seq > o.seq && last.id === `sec-declare-${last.node}-${h(o.paths)}` && !coveredOmission(S, o));
+  const d = specs || (omission && last) || (request?.blocked && S.deviations.find(x => x.id === request.deviation));
+  if (!d || (!omission && (specs ? d.bound?.seq !== S.seq : !p.candidate_id || p.candidate_id !== d.candidate_id))) return false;
   const item = S.repairs.find(r => r.id === d.work);
   if (item?.state !== 'done' || item.deviation !== d.id ||
       a?.kind !== 'repair' || a.node !== item.id || a.status !== 'exited' || !a.quiesced ||
-      !S.events.some(e => e.type === 'DISPATCH' && e.seq === (specs ? d.bound.seq : p.seq) && e.attempt_id === a.attempt_id && e.node === a.node)) return false;
+      !S.events.some(e => e.type === 'DISPATCH' && e.seq === (specs || omission ? d.bound.seq : p.seq) && e.attempt_id === a.attempt_id && e.node === a.node)) return false;
   if (!/^att-[a-zA-Z0-9-]+$/.test(a.attempt_id) || a.out_file !== join(P.attempts, a.attempt_id + '.out') ||
       a.envelope_file !== join(P.attempts, a.attempt_id + '.envelope.json')) return false;
   // Legacy envelopes bind the output path, not its digest. The launcher writes stdout immediately before
@@ -97,7 +101,7 @@ export function reconsiderClassification({ S, P }) {
   recordDeclaration(trial, a, item, out);
   if (!trial.events.length) return false;
   const added = trial.security.declarations.at(-1);
-  if (specs ? !added.controls.length : !added.classifications.some(c => p.signals.includes(c.signal_id)) && !added.surfaces.some(s => p.paths.includes(s.path))) return false;
+  if (omission ? !added.surfaces.some(s => omission.paths.includes(s.path)) : specs ? !added.controls.length : !added.classifications.some(c => p.signals.includes(c.signal_id)) && !added.surfaces.some(s => p.paths.includes(s.path))) return false;
   S.security = trial.security;
   S.seq = trial.seq;
   S.events.push(...trial.events);
@@ -480,5 +484,5 @@ function omissionRequest(S, ask) {
   return ask(r.seq, `a declared boundary at ${o.paths.join(', ')} (review ${o.review_execution})`, `sec-declare-${node}-${h(o.paths)}`, { node, reason: `review ${o.review_execution} found undeclared boundary path(s) ${o.paths.join(', ')}: the builder declares the surface so its controls are added`,
     brief_text: [`NODE=sec-declare-${node}`, '# ship-ticket security declaration',
       `An independent reviewer found trust boundaries nobody declared at: ${JSON.stringify(o.paths)}.`,
-      'Declare each as a surface (boundary_id, kind, path, principals) in your ship-ticket-report under "security": { "surfaces": [...] }; its controls are then added, implemented and proven. Do not change unrelated code.', ''].join('\n') });
+      'Declare each as a surface (boundary_id, kind, path, principals) in your ship-ticket-report under "security": { "surfaces": [...] }; its controls are then added, implemented and proven. Only include surfaces under security. Do not report status or control outcomes. Do not change unrelated code.', ''].join('\n') });
 }

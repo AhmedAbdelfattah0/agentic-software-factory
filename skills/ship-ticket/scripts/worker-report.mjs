@@ -75,6 +75,16 @@ export function parseWorkerReport(text, opts = {}) {
   try { report = JSON.parse(blocks[blocks.length - 1][1]); } catch (e) { return { status: 'unstructured', failure: 'invalid JSON: ' + e.message }; }
   if (!report || typeof report !== 'object' || Array.isArray(report)) return { status: 'unstructured', failure: 'report is not an object' };
   const keys = Object.keys(report);
+  // Free-text status cannot attest to a check or control. Extract only the
+  // validated surfaces from a dedicated, otherwise empty declaration.
+  if (opts?.securityDeclaration === true && exactKeys(report, [...REPORT_KEYS, 'security']) &&
+      REPORT_KEYS.every(k => Array.isArray(report[k]) && !report[k].length) && obj(report.security) &&
+      exactKeys(report.security, ['surfaces'], ['status', 'controls_status']) &&
+      ['status', 'controls_status'].some(k => k in report.security) &&
+      ['status', 'controls_status'].every(k => !(k in report.security) || str(report.security[k]))) {
+    const security = { surfaces: report.security.surfaces };
+    if (!securityProblem(security)) return { status: 'declaration', security };
+  }
   // A dedicated security task can return the declaration alone. This never satisfies a worker report.
   if (opts?.securityDeclaration === true && keys.length === 1 && keys[0] === 'security' && !securityProblem(report.security))
     return { status: 'declaration', security: report.security };
