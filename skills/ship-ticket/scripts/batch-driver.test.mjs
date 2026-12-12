@@ -184,21 +184,23 @@ test('ASTF-153 retirement: no multi-ticket stack, no queue file as an execution 
     assert.ok(!/waiting-sibling stack/i.test(s) && !/Batch siblings that are still waiting/.test(s), `${p}: no waiting-sibling stack`);
     assert.ok(!/ai-skills\/ship-ticket\/sprints/.test(s), `${p}: no queue file path`);
     assert.ok(!/(?<!no )\bqueue (file|header|row)\b/i.test(s), `${p}: no queue file, header or row`);
-    assert.ok(!/one branch, one final commit and one PR\.? ?(The only|with these additions)/.test(s), `${p}: one task, one branch, one commit, one PR, no exception`);
+    assert.ok(!/one branch, one final commit and one PR\.? ?(The only|with these additions)/.test(s), `${p}: one task, one branch and one PR, without prescribing history`);
   }
   const ship = text(join(ROOT, 'references', 'ship.md'));
-  assert.match(ship, /supervisor creates this one commit itself/, 'the SHIP commit is the supervisor\'s');
+  assert.match(ship, /supervisor creates the\s+commit only for a SHIP_READY the Engine itself accepted/, 'the SHIP commit is the supervisor\'s');
   assert.match(ship, /Supported delivery boundary/);
   assert.match(text(join(ROOT, 'references', 'sprint.md')), /supervisor\.mjs status --wave/, 'the operator view is the journal\'s');
 });
 
-test('ASTF-153: the supervisor and the publication ops write no queue and no second record; the only commit is the one candidate-bound SHIP commit', () => {
+test('ASTF-153: the supervisor and the publication ops write no queue and no second record; the supervisor appends at most one candidate-bound SHIP commit', () => {
   const sup = readFileSync(join(HERE, 'supervisor.mjs'), 'utf8').split('\n').filter((l) => !/^\s*(\*|\/\*|\/\/)/.test(l)).join('\n');
   assert.ok(!/sprints['"/]/.test(sup) && !/queue\.md|\.queue/.test(sup), 'no queue store');
   const pub = readFileSync(join(HERE, 'publish-ops.mjs'), 'utf8').split('\n').filter((l) => !/^\s*(\*|\/\*|\/\/)/.test(l)).join('\n');
   for (const bad of ['--amend', "'--hard'", "'stash'", "'rebase'", "'checkout'", "'--no-verify'"]) assert.ok(!pub.includes(bad), `publish-ops never uses ${bad}`);
   assert.equal((pub.match(/'commit-tree'/g) ?? []).length, 1, 'exactly one commit is made, with plumbing');
   assert.ok(!/\['commit', '-/.test(pub), 'no `git commit` (no hook can run or change the content)');
-  assert.ok(/'update-ref'[^\n]*oid, shipParent\(s\)/.test(pub), 'the branch moves only by a compare-and-swap against the SHIP parent');
+  assert.match(pub, /'merge-base', '--is-ancestor', parent, head/, 'ticket history must descend from the recorded SHIP parent');
+  assert.match(pub, /'commit-tree'[^\n]*'-p', h\.head,/, 'the new commit extends the checked ticket head');
+  assert.match(pub, /'update-ref'[^\n]*oid, h\.head\]/, 'the branch moves only by a compare-and-swap against that same head');
   assert.ok(/const shipParent = \(s\) => s\.parent \?\? s\.merge_base;/.test(pub), 'ASTF-135: the SHIP parent is the merge base, or the checked generation head');
 });
