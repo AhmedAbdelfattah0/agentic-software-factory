@@ -161,8 +161,8 @@ Dispatch goes through the host's normal permission flow: a permission prompt is 
 owner's approval, a refusal is reported with its class and the degradation policy
 below applies, and the relay's out-dir writes are disclosed next to the approval
 request. The `native_session` carrier kind is unsupported for PLAN on a host without
-a defined evidence writer (the verifier code stays; nothing is deleted). At PLAN start, inside
-the actual native Plan Mode context, run the PLAN carrier probe
+a defined evidence writer (the verifier code stays; nothing is deleted). At PLAN start, under
+the active host restrictions ([plan.md](plan.md)), run the PLAN carrier probe
 (`brief.mjs debate-probe`, [codex-cli.md](codex-cli.md) "PLAN carrier probe") and
 record its five separate capabilities in the plan header
 `codex_route: {dispatch, fresh_result, resume, cancellation, coverage}`, each pass
@@ -374,7 +374,7 @@ because the relay result does not record HEAD. It prints `outcome`, `debate_qual
 `carrier`, `diversity` (PLAN-side evidence, same_provider or cross_provider from
 `provider:model`; the separate gateReview diversity field, item G, was withdrawn
 by owner decision D-15 as optional telemetry outside closure), `attestation_sha256`
-and `run_log_metrics`. A refusal is fixed inside Plan Mode. Because the RUN-STATE body is outside the
+and `run_log_metrics`. Fix refusals under the same planning restrictions. Because the RUN-STATE body is outside the
 digest, the attestation hash is not restated to the owner: the Factory reads `attestation_sha256` from this output and records it at START as `debate_attestation_sha256`, and `start-check` re-verifies it. The `debate-dispositions-v1:` line is part of the approved plan text (Appendix 7), so the owner approves exactly the bytes the checker reads. A debate_policy 2 narrative may hold only single-line HTML comments: every `<!--` outside the RUN-STATE body must close with `-->` on the same line (`debate_narrative_hidden_markup`), so no comment can hide another line; the mandated `<!-- security-plan: ... -->` line is single-line. Residual: other ways to hide text in a rendered Markdown view (collapsed HTML, styling) are not scanned; the debate-dispositions line and the scope block carried in the plan text itself, and the host's native presentation, are the control. Named vectors include collapsed HTML (`<details>`), `<div hidden>`, `<style>`, and a pure-Markdown multi-line link-reference title (`[x]: /u '` … `'`) that can hide a column-1 line in a rendered view. Present
 outstanding choices through the normal native approval; unresolved product,
 security or scope decisions must be explicit in that request. Never invent
@@ -414,7 +414,7 @@ unstructured provider payload). Host-trust residual, the same property as
 whose START `approved_at` is backdated before `DEBATE_POLICY_CUTOFF` passes as
 legacy, because the host writes `approved_at`; no new mechanism closes that. For policy 2, `start-check` and Engine `init` use the same retained evidence. Engine `init` also checks the DAG for sensitivity even if the narrative says low risk.
 
-Remain in native Plan Mode throughout. Per-round measurements live in the
+If native Plan Mode is active, remain there throughout. Per-round measurements live in the
 attestation, never in logger writes during Plan Mode
 ([observability.md](observability.md)). Progress messages and counterpart
 completion continue automatically to the next exchange or the single approval

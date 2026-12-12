@@ -238,7 +238,7 @@ classification's facts, reason or evidence (the reassess output lists only the i
 keeping them for review is the orchestrator's responsibility. An approved surface counts only at exactly the signal's path. Input `surfaces` are
 not stored: every later `gate reassess` call must supply them again, or the signal
 reopens (it fails closed). A surface outside the Design Contract is a REAPPROVAL basis
-(re-approval re-enters Plan Mode and presents the revised plan with `ExitPlanMode`).
+(for a necessary technical path, record the deviation and reassess as below).
 
 **A signal is not a surface (ASTF-199, BRD 4.2, 14.2-14.4).** A path or line match asks
 for an investigation. A test, or a helper nothing registers, under a route-like folder is
@@ -504,7 +504,7 @@ under `controls`), then a deviation carrying `controls` (an addendum applied by 
 `SECURITY_ADDENDUM`, accepted only for pairs the reassessment of the current candidate owes: `addendum_not_owed`) with the
 implementation brief; an open omission no declared surface covers gets corrective work that declares the boundary. The addendum's RED runs before the implementation, then reassess, proof and review. The same
 request after a reassessment that saw its work is no progress: the ticket parks with the evidence
-(`security_no_progress`). A declared surface outside the Design Contract is still a REAPPROVAL basis, the owner's.
+(`security_no_progress`). A declared surface outside the Design Contract follows the same `REAPPROVAL` path rule above.
 
 ### 7b. Mandatory checks beyond the control pairs (ASTF-165)
 

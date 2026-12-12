@@ -66,11 +66,11 @@ Finish these checks before announcing REVIEW or appending its start event:
   `deviation`, never as material. Only a change of the approved business objective is
   **WAIT_FOR_USER** and re-approval through `ExitPlanMode`. An engine-mode contract always needs `--dag` (`dag_required`),
   also after a failed engine init; a manual-mode contract (retired for new plans, still
-  verified on an older run) refuses `--dag` and any engine evidence of the run. A contract or mode change is a plan change: re-approval through `ExitPlanMode`.
-  Exit 2 or 3 is never a pass. When the plan text itself must change (a missing,
-  ambiguous, noncanonical or invalid contract block), the remedy is re-approval
-  through `ExitPlanMode`, since an edited plan changes the digest and gives
-  `approval_mismatch`; fix and rerun only a wrong flag, path or git state.
+  verified on an older run) refuses `--dag` and any engine evidence of the run. Never edit the bound contract or switch execution mode to pass the check.
+  Exit 2 or 3 is never a pass. Correct wrong flags, paths or git state and
+  rerun. For an invalid binding (a missing, ambiguous, noncanonical or invalid
+  contract block), follow Resume in the spine. Editing the approved text causes
+  `approval_mismatch`.
   Exit 0 proves only the path set, not the behaviour inside a planned file;
 - the Integration Contract digest, generated outputs, provider conformance and
   consumer conformance pass when a producer/consumer seam changed;
@@ -517,7 +517,9 @@ Give every finding one disposition:
 | `reject — factually wrong` | its premise is false | cited code or ticket fact |
 | `reject — out of scope` | real but excluded from this ticket | approved exclusion; a residual within the plan's recorded ship threshold plus the follow-up tracker item opened for it; a pre-existing problem unrelated to the objective that safe delivery does not need fixed (BRD 13.12, 14.6) plus the follow-up tracker item opened for it; or the user's same-run answer: queued as its own ticket in this run, or explicitly deferred (a gap the user folds in becomes `fix`) |
 | `not applicable` | a rule does not fire | named rule ID and applicability evidence |
-| `human waiver` | an `[NN]` invariant would bend | `WAIT_FOR_USER`; never self-approve; not a gate disposition (the gate refuses it) |
+
+For a violated `[NN]` invariant, repair the violation and verify it. If no safe
+correction is possible, block only that ticket. No one can waive the invariant.
 
 The gate accepts only these actions (a `human waiver` is never taken from a reconciliation
 record), requires non-blank `evidence` on every row except `fix` (which needs the finding's
@@ -786,8 +788,8 @@ dispatched is live (a line that appears while a worker or runner could run is ne
   continue immediately to SHIP.
 - Confirmation PASS → continue immediately to SHIP.
 - Unusable required reviewer → `WAIT_FOR_USER` with the single capability needed.
-- Contract expansion or a needed explicit `[NN]` waiver → `WAIT_FOR_USER`, as in
-  the spine; never treat waiting for that decision as permission to mutate.
+- Necessary technical expansion → record the deviation and reverify the
+  combined candidate. Only a changed business objective needs owner approval.
 - Failed confirmation, overflow or a non-waivable unresolved defect →
   `FAIL`; preserve the branch and report exactly what remains.
 

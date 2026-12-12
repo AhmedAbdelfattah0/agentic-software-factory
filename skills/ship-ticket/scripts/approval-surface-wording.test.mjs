@@ -67,3 +67,20 @@ test('approval_surface is documented as optional, recorded only, never evidence,
   assert.ok(plan.includes('Known accepted residual: an agent-written START, an auto-approving hook, or a local request to an approval UI endpoint'));
   assert.ok(flat('references/ship.md').includes('OPTIONAL audit field') && flat('SKILL.md').includes('is an OPTIONAL audit field'));
 });
+
+test('ASTF-216/217: planning proceeds read-only without a client switch, implementation still needs the qualified handoff', () => {
+  const skill = flat('SKILL.md'), plan = flat('references/plan.md');
+  const codex = plan.slice(plan.indexOf('### Codex'), plan.indexOf('### Claude'));
+  assert.match(codex, /Default mode.*continue read-only research.*required debate/);
+  assert.match(codex, /qualified native approval/);
+  assert.ok(codex.includes('begin BUILD only after the host leaves Plan Mode'));
+  assert.doesNotMatch(skill + plan, /stop before PLAN research|must request the client's `\/plan`|unless the owner approved an exception/);
+});
+
+test('ASTF-216/217: the Factory owns technical corrections and never offers a mandatory waiver', () => {
+  const skill = flat('SKILL.md'), review = flat('references/review.md');
+  assert.match(skill.slice(skill.indexOf('## Rules and deviations'), skill.indexOf('## Bounded repair')), /code-quality.*Deviation Protocol.*Factory.*mandatory checks/);
+  assert.match(skill, /\*\*\[NN\]\*\* \| none/);
+  assert.match(review, /repair the violation.*block only that ticket/);
+  assert.doesNotMatch(skill + review, /user waiver|\[NN\].{0,3}waiver|\| `human waiver` \||Changed scope, Design Contract or approved plan: return to human approval/);
+});

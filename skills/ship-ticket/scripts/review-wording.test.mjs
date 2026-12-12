@@ -202,7 +202,7 @@ test('RC-1 release and stop rules are pinned where they are executed: ship.md bl
   assert.ok(flat(ref('plan.md')).includes('`failed` (it ran and did not pass)'));
   assert.ok(stops.includes('an applicable security check in plan section 3b whose status is still anything other than `verified` or `not applicable` at release'));
   // ASTF-133 (BRD 7.4): the unverified row is an unresolved blocker of this ticket, never a security exception awaiting acceptance
-  const exceptions = stops.slice(stops.indexOf('**security or assurance exceptions:**'), stops.indexOf('**engine and gate safety refusals:**'));
+  const exceptions = stops.slice(stops.indexOf('**security or assurance blockers:**'), stops.indexOf('**engine and gate safety refusals:**'));
   const blockers = stops.slice(stops.indexOf('**unresolved blockers after bounded recovery:**'), stops.indexOf('**explicit owner authority:**'));
   assert.ok(exceptions.length > 0 && !exceptions.includes('section 3b') && blockers.includes('section 3b'), 'the 3b row sits under unresolved blockers');
   assert.ok(!stops.includes('a degraded harness at SHIP'));
@@ -216,13 +216,15 @@ test('S3c: no manual-flow fallback stop exists (ASTF-182), and a Factory defect 
   const flat = (text) => text.replace(/\s+/g, ' ');
   const skill = flat(load(fileURLToPath(new URL('../SKILL.md', import.meta.url))));
   const stops = skill.slice(skill.indexOf('## When execution may yield'), skill.indexOf('Use **FAIL** for:'));
-  const assurance = stops.slice(stops.indexOf('- **security or assurance exceptions:**'), stops.indexOf('- **engine and gate safety refusals:**'));
+  const assurance = stops.slice(stops.indexOf('- **security or assurance blockers:**'), stops.indexOf('- **engine and gate safety refusals:**'));
   const resume = skill.slice(skill.indexOf('## Resume'), skill.indexOf('## Scope boundary'));
   assert.ok(assurance.length > 300 && resume.length > 500, 'the stop category and Resume sections were found');
   assert.ok(!assurance.includes('manual flow'));
-  // ASTF-171: a Factory defect never goes to Plan Mode; a plan `init` refuses is still the owner's changed plan.
+  // ASTF-171: a Factory defect never goes to Plan Mode; a technical init refusal must preserve authorization.
   assert.ok(resume.includes('A Factory defect (the Factory\'s own code fails) is never a plan change and never goes to Plan Mode or the owner for approval.'));
-  assert.ok(resume.includes('it is a changed plan, the bullet above, and derived sections are never auto-approved. After `init`, any narrative change needs a new approved START/run.'));
+  assert.ok(resume.includes('Only a changed business objective returns the affected ticket to human approval.'));
+  assert.ok(resume.includes('Preserve the approved plan, START and DAG.') && resume.includes('Never auto-approve changed bytes.'));
+  assert.ok(resume.includes('Never execute against a mismatched digest.'));
   assert.ok(!resume.includes('fails the Factory\'s own prerequisites'));
 });
 

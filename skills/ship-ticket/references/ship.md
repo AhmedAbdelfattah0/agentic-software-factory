@@ -86,16 +86,16 @@ concurrently, then join once:
   recorded technical deviation (from engine state: id, actor, paths, corrective work, reason;
   the scope record lists its paths as class `deviation`, ASTF-133).
   Use the run's base as `--base` and, on an engine run, the bound DAG as `--dag`.
-  The scope is the approved fenced `scope-contract` block; a contract or mode
-  change is a plan change, re-approved through `ExitPlanMode`, never an edit at
-  SHIP. The check reads the block from the approved plan the START digest binds; no second hash and no saved quote is
+  Keep the approved fenced `scope-contract` block and mode intact.
+  The check reads the block from the approved plan the START digest binds; no second hash and no saved quote is
   restated. The check does not prove what the
   owner saw or authorize execution: native ExitPlanMode approval given on a qualified
   approval surface remains mandatory, and without it SHIP reports `scope approval NOT verified: the approval was not a native ExitPlanMode approval on a qualified approval surface; do not build`.
-  At SHIP, exit 1 is **WAIT_FOR_USER** (a material path is neither planned nor a recorded
-  deviation: a path the objective needs is recorded with `deviate`, which invalidates the review
-  (the deviation authorizes one fresh original review of the combined candidate); anything else is business scope and needs
-  re-approval); exit 2 or 3 means fix the input and rerun, and never commit
+  At SHIP, exit 1 blocks publication. For a path the objective needs, record a
+  deviation with `deviate`, rerun affected proof and obtain a fresh independent
+  review of the combined candidate. Only a changed business objective needs
+  `WAIT_FOR_USER` for re-approval. For exit 2 or 3, correct the input under
+  the Resume rules and rerun. Never commit
   meanwhile. A refusal leaves any earlier record in place by design; it is never
   read as evidence.
   **Exit 0 is never a commit or freeze permission.** It proves the path set

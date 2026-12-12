@@ -20,24 +20,17 @@ Plan Mode.
 
 ### Codex
 
-Read the host-provided collaboration mode. If it is Plan, stay there throughout
-research and the cross-model debate. If interactive Codex is in Default mode,
-use an exposed native mode-transition tool if one exists. Otherwise stop before
-PLAN research with `WAIT_FOR_USER` and one concrete instruction: “Run `/plan` in
-this conversation, then resume this ticket.” Preserve completed UNDERSTAND work;
-do not create the pending plan artifact as a substitute for entering the mode.
-This is a host-control handoff, not plan approval. Do not run `/plan` in a shell,
-invent `EnterPlanMode`, or claim that prose, a task checklist, or a read-only
-subprocess changes the parent session's mode.
+Read the host-provided collaboration mode. In Plan, stay there through
+research and debate. In Default mode, use a native transition if available.
+Without one, continue read-only research, classification and required debate
+under the actual host permissions. Preserve the same limits on writes and
+the same carrier checks. Never simulate a mode change or run `/plan` in a shell.
+If the client actually requires a switch for a remaining step such as qualified
+native approval, preserve completed work and request only that switch when
+needed. Default mode alone does not make a session headless.
 
-The [Codex CLI documentation](https://developers.openai.com/codex/cli/slash-commands)
-documents `/plan` as a client command that is unavailable while a turn is running.
-For a fresh CLI run, users can submit `/plan Use $ship-ticket for <TICKET>`.
-For another Codex client, use its actual Plan control and verify the host's mode
-instructions; do not assume a keyboard shortcut or an agent-callable API exists.
-
-Present the reconciled plan using the output format prescribed by Codex's active
-Plan Mode instructions (including `<proposed_plan>` when required), so the client
+Present the reconciled plan using the output format prescribed by the active
+Codex client (including `<proposed_plan>` when required), so the client
 can offer its native implementation handoff. Human approval is consumed once,
 but approval does not override host mode restrictions: begin BUILD only after the
 host leaves Plan Mode. If the user approved while the host still reports Plan,
@@ -106,10 +99,10 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
    plan edit is needed. Its state is `waiting` until the dependency holds
    for its `dep_mode` (merged into the required base, with its branch brought onto
    it by the supervisor; SHIP_READY or an unmerged SHIPPED never satisfies it), then it runs automatically with the approved plan as is: `waiting` is an
-   execution state, not an approval state. If, after the dependency merges, the
-   approved plan can no longer be executed as written (a material change to
-   requirements, scope, contract or security), the ticket returns to the owner
-   for reapproval of the changed plan. A ticket whose plan genuinely cannot be
+   execution state, not an approval state. After a dependency merges,
+   record and verify necessary technical changes to the contract or controls as
+   deviations. Only a changed business objective needs renewed owner approval.
+   A ticket whose plan genuinely cannot be
    written before its dependency exists is not plannable in the batch and needs
    its own plan approval later. Never start BUILD on a ticket whose plan was not
    in an approved `ExitPlanMode`.
@@ -151,7 +144,7 @@ presented run `scripts/wave.mjs one --ticket <KEY> --run-id <id> --repo <worktre
 the plan narrative, so the one approval binds the manifest exactly as for a batch; the run id is chosen now and START uses it.
 See [sprint.md](sprint.md) for a sprint or an explicit ticket list; the batch runs through the same supervisor as one ticket.
 
-Remain in Plan Mode while drafting and throughout the host/counterpart debate.
+When in Plan Mode, remain there while drafting and throughout the host/counterpart debate.
 Reconcile its result there. For a policy-2 plan with an execution DAG, run
 `scripts/run-engine.mjs preflight --repo <dir> --ticket <key> --dag <file> --plan <draft>`
 on the final draft. It runs init's plan checks with no START and no write. Fix
@@ -168,7 +161,7 @@ flow. Do not emit a separate approval message and end the turn before calling it
 The pending tool approval is the PLAN phase's `WAIT_FOR_USER` state.
 
 Approval is edge-triggered and consumed once. An approved `ExitPlanMode` result
-immediately authorizes the already presented plan: close PLAN telemetry, create
+immediately authorizes the already presented plan once the host permits implementation: close PLAN telemetry, create
 the branch, persist the approved plan and continue BUILD. Do not report that the
 plan is approved and then request “go”, “continue”, “confirm”, or any equivalent
 second signal. For the headless fallback, one explicit user approval of the
@@ -766,8 +759,8 @@ approved file, the RUN-STATE body included:
 - no control character other than TAB and line ends, no lone CR and no BOM
   anywhere; CRLF line ends are accepted;
 - a plan with the earlier bare `scope-contract:` line, or with no block, is
-  refused (`scope_contract_missing`) and needs a new plan version re-approved
-  through `ExitPlanMode`; it is never converted silently.
+  refused (`scope_contract_missing`). Fix the draft before approval. After START
+  use the spine's Resume rules. Never convert the approved block silently.
 
 Every entry is a repository path with no trailing slash that covers itself and
 everything below it. `planned` is the DAG write set (globs as the
