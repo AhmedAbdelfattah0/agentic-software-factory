@@ -1543,3 +1543,18 @@ test('ASTF-208 failed classification can resume with worker role clarified, inde
   assert.match(next.brief_text, /review needed/);
   assert.equal(S.security.pending.kind, 'unclassified');
 });
+
+test('ASTF-208 resumed spec author receives prior failure without assuming implementation duties', async () => {
+  const { securityRequest } = await import('./engine-security-decl.mjs');
+  const S = { authority_model: 2, config: { securityPolicy: 2, controlCoverage: [{ node: 'api' }] },
+    nodes: { api: { writes: ['spec'] }, impl: { writes: ['src'] } }, repairs: [], deviations: [],
+    security: { pending: { kind: 'add_controls', delta_pairs: ['admin:VAPT-API-01'], boundary_paths: { admin: 'src/admin.ts' }, seq: 2 } } };
+  S.deviations.push({ id: securityRequest(S).id, node: 'api', work: 'failed-specs', seq: 3 });
+  S.repairs.push({ id: 'failed-specs', state: 'failed', unsuccessful: true, reason: 'candidate assertion' });
+  S.events = [{ type: 'DISPATCH', node: 'failed-specs', seq: 4 }, { type: 'RUNTIME_HANDOVER', seq: 5, reason: 'preserve assertions' }];
+  const req = securityRequest(S);
+  assert.deepEqual(req.replaces, ['failed-specs']);
+  assert.match(req.brief_text, /candidate assertion.*preserve assertions/);
+  assert.match(req.brief_text, /Record failing assertions/);
+  assert.match(req.brief_text, /Do NOT implement/);
+});
