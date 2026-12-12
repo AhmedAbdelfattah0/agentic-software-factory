@@ -1133,10 +1133,13 @@ test('ASTF-208 supervised: a runtime correction reopens only the failed proof wo
   ok(fx.cli('init', { dag: fx.dagFile }));
   const { until, parked, trail } = await supervise(t, fx);
   assert.ok(await until(() => fx.readState().deviations?.length), trail());
+  // A handover before the worker actually runs is not evidence of a change after failure.
+  fx.editState(S => { S.events.push({ type: 'RUNTIME_HANDOVER', seq: ++S.seq, reason: 'prior correction' }); });
   fx.behave({ unknown: { report: { blockers: ['runner unavailable'] } } });
   assert.ok(await until(() => parked() === 'deviation_work_failed', 10), trail());
   const before = fx.readState(), failure = before.proof_failures.at(-1);
   assert.equal(before.repairs.at(-1).state, 'failed');
+  assert.equal(before.deviations.length, 1);
   fx.editState(S => { S.events.push({ type: 'RUNTIME_HANDOVER', seq: ++S.seq, reason: 'restored runner access' }); });
   assert.ok(await until(() => fx.readState().deviations.length === 2, 5), trail());
   const pending = fx.readState(), next = pending.deviations.at(-1);

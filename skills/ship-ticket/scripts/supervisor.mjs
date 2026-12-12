@@ -3077,7 +3077,8 @@ async function stepTicket(J, ctx, t) {
     const failed = f && !f.superseded_by && !f.rerun && S.repairs?.findLast(r => r.kind === 'deviation' && r.state === 'failed'
       && r.deviation?.startsWith(`${f.id}-`) && !r.deviation_request);
     const dev = failed && S.deviations?.find(d => d.work === failed.id);
-    if (dev && hand?.seq > dev.seq && dev.candidate_id === f.candidate_id) {
+    const dispatch = dev && S.events?.findLast(e => e.type === 'DISPATCH' && e.node === failed.id);
+    if (dispatch && hand?.seq > dispatch.seq && dev.candidate_id === f.candidate_id) {
       const bytes = inputBytes(t, failed.promptFile);
       if (bytes && 'sha256:' + createHash('sha256').update(bytes).digest('hex') === failed.brief_digest) {
         const context = fenced(JSON.stringify({ blocker: boundedDiagnosis(failed.reason, t.worktree, 1500), correction: hand.reason }));
