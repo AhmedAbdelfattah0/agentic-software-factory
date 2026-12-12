@@ -1133,8 +1133,6 @@ function createCommit(s) {
   if (!h.ok || !h.on_branch || !h.delta.length || typeof s.message !== 'string' || !s.message.trim()) return null;
   const facts = { delta: h.delta.slice(0, 200) };
   const park = (code, reason) => ({ outcome: 'parked', code, reason, facts });
-  const gone = liveRefusal(s, h.head); // B59: the live run state still proves SHIP_READY for X (the same preconditions as the push)
-  if (gone) return gone;
   const badParent = parentRefusal(s); // ASTF-135: a merge-commit parent only with exactly the merge base's tree
   if (badParent) return { outcome: 'refused', code: 'publish_parent_unrecognized', reason: badParent };
   const candidate = () => { try { return baseCandidate(s.worktree, s.candidate_state, s.exclusions); } catch (e) { return { reason: e.message }; } };
@@ -1151,6 +1149,8 @@ function createCommit(s) {
     if (!existing?.candidate_id) return park('commit_tree_mismatch', 'could not verify the existing ticket tree');
     if (same(existing)) return null;
   }
+  const gone = liveRefusal(s, h.head); // B59: the live run state still proves SHIP_READY for X (the same preconditions as the push)
+  if (gone) return gone;
   const dir = mkdtempSync(join(tmpdir(), 'ship-index-'));
   try {
     const env = { ...CHILD_ENV(), GIT_INDEX_FILE: join(dir, 'index') };
