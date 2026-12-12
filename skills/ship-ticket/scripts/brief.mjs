@@ -1550,7 +1550,7 @@ export function buildBrief({ dag, nodeId, planText, planPath = 'plan.md', recon 
   section('Forbidden paths', [
     ...bullets(f.othersOwned.map((p) => `${code(displayPath(p))} (owned by another worker)`), 'none declared by name; every path outside Ownership is still forbidden'),
     '',
-    'Other workers are active in this checkout. Do not revert their work. If you need to edit a path outside your ownership, stop and report it in `needs_outside_ownership`.',
+    'Other workers are active in this checkout. Do not revert their work. If you need to edit a path outside your ownership, stop before editing it. In `needs_outside_ownership`, list one exact repository-relative path per entry, e.g. `["src/extra.txt"]`. Explain why in `blockers`.',
   ]);
   section('Dependencies and reads', [
     'Finished before you start:',

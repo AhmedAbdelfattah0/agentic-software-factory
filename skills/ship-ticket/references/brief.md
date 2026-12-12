@@ -44,7 +44,7 @@ ids, Notes, Worker rules (no commit, no branch switch, no contract change, no st
 The Report block is a fenced `ship-ticket-report` example with exactly the keys `tests`, `red_seen`,
 `blockers` and `needs_outside_ownership`; with `--t0` there is a fifth key `t0` (`{result, checks:[{name, result}]}`),
 and with `--test-kinds` a key `test_titles` (the titles of the tests added or changed, markers included).
-The format is the one in `references/execution-harness.md`.
+For an ownership request, put only exact repository-relative paths in `needs_outside_ownership`, one per entry. Explain the blocker in `blockers`. See `references/execution-harness.md`.
 
 ## Builder quality rules
 

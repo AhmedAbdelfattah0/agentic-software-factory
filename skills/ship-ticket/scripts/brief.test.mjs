@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildBrief, lintBrief, REQUIRED_SECTIONS, planDigest } from './brief.mjs';
 import { parseWorkerReport } from './worker-report.mjs';
+import { neededPaths } from './engine-deviation.mjs';
 import { planNarrativeDigest, workerBlockers } from './engine-dag.mjs';
 
 const CLI = fileURLToPath(new URL('./brief.mjs', import.meta.url));
@@ -341,6 +342,17 @@ test('ASTF-216: builders can correct technical assumptions within the objective 
   assert.match(plan, /Document and verify material technical deviations/);
   assert.match(plan, /integration contract changes to the orchestrator in `blockers`/);
   assert.match(sectionBody(text, 'Forbidden paths'), /needs_outside_ownership/);
+});
+
+test('ASTF-210: the ownership example produces an exact path the Engine can use', () => {
+  const text = build();
+  const rule = sectionBody(text, 'Forbidden paths');
+  const example = rule.match(/needs_outside_ownership.*?`(\[.*?\])`/);
+  assert.ok(example, 'show how to request an outside path separately from the explanation');
+  assert.match(rule, /explain why in `blockers`/i);
+  const request = JSON.parse(example[1]);
+  assert.equal(request.length, 1);
+  assert.deepEqual(neededPaths(request), request);
 });
 
 test('the generated report distinguishes a contract blocker from a nonblocking advisory', () => {
