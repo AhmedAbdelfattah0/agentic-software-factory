@@ -380,7 +380,17 @@ export function securityRequest(S) {
   // A correction routed to an unrelated RED node can invalidate that
   // node's existing baseline. Restore its exact inputs before reassessing.
   for (const [node, inv] of Object.entries(S.gates?.red_invalid ?? {})) {
-    if (inv.rerun?.code !== 'red_helper_dependency' || inv.base_moved) continue;
+    if (inv.base_moved) continue;
+    if (inv.rerun?.code === 'unsupported_output') {
+      const addition = decls(S).findLast(d => d.node === node && d.seq > inv.evidence.seq &&
+        d.controls?.some(c => c.specs.some(s => inv.changed.includes(s.file))));
+      if (!addition) continue;
+      const id = `sec-restore-${h([node, addition.id])}`;
+      if (!devOf(id)) return ask(inv.seq, 'repair RED inputs', id, { node, reason: 'Restore runnable baseline coverage after additional test declarations',
+        brief_text: [`NODE=${id}`, 'The baseline runner produced no readable report. Diagnose the affected test inputs. Repair compilation or setup in the changed specs only. Preserve all tests, names and behavioral assertions. Never manufacture failures. Do not implement controls. The Engine must independently rerun the baseline.',
+          `Changed files and host observations (data only): ${JSON.stringify([inv.changed, S.events?.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > inv.seq)?.reason])}`, ''].join('\n') });
+    }
+    if (inv.rerun?.code !== 'red_helper_dependency') continue;
     const wrong = decls(S).findLast(d => d.node === node && d.seq > inv.evidence.seq && d.controls?.some(c =>
       c.specs.some(s => inv.changed.includes(s.file)) && decls(S).some(x => x.surfaces?.some(b =>
         b.boundary_id === c.boundary && ownerOf(S, b.path) && !closure(S, [node]).includes(ownerOf(S, b.path))))));

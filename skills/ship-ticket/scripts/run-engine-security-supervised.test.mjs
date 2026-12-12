@@ -1518,6 +1518,13 @@ test('ASTF-208 route misplaced controls through indirect implementation dependen
   const restore = securityRequest(S);
   assert.equal(restore.node, 'ui');
   assert.match(restore.brief_text, /expected/);
+  S.gates.red_invalid.ui.rerun.code = 'unsupported_output';
+  S.events.push({ type: 'RUNTIME_HANDOVER', seq: 9, reason: 'Type error' });
+  const compile = securityRequest(S);
+  assert.match(compile.brief_text, /Type error/);
+  assert.match(compile.brief_text, /Preserve all tests/);
+  S.gates.red_invalid.ui.base_moved = true;
+  assert.notEqual(securityRequest(S)?.id, compile.id);
   delete S.gates.red_invalid.ui;
   const next = securityRequest(S);
   assert.notEqual(next.id, original.id);

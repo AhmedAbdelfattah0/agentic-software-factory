@@ -2961,7 +2961,7 @@ export function refusedRedAfterHandover(S, n) {
   // Let the existing repair run before asking RED to read those same broken inputs.
   if (S.repairs?.some(r => r.state === 'pending' && r.deviation?.startsWith('sec-restore-')
     && S.deviations?.some(d => d.work === r.id && d.id === r.deviation && n.facts.judgments.some(j => j.node === d.node)
-      && S.gates.red_invalid?.[d.node]?.rerun?.code === 'red_helper_dependency'))) return { drive: true };
+      && ['red_helper_dependency', 'unsupported_output'].includes(S.gates.red_invalid?.[d.node]?.rerun?.code)))) return { drive: true };
   const hand = S.events.findLast(e => e.type === 'RUNTIME_HANDOVER');
   if (!hand || S.events.some(e => e.seq > hand.seq && e.type === 'GATE' && e.gate === 'red' && !e.ok)) return null;
   for (const { node } of n.facts.judgments) {
