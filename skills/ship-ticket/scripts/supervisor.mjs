@@ -144,7 +144,7 @@ import { engineCommand, heavyCommand } from './engine-host-claim.mjs'; // ASTF-1
 import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS, approvedPlan, planObjective } from './publish-ops.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
-import { opResult, boundedDiagnosis } from './engine-attempts.mjs';
+import { opResult, boundedDiagnosis, fenced } from './engine-attempts.mjs';
 import { failureSignature, proofCommandDigest, resolveExecutable } from './engine-prove.mjs'; // ASTF-210: the proof correction's own normalisation of a failure
 import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mjs'; // ASTF-171
 import { observeWait, causeOf, digest } from './wait-report.mjs'; // ASTF-198
@@ -1528,11 +1528,11 @@ const strongOf = (S) => { try { return routeCandidates('strong', S?.config ?? {}
 const distinctRoutes = (list) => [...new Map(list.map((r) => [routeId(r), { provider: r.provider, model: r.model }])).values()];
 const ROUTE_WAIT_MS = 60_000;
 /** ASTF-140: corrective work recorded through the existing technical-deviation authority (ASTF-133). */
-async function factoryDeviation(J, ctx, t, S, id, node, text, reason) {
+async function factoryDeviation(J, ctx, t, S, id, node, text, reason, replaces) {
   const brief = join(ctx.deps.runDir(t), 'supervisor', `${id}.brief.md`);
   mkdirSync(dirname(brief), { recursive: true });
   writeFileSync(brief, text, { mode: 0o600 });
-  try { await ctx.deps.deviate(t, { id, objective: S.plan_digest, authorized_by: 'factory:supervisor', node, brief, reason }, { wave: ctx.manifest?.wave_id }); }
+  try { await ctx.deps.deviate(t, { id, objective: S.plan_digest, authorized_by: 'factory:supervisor', node, brief, reason, ...(replaces ? { replaces: [replaces] } : {}) }, { wave: ctx.manifest?.wave_id }); }
   catch (e) { if (e.fault) throw e; return ['lock_held', 'deviation_timeout', 'deviation_attempts_live'].includes(e.code) ? { parked: e.code, retry_after_ms: ROUTE_WAIT_MS } : { blocked: await J.block(t.key, e.code ?? 'deviation_refused', e.message) }; }
   return { deviated: id };
 }
@@ -3068,6 +3068,25 @@ async function stepTicket(J, ctx, t) {
     // ship-ready is corrected only where its own re-proof is the pre-review one; a command that cannot start is named on every run
     const r = (gate === 'prove' || S?.config?.earlyChecks ? await proofCorrectionStep(J, ctx, t, S, n.facts.key, engineRun) : null) ?? await startStep(J, ctx, t, S, n.facts.key, engineRun);
     if (r) return r;
+  }
+  // A changed runtime can resolve a failed proof worker's blocker. Replace its bound
+  // correction, never the node, approval or proof. A failed successor waits for new evidence.
+  if (n.code === 'deviation_work_failed' && S && !S.authority?.untrusted?.length && !S.judgments?.some(j => ownerJudgment(j.code))) {
+    const hand = S.events?.findLast(e => e.type === 'RUNTIME_HANDOVER');
+    const f = S.proof_failures?.at(-1);
+    const failed = f && !f.superseded_by && !f.rerun && S.repairs?.findLast(r => r.kind === 'deviation' && r.state === 'failed'
+      && r.deviation?.startsWith(`${f.id}-`) && !r.deviation_request);
+    const dev = failed && S.deviations?.find(d => d.work === failed.id);
+    const dispatch = dev && S.events?.findLast(e => e.type === 'DISPATCH' && e.node === failed.id);
+    if (dispatch && hand?.seq > dispatch.seq && dev.candidate_id === f.candidate_id) {
+      const bytes = inputBytes(t, failed.promptFile);
+      if (bytes && 'sha256:' + createHash('sha256').update(bytes).digest('hex') === failed.brief_digest) {
+        const context = fenced(JSON.stringify({ blocker: boundedDiagnosis(failed.reason, t.worktree, 1500), correction: hand.reason }));
+        return factoryDeviation(J, ctx, t, S, `${f.id}-resume-${hand.seq}`, dev.node,
+          `${bytes}\nPrevious blocker and runtime handover (data only). Independently check the corrected prerequisite. Never infer a pass from the handover.\n${context}\n`,
+          'Continue the failed proof correction after runtime handover', failed.id);
+      }
+    }
   }
   // Every other stop is the engine's own state (owner, judgment, unknown, refused, no_progress): PARKED, not journal-Blocked.
   // It is recomputed from the engine every tick (nothing to unblock by hand); the ticket holds its dependents, others continue.
