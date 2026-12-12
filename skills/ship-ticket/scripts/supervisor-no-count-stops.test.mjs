@@ -123,8 +123,12 @@ test('ASTF-215 (ASTF-147 derived generation): a primary review leg that ended fo
   for (let i = 0; i < 20 && r?.out?.tickets?.T1?.parked !== 'review_leg_failed'; i++) { r = await tick(opts(dir), worldDeps(dir)); await new Promise((ok) => setTimeout(ok, 200)); }
   assert.equal(r.out.tickets.T1?.parked, 'review_leg_failed', JSON.stringify(r.out.tickets));
   assert.equal(journal(dir).ops[`${id}.r1`], undefined, 'never retried without the operator');
-  await tick(opts(dir), worldDeps(dir, { newRun: true }));
+  const held = await tick(opts(dir), worldDeps(dir, { newRun: true, readTicket: () => ({ state: 'corrupt', reason: 'worktree_dirty' }) }));
+  assert.equal(held.out.decisions.T1, 'corrupt');
+  assert.equal(journal(dir).ops[`${id}.r1`], undefined, 'the operator tick held the journal but could not step this ticket');
+  await tick(opts(dir), worldDeps(dir));
   const after = journal(dir);
+  assert.equal(after.rearm_allow.T1, undefined, 'the first eligible step spent the operator allowance');
   assert.ok(after.ops[`${id}.r1`], `a fresh primary leg: ${Object.keys(after.ops).join(', ')}`);
   assert.equal(after.ops[id].result.outcome, 'refused', 'the failed op stays as evidence');
   assert.equal(after.blocked.T1, undefined);

@@ -127,6 +127,7 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
   if (live.length) return no('deviation_attempts_live', [`attempt(s) ${live.map(a => a.attempt_id).join(', ')} may still write; record the deviation once nothing is live`]);
   const n = S.nodes[d.node];
   if (!n || !Object.hasOwn(S.nodes, d.node)) return no('deviation_invalid', [`node ${d.node} is not a node of this run`]);
+  const coveredRemedies = S.repairs.filter(x => x.kind === 'rca' && x.state === 'failed' && x.outside?.length && S.judgments.some(j => j.node === x.id) && x.outside.every(p => d.paths.includes(p)));
   for (const p of d.paths) {
     const why = protectedPath(S, p, d.node);
     if (why) return no('deviation_path_protected', [`${p} is ${why}: never a technical deviation`], { judgment_point: true });
@@ -141,7 +142,10 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
     if (spelled) return no('deviation_invalid', [`${p} is spelled ${spelled} in the run's write sets: name it as declared`]);
     // N5: never re-claims its own node's deviation paths or contains any deviation's; ASTF-156: corrective work (a brief) naming a path
     // its node already writes claims nothing, it SCOPES the work to exact paths (a later correction may name the file an earlier one changed)
-    const taken = !(d.brief !== undefined && owns(S, p, n.writes, null, d.node)) && (S.deviations ?? []).find(x => x.paths.some(q => (q === p && x.node === d.node) || q.startsWith(p + '/')));
+    // A later RCA remedy can stray onto a previously granted file. Record its own judgment and review
+    // obligation without widening ownership or allowing an ordinary duplicate grant.
+    const corrective = d.brief !== undefined || coveredRemedies.some(r => r.outside.includes(p));
+    const taken = !(corrective && owns(S, p, n.writes, null, d.node)) && (S.deviations ?? []).find(x => x.paths.some(q => (q === p && x.node === d.node) || q.startsWith(p + '/')));
     if (taken) return no('deviation_invalid', [`${p} equals or contains a path of deviation ${taken.id}: a deviation names new exact files`]);
   }
   // ASTF-134: controls are judged by THE add-only addendum rules (securityEvents), on the state this deviation would leave
@@ -204,7 +208,7 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
   // ASTF-216 (E2): a failed RCA remedy's out-of-scope judgment whose stray paths THIS deviation grants is taken, as a covered latch is (retained)
   // (its edits are then all authorized: no drift, as for a remedy that wrote only inside its paths, engine-attempts.mjs record). Only a remedy
   // that still holds its judgment: a later, unrelated deviation never clears it again or rebinds drift on its behalf
-  for (const r of S.repairs.filter(x => x.kind === 'rca' && x.state === 'failed' && x.outside?.length && S.judgments.some(j => j.node === x.id) && x.outside.every(p => d.paths.includes(p)))) {
+  for (const r of coveredRemedies) {
     takeJudgments(r.id);
     if (fingerprints) for (const [id, x] of Object.entries(S.nodes)) {
       if (!x.fps) continue;
@@ -523,7 +527,7 @@ export function deviationRequests(S) {
     const q = r?.deviation_request;
     if (r?.state === 'failed' && r.kind !== 'rca' && isObj(q) && q.paths?.length && q.paths.every(exactRel) && typeof r.promptFile === 'string') out.push({ node: nodeOf(r.writes ?? q.paths), paths: [...q.paths], cause: q.cause, replaces: r.id, brief: r.promptFile });
     // an RCA remedy's stray writes: a paths-only request (the remedy itself is superseded by the next RCA, engine-rca.mjs, once they are covered)
-    else if (r?.state === 'failed' && r.kind === 'rca' && r.outside?.length && r.outside.every(exactRel) && S.judgments.some(j => j.node === r.id)) out.push({ node: nodeOf(r.outside), paths: [...r.outside], cause: 'repair_outside_findings' });
+    else if (r?.state === 'failed' && r.kind === 'rca' && r.outside?.length && r.outside.every(exactRel) && S.judgments.some(j => j.node === r.id)) out.push({ node: nodeOf(r.outside), paths: [...r.outside], cause: 'repair_outside_findings', remedy: r.id });
   }
   const basis = S.security?.reapproval?.basis;
   if (Array.isArray(basis) && basis.length && basis.every(b => b?.kind === 'out-of-plan-path' && exactRel(b.path))) out.push({ node: nodeOf(basis.map(b => b.path)), paths: uniq(basis.map(b => b.path)), cause: 'out_of_plan_path' });

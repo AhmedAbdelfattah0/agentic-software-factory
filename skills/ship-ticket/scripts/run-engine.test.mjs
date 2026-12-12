@@ -288,9 +288,9 @@ test('AC1 mark allows only pending->cancelled and failed->pending, and nothing e
   await assert.rejects(async () => (await fx.engine()).mark(fx.ctx({ node: 'c', transition: 'cancelled->pending', reason: 'r' })), { code: 'mark_refused' });
 });
 
-test('AC1 failed->pending counts as an attempt; the count is telemetry and never refuses a later mark (D11)', { skip: N7_SKIP }, async (t) => {
+for (const exit of [1, 0]) test(`AC1 failed->pending counts as an attempt; the count is telemetry and never refuses a later mark (D11), provider error exit ${exit}`, { skip: N7_SKIP }, async (t) => {
   // D10: no timer fails a worker any more; a provider error after writing is the never-auto-retried failure used here.
-  const fx = fixture(t, { behaviour: { a: { write: { 'src/a.txt': 'a1' }, exit: 1 } } });
+  const fx = fixture(t, { behaviour: { a: { write: { 'src/a.txt': 'a1' }, exit, providerError: true } } });
   const { hooks, assertStarted } = startedHooks(fx, 'a');
   await (await fx.engine()).init(fx.ctx());
   const first = await (await fx.engine()).drive(fx.ctx({ hooks }));

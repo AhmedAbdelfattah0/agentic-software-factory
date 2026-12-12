@@ -80,8 +80,14 @@ if (/runtime.*supervisor\\.mjs$/.test(process.argv[1] ?? '')) { writeFileSync(${
   await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8') !== '', 'the pinned child started', { ms: 30000 });
   child = Number(readFileSync(pidFile, 'utf8'));
   assert.ok(alive(child) && child !== parent.pid, 'precondition: a separate, running pinned child');
+  let printed = '';
+  parent.stdout.on('data', (c) => { printed += c; });
   process.kill(parent.pid, 'SIGTERM'); // the parent ONLY
   await waitFor(() => !alive(child), 'the pinned child is gone', { ms: 30000 });
   await exited;
   assert.equal(alive(child), false);
+  // the stop it forwarded is reported as such, never as a failed handover to an older copy
+  const r = JSON.parse(printed);
+  assert.deepEqual([r.out.outcome, r.out.signal, r.out.code], ['interrupted', 'SIGTERM', undefined], printed);
+  assert.doesNotMatch(printed, /older than this command|handover_failed/);
 });

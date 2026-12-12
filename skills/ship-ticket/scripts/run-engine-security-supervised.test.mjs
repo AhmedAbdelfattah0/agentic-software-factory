@@ -434,7 +434,7 @@ test('W4 a reopened omission keeps its starting point, and only the declaration 
 
 const FAKE_REVIEWER = String.raw`'use strict';
 const fs = require('fs'), path = require('path');
-const [provider, stateFile, root] = process.argv.slice(2);
+const [provider, stateFile, root, model] = process.argv.slice(2);
 let prompt = '';
 process.stdin.on('data', (c) => { prompt += c; });
 process.stdin.on('end', () => {
@@ -457,7 +457,7 @@ process.stdin.on('end', () => {
   const carriedFail = kind === 'original' && leg === 'primary' && prompt.includes('is carried into this review') && prompt.includes('"subject":"check:sast","outcome":"FAIL"');
   const bad = omit || failNow || carriedFail;
   // ASTF-165: a primary that leaves its security rows out (once, or every time)
-  const dropFlag = path.join(root, 'drop-rows-once'), dropAlways = fs.existsSync(path.join(root, 'drop-rows-always'));
+  const dropFlag = path.join(root, 'drop-rows-once'), dropAlways = fs.existsSync(path.join(root, 'drop-rows-always')) || fs.existsSync(path.join(root, 'drop-rows-' + model));
   const dropRows = leg === 'primary' && (dropAlways || fs.existsSync(dropFlag));
   if (dropRows && !dropAlways) fs.rmSync(dropFlag);
   if (dropRows) subjects.length = 0;
@@ -468,7 +468,7 @@ process.stdin.on('end', () => {
   if (unbacked) fs.rmSync(unbackedFlag);
   let out;
   if (kind === 'confirmation') {
-    const ids = (S.review_chain.filter((r) => r.kind === 'original' && r.review_execution === rx).at(-1) || {}).fix_findings || [];
+    const ids = JSON.parse(prompt.split('exact ids in checked_findings: ')[1].split('\n')[0]).map(f => f.id);
     out = { reviewer_identity: leg, candidate_id: cand, checked_findings: ids, outcome: 'PASS', evidence: 'fixed', ...(leg === 'second' ? { route: provider } : {}),
       ...(leg === 'primary' && subjects.length ? { security_rows: subjects.map((s) => (s === 'omissions' && omitConf
         ? { subject: s, outcome: 'FAIL', evidence: 'the repair added an undeclared export endpoint', paths: ['src/lib/exporter.ts'] }
@@ -487,20 +487,32 @@ process.stdin.on('end', () => {
     const disputed = JSON.parse(/Disputed findings: (\[[^\n]*\])/.exec(prompt)[1]);
     out = { kind, review_execution: rx, reconciliation: { dispositions: disputed.map((f) => ({ finding_id: f.id, source: f.source, disposition: 'fix', approach: 'declare and control it', distinct: true, evidence: 'undeclared boundary' })) } };
   }
+  if (leg === 'second' && fs.existsSync(path.join(root, 'empty-' + model))) out = {};
+  if (leg === 'second' && fs.existsSync(path.join(root, 'malformed-' + model))) out.findings = {};
+  if (leg === 'second' && fs.existsSync(path.join(root, 'malformed-fail-' + model))) { out.findings = {}; out.outcome = 'FAIL'; }
+  // D3: a primary that knows only the fields its brief names (the review procedure is not readable from the target work tree)
+  if (kind === 'original' && leg === 'primary' && fs.existsSync(path.join(root, 'schema-from-prompt')))
+    for (const k of ${JSON.stringify(['candidate_id', 'reviewed_paths', 'reasoned_exclusions', 'coverage_partitions', 'acceptance_criteria', 'rule_rows', 'parity_outcome', 'attack_review_outcome', 'security_outcome', 'findings', 'overflow', 'outcome'])}) if (!prompt.includes('"' + k + '"')) delete out[k];
+  // D3: a primary that copies the gate's envelope it was shown: { "primary": artifact, ...its rows }
+  if (kind === 'original' && leg === 'primary' && fs.existsSync(path.join(root, 'nest-always'))) {
+    const { security_rows, adversarial_rows, deviation_rows, reviewer_identity, ...inner } = out;
+    out = { primary: inner, ...(security_rows ? { security_rows } : {}), ...(adversarial_rows ? { adversarial_rows } : {}), ...(deviation_rows ? { deviation_rows } : {}) };
+  }
+  if (leg === 'primary' && fs.existsSync(path.join(root, 'prompts'))) fs.appendFileSync(path.join(root, 'prompts'), prompt + '\n=====\n');
   process.stdout.write(provider === 'codex' ? JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(out) } }) + '\n'
     : JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify(out) }));
 });
 `;
 
-async function supervise(t, fx) {
+async function supervise(t, fx, primaries = [], seconds = []) {
   writeFileSync(join(fx.root, 'fake-reviewer.cjs'), FAKE_REVIEWER);
   const manifest = { schema: 'ship-ticket-wave-v1', wave_id: SUP_WAVE, endpoint: 'SHIP_READY', heavy_slots: 1,
-    review_routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }],
+    review_routes: [...primaries, { role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }, ...seconds],
     tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, deps: [], dep_mode: 'merged', resources: [] }] };
   const D = 'sha256:' + '6'.repeat(64);
   const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
     admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, get newRun() { return fx.newRun === true; }, now: () => Date.now() + (fx.clockOffset ?? 0), verifySubscription: () => true,
-    agentSpec: (plan) => ({ file: process.execPath, args: [join(fx.root, 'fake-reviewer.cjs'), plan.provider, fx.stateFile(), fx.root], shell: false }) };
+    agentSpec: (plan) => ({ file: process.execPath, args: [join(fx.root, 'fake-reviewer.cjs'), plan.provider, fx.stateFile(), fx.root, plan.model], shell: false }) };
   const so = { manifestPath: join(fx.root, `${SUP_WAVE}.wave.json`), stateDir: join(fx.root, 'journal') };
   const jfile = join(so.stateDir, SUP_WAVE, 'journal.json');
   const Jd = () => { try { return JSON.parse(readFileSync(jfile, 'utf8')); } catch { return null; } };
@@ -715,23 +727,85 @@ test('C6 supervised: a review the gate refuses is collected again by fresh revie
   assert.deepEqual(Jd().blocked, {});
 });
 
-test('C7 supervised: reviews refused again and again are paced, never a permanent Block, and the run ships once one is complete', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+test('C7 supervised: reviews refused again and again are paced, never a permanent Block; the same refusal twice parks naming it, the operator\'s entry asks once more, and the run ships once one is complete', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
   const fx = secRun(t, quiet, { runners: [] });
   writeFileSync(join(fx.root, 'drop-rows-always'), '');
   ok(fx.cli('init', { dag: fx.dagFile }));
-  const { until, tick, Jd, trail } = await supervise(t, fx);
+  const { until, tick, Jd, trail, parked } = await supervise(t, fx);
   const refusedOps = () => Object.values(Jd()?.ops ?? {}).filter(o => o.op === 'review' && o.result?.code === 'security_rows_missing').length;
   assert.ok(await until(() => refusedOps() >= 2, 40), `two refusals: ${trail()}`);
+  await tick();
+  // D3: the fresh reviewers were told the reasons and the gate refused for exactly the same ones: a park naming them, no third leg
+  assert.equal(parked(), 'review_refused_unchanged', trail());
+  assert.match(J(trail()), /review_refused_unchanged[^]*the gate refused the reviewers' artifact[^]*security_rows_missing/, 'the park names the refusal');
+  fx.clockOffset = 24 * 3600 * 1000; // no pacing ends this park: only a changed refusal or the operator's entry
   for (let i = 0; i < 3; i++) await tick();
-  assert.equal(refusedOps(), 2, `the third review waits its pace: ${trail()}`);
+  assert.equal(refusedOps(), 2, `parked, never relaunched by time alone: ${trail()}`);
+  assert.equal(parked(), 'review_refused_unchanged');
   assert.deepEqual(Jd().blocked, {});
   assert.ok(!shipped(fx));
-  fx.clockOffset = 24 * 3600 * 1000; // a third and later refusal must not latch the review either
-  assert.ok(await until(() => refusedOps() >= 3, 40), `a third review: ${trail()}`);
+  fx.newRun = true; await tick(); fx.newRun = false; // the operator's entry: one more ask
+  assert.ok(await until(() => refusedOps() >= 3, 40), `a third review on the operator's entry: ${trail()}`);
   assert.deepEqual(Jd().blocked, {});
   rmSync(join(fx.root, 'drop-rows-always'));
+  fx.newRun = true; await tick(); fx.newRun = false;
   fx.clockOffset = 72 * 3600 * 1000;
   assert.ok(await until(() => shipped(fx)), `ships once a review is complete: ${trail()}`);
+});
+
+test('C7b supervised: repeated artifact refusal switches to an eligible independent primary before parking', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: [] });
+  writeFileSync(join(fx.root, 'drop-rows-claude-strong-x'), '');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx, [
+    { role: 'primary', provider: 'claude', model: 'claude-strong-x-2026-03-05' }, // same reviewer
+    { role: 'primary', provider: 'claude', model: 'claude-inherit-x' }, // builder
+    { role: 'primary', provider: 'codex', model: 'codex-strong-5' }, // only second opinion
+    { role: 'primary', provider: 'claude', model: 'claude-review-7' },
+  ]);
+  const ops = () => Object.values(Jd()?.ops ?? {});
+  assert.ok(await until(() => shipped(fx), 30), trail());
+  assert.equal(ops().filter(o => o.op === 'review' && o.result?.code === 'security_rows_missing').length, 2);
+  assert.deepEqual(ops().filter(o => o.op === 'review.primary').map(o => o.launched.model), ['claude-strong-x', 'claude-strong-x', 'claude-review-7']);
+  assert.deepEqual(Jd().blocked, {});
+});
+
+for (const shape of ['empty', 'malformed', 'malformed-fail']) test(`C7c supervised: ${shape} second opinion is refused by the gate and replaced by an eligible distinct route`, { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: [] });
+  writeFileSync(join(fx.root, shape + '-codex-strong-5'), '');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx, [], [
+    { role: 'second_opinion', provider: 'codex', model: 'codex-strong-5-20260305' }, // same reviewer
+    { role: 'second_opinion', provider: 'claude', model: 'claude-strong-x' }, // primary
+    { role: 'second_opinion', provider: 'claude', model: 'claude-inherit-x' }, // builder
+    { role: 'second_opinion', provider: 'codex', model: 'codex-review-7' },
+  ]);
+  assert.ok(await until(() => shipped(fx), 30), trail());
+  const ops = Object.values(Jd().ops);
+  assert.equal(ops.filter(o => o.op === 'review' && o.result?.code === 'second_opinion_unusable').length, 1);
+  assert.deepEqual(ops.filter(o => o.op.startsWith('review.second')).map(o => o.launched.model), ['codex-strong-5', 'codex-review-7']);
+  assert.deepEqual(Jd().blocked, {});
+});
+
+test('C17 supervised (D3): a reviewer that knows only what its brief names returns a complete artifact the real gate accepts, with no refusal', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: [] });
+  writeFileSync(join(fx.root, 'schema-from-prompt'), '');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  assert.ok(await until(() => shipped(fx), 40), `the supervised run ships: ${trail()}`);
+  assert.deepEqual(Object.values(Jd().ops).filter(o => o.op === 'review' && o.result?.code === 'incomplete_contract').map(o => o.op_id), [], 'no contract refusal');
+  assert.deepEqual(Jd().blocked, {});
+});
+
+test('C18 supervised (D3): a primary that replies in the gate\'s envelope ({ "primary": artifact, ...rows }) is lifted to its flat artifact and accepted, never refused in a loop', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: [] });
+  writeFileSync(join(fx.root, 'nest-always'), '');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx);
+  assert.ok(await until(() => shipped(fx), 40), `the supervised run ships: ${trail()}`);
+  assert.deepEqual(Object.values(Jd().ops).filter(o => o.op === 'review' && o.result?.outcome !== 'collected' && o.state === 'recorded').map(o => [o.op_id, o.result?.code]), [], 'no refused collection');
+  const rec = fx.readState().review_chain.find(r => r.kind === 'original');
+  assert.equal(rec.outcome, 'PASS', J(rec));
 });
 
 test('C8 supervised: a FAIL row of a refused review is carried into the fresh one and repaired, never reviewed away', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
@@ -1023,4 +1097,33 @@ test('U9 a missing worktree-relative tool is worktree-owned when the worktree is
   assert.equal(owned('../outside/scan'), false);
   assert.equal(owned(join(root, 'real', 'wt', 'x/y')), false, 'absolute');
   assert.equal(owned('astf211-scan'), false, 'bare PATH tool');
+});
+
+// ASTF-210/211: the project command starts, but its dependency is unavailable inside the process.
+for (const restored of [true, false]) test(`U11 supervised: project runner installed into ignored paths, restoration evidence ${restored ? 'permits one re-proof' : 'missing holds the failure'}`, { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const runner = 'node_modules/project-runner.cjs';
+  const scan = { cmd: process.execPath, args: ['-e', `require('./${runner}')`] };
+  const fx = secRun(t, quiet, { runners: [], checks: scanned, commands: { scan } });
+  writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'node_modules/\n', { flag: 'a' });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, parked, trail } = await supervise(t, fx);
+  assert.ok(await until(() => fx.readState().deviations?.length), trail());
+  const failure = fx.readState().proof_failures.at(-1);
+  assert.deepEqual(failure.failed.map(x => [x.name, x.class]), [['scan', 'verification']]);
+  const proof_diagnosis = { failure: failure.id, classification: 'transient_infrastructure',
+    diagnosis: 'The project runner dependency was absent', remediation: 'Restored dependencies with the locked install. The runner resolves now.' };
+  const tests = [{ cmd: 'node -p "require.resolve(\'./node_modules/project-runner.cjs\')"', result: restored ? 'pass' : 'fail', proof_diagnosis }];
+  fx.behave({ unknown: { write: { [runner]: "require('fs').writeFileSync('node_modules/scan-ran', 'ok')" }, report: { tests } } });
+  assert.ok(await until(() => shipped(fx) || parked() === 'proof_correction_no_effect'), trail());
+  const S = fx.readState();
+  assert.equal(S.proof_failures.length, 1);
+  assert.equal(S.proof_failures[0].id, failure.id);
+  assert.equal(shipped(fx), restored, trail());
+  assert.equal(existsSync(join(fx.repo, 'node_modules/scan-ran')), restored);
+  assert.equal(S.proof_failures[0].diagnoses?.length ?? 0, Number(restored));
+  if (restored) {
+    assert.equal(S.proof_failures[0].rerun.classification, 'transient_infrastructure');
+    assert.equal(S.local_proof.candidate_id, failure.candidate_id);
+    assert.match(readFileSync(S.deviations[0].brief, 'utf8'), /proof_diagnosis/);
+  }
 });

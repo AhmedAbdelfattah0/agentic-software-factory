@@ -193,10 +193,11 @@ What it enforces:
   review round being repaired). It may declare `redSpecs` (repo-relative spec
   paths); then `redEvidence` must be an absolute path to a non-empty file with
   the failing-run output, written by the orchestrator, or dispatch is refused.
-  The supervisor's read-only review legs and RCA (`scripts/supervisor.mjs`, not
-  installed or activated) are not writers: `prepareAgentTask` routes them through
+  The supervisor's read-only review legs and RCA (`scripts/supervisor.mjs`) are not writers: `prepareAgentTask` routes them through
   the same tier-to-`modelMap` code (REVIEW is always `strong`), forces the codex
   `read-only` sandbox and the claude `dontAsk` mode, and accepts no ownership.
+  Primary review uses eligible strong routes and approved `primary` routes,
+  excluding builders and preserving an independent pair when two are owed.
   Its second-opinion legs take the ordered `review_routes` of role
   `second_opinion` in the approved wave manifest (`{role, provider, model,
   budget_ms?}`; a provider id must have a verified carrier adapter), one
@@ -358,7 +359,7 @@ launcher's own envelope for that attempt (schema, attempt id, stdout bound to th
 attempt), and only once the launcher itself is done (awaited by this engine process, or its leader pid gone or reused);
 anything else is no result (strict path), and while the launcher runs an on-disk envelope is never a reason to signal. A state holding such a note is refused by a pre-D10 engine (`legacy_state`). The timing log `<TICKET>.jsonl` stays owned by `run-log.mjs`.
 
-A node that fails (`node_failed` after the engine's one automatic retry within a drive, `MAX_RETRIES`; that ends the attempt, never the work) with no other judgment than its failure (or an inside-write-set `crash_with_writes`, ASTF-216) and no owner-class judgment on the run is re-armed by the supervisor (`mark failed->pending`, journaled) while its retries report a failure not seen before, and parked `node_failed_no_progress`, naming its reason, after two consecutive retries that do not (ASTF-210).
+A node that fails (`node_failed` when an infrastructure cause repeats or an attempt leaves relevant writes) with no other judgment than its failure (or an inside-write-set `crash_with_writes`, ASTF-216) and no owner-class judgment on the run is re-armed by the supervisor (`mark failed->pending`, journaled) while its retries report a failure not seen before, and parked `node_failed_no_progress`, naming its reason, after two consecutive retries that do not (ASTF-210).
 
 **Stage obligations** (PR-3, S4-min: `config.stagePolicy: { version: 1 }`, opt-in, UNQUALIFIED; `scripts/stage-obligations.mjs`).
 The stage policy is ONE visible `stage-policy-v1: <json>` line of the approved narrative (never inside an HTML comment or
@@ -992,7 +993,7 @@ of its attempts in a live status, is proven gone (a recorded process group the p
 gone; anything else leaves it as it is), then copies the files out untouched (`original`), then makes
 the retire archive and moves the state into it; a new run of the same approved plan adopts its work
 with `adopt --from <archive>`). Retries cover only spawn failures and provider errors with proven
-quiescence and no relevant writes, at most 1 per node, logged. A tree-kill alone never retries (no
+quiescence and no relevant writes. A new cause can be retried even after a different one. A tree-kill alone never retries (no
 attempt is ever ended by elapsed time).
 
 **Ownership.** Worker snapshots include the ticket plan file; its only allowed change
@@ -1135,7 +1136,7 @@ inherits the prerequisites of every node whose writes it overlaps) like a node.
 
 **Round counters.** PROVE correction follows the corrective-iteration rule in `SKILL.md` "Bounded repair"
 (instructions, not engine checks): strictly fewer failures or a failure set not seen before counts as progress,
-two consecutive rounds without progress stop it; the round total is counted and reported, never a
+when progress stalls change approach or escalate through the Model Router. the round total is counted and reported, never a
 stop (D11). Token usage
 never gates anything, a correction round included (see Token telemetry). The Factory makes routine corrections
 as an edit plus a gate re-run; a failed pre-review proof is corrected through a recorded deviation
@@ -1218,15 +1219,15 @@ transition or extra key is `mark_refused`. `failed->pending` clears the node's j
 and every **spent** judgment: a `quiescence_unknown` whose every attempt has since been retired
 (its group proven gone), such as a RED or proof runner's. `resume` clears
 spent judgments the same way and records them on its RESUME event, so a spent runner judgment on
-a run with no failed node is not a dead end. The engine's own automatic infra retry stays one per node within a command
-(and none once `retries` is non-zero): a provider-failed node then waits, visibly `failed`, for a `mark`.
+a run with no failed node is not a dead end. The engine logs each automatic infrastructure retry as `INFRA_RETRY`.
+A repeated cause returns that node to the supervisor for diagnosis and `mark`.
 
 **Stops and how to continue (D11).** Counters (node `retries`, the unit allowance `status.unit_ceiling`, invalidations,
 nothing-ran and launch-failure counts, probe counts, review and recon rounds) are recorded and reported; none stops work.
 What remains: G1 an ambiguous effect is never replayed (it is re-probed read-only; only a succession call, which no probe
 can resolve, and an ambiguous launch with no envelope whose group is gone Block after `MAX_PROBES` with the evidence); G2 ownership is judged
 from the attempt's own snapshot; G3 nothing executes for a terminal or Blocked ticket (not even a probe); G4 every
-automatic re-attempt is bounded within one command (one infra retry) and paced across commands (one launch per tick,
+automatic re-attempt is bounded within one command (no repeated infrastructure cause) and paced across commands (one launch per tick,
 holds 60 s doubling to 30 min); G5 a finding's third failed review, or its confirmation failing a second time, leads to the RCA (`gate rca`: a recorded, digest-bound remedy the carrier carries out, then a generation that owes its one fresh review), then a park when two RCAs in a row are refused for the same reason or one names no different path (ASTF-215); a finding's identity is the reconciler's recorded `repeats`/`distinct`, so an unrelated finding never shares its count, and its `same_approach` judgment (with the successor review's `rca_verdict`) decides whether an approach changed (ASTF-137); a remedy that failed, even after editing, is recovered by a new RCA that keeps the partial work (no owner decision); every unit review is dispatched and collected by the same supervisor path (`gate unit-review`); G6 every
 stop is visible with its cause. An engine stop is PARKED in the supervisor and recomputed every tick: the supervising
 agent reads `status` (judgments, node `reason`, counters) and decides; an agent never runs
@@ -1242,7 +1243,9 @@ under a new generation); a missing or non-independent route (`review_route_refus
 `second_opinion_not_distinct`, `reviewer_is_builder`, `planning_challenge_route_missing`) and a fallback second opinion the gate refused for
 independence (`second_opinion_unavailable` with the gate code and reasons) wake only when the owner's re-approved plan or new wave changes the
 routes (a changed manifest is `wave_plan_changed`); a gate refusal of the reviewers' artifact takes fresh legs on the paced back-off, the wait
-naming the gate code. A CI park (`ci_recovery_no_progress`, `ci_correction_red_spec`, `ci_correction_unsupported`) wakes on a new head, or the
+naming the gate code, and the same refusal twice in a row (its code and every reason, although the fresh reviewers were told them) tries remaining eligible independent primary routes before parking as
+`review_refused_unchanged` naming them, woken by the operator's entry (one more ask). A dispatched reviewer is given the artifact's exact
+shape (the gate's `ARTIFACT_BRIEF`); a reply in the gate's own envelope (`{ "primary": … }`) is lifted to that flat artifact, nothing else is reshaped. A CI park (`ci_recovery_no_progress`, `ci_correction_red_spec`, `ci_correction_unsupported`) wakes on a new head, or the
 operator's entry re-reads the exact head's CI; `ci_external` re-reads itself on the paced back-off.
 
 **Factory defects** (BRD 22). The supervisor tells three failures apart:
@@ -1413,7 +1416,13 @@ provider facts, not token budgets.
   (`PROOF_DIAGNOSED`; given to `gate ship-ready` it runs the proof afresh even when the stored one is bound, as for a
   control-only failure). Only `classification: "transient_infrastructure"` re-runs the unchanged code, once, spent when
   that run completes; `flaky_test` and `implementation_defect` are final for the record (no later diagnosis relabels it)
-  and refused `proof_remediation_required`, since their remediation changes the code. A diagnosis that names no unresolved
+  and refused `proof_remediation_required`, since their remediation changes the code.
+  When a project command starts but fails because of a missing prerequisite, its corrective worker
+  restores the environment with native tooling and verifies the repair. For an environment-only fix,
+  attach the above `proof_diagnosis` to the successful prerequisite check in `ship-ticket-report.tests[]`.
+  Include the observed result in the remediation. The supervisor submits the matching diagnosis
+  for a fresh engine proof. A worker's report cannot supply a passing proof.
+  A diagnosis that names no unresolved
   failure of the current code is refused `proof_diagnosis_invalid` (with the gate's other reasons, `red_missing`
   included); a malformed one is a usage error. A base tip that advanced without HEAD moving, an environment change or an
   executable change alone does not release the hold; a merge base that could not be read (on the record or now) holds

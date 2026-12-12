@@ -8,12 +8,23 @@ The purpose of REVIEW is to catch semantic defects that deterministic PROVE
 could not. It is not another build phase and it is not an audit of the workflow's
 own bookkeeping.
 
+Give each reviewer the same approved plan, ticket acceptance criteria, project
+requirements, applicable engineering constraints and later owner decisions. Form
+initial judgments independently. Report demonstrated functional, reliability,
+security, regression and verification defects even when the exact failure is
+implicit. Separate optional advice and proposed scope changes from findings.
+
+In reconciliation, check the evidence against that context. Reject unsupported
+demands for extra restrictions, mechanisms or approvals with reasons. Engineers
+choose the remedy. A poor proposed fix leaves a real defect open until corrected
+and independently confirmed. Preserve mandatory checks and unresolved blockers.
+
 ## The bounded shape
 
 ```text
 preflight     prove the candidate and required reviewers are ready
 review        one independent checklist-backed review
-second        one mandatory second opinion (Codex; else Fable, same-provider)
+second        one independent second opinion when classification requires it
 challenge     one bounded exchange on findings only one reviewer reported, before repair
 clean         both reviews clean (or every finding settled): record PASS and continue to SHIP
 findings      reconcile once, then apply one consolidated repair batch
@@ -24,7 +35,7 @@ FAIL          the next repair batch while no finding failed three times; else th
 
 A clean standard ticket has one primary workflow: one dispatch for a small or
 coupled diff, or one bounded concurrent coverage fan-out for a material full-stack
-diff, run by Opus. Every ticket also gets exactly one mandatory second opinion,
+diff. When the classification requires two reviews, run the second opinion
 concurrently when resources allow. Only a
 candidate repair or material cross-review disagreement creates confirmation.
 There is no generic signing review after a clean result and no full review after
@@ -76,14 +87,12 @@ Finish these checks before announcing REVIEW or appending its start event:
 - UI metadata and the parity artifact are complete when UI is in scope;
 - formatters, generators, comments and ticket-produced docs are already current;
 - one independent primary-reviewer route is available, covering all partitions;
-- the review profile, duration estimates and the second-opinion route (Codex,
-  else Fable) are recorded and preflighted.
+- the review profile, duration estimates and the required routes are recorded and preflighted.
 
-An unavailable primary reviewer is `WAIT_FOR_USER` here. Do not enter REVIEW and
-invalidate otherwise usable work merely to discover that required capability is
-missing. The second opinion is required too: Codex in a fresh session first; if
-it is unavailable or its usage limit is reached, a fresh Fable session on the
-same candidate; if neither is available, `WAIT_FOR_USER`. CodeRabbit is optional
+Use the Model Router for the primary and any required second opinion. If a route
+fails, dispatch the next eligible independent model in a fresh read-only session
+on the same candidate. Keep the ticket pending if a required route is unavailable.
+CodeRabbit is optional
 extra coverage, never required ([cross-model.md](cross-model.md)); when it runs,
 cover the whole candidate including untracked files and record the scope it
 reviewed. Missing concurrency only serializes the two reviews; it never removes
@@ -166,15 +175,12 @@ profile.
 
 | Profile | Initial semantic review |
 |---|---|
-| `STANDARD` | the Opus primary workflow plus the mandatory second opinion |
+| `STANDARD` | the independent primary workflow plus a second opinion when required by classification |
 | `ELEVATED` | the same, with partitioned primary coverage when the diff is material and the security outcome required |
 
-Both reviews run concurrently when possible, otherwise one after the other. A
-Codex route that actually failed (unavailable, failed, refused or out of quota;
-never merely slow, since a slow leg keeps its ticket waiting) falls back to a
-fresh Fable session on the same candidate; if Fable is also unavailable, `WAIT_FOR_USER`. Record which route ran
-(`second_opinion: codex | fable`, plus `coderabbit` when the optional extra pass
-ran) and record Fable as a same-provider independent review.
+Run required reviews concurrently when possible, otherwise one after the other.
+Record the actual route and model identities. A different model from the same
+provider is a same-provider review.
 
 ## The primary review workflow
 
@@ -267,11 +273,9 @@ Reclassification is automatic and raise-only: the review and ship-ready gates re
 
 When the classification owes two reviews (every task that is not explicit low + STANDARD):
 
-Start Codex in a fresh session, concurrently with the primary
+When required, start the second reviewer in a fresh session, concurrently with the primary
 workflow when resources allow. It is a free-form second opinion, not another rule
-pass or approver. A route falls back only on an actual failure: the Fable
-fallback runs after Codex only when Codex is unavailable, fails, is refused or is
-out of quota. Duration is telemetry only; a slow leg keeps its ticket waiting.
+pass or approver. Fall back only on actual failure, refusal, unavailability or lack of quota. Duration is telemetry only; a slow leg keeps its ticket waiting.
 It is mandatory: when the primary finishes first, wait for it. Follow [cross-model.md](cross-model.md) for carrier,
 cancellation (a launch precondition, never a time limit) and fallback. Both reviews are blind: neither
 sees the other's findings until the challenge exchange below.
@@ -453,11 +457,9 @@ security rows, a citation) records nothing, the FAIL row included; nothing is lo
 artifacts are what is resubmitted, and an artifact refusal carries it into the fresh submission (above). It never becomes a PASS.
 
 Allow one schema-only correction using the completed analysis. A correction does
-not reopen the repository or restart review. A still-unusable primary result is
-`WAIT_FOR_USER`; a still-unusable Codex second opinion falls back to Fable once,
-then `WAIT_FOR_USER`. A second opinion with `outcome: FAIL` and an empty
-`findings[]` is unusable: there is nothing to reconcile, so it follows the same
-single Fable fallback, then `WAIT_FOR_USER`.
+not reopen the repository or restart review. A still-unusable result follows the route
+failure procedure above. A second opinion with `outcome: FAIL` and an empty
+`findings[]` is unusable because there is nothing to reconcile.
 
 `PASS` requires complete path coverage, all applicable rows present, every
 acceptance criterion passing, no actionable findings, every triggered sub-outcome
@@ -633,8 +635,7 @@ satisfy the cap.
 
 Pass it only the captures of screens the repair changed. When the repair
 touches a `concurrency`-labelled node, or repairs a security or architecture
-finding (the security or architecture class of Repair routing in [units.md](units.md)), the second opinion on the repair (Codex;
-Fable if it is unavailable) runs before this confirmation and returns `PASS` or `FAIL`
+finding (the security or architecture class of Repair routing in [units.md](units.md)), the second opinion on the repair runs before this confirmation and returns `PASS` or `FAIL`
 with evidence. Record it as the confirmation's `second_opinion` (`route`,
 `reviewer_identity`, `candidate_id`, `checked_findings`, `outcome`, `evidence`, and on a FAIL `failed_findings`, the fixes that did not hold): the
 gate counts a supplied one (the confirmation is PASS only when both are), and
@@ -664,7 +665,7 @@ With `config.unitReview`, the per-unit reviews, the unit repair routing and the 
 
 In force from 2026-11-23 (owner P0 priority); engine enforcement of the assessment step arrives with FR-4c.
 
-A review cycle is counted per implementation revision (head), not per reviewer. Opus and Codex on the same head
+A review cycle is counted per implementation revision (head), not per reviewer. Both reviewers on the same head
 are one cycle. The limit is per finding and approach (BRD 12.8), never a count of cycles per execution:
 
 - **Cycle 1:** the independent reviews of one head. Reconcile their findings into one consolidated repair plan
@@ -705,17 +706,16 @@ The approach is a recorded judgment too (BRD 12.8, 12.10): a row that `repeats` 
 (`gate rca`) answers EVERY finding owed one at once, states a cause, a remedy and its verification, cites EACH of those findings by its own key (a record id or a path alone is no
 evidence), needs a repair approach recorded for each of them, and keeps its paths contained in an approved write. Whether the approach really changed is the independent reviewer's judgment, never a similarity score: the first review after a remedy (the generation's, or a unit's release) must record `primary.rca_verdict = { remedy_carried_out, approach_changed, evidence }`, and a verdict of false on either cannot PASS (`rca_verdict_missing`, `rca_verdict_negative`). The recorded RCA is bound by its digest to ONE remedy repair, carried out through the carrier (a remedy that fails, with or without edits, is superseded by a new RCA that is told what it changed, the failed one and the partial work kept; the diagnosis of a repeat runs on the strong tier, while the remedy is never routed to the review tier because its builder could no longer review; the generation records exactly the outcome the remedy produced), and a generation records it (`succeed`; it copies the RCA and its digest and answers exactly the failed records it named, the
 history staying in the chain). That generation owes its ONE fresh review, authorized without a RETRY, whose reviewers are told what the RCA promised and judge whether it was carried out. A finding's third occurrence opens no repair and no RETRY is accepted
-before its RCA; a unit review's finding whose confirmation just failed the second time (a unit confirmation opens no further repair) takes the same RCA path instead of waiting for a RETRY. In a run with no frozen review (unit reviews
+before its RCA. Unit reviews follow the same rule. A failed confirmation of the first repair can open a second repair within the original write set. In a run with no frozen review (unit reviews
 only) a carried-out remedy releases the unit it answered once, without a generation or a RETRY.
 
-Owner approval is required when two consecutive rounds
-show no progress, when the fix would change requirements,
-scope, security guarantees or an owner-reserved decision (a revised plan returns to the owner). In-scope security remediation is the Factory's (ASTF-134): a FAIL
+When progress stalls, diagnose the cause and change approach or escalate through the Model Router.
+Only a change to the approved business objective or an owner-reserved action needs owner approval.
+In-scope security remediation is the Factory's (ASTF-134): a FAIL
 carrying a security finding is repaired, confirmed and, after a failed confirmation, re-reviewed on changed work (a factory
 corrective deviation on a supervised run, ASTF-216 E2; a factory `RETRY` otherwise); a waiver of a security finding or control is never accepted (BRD 7.4). A path outside the
 approved writes is stopped by the existing downstream scope gates, not by an owner RETRY. An overflow FAIL (`review_terminal`) is routine: change the work (a factory corrective deviation on a supervised run, otherwise a factory RETRY). An
-in-scope post-freeze drift `RETRY` is the Factory's (`factory:bounded-retry`, probe P4; ASTF-133). For Factory-dev
-PRs, owner approval is required before resuming with a revised plan or an explicitly justified corrective strategy.
+in-scope post-freeze drift `RETRY` is the Factory's (`factory:bounded-retry`, probe P4; ASTF-133).
 Never waive a failing
 mandatory gate, never downgrade a severity to meet the limit, and never treat the escalation as approval to
 ship. Preserve the unresolved findings, the primary review and the confirmation in the record. Challenge a

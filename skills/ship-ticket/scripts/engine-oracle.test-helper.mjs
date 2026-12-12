@@ -340,10 +340,10 @@ export class Oracle {
     // Every hold belongs to an open FAIL cycle (after commands that reconcile).
     if (['drive', 'resume'].includes(cmd) || gateKind) for (const h of holds) {
       const chain = S.unit_reviews?.[h.unit]?.chain ?? [];
-      const i = chain.findIndex(r => r.kind === 'original' && r.review_execution === h.review_execution);
+      const i = chain.findLastIndex(r => ['original', 'confirmation'].includes(r.kind) && r.review_execution === h.review_execution);
       const fail = chain[i];
-      const repair = S.repairs.find(r => r.id === `repair-${h.review_execution}`);
-      const ended = !fail || fail.outcome !== 'FAIL' || !fail.repair_opened || chain.some(r => r.kind === 'confirmation' && r.review_execution === h.review_execution)
+      const repair = S.repairs.findLast(r => r.review_execution === h.review_execution);
+      const ended = !fail || fail.outcome !== 'FAIL' || !fail.repair_opened
         || chain.slice(i + 1).some(r => r.kind === 'original') || ['cancelled', 'failed'].includes(repair?.state)
         || chain.some(r => r.kind === 'repair' && r.review_execution === h.review_execution && r.unbound);
       if (ended) bad('P8', `hold ${h.review_execution} of ${h.unit} outlived its cycle`);
@@ -365,7 +365,7 @@ export class Oracle {
     }
     if (gateKind === 'unit-review' && res.out?.record) {
       const kinds = newSpends.map(e => e.kind);
-      const want = res.out.record.kind === 'confirmation' ? ['unit_confirmation'] : res.out.record.repair_opened ? ['unit_repair'] : [];
+      const want = [...(res.out.record.kind === 'confirmation' ? ['unit_confirmation'] : []), ...(res.out.record.repair_opened ? ['unit_repair'] : [])];
       for (const k of want) if (kinds.filter(x => x === k).length !== 1) bad('P8', `${res.out.record.kind} recorded with ${J(kinds)} spends`);
       if (kinds.filter(x => x === 'unit_rereview').length > 1) bad('P8', `two re-review spends in one gate`);
       // D11: no count makes a unit FAIL terminal: an accepted FAIL with findings to fix, before the freeze, opens its one repair
@@ -376,15 +376,21 @@ export class Oracle {
         bad('P8', `D11: unit ${action.unit}'s FAIL ${rec.review_execution} with findings to fix opened no repair`);
     }
 
-    // ---- P9 the two-round rule (D11: node retries and the allowance are counted telemetry; one repair and one confirmation
-    // per review execution stay bounded) ---------------------------------------------------------------------------------
+    // ---- P9 one confirmation per repair, one repair per authorizing FAIL ----------------------
     if (used < M.used) bad('P9', `used fell from ${M.used} to ${used}`);
     M.used = used;
     if (Object.values(S.nodes).some(n => (n.retries ?? 0) > 1)) this.observed.retries_past_one += 1;
-    for (const [k, rounds] of Object.entries(S.rounds ?? {})) if (rounds && typeof rounds === 'object') for (const [rx, n] of Object.entries(rounds)) if (n > 1) bad('P9', `${k}[${rx}] = ${n}`);
     for (const [who, chain] of chains) {
-      const conf = chain.filter(r => r.kind === 'confirmation').map(r => r.review_execution);
-      if (new Set(conf).size !== conf.length) bad('P9', `${who}: two confirmations of one execution`);
+      for (const [i, r] of chain.entries()) {
+        const prev = chain[i - 1];
+        if (r.kind === 'confirmation' && (prev?.kind !== 'repair' || prev.review_execution !== r.review_execution))
+          bad('P9', `${who}: confirmation without its own preceding repair`);
+        if (r.kind === 'repair' && (prev?.outcome !== 'FAIL' || prev.review_execution !== r.review_execution || (prev.kind === 'confirmation' && !prev.repair_opened)))
+          bad('P9', `${who}: repair without its own authorizing FAIL`);
+      }
+    }
+    for (const rounds of [S.rounds?.review_repairs, S.rounds?.unit_review_repairs]) for (const [rx, n] of Object.entries(rounds ?? {})) {
+      if (n > S.repairs.filter(r => r.review_execution === rx).length) bad('P9', `more dispatch rounds than repairs for ${rx}`);
     }
     if (cmd === 'mark' && ok && action.transition === 'failed->pending') {
       // D11: every accepted mark is counted on the node (telemetry): the engine's `retries` must grow with each one
@@ -424,8 +430,8 @@ export class Oracle {
       this.observed.confirmations += 1;
       const u = action.unit, rx = action.rx, f = M.fails[rx];
       const chain = S.unit_reviews[u].chain;
-      const rec = chain.find(r => r.kind === 'repair' && r.review_execution === rx);
-      const ran = S.attempts.some(a => a.kind === 'repair' && a.node === `repair-${rx}` && a.status === 'exited');
+      const rec = chain.findLast(r => r.kind === 'repair' && r.review_execution === rx);
+      const ran = S.attempts.some(a => a.kind === 'repair' && a.attempt_id === rec?.attempt_id && a.status === 'exited');
       if (!f) bad('P6', `confirmation of ${rx} without an accepted FAIL that opened a repair`);
       else {
         const U = this.model.units[u];

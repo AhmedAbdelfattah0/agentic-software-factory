@@ -17,7 +17,7 @@ import * as io from './engine-io.mjs';
 import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart, zombieOnly } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { redOwed, builtBy, reviewPair } from './gate.mjs';
-import { judgment, note, closure, scope, under, overlap, providerOk, workerBlockers, estimateMs } from './engine-dag.mjs';
+import { judgment, note, closure, scope, under, overlap, providerOk, workerBlockers, estimateMs, gateInput } from './engine-dag.mjs';
 import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair, unitReviewOn, riskOf } from './engine-unit-review.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
@@ -26,7 +26,14 @@ import { neededPaths, openDeviations, owns, deviationWaits, deviationReady, work
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 import { recordDeclaration } from './engine-security-decl.mjs'; // ASTF-134
 
-const MAX_RETRIES = 1;
+// ASTF-215: a new infrastructure failure can recover even after an earlier, different one.
+// The same no-write cause goes back to the supervisor for diagnosis instead of spinning in drive.
+// A failed provider attempt that wrote files is also evidence. A later mark can
+// reproduce that failure without a diff when the same bytes are written again.
+function repeatedInfra(S, a, cause) {
+  return S.events.some(e => e.type === 'INFRA_RETRY' && e.node === a.node && e.cause === cause)
+    || S.attempts.some(b => b !== a && b.node === a.node && b.infra_cause === cause);
+}
 const UNSETTLED = ['intent', 'launched'];
 /** The schema of the completion envelope the engine's own launcher writes (launcher.mjs). */
 const ENVELOPE_SCHEMA = 'ship-ticket-engine-envelope-v1';
@@ -246,6 +253,19 @@ function recordOutcome(E, a, item, env) {
       }
     }
     else {
+      if (item.kind === 'deviation' && !changed.length && item.deviation?.startsWith('proof-failure-')) {
+        // Bind the successful prerequisite probe to this completed correction while its output is in hand.
+        // It can request a real proof, never supply the proof result.
+        const tests = parseWorkerReport(finalMessage(a.provider, out).text).report?.tests;
+        const probe = tests?.find(x => x.proof_diagnosis && x.result === 'pass' && x.cmd.trim());
+        const d = probe?.proof_diagnosis;
+        if (d?.classification === 'transient_infrastructure') {
+          try {
+            gateInput('prove', { proof_diagnosis: d });
+            item.proof_diagnosis = d;
+          } catch { /* malformed evidence leaves the failure held */ }
+        }
+      }
       if (item.kind === 'deviation') item.changed = [...changed]; // ASTF-156: what the corrective work ACTUALLY changed (ship-ready re-judges the RED specs among them)
       completeRepair(E, item, a, changed.length ? changed : item.writes);
     }
@@ -263,10 +283,12 @@ function recordOutcome(E, a, item, env) {
     return;
   }
   if (!env.spawn_error) item.unsuccessful = true; // ASTF-141 (BRD 17.6): the model's attempt failed: any further attempt is routed up
-  if (!changed.length && (item.retries ?? 0) < MAX_RETRIES) {
+  const cause = env.spawn_error ?? 'provider_error';
+  if (changed.length) a.infra_cause = cause; // No retry event is emitted for a failure with writes.
+  else if (!repeatedInfra(S, a, cause)) {
     item.retries = (item.retries ?? 0) + 1; item.state = 'pending'; a.status = 'retried';
     item.reason = `automatic retry after ${env.spawn_error ?? 'provider error'}`;
-    note(S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause: env.spawn_error ?? 'provider_error' });
+    note(S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause });
     return;
   }
   item.state = 'failed';
@@ -670,10 +692,10 @@ async function runAttempt(E, job) {
   } finally { E.live.delete(id); }
 }
 
-/** The launcher itself failed to start (no pid recorded, nothing ran): retired, retried once, then failed. */
+/** The launcher itself failed to start (no pid recorded, nothing ran): retired before the same progress check as a provider failure. */
 async function settleSpawnFailure(E, a, item) {
   if (!(await retire(E.S, a, E.alive, 'spawn_failed', { owned: true }))) { unquiet(E.S, a, item); await E.commit(); return; }
-  if ((item.retries ?? 0) < MAX_RETRIES) {
+  if (!repeatedInfra(E.S, a, 'launcher_spawn_failed')) {
     item.retries = (item.retries ?? 0) + 1; item.state = 'pending';
     note(E.S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause: 'launcher_spawn_failed' });
   } else { item.state = 'failed'; item.reason = 'launcher spawn failed'; }

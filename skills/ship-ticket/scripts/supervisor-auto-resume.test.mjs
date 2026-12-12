@@ -70,6 +70,16 @@ test('ASTF-218: a drive that printed its status and crashed before its envelope 
   assert.ok(r.out.tickets.T1.retry_after_ms > 0);
 });
 
+test('D1: a ticket not started because its work tree is dirty ends `run` naming that cause, not only its state', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const dir = world(t, [{ key: 'T1' }]);
+  const { deps } = bounded(dir, { readTicket: () => ({ state: 'corrupt', reason: 'worktree_dirty' }), warn: () => {} });
+  const r = await SUP.main(['run', '--wave', opts(dir).manifestPath, '--state-dir', opts(dir).stateDir], deps);
+  assert.deepEqual([r.out.outcome, r.out.tickets.T1], ['stalled', 'waiting:corrupt'], JSON.stringify(r.out));
+  assert.deepEqual(r.out.reasons.T1, { decision: 'corrupt', cause: 'worktree_dirty' });
+  const tick = await SUP.tick(opts(dir), { ...deps });
+  assert.deepEqual([tick.out.decisions.T1, tick.out.decision_causes?.T1], ['corrupt', 'worktree_dirty'], 'the tick output names it too');
+});
+
 // ---------------------------------------------------------------------------------------------------- the owner stop
 
 const launches = (dir) => effects(dir).filter((e) => e.kind !== 'reconcile').length; // reconcile is the sweep's bookkeeping
@@ -118,7 +128,7 @@ test('ASTF-218: `stop` kills nothing already running; the stopped wave\'s ticks 
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
   await SUP.tick(opts(dir), worldDeps(dir));
   const [d] = drives(dir);
-  await waitFor(() => journal(dir).ops[d.op_id].pgid && alive(journal(dir).ops[d.op_id].pgid), 'the drive runs', { ms: 10000 });
+  await waitFor(() => launches(dir) === 1 && journal(dir).ops[d.op_id].pgid && alive(journal(dir).ops[d.op_id].pgid), 'the drive has recorded its launch', { ms: 10000 });
   assert.equal((await stopCmd(dir)).code, 0);
   const pgid = journal(dir).ops[d.op_id].pgid, before = launches(dir);
   // every signal silent, ticked well past the quiet window (the ASTF-148 recipe that cancels a confirmed stall): under a stop it is not cancelled
@@ -239,15 +249,15 @@ test('ASTF-218: a tick killed right after recording a launch intent, then restar
 // ---------------------------------------------------------------------------------------------------- the LaunchAgents
 
 /** A launchctl stand-in: records every call; `loaded` is launchd's set of loaded labels. Never the real one. */
-function fakeLaunchctl({ fail = null } = {}) {
-  const calls = [], loaded = new Set();
+function fakeLaunchctl({ fail = null, lag = 0 } = {}) {
+  const calls = [], loaded = new Set(), leaving = new Map(); // D2: `lag` prints a booted-out label still answers loaded, as launchd's asynchronous bootout does
   const launchctl = (args) => {
     calls.push(args);
     const [verb, a, b] = args;
     if (verb === fail) return { status: 5, stdout: '', stderr: `${verb}: Input/output error` };
-    if (verb === 'print') return { status: loaded.has(a.split('/').pop()) ? 0 : 113, stdout: '', stderr: '' }; // 113: no such service
-    if (verb === 'bootstrap') { assert.ok(existsSync(b), 'bootstrapped from a written plist'); loaded.add(b.split('/').pop().replace(/\.plist$/, '')); return { status: 0 }; }
-    if (verb === 'bootout') { loaded.delete(a.split('/').pop()); return { status: 0 }; }
+    if (verb === 'print') { const l = a.split('/').pop(); if (leaving.get(l) > 0) { leaving.set(l, leaving.get(l) - 1); return { status: 0, stdout: '', stderr: '' }; } leaving.delete(l); return { status: loaded.has(l) ? 0 : 113, stdout: '', stderr: '' }; } // 113: no such service
+    if (verb === 'bootstrap') { const l = b.split('/').pop().replace(/\.plist$/, ''); if (leaving.has(l)) return { status: 5, stdout: '', stderr: 'Bootstrap failed: 5: Input/output error' }; assert.ok(existsSync(b), 'bootstrapped from a written plist'); loaded.add(l); return { status: 0 }; }
+    if (verb === 'bootout') { const l = a.split('/').pop(); loaded.delete(l); if (lag) leaving.set(l, lag); return { status: 0 }; }
     return { status: 64, stderr: 'unexpected' };
   };
   return { launchctl, calls, loaded };
@@ -318,6 +328,42 @@ test('ASTF-218: resumeJobs writes and bootstraps the wave\'s two jobs (idempoten
   assert.deepEqual([linux.calls, listAgents(home)], [[], []]);
 });
 
+test('D2: a changed loaded job is bootstrapped again only once launchd has finished booting it out (its bootout is asynchronous)', { skip: SKIP }, (t) => {
+  const dir = world(t, [{ key: 'T1' }]), home = tempHome(t);
+  const f = fakeLaunchctl({ lag: 3 });
+  const naps = [];
+  const jobs = SUP.resumeJobs({ ...opts(dir), home, launchctl: f.launchctl, platform: 'darwin', uid: 501, nap: (ms) => naps.push(ms) }, worldDeps(dir));
+  assert.equal(jobs.register().auto_resume, 'registered');
+  const labels = ['tick', 'sweep'].map((j) => SUP.label('W-S', j));
+  writeFileSync(join(agentsDir(home), `${labels[0]}.plist`), '<!-- the job an older run wrote -->');
+  const f0 = f.calls.length;
+  const r = jobs.register();
+  assert.equal(r.auto_resume, 'registered', JSON.stringify(r));
+  const seq = f.calls.slice(f0).map((c) => c[0]);
+  assert.deepEqual(seq.slice(seq.indexOf('bootout')), ['bootout', 'print', 'print', 'print', 'print', 'bootstrap', 'print'], 'polled until the label is gone, then bootstrapped');
+  assert.equal(naps.length, 3, 'one short nap per poll that still saw it loaded');
+  assert.ok(f.loaded.has(labels[0]), 'the changed job is loaded again in the same run');
+  const changed = join(agentsDir(home), `${labels[0]}.plist`);
+  writeFileSync(changed, '<!-- prior job -->');
+  const interrupted = SUP.resumeJobs({ ...opts(dir), home, launchctl: f.launchctl, platform: 'darwin', uid: 501,
+    nap: () => { throw new Error('interrupted after bootout'); } }, worldDeps(dir));
+  assert.match(interrupted.register().reason, /interrupted after bootout/);
+  assert.equal(readFileSync(changed, 'utf8'), '<!-- prior job -->');
+  assert.equal(jobs.register().auto_resume, 'registered');
+  assert.ok(f.loaded.has(labels[0]));
+  // a label that never leaves within the bound: never replace its plist or bootstrap against a retiring label
+  const stuck = fakeLaunchctl({ lag: 1e9 });
+  const sj = SUP.resumeJobs({ ...opts(dir), home, launchctl: stuck.launchctl, platform: 'darwin', uid: 501, nap: () => {} }, worldDeps(dir));
+  sj.register();
+  writeFileSync(join(agentsDir(home), `${labels[0]}.plist`), '<!-- older -->');
+  const out = sj.register();
+  assert.equal(out.auto_resume, 'failed');
+  assert.match(out.reason, /cannot confirm removal/);
+  assert.equal(verbs(stuck.calls, 'bootstrap').length, 2, 'only the initial registration');
+  assert.equal(readFileSync(join(agentsDir(home), `${labels[0]}.plist`), 'utf8'), '<!-- older -->');
+  assert.equal(sj.register().auto_resume, 'failed', 'a still-retiring job cannot count as already registered');
+});
+
 test('ASTF-218: `run` registers the jobs once, before its first tick, and removes them when every ticket has ended; a later job tick of a finished wave removes them too, its own label last', { skip: SKIP, timeout: 120000 }, async (t) => {
   const dir = world(t, [{ key: 'T1' }]), home = tempHome(t);
   const f = fakeLaunchctl();
@@ -362,8 +408,10 @@ function pinnedOlderCopy(t) {
   const pidFile = join(fx.root, 'pinned.pid'), preload = join(fx.root, 'preload.mjs'), driverFile = join(fx.root, 'driver.mjs');
   writeFileSync(preload, `import { writeFileSync, appendFileSync } from 'node:fs';
 if (/runtime.*supervisor\\.mjs$/.test(process.argv[1] ?? '') && process.argv[2] === 'stop') { process.stderr.write('supervisor: usage\\n'); process.exit(1); }
-if (/runtime.*supervisor\\.mjs$/.test(process.argv[1] ?? '')) { writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000); process.stdout.on('error', () => {});
-  process.on('SIGINT', () => { appendFileSync(${JSON.stringify(pidFile + '.sig')}, 'INT\\n'); process.exit(130); }); }\n`);
+if (/runtime.*supervisor\\.mjs$/.test(process.argv[1] ?? '')) { setInterval(() => {}, 1000); process.stdout.on('error', () => {});
+  process.on('SIGINT', () => { appendFileSync(${JSON.stringify(pidFile + '.sig')}, 'INT\\n'); process.exit(130); });
+  // Publish readiness only once the child can handle a forwarded signal.
+  writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); }\n`);
   writeFileSync(driverFile, `const { run } = await import(${JSON.stringify(new URL('./supervisor.mjs', import.meta.url).href)});
     const r = await run(${JSON.stringify(o)}); process.stdout.write(JSON.stringify(r)); process.exit(0);\n`);
   return { o, pidFile, driverFile, env: { ...process.env, NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` } };

@@ -43,7 +43,12 @@ section as its own runtime behavior.
   Jira defines the assigned implementation scope. Existing code, tests and docs are
   evidence of current behavior, not requirements.
 - Read the relevant BRD sections before planning, implementing, reviewing and
-  disposing of findings. Give reviewers the same sections.
+  disposing of findings. Give each independent reviewer those sections, the applicable later
+  owner decisions, Jira acceptance criteria and engineering constraints. Distinguish
+  demonstrated defects (including technical failures the BRD need not spell out)
+  from optional suggestions and proposed scope changes. Reviewers assess correctness
+  without redefining the objective. Engineers evaluate the evidence before acting
+  and may choose a simpler remedy while retaining independent confirmation.
 - Correct legacy behavior that contradicts the BRD. If the BRD and a source genuinely
   conflict, report the exact gap; do not guess.
 
@@ -518,7 +523,7 @@ developing:
 |---|---|
 | PROVE returns to the owner after two rounds with no progress, or when a fix would change security guarantees | §7.5, §17.4, §17.10: change the approach or escalate the model; involve the owner only for a genuine external blocker |
 | An Integration Contract drift is a recorded technical deviation, never a re-approval; an explicitly authorized retry gets a new REVIEW execution ID. ASTF-133's recorded deviations cover a write set, an approach and corrective work; a contract change is recorded over the artifact path with the new digest in its reason, and the BUILD join still verifies the digest and both conformance checks | §7.1, §7.2, §18.7: technical adjustments, security remediation and recovery need no routine approval |
-| Reciprocal PLAN debate is the default, skipped for an explicit low + STANDARD task with no sensitivity fact (risk label, high-complexity node, security pair); an owner exception cannot skip a classification-required debate (BRD 4.4, 7.4), and whether the engine refuses one is remaining implementation scope | §4.4, §5.7: debate depends on task classification. The Engine now treats only a recorded explicit low complexity with STANDARD severity as light (no planning debate, one independent review); everything else, including a missing or unreadable record, keeps the debate (ASTF-139) |
+| Reciprocal PLAN debate is the default, skipped for an explicit low + STANDARD task with no sensitivity fact (risk label, high-complexity node, security pair); an owner exception cannot skip a classification-required debate (BRD 4.4, 7.4) | §4.4, §5.7: debate depends on task classification. The Engine now treats only a recorded explicit low complexity with STANDARD severity as light (no planning debate, one independent review); everything else, including a missing or unreadable record, keeps the debate (ASTF-139) |
 | The user may waive cross-model planning; `code-quality` records user waivers of `[NN]` rules (the engine's security and test-kind waivers and its unit clear were removed in ASTF-133; their legacy lines authorize nothing) | §7.4, §25 item 32: no waiver may bypass a mandatory requirement |
 | The loss of a concurrency capability serializes work (in the "progress never yields" note) | §6.3, §6.5, §8.2: wait only for a genuine dependency or conflict, never for host load or memory; losing a capability is a declared degradation of parallelism, not a requirement |
 | Orchestrator checks outside the engine, a hand-written `SHIP_READY`, and headless fallbacks | §9.1, §21.1: every task runs under the Engine with no engine-less or degraded route (Jira ASTF-182) |
@@ -677,11 +682,10 @@ machinery: the trust-boundary and view-layer
 detectors, the command selection, and any wave partitioning all derive from the
 repository — they must never harden into fixed globs or an assumed runner.
 
-**`ship-ticket` selects the opposite-model counterpart from the host.** Claude
-uses Codex; Codex uses Claude. The reciprocal PLAN debate is the default for every plan except a recorded explicit low + STANDARD one with no sensitivity fact (risk label, high-complexity node, security pair; ASTF-139)
-(`SKIPPED` only with an explicit owner exception frozen in the plan; Fable stands
-in as the declared substitute carrier, `carrier.degraded: true`, when Codex is
-unavailable): the host drafts and responds, the counterpart challenges and checks
+**`ship-ticket` routes the planning challenge to an independent model.**
+The reciprocal PLAN debate is the default for every plan except a recorded explicit low + STANDARD one with no sensitivity fact (risk label, high-complexity node, security pair; ASTF-139).
+A required debate needs a verified independent response. Neither an owner acknowledgement
+nor a failed dispatch supplies that evidence. During planning, the host drafts and responds, the counterpart challenges and checks
 revisions, and the same counterpart session defends or concedes. There is no
 default call or minute cap. It stops on evidence: `CONVERGED` needs the
 counterpart's AGREE as one schema-validated response object (never free text) for
@@ -697,9 +701,9 @@ manufactured consensus or an endless loop.
 Codex PLAN uses `codex-delegate` plus the binary; Codex REVIEW can use the binary
 or the existing relay. Claude uses
 `claude-delegate`'s read-only relay for both. Discover delegates
-by name and check CLI versions. A missing Codex falls back to Fable in both PLAN
-and REVIEW; only when Fable cannot run either does the run pause, unless the user
-explicitly waives cross-model planning. Claude runs through its CLI relay using verified
+by name and check CLI versions. Use the next eligible route automatically,
+including an independent model of the same provider where permitted. If none
+is available, keep the affected task pending. Claude runs through its CLI relay using verified
 subscription authentication: omit API-key/token overrides from the child process
 only and use normal host escalation when Keychain access is blocked. Claude's
 read-only carrier cannot run Git, so supply the actual diff and repository

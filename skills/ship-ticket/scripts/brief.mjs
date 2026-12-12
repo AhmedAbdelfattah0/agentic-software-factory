@@ -38,7 +38,7 @@ import { readFileSync, writeFileSync, lstatSync, statSync, realpathSync, copyFil
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RISK_EVIDENCE, isEntrypoint } from './harness.mjs';
-import { sameReviewer, canonicalProvider } from './gate.mjs';
+import { sameReviewer, canonicalProvider, canonicalIdentity } from './gate.mjs';
 import { validateDeclaration } from './fast-checks.mjs';
 import { KINDS, ITEM_ID } from './test-kinds.mjs';
 import { parseRecordedLine, parseRecordedComplexity, profileElevated, recordedSeverity } from './risk-floor.mjs';
@@ -194,8 +194,17 @@ const ATTEST_HEAD = '<!-- debate-attestation-v1 ';
 const ATTEST_TAIL = ' -->';
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const DEBATE_ID_FORMAT = /^debate-[A-Za-z0-9][A-Za-z0-9._-]{0,100}-\d{8}T\d{4}Z$/;
+// Use the same identity check for selection and retained evidence. An unresolved default
+// cannot establish that two models of one provider differ.
+function independentChallenger(host, id) {
+  if (sameReviewer(host, id)) return false;
+  if (canonicalProvider(host) !== canonicalProvider(id)) return true;
+  return [host, id].every(x => {
+    const model = canonicalIdentity(x)?.split(':')[1];
+    return model && model !== 'provider-default';
+  });
+}
 const CARRIER_KINDS = { codex: ['codex_relay'], claude: ['claude_relay', 'native_session'], fable: ['native_session', 'claude_relay'] };
-const PAIRED = { claude: 'codex', codex: 'claude' };
 /**
  * The actual status of an attempted round. `rejected` (STAB-410 F-7): the relay completed with exit code 0, but the answer is
  * not a valid counterpart-response-v1 object. Its evidence stays hash-bound like a completed round's; it is never in the
@@ -725,8 +734,7 @@ function verifyDebate(planText, { bundleDir, repo = null }) {
     return done();
   }
   base.carrier = { agent: carrier.agent, kind: carrier.kind, identity: carrier.identity, degraded: carrier.degraded };
-  const provider = (id) => String(id).split(':')[0];
-  base.diversity = provider(host.identity) === provider(carrier.identity) ? 'same_provider' : 'cross_provider';
+  base.diversity = canonicalProvider(host.identity) === canonicalProvider(carrier.identity) ? 'same_provider' : 'cross_provider';
   const rounds = asList(att.rounds);
   const findings = asList(att.findings);
   const metrics = isObject(att.metrics) ? att.metrics : {};
@@ -738,9 +746,9 @@ function verifyDebate(planText, { bundleDir, repo = null }) {
   if (tooBig) { add('debate_evidence_mismatch', tooBig); return done(); }
   // ---- carrier: a transport label, never an outcome; Fable or any substitute only as the declared degraded carrier
   if (!asList(CARRIER_KINDS[carrier.agent]).includes(carrier.kind)) add('debate_carrier_invalid', `carrier ${carrier.agent} cannot use kind ${carrier.kind}`);
-  if (sameReviewer(host.identity, carrier.identity)) add('debate_carrier_invalid', `the counterpart ${carrier.identity} is the host's own model: not an independent challenger`);
-  if (!carrier.degraded && (carrier.agent !== PAIRED[host.agent] || base.diversity === 'same_provider')) {
-    add('debate_carrier_invalid', `a ${host.agent} host pairs with ${PAIRED[host.agent] ?? 'its configured counterpart'}; any substitute (Fable or a same-provider session) is carrier.degraded: true`);
+  if (!independentChallenger(host.identity, carrier.identity)) add('debate_carrier_invalid', `the counterpart ${carrier.identity} must be a distinct model from ${host.identity}`);
+  if (!carrier.degraded && (carrier.agent !== canonicalProvider(carrier.identity) || (base.diversity === 'same_provider' && carrier.kind === 'native_session'))) {
+    add('debate_carrier_invalid', `a substitute carrier requires carrier.degraded: true`);
   }
   if (D && D.carrier_degraded !== carrier.degraded) add('debate_carrier_invalid', `the ${DISPO_TOKEN} line disagrees with the attestation carrier.degraded`);
   if (att.carrier.degraded && !(D?.carrier_degraded === true && D.degradation_ack === DEGRADED_ACK)) add('debate_degradation_unacknowledged', `a degraded carrier needs the frozen acknowledgement in the ${DISPO_TOKEN} line`);
@@ -824,7 +832,10 @@ function verifyDebate(planText, { bundleDir, repo = null }) {
   base.run_log_metrics = [...m('debate_outcome', outcome.toLowerCase()), ...m('debate_carrier', carrier.agent), ...m('debate_carrier_degraded', carrier.degraded),
     ...m('debate_rounds', metrics.rounds), ...m('debate_calls', metrics.calls), ...m('debate_minutes', metrics.minutes),
     ...m('plan_debate_started_at', metrics.started_at), ...m('plan_debate_ended_at', metrics.ended_at), ...(typeof metrics.tokens === 'number' ? [`debate_tokens=${metrics.tokens}`] : [])];
-  return done({ attestation: att, line: got.line, byId, D, rounds, needsLimit });
+  // BRD 4.4, 5.7, 7.4: an acknowledgement, a failed call or a rejected answer
+  // cannot stand in for independent challenge. Agreement is a separate question.
+  const challenged = [...perRound.values()].some(r => r.response);
+  return done({ attestation: att, line: got.line, byId, D, rounds, needsLimit, challenged });
 }
 
 /**
@@ -943,7 +954,7 @@ function relayShapeProblem(res) {
 export function debateCheck(planText, { bundleDir = null, repo = null } = {}) {
   const v = verifyDebate(planText, { bundleDir, repo });
   return {
-    ok: v.ok, phase: 'preapproval', outcome: v.outcome, debate_qualified: v.debate_qualified, presentable: v.ok, outstanding: v.outstanding, pending: v.pending,
+    ok: v.ok, phase: 'preapproval', outcome: v.outcome, debate_qualified: v.debate_qualified, presentable: v.ok && (v.challenged || isLightPlan(planText.split(RUN_STATE_BEGIN)[0])), outstanding: v.outstanding, pending: v.pending,
     carrier: v.carrier, diversity: v.diversity, attestation_sha256: v.attestation_sha256, digest: v.digest, run_log_metrics: v.run_log_metrics, errors: v.errors, warnings: v.warnings,
   };
 }
@@ -963,9 +974,8 @@ export function debateCheck(planText, { bundleDir = null, repo = null } = {}) {
 export function debateEvidence(planText, start, { repo } = {}) {
   const errors = [];
   const bundleDir = repo ? retainedDirFor(planText, repo)?.dir ?? null : null;
-  debateStartCheck(planText, start, { bundleDir, repo: repo ?? null, digest: planDigest(planText), add: (code, message) => errors.push({ code, message }) });
-  const policy2 = debatePolicy(narrativeOf(planText)).value === '2';
-  return { errors, attested: errors.length === 0 && (policy2 || debateLegacyApproval(start)) };
+  const challenged = debateStartCheck(planText, start, { bundleDir, repo: repo ?? null, digest: planDigest(planText), add: (code, message) => errors.push({ code, message }) });
+  return { errors, attested: errors.length === 0 && challenged === true };
 }
 
 /** BRD 4.4 / 5.7 (ASTF-139): only an explicit recorded low complexity with STANDARD severity is exempt from the planning debate. Anything unreadable or missing is not light. */
@@ -977,10 +987,13 @@ function debateStartCheck(planText, start, { bundleDir, repo, digest, add }) {
   let added = 0;
   const put = (code, message) => { added += 1; add(code, message); };
   const policy = debatePolicy(narrativeOf(planText));
+  const light = isLightPlan(planText.slice(0, planText.indexOf(RUN_STATE_BEGIN)));
   if (policy.count === 0) {
-    if (isLightPlan(planText.slice(0, planText.indexOf(RUN_STATE_BEGIN)))) { const hidden = hiddenMarkup(narrativeOf(planText)); if (hidden) add('debate_narrative_hidden_markup', hidden); return; } // explicit low + STANDARD: no routine planning debate; a recorded debate is still verified below when the plan carries debate_policy
-    if (!debateLegacyApproval(start)) add('debate_policy_missing', `a plan approved from ${DEBATE_POLICY_CUTOFF} on must carry debate_policy: 2; omission is never an implicit legacy fallback`);
-    return;
+    if (light) {
+      const hidden = hiddenMarkup(narrativeOf(planText));
+      if (hidden) add('debate_narrative_hidden_markup', hidden);
+    } else if (!debateLegacyApproval(start)) add('debate_policy_missing', `a plan approved from ${DEBATE_POLICY_CUTOFF} on must carry debate_policy: 2; omission is never an implicit legacy fallback`);
+    return debateLegacyApproval(start);
   }
   if (policy.value !== '2') { put('debate_policy_missing', policy.count > 1 ? 'the plan header holds more than one debate_policy line' : `debate_policy ${policy.value} is unknown (expected 2)`); return; }
   if (!nonEmpty(start.debate_attestation_sha256)) { put('debate_attestation_missing', 'START has no debate_attestation_sha256 (the attestation hash `brief.mjs debate-check` printed on the final pre-approval run)'); return; }
@@ -998,12 +1011,15 @@ function debateStartCheck(planText, start, { bundleDir, repo, digest, add }) {
   if (!lineFile.bytes.equals(want)) { put('debate_evidence_mismatch', 'the retained attestation.line is not byte-identical to the plan line'); return; }
   const v = verifyDebate(planText, { bundleDir, repo });
   for (const e of v.errors) put(e.code, e.message);
-  if (added || v.outcome === 'CONVERGED' || v.outcome === 'SKIPPED') return;
+  if (added) return;
+  if (!v.challenged && !light) put('debate_evidence_missing', 'mandatory planning debate needs a verified independent response before implementation');
+  if (v.outcome === 'CONVERGED' || v.outcome === 'SKIPPED') return v.challenged;
   const need = [...v.outstanding, ...(v.needsLimit ? [LIMIT_ID] : [])];
   for (const id of need) {
     const p = dispositionProblem(id, v.byId.get(id), v.D, v.rounds, digest);
     if (p) add(p[0], p[1]);
   }
+  return v.challenged;
 }
 
 /**
@@ -1328,7 +1344,7 @@ export const PLAN_ROLES = Object.freeze(['planner', 'plan_challenger']);
 /**
  * ASTF-141 (BRD 4.3, 17.7): the route of a DELEGATED planner or planning challenger. The configured routes of `role` are tried in order through the
  * existing PLAN carrier probe (a real read-only relay dispatch of that provider and model); the first whose dispatch passes is the route. A
- * challenger is never the host's own model; any route but the paired provider's is a degraded carrier (the frozen acknowledgement still applies).
+ * challenger is never the host's own model; a different model on the same provider is eligible on the same terms.
  * None -> `no_eligible_route`, each route with its reason: the debate requirement is unchanged. The HOST model's own availability is outside this:
  * an interactive session whose model is unavailable cannot run at all, and nothing here replaces it. `exclude` names routes that failed mid-debate.
  */
@@ -1338,8 +1354,9 @@ export async function planRoute({ routes, role, host, repo, outDir, relays, excl
   const list = routes.filter((r) => r.role === role);
   for (const [i, r] of list.entries()) {
     const id = `${r.provider}:${r.model}`;
-    const why = exclude.includes(id) ? 'failed earlier in this planning (excluded)'
-      : role === 'plan_challenger' && sameReviewer(id, host) ? 'the host\'s own model: not an independent challenger'
+    const why = !nonEmpty(r.model) ? 'missing explicit model'
+      : exclude.includes(id) ? 'failed earlier in this planning (excluded)'
+      : role === 'plan_challenger' && !independentChallenger(host, id) ? 'same or unresolved model: not an independent challenger'
         : !relays[r.provider] ? `no relay for provider ${r.provider}` : null;
     if (why) { tried.push({ route: id, outcome: 'ineligible', why }); continue; }
     let res; // a route whose setup fails (no launcher) is unavailable, like one that does not answer
@@ -1348,7 +1365,7 @@ export async function planRoute({ routes, role, host, repo, outDir, relays, excl
     const d = ['dispatch', 'fresh_result'].map((k) => res.codex_route[k]).find((c) => c.result !== 'pass'); // a dispatch alone is no answer
     if (d) { tried.push({ route: id, outcome: 'unavailable', why: `${d.class ?? d.result}: ${d.detail ?? ''}`.trim() }); continue; }
     return { ok: true, role, route: { provider: r.provider, model: r.model }, kind: `${r.provider}_relay`,
-      degraded: role === 'plan_challenger' && r.provider !== PAIRED[hostProvider], codex_route: res.codex_route, tried };
+      degraded: false, diversity: canonicalProvider(id) === hostProvider ? 'same_provider' : 'cross_provider', codex_route: res.codex_route, tried };
   }
   return { ok: false, role, code: 'no_eligible_route', tried: list.length ? tried : [{ route: null, outcome: 'ineligible', why: `no configured ${role} route` }] };
 }

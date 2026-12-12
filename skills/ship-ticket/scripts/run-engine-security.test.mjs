@@ -927,8 +927,8 @@ test('C1 meta: every ENGINE_SECURITY_CODES code executes a refusing case and an 
 // ------------------------------------------------------------------ ASTF-139: light tasks under policy 2
 
 /** A policy-2 run whose approved plan records the classification (the way the plan skill writes it), approved after the debate cutoff. */
-function lightFx(t, { cx = 'low', final = 'STANDARD', surfaces = false, policyLine = '', decl = false, implWrites, afterEnd = false, attest, ...more } = {}) {
-  const fx = secFx(t, { ...more, surfaces, implWrites, startAt: '2026-12-05T00:00:00Z', narrative: (sel) => `${SP.renderSection3a(sel)}\nFLOOR_LINE\nCX_LINE` });
+function lightFx(t, { startAt = '2026-12-05T00:00:00Z', cx = 'low', final = 'STANDARD', surfaces = false, policyLine = '', decl = false, implWrites, afterEnd = false, attest, ...more } = {}) {
+  const fx = secFx(t, { ...more, surfaces, implWrites, startAt, narrative: (sel) => `${SP.renderSection3a(sel)}\nFLOOR_LINE\nCX_LINE` });
   if (decl) { mkdirSync(join(fx.repo, '.ship-ticket'), { recursive: true }); writeFileSync(join(fx.repo, '.ship-ticket/risk-paths.json'), J({ version: 1, classes: [{ name: 'ledger', floor: 'ELEVATED', globs: ['src/ledger/**'] }] }));
     spawnSync('git', ['add', '-A'], { cwd: fx.repo }); spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'decl'], { cwd: fx.repo }); }
   const base = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: fx.repo, encoding: 'utf8' }).stdout.trim().slice(0, 12);
@@ -937,7 +937,7 @@ function lightFx(t, { cx = 'low', final = 'STANDARD', surfaces = false, policyLi
   const rec = `${floor}\nclassification: complexity=${cx}\n`;
   const narrative = text.slice(0, text.indexOf(BEGIN)).replace('FLOOR_LINE', afterEnd ? '' : floor).replace('CX_LINE', afterEnd ? '' : `classification: complexity=${cx}`);
   const tail = afterEnd ? rec : ''; // the record lines AFTER the run-state block: not part of the approved narrative head
-  const start = { run_id: 'run-1', event: 'START', timestamp: '2026-12-05T00:00:00Z', approved_plan_digest: narrativeDigest(`${narrative}${BEGIN}\n${END}\n${tail}`), ...(attest ? { debate_attestation_sha256: attest } : {}) };
+  const start = { run_id: 'run-1', event: 'START', timestamp: startAt, approved_plan_digest: narrativeDigest(`${narrative}${BEGIN}\n${END}\n${tail}`), ...(attest ? { debate_attestation_sha256: attest } : {}) };
   writeFileSync(fx.planFile, `${narrative}${BEGIN}\n${J(start)}\n${END}\n${tail}`);
   return fx;
 }
@@ -952,21 +952,38 @@ test('ASTF-139: a plan that owes a planning debate cannot start without VALID de
   assert.match(initErr({ policyLine: MARK, attest: PH }), /debate_(attestation|evidence)_\w+/, 'even a light plan that claims a debate must show valid evidence');
 });
 
-/**
- * ASTF-140 (the ASTF-139 residual): rewrite a lightFx plan so it carries a planning debate that brief.mjs's own verifier accepts: a SKIPPED debate with the
- * frozen owner exception (the smallest verifiable evidence: no relay rounds), its attestation line in the run-state block, the START naming that line's hash,
- * and (retain) the bundle retained under the repository's git common dir, exactly what `start-check` and engine init look for.
- */
-function withDebate(t, fx, { retain = true } = {}) {
+// Exercise the actual retain -> START -> init path with one verified read-only
+// response, or an otherwise valid, fully hash-bound skip carrying no challenge.
+function withDebate(t, fx, { retain = true, skip = false } = {}) {
   const id = 'debate-T-1-20261205T0000Z';
   const plan = readFileSync(fx.planFile, 'utf8');
-  const disp = BRIEF.serializeDispositions({ v: 1, debate_id: id, outcome: 'SKIPPED', carrier_degraded: false, degradation_ack: null,
-    exception: { kind: 'SKIPPED', reason: 'a verified fixture debate', scope: 'this ticket', ack: BRIEF.SKIP_ACK }, dispositions: [] });
+  const outcome = skip ? 'SKIPPED' : 'CONVERGED';
+  const disp = BRIEF.serializeDispositions({ v: 1, debate_id: id, outcome, carrier_degraded: false, degradation_ack: null,
+    exception: skip ? { kind: 'SKIPPED', reason: 'owner requested a skip', scope: 'this ticket', ack: BRIEF.SKIP_ACK } : null, dispositions: [] });
   const narrative = `${plan.slice(0, plan.indexOf(BEGIN))}\n## 7. Cross-model planning debate\n\n${disp}\n\n`;
   const D = BRIEF.planDigest(`${narrative}${BEGIN}\n${END}\n`);
-  const att = { v: 1, debate_id: id, ticket: 'T-1', policy: 2, outcome: 'SKIPPED', plan_version: 'v1', plan_digest: D, workdir: realpathSync(fx.repo), workdir_kind: 'repo',
+  const from = mkdtempSync(join(tmpdir(), 'dbg-bundle-')); t.after(() => rmSync(from, { recursive: true, force: true }));
+  const workdir = realpathSync(fx.repo);
+  const rounds = [];
+  const final = skip ? null : { request_id: 'challenge-1', plan_version: 'v1', plan_digest: D, verdict: 'AGREE' };
+  if (final) {
+    const files = {}, sha256 = {};
+    const put = (key, name, text) => {
+      writeFileSync(join(from, name), text);
+      files[key] = name;
+      sha256[key] = 'sha256:' + createHash('sha256').update(text).digest('hex');
+    };
+    put('brief', 'brief.txt', `request_id: challenge-1\nplan_version: v1\nplan_digest: ${D}\n\nChallenge the plan.\n`);
+    put('result', 'result.json', J({ schema: 1, workdir, sandbox: 'read-only', threadId: 'thread-1', status: 'completed', exitCode: 0,
+      finalMessage: JSON.stringify({ v: 1, ...final, findings: [] }) }));
+    put('events', 'events.jsonl', '{"type":"thread.started"}\n');
+    rounds.push({ n: 1, ...final, status: 'completed', session_id: 'thread-1', read_only: true, exit_code: 0, out_dir: from,
+      started_at: '2026-12-04T23:55:00Z', ended_at: '2026-12-04T23:56:00Z', files, sha256 });
+  }
+  const att = { v: 1, debate_id: id, ticket: 'T-1', policy: 2, outcome, plan_version: 'v1', plan_digest: D, workdir, workdir_kind: 'repo',
     host: { agent: 'claude', identity: 'claude:opus-5-5' }, carrier: { agent: 'codex', kind: 'codex_relay', identity: 'codex:gpt-5.5', degraded: false },
-    metrics: { rounds: 0, calls: 0, minutes: 0, started_at: null, ended_at: null, tokens: null }, contract_recheck: 'not_applicable', findings: [], rounds: [], final: null, limit: null, incomplete_review: false };
+    metrics: { rounds: rounds.length, calls: rounds.length, minutes: rounds.length, started_at: rounds[0]?.started_at ?? null, ended_at: rounds[0]?.ended_at ?? null },
+    contract_recheck: 'not_applicable', findings: [], rounds, final, limit: null, incomplete_review: false };
   const line = BRIEF.serializeAttestation(att);
   const hash = 'sha256:' + createHash('sha256').update(line).digest('hex');
   const start = { run_id: 'run-1', event: 'START', timestamp: '2026-12-05T00:00:00Z', approved_plan_digest: D, debate_attestation_sha256: hash };
@@ -974,12 +991,25 @@ function withDebate(t, fx, { retain = true } = {}) {
   writeFileSync(fx.planFile, text);
   if (retain) {
     const common = resolve(fx.repo, spawnSync('git', ['-C', fx.repo, 'rev-parse', '--git-common-dir'], { encoding: 'utf8' }).stdout.trim());
-    const from = mkdtempSync(join(tmpdir(), 'dbg-bundle-')); t.after(() => rmSync(from, { recursive: true, force: true }));
     const r = BRIEF.retainBundle(text, { from, to: BRIEF.debateLocator(common, 'T-1', id), root: common, repo: fx.repo });
     assert.equal(r.ok, true, JSON.stringify(r.errors));
   }
   return fx;
 }
+
+test('ASTF-139: an acknowledged SKIPPED record never supplies the mandatory challenge at init', { skip: WIN_SKIP }, (t) => {
+  for (const options of [{ cx: 'high' }, { final: 'ELEVATED' }, { surfaces: true }, {}]) {
+    const fx = withDebate(t, lightFx(t, { ...options, policyLine: 'debate_policy: 2\n' }), { skip: true });
+    const r = fx.cli('init', { dag: fx.dagFile });
+    if (Object.keys(options).length) {
+      assert.equal(r.status, 1, JSON.stringify(options) + r.stdout + r.stderr);
+      assert.match(r.stderr, /debate_evidence_missing|planning_debate_missing/);
+    } else {
+      ok(r, 'low STANDARD needs no challenge');
+      assert.equal(fx.readState().classification.debate_attested, false);
+    }
+  }
+});
 
 test('ASTF-140 (ASTF-139 residual): a plan that owes a debate and carries VALID, retained debate evidence starts through the real engine init and is credited with it; the same plan without the retained bundle is refused', { skip: WIN_SKIP }, (t) => {
   const fx = withDebate(t, lightFx(t, { cx: 'high', policyLine: 'debate_policy: 2\n' }));
@@ -1006,6 +1036,16 @@ test('ASTF-139: a real policy-2 run with an evidenced EMPTY selection and a reco
   ok(fx.gate('reassess', {}), 'reassess');
   ok(fx.gate('review', oneReviewSec(fx, 'rx-1')), 'one reviewer is enough');
   ok(fx.gate('ship-ready', {}), 'SHIP_READY');
+});
+
+test('ASTF-139: a low narrative with a sensitive DAG and no debate policy retains only pre-cutoff compatibility', { skip: WIN_SKIP }, (t) => {
+  const cutoff = BRIEF.DEBATE_POLICY_CUTOFF;
+  const legacy = lightFx(t, { surfaces: true, startAt: new Date(Date.parse(cutoff) - 1).toISOString() });
+  ok(legacy.cli('init', { dag: legacy.dagFile }), 'pre-policy START');
+  const current = lightFx(t, { surfaces: true, startAt: cutoff });
+  const result = current.cli('init', { dag: current.dagFile });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /planning_debate_missing/);
 });
 
 test('ASTF-139: a sensitive policy-2 selection (bound pairs) is not light even when the plan records low: it cannot start without verified debate evidence', { skip: WIN_SKIP }, (t) => {

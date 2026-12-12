@@ -30,7 +30,7 @@ import { securityOutcomes } from './engine-security-outcomes.mjs'; // ASTF-164
 import { storedCatalog } from './engine-runtime.mjs';
 import { runnerDeps, unverified, awaitingRepair, truncation } from './engine-units.mjs';
 import { rcaGate, openRemedy } from './engine-rca.mjs'; // ASTF-137
-import { unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
+import { nextRepairId, unitReviewGate, reviewsMissing, unitExecution, unitReviewOn } from './engine-unit-review.mjs';
 import { shipStage, retainedStagePolicy, requiredArtifacts, availabilityRefusal } from './stage-obligations.mjs';
 import { earlyChecksOn } from './engine-dag.mjs';
 import { mergeBase, proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proveMoved, earlyExe, proofInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure, recordResult, consumeRerun } from './engine-prove.mjs'; // S5, B02, B59
@@ -368,12 +368,6 @@ async function reviewGate(E, given, candidate) {
   }
   if (rowFail) return rowFail; // recorded as a FAILed original above; the gate answers with the deviation judgment
   return { judgment_point: false, ...v };
-}
-
-/** ASTF-215: the id of the next finding-bound repair of `rx`: `repair-<rx>` for the first, `repair-<rx>-<n>` for the n-th. */
-function nextRepairId(S, rx) {
-  const n = S.repairs.filter(r => r.kind === 'review' && r.review_execution === rx).length;
-  return n ? `repair-${rx}-${n + 1}` : `repair-${rx}`;
 }
 
 /**

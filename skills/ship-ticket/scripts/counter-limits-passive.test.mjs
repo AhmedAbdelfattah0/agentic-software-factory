@@ -232,7 +232,6 @@ test('C7: the removed enforcement stays removed from the production modules', ()
   assert.doesNotMatch(src('publish-ops.mjs'), /PUBLISH_RETRY_LIMITS|retries_exhausted|MAX_PROBES/, 'no publication count Block');
   assert.doesNotMatch(src('merge-ops.mjs'), /MAX_PROBES/, 'no merge probe-count Block');
   assert.doesNotMatch(src('brief.mjs'), /rounds\.length > 64/, 'no debate round cap');
-  // kept by design: the in-command infra retry bound and the unresolvable-op probe Block
-  assert.match(src('engine-attempts.mjs'), /MAX_RETRIES = 1;/);
+  assert.doesNotMatch(src('engine-attempts.mjs'), /MAX_RETRIES/, 'a retry count cannot stop recovery from a new failure');
   assert.match(src('supervisor.mjs'), /no direct probe for a succession call/);
 });

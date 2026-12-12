@@ -95,12 +95,12 @@ test('gap A: an integration node spanning two units fails, is marked twice (D11:
   assert.ok(ship.out.reasons.includes('nodes_unfinished'), J(ship.out.reasons));
 });
 
-test('gap A: an integration node failing without writes uses the one automatic infra retry per command, then parks failed; a mark re-drives it (D11: no retry cap)', { skip: WIN_SKIP }, async (t) => {
+test('gap A: an integration node failing without writes repeats the same provider failure and returns for diagnosis; a mark re-drives it (D11: no retry cap)', { skip: WIN_SKIP }, async (t) => {
   const d = await Driver.create(t, twoUnitWorld('infra'), { unitRecheckCeiling: 2 });
   const [first] = await steps(d, [{ kind: 'drive' }]);
   assert.deepEqual([first.out.nodes.i.state, first.out.nodes.i.attempts, first.out.nodes.i.retries], ['failed', 2, 1]);
   assert.ok(d.raw().events.some(e => e.type === 'INFRA_RETRY' && e.node === 'i'));
-  assert.equal(d.oracle.facts().runs.i, 2, 'the in-command infra retry is still bounded to one (G4)');
+  assert.equal(d.oracle.facts().runs.i, 2, 'unchanged provider failure did not spin');
   const [mark, again] = await steps(d, [{ kind: 'mark', node: 'i' }, { kind: 'drive' }]);
   assert.equal(mark.status, 0, mark.stderr);
   assert.deepEqual([again.out.nodes.i.state, again.out.nodes.i.retries], ['failed', 2]);
@@ -167,6 +167,14 @@ test('P5: a unit review, the final review and ship-ready are refused on evidence
   const [ship] = await steps(d, [{ kind: 'ship' }]);
   assert.equal(ship.status, 2, ship.stdout);
   assert.ok(['post_freeze_drift', 'units_unverified'].includes(ship.out.code), ship.stdout); // node a's input drifted too: the drift refusal comes first
+});
+
+test('P8/P9: each new unit repair holds its own recheck and confirmation', { skip: WIN_SKIP }, async (t) => {
+  const d = await Driver.create(t, twoUnitWorld('pass'), { unitRecheckCeiling: 0 });
+  const results = await steps(d, [{ kind: 'drive' }, { kind: 'ufail', unit: 'uA' }, { kind: 'drive' },
+    { kind: 'uconfFail', unit: 'uA', sameFinding: true }, { kind: 'drive' }, { kind: 'uconf', unit: 'uA' }]);
+  assert.equal(results.at(-1).out.record.round, 2);
+  assert.equal(d.lastStatus.units.uA.review.state, 'pass');
 });
 
 test('P8/P9 (D11): with ceiling 0 a re-check still runs and is recorded past the limit; no parent_ceiling', { skip: WIN_SKIP }, async (t) => {

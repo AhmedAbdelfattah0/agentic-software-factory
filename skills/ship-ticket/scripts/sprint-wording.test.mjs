@@ -89,8 +89,9 @@ test('M1: a dependent ticket is planned up front and approved once; waiting is a
 
 test('M2: only genuine owner stops and capability blockers park; routine failures are the Factory\'s; state mapping', () => {
   has(sprint, 'In an extended run any spine WAIT_FOR_USER (destructive or shared-state actions, missing acceptance criteria or unresolved product behaviour, an unproven billing route, a non-security blocker after bounded recovery, SKILL.md "When execution may yield") parks that ticket and its genuine dependents, and the Factory never answers it with a default.');
-  has(sprint, 'Only routine engineering inside the approved scope (a failing test, a gate refusal, a fixable review FAIL, a rebase) is Factory-resolved and recorded.');
-  has(sprint, 'any security review (a stale or disputed one, or any FAIL carrying a security finding, on any ticket tier)');
+  has(sprint, 'The Factory resolves stale or disputed security reviews, repairs in-scope security findings and independently confirms corrections.');
+  has(sprint, 'Hold only the affected ticket and genuine dependents while the required capability is unavailable. Continue independent tickets.');
+  assert.doesNotMatch(sprint, /any FAIL carrying a security finding|If either check fails, do not start/);
   has(sprint, 'Any spine WAIT_FOR_USER (destructive or shared-state actions, missing acceptance criteria or unresolved product behaviour, an unproven billing route');
   has(sprint, 'and the Factory never answers it with a default.');
   has(sprint, 'A routine gate or test failure is never parked: the Factory corrects it under the corrective-iteration rule');
@@ -99,10 +100,10 @@ test('M2: only genuine owner stops and capability blockers park; routine failure
 
 test('drift, CI, budget and second-reviewer details', () => {
   has(sprint, 'routine rebasing and base synchronization are Factory-owned: rebase, re-run the affected gates and continue.');
-  has(sprint, 'Only a material scope, security or contract conflict, or an overlap with work outside the batch (see brief.md), parks the ticket. Run the base-drift check after each merge.');
+  has(sprint, 'Park only for an actual authority or shared-resource conflict. Resolve technical conflicts inside the objective. Run the base-drift check after each merge.');
   has(sprint, 'the local gates exit 0; every CI gate is green, or a qualified equivalent counts only after its qualification tests have passed');
   has(sprint, 'Ticket and second-reviewer-run counts are reported, never a stop.');
-  has(sprint, 'recorded as pass, fail or not run (not run before the preflight), the route (Codex or the Fable exception) and an integer expected-run count.');
+  has(sprint, 'recorded as pass, fail or not run (not run before the preflight), the selected route and an integer expected-run count.');
   has(sprint, 'Permissions are the commands the phases run (git, gh, the package runner, tests and DB scripts, tracker comment or transition writes if used), recorded as yes or no plus that list.');
   has(sprint, 'every GUESS (numbered Qg1, Qg2 and so on, so each answer is recorded in the header)');
 });
@@ -135,7 +136,7 @@ test('run record, parking, cap units, verification evidence (ASTF-153: no queue 
   has(sprint, 'There is no queue file and no second record of the run.');
   has(sprint, 'An excluded ticket is not part of the run, with a kind: `done_in_code`, `owner_parked`, `open_pr`, `needs_rescope` or `merged_elsewhere`');
   has(sprint, 'a capability blocker (no reviewer, no tracker access, no credentials), material drift or an open question parks too.');
-  has(sprint, 'Tickets and second-reviewer runs (the Fable exception runs included) are counted separately as telemetry only: no count limits how many tickets start or how many reviews run');
+  has(sprint, 'Tickets and second-reviewer runs (including fallback runs) are counted separately as telemetry only: no count limits how many tickets start or how many reviews run');
   has(sprint, 'Wall-clock duration is likewise only telemetry (owner decision D10)');
   assert.doesNotMatch(sprint, /tickets, wall-clock hours, second-reviewer runs/, 'D10: wall-clock hours are telemetry, never a cap unit');
   has(sprint, 'A `merged` or `shipped` ticket\'s PR number, merge commit and verification time are in the journal\'s ship-ready record; the operator view prints them.');
@@ -200,8 +201,8 @@ test('execution rules: dependency trigger, blocked tickets, base drift, extended
 });
 
 test('extended-run preflight and cold resume', () => {
-  has(sprint, 'Before the first ticket starts, verify that permissions are pre-granted and, when any task owes two reviews (everything except an explicit low-complexity STANDARD task, ASTF-139), that a second reviewer can run (Codex; else the owner-authorized Fable exception, counted as telemetry).');
-  has(sprint, 'If either check fails, do not start.');
+  has(sprint, 'Before the first ticket starts, verify that permissions are pre-granted and, when any task owes two reviews (everything except an explicit low-complexity STANDARD task, ASTF-139), that a second reviewer can run through an eligible independent route.');
+  has(sprint, 'Hold only the affected ticket and genuine dependents while the required capability is unavailable.');
   has(sprint, 'Before acting on anything outside the run it RE-CHECKS the live tracker status, the PR states and the freshly fetched base; the artifacts win when they disagree.');
   has(sprint, 'A fresh session with no conversation context first lists what is unfinished (`run-engine.mjs list --repo <repo>` and `supervisor.mjs status`, read-only) and reports it; it waits for the user\'s explicit resume only when an owner stop is recorded'); // ASTF-218
   has(sprint, 'An owner stop is `supervisor.mjs stop --wave <manifest>` or a deliberate Ctrl-C of `run` at a terminal (any other signal, or a SIGINT with no terminal on stdin, is an interruption)');
@@ -211,7 +212,7 @@ test('SKILL.md additions', () => {
   has(skill, 'For a sprint or board link, or an explicit ticket list for an extended run, also load [references/sprint.md](references/sprint.md).');
   has(skill, 'ask ONCE for the delivery choice');
   has(skill, 'on resume read the recorded choice and never ask again');
-  has(skill, 'Before the first ticket of an extended run starts, verify that permissions are pre-granted and, when any task owes two reviews (everything except an explicit low-complexity STANDARD task, ASTF-139), that a second reviewer can run (Codex, else the owner-authorized Fable exception, counted as telemetry); otherwise do not start.');
+  has(skill, 'Before the first ticket of an extended run starts, verify that permissions are pre-granted and, when any task owes two reviews (everything except an explicit low-complexity STANDARD task, ASTF-139), that a second reviewer can run through an eligible independent route. Hold only the affected ticket and genuine dependents while the required capability is unavailable.');
   has(skill, 'If an owner stop is recorded'); // ASTF-218: only an intentional owner stop waits
   has(skill, 'Otherwise the work is already resuming:');
   has(skill, 'report, never wait, and run `supervisor.mjs run --wave <manifest>` yourself');
@@ -222,7 +223,7 @@ test('SKILL.md additions', () => {
 test('plan.md, understand.md and cross-model.md additions', () => {
   has(plan, 'the owner approves ONE unified plan through ONE `ExitPlanMode`. A wave is a presentation label, never an approval boundary or an execution barrier: there is no per-wave approval and no per-ticket approval.');
   has(understand, 'A sprint, board or iteration link, or an explicit ticket list for an extended run, is read through [sprint.md](sprint.md) (intake), not as one ticket.');
-  has(cross, 'Before an extended run, check this availability for the whole run; if neither route can run, do not start');
+  has(cross, 'Before an extended run, check this availability for the whole run. If no eligible route can run, do not start');
 });
 
 test('ASTF-161: the five task sources, the #N rule, safe ids and local failures', () => {

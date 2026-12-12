@@ -96,7 +96,7 @@ and execution continues; measurement must never become a new blocker.
 | **PLAN** | one native-approved, complete plan (debated with the counterpart by default: the reciprocal Planning Debate, except a recorded explicit low-complexity STANDARD task, see [review](references/review.md) "Risk-proportional review") and Design Contract |
 | **BUILD** | implementation and tests on the ticket branch |
 | **PROVE** | green task-specific proof commands (the ticket's acceptance and RED/GREEN checks, and the checks its affected surface or risk requires), applicable static/runtime security evidence, truthful docs and UI evidence; project-wide verification is the project's CI (see PROVE) |
-| **REVIEW** | one bounded independent semantic review workflow, internally partitioned only for a material full-stack diff, plus one mandatory second opinion (Codex, else Fable); one bounded challenge exchange on findings only one reviewer reported, before repair; at most one repair and targeted confirmation |
+| **REVIEW** | one bounded independent semantic review workflow, internally partitioned only for a material full-stack diff, plus a second opinion when required by classification; one bounded challenge exchange on findings only one reviewer reported, before repair; finding-bound repair and targeted confirmation |
 | **SHIP** | one commit, one push, one PR, green CI and the permitted tracker action (completed only after merge and any required deployment) |
 
 Phases are ordered, but independent work inside every phase is dependency-driven
@@ -304,11 +304,8 @@ the turn still ends only in the states of the continuation table.
   the human asked for that switch to be off (record the request in the plan).
 - Coverage is applicability-driven. Every ticket checks every applicable rule,
   screen and trust boundary, and every ticket owed two reviews gets the mandatory second opinion
-  (Codex in a fresh session when available and within quota; otherwise a fresh
-  Fable session, recorded as a same-provider independent review; CodeRabbit is
-  optional extra coverage, never required; leave `config.unitReview` off when
-  Codex is unavailable, see [references/units.md](references/units.md)) — a
-  second opinion, not a second rule catalogue.
+  in a fresh independent session. CodeRabbit is optional extra coverage.
+  For risky unit reviews preflight provider diversity ([references/units.md](references/units.md)).
 - Runtime attacks target only a local disposable instance. Never production or
   shared staging.
 - Provision, test and clean up through the repository's own commands (its
@@ -327,9 +324,8 @@ Determine these during UNDERSTAND and record them in the plan:
 
 - a primary reviewer independent from the builder is available;
 - whether **STANDARD** or **ELEVATED** applies;
-- host identity, the PLAN counterpart and the REVIEW second-opinion route
-  (Codex, else Fable), following [references/cross-model.md](references/cross-model.md);
-- whether Codex is available and within quota, and whether Fable is available;
+- host identity, the PLAN counterpart and the REVIEW second-opinion route, following [references/cross-model.md](references/cross-model.md);
+- availability and quota of the selected routes;
 - whether the orchestrator can run that mandatory second opinion concurrently
   with the primary review;
 - the available concurrent worker width and whether the carrier safely supports
@@ -392,9 +388,9 @@ verification the new classes require, and it never widens the approved scope (th
 Design Contract gates still refuse that). No mandatory gate changes at any level.
 
 If the independent primary route is absent, follow the capability procedure in
-the review reference before REVIEW begins. Missing Codex falls back to a fresh Fable session; if neither can run, use
-**WAIT_FOR_USER** — the second opinion is mandatory. Missing concurrency only
-serializes the two reviews. Before the first ticket of an extended run starts, verify that permissions are pre-granted and, when any task owes two reviews (everything except an explicit low-complexity STANDARD task, ASTF-139), that a second reviewer can run (Codex, else the owner-authorized Fable exception, counted as telemetry); otherwise do not start.
+the review reference before REVIEW begins. Use the next eligible independent route on failure.
+A required second opinion is never waived. Missing concurrency only
+serializes the two reviews. Before the first ticket of an extended run starts, verify that permissions are pre-granted and, when any task owes two reviews (everything except an explicit low-complexity STANDARD task, ASTF-139), that a second reviewer can run through an eligible independent route. Hold only the affected ticket and genuine dependents while the required capability is unavailable.
 
 ## Security sensitivity
 
@@ -440,10 +436,10 @@ PROVE and REVIEW have separate limits:
   proof chain first, fixes them in one consolidated batch, reruns the chain, and
 keeps correcting while each round makes progress. Progress means strictly FEWER
   failures, or a failure set not seen in an earlier round; an oscillation
-  (A, then B, then A again) is not progress. It stops and returns to the owner when
-  two consecutive rounds show no progress,
-  or the fix would change the approved business objective (requirements, product
-  behaviour), security guarantees or an owner-reserved decision. A necessary
+  (A, then B, then A again) is not progress. When progress stalls, diagnose the cause,
+  change approach or escalate through the Model Router. Return to the owner only
+  for a change to the approved business objective or an owner-reserved decision.
+  Keep security guarantees mandatory. A necessary
   technical deviation inside the objective (a file outside the write set, a
   replaced approach, corrective work the plan omitted) is not a scope stop: it is
   recorded with `run-engine.mjs deviate` and the work continues (BRD 7.2; see
@@ -506,8 +502,8 @@ critical.
 | vapt | run the family-appropriate reduced attacks from [references/prove.md](references/prove.md), commit them as tests, and name omitted families |
 | test-quality | inspect behavior assertions and mocks directly and declare degraded coverage |
 | docs-accuracy | run the repository-wide old-name/behavior search and declare the smaller coverage |
-| selected counterpart or its PLAN carrier | the PLAN-start probe reports the failure class (`codex_route`); with configured planning routes, `brief.mjs plan-route` picks the next eligible one ([references/cross-model.md](references/cross-model.md)); otherwise debate with a fresh Fable session as the declared substitute, recorded `carrier.degraded: true` with the frozen acknowledgement (same provider, not cross-model agreement; a transport label that does not by itself resolve or waive any finding, and the same convergence checks apply); if Fable also cannot run, **WAIT_FOR_USER** for restored access or an explicit owner exception |
-| Codex during REVIEW (unavailable, failed, or usage limit reached) | run a fresh Fable session on the same candidate (`second_opinion: fable`; identity as [references/cross-model.md](references/cross-model.md) "Dispatching Fable" records it); if Fable also cannot produce a usable result, **WAIT_FOR_USER** — the second opinion is mandatory and never silently skipped. CodeRabbit is optional extra coverage, never a required route; because the engine requires a cross-provider second opinion for a risky unit, `config.unitReview` stays off when Codex is unavailable ([references/units.md](references/units.md)) |
+| selected counterpart or its PLAN carrier | record the probe failure class (`codex_route`) and automatically use the next eligible independent model per [references/cross-model.md](references/cross-model.md). A different model from the same provider on a verified relay needs no owner acknowledgement |
+| unavailable REVIEW route | use the next eligible independent route on the same candidate. Required reviews remain pending until available. CodeRabbit is optional extra coverage, never a required route |
 | independent primary reviewer | **WAIT_FOR_USER** before REVIEW starts; never let the builder self-approve |
 | review concurrency | run the primary review and the second opinion one after the other; both are still required |
 | implementation/proof fan-out | execute the same dependency DAG serially, record `parallelism: DEGRADED` with the missing carrier/resource reason, and continue |
@@ -564,10 +560,15 @@ research. Codex uses its actual Plan collaboration mode; interactive Codex in
 Default mode must request the client's `/plan` switch when no native transition
 tool is exposed, not silently take the headless path. Calling this phase PLAN is
 not a substitute for changing the host mode. Research subagents (Plan, Explore,
-Opus planning agents) work inside the orchestrator's Plan Mode and return
+routed planning agents) work inside the orchestrator's Plan Mode and return
 findings; they never enter or exit it. Keep native Plan Mode active through
 research, drafting, deterministic prechecks, the read-only Planning Debate, and
 reconciliation.
+
+In these instructions, `ExitPlanMode` denotes the host's native approval handoff.
+Only Claude uses that tool name. The qualified-surface safeguards in the plan
+reference apply to every host. A different client cannot claim approval from a
+preview or a mode change alone.
 
 The orchestrator writes the complete plan (every template section filled, no
 stubs or placeholders) to the native plan file and presents it through the host's
@@ -580,7 +581,7 @@ object, and free text is never approval evidence: a non-conforming answer is rec
 as a `rejected` round with its evidence kept, and the host re-asks with a new `request_id`. The owner-approved dispositions
 are one `debate-dispositions-v1:` narrative line, never section 7 Markdown. Do not exit
 Plan Mode before the debate has been reconciled and
-`brief.mjs debate-check` accepts the frozen plan (an `UNRESOLVED` plan is presented for the owner's disposition; see
+`brief.mjs debate-check` returns `presentable: true` for the frozen plan (an `UNRESOLVED` plan is presented for the owner's disposition; see
 [references/cross-model.md](references/cross-model.md) "PLAN debate"); do not
 treat either model's agreement as human approval. No hash is restated in the approval text: the Factory reads the attestation hash from `debate-check` and records it at START. The `debate-dispositions-v1:` line must also be in the plan text itself, so a surface that shows only the plan shows it.
 Before `ExitPlanMode` on a policy-2 plan with an execution DAG, run
@@ -742,13 +743,13 @@ Load [references/review.md](references/review.md).
 Compute the candidate ID. Dispatch one checklist-backed independent primary
 workflow. For a material full-stack diff, partition frontend, backend and shared
 contract coverage as defined in the review reference; otherwise use one reviewer.
-On every ticket the Engine's recorded classification decides the review count (see [review](references/review.md) "Risk-proportional review"); when two reviews are owed, start the mandatory second opinion (Codex, else Fable)
+On every ticket the Engine's recorded classification decides the review count (see [review](references/review.md) "Risk-proportional review"); when two reviews are owed, start the mandatory second opinion
 concurrently in a fresh session when resources allow. Both reviews stay blind; findings
 only one reviewer reported then get one bounded challenge exchange before repair
 (review.md "Challenge exchange"), never a repeated review-repair loop.
 
-The orchestrator runs the independent reviewers itself: it opens a shell, calls
-the Codex CLI (else Fable) and a separate subagent with the standard brief, triages findings
+The orchestrator dispatches independent reviewers through the selected read-only
+routes with the standard brief, triages findings
 by evidence, fixes, then runs the targeted confirmation. If the confirmation
 fails, the engine opens the next finding-bound repair while no finding has failed
 three times; at the third occurrence STOP automatic repair of that approach and
@@ -780,18 +781,11 @@ their inputs.
 **Models and concurrency.** Token usage never gates anything: concurrency is
 governed by the agreed width, ownership and dependencies, never by token cost or host readings:
 
-- **Model.** Set `model` on every subagent call:
-  - `haiku` for lookups, survey sweeps, status checks and screenshot capture;
-  - `sonnet` for building and testing;
-  - `opus` for the one primary review (code review and the UI-parity grade
-    together) and for designing money, auth or security logic. A Sonnet primary
-    reviewer missed design and validation defects that a later Opus pass caught
-    (product tickets TICKET-F and TICKET-G, 2026-11-05), so the primary review is
-    always strong;
-  - `fable` for the fresh second-opinion session when Codex is unavailable
-    ([references/cross-model.md](references/cross-model.md)).
-
-  Never let a subagent inherit the main model by default.
+- **Model.** Use the existing Model Router for every role. Select by complexity,
+  severity, capability, availability, prior attempts and reviewer independence.
+  Apply the tier floors and configured model mappings in
+  [execution-harness.md](references/execution-harness.md), including `strong` for REVIEW.
+  Follow [references/cross-model.md](references/cross-model.md) for independent routes.
 - **Concurrency.** Engine runs: with no `config.width` every ready, non-conflicting node runs at once; the real
   bounds are the provider (429 or quota: the route cools, the node is retried elsewhere, never failed), the OS
   (descriptors, processes: a failed spawn is an infra retry), declared resource conflicts and write ownership. An
@@ -803,8 +797,8 @@ governed by the agreed width, ownership and dependencies, never by token cost or
   ([execution-harness.md](references/execution-harness.md)).
 - **Survey and planning.** Use one survey agent. The reciprocal Planning Debate
   is the default for every plan except a recorded explicit low complexity with STANDARD severity and no sensitivity fact (risk label, high-complexity node, security pair) (BRD 4.4, 5.7; ASTF-139);
-  any other risk classification keeps it. `SKIPPED` needs an explicit owner
-  exception frozen in the plan ([references/cross-model.md](references/cross-model.md)
+  any other risk classification keeps it. An owner acknowledgement cannot replace a required
+  independent response ([references/cross-model.md](references/cross-model.md)
   "PLAN debate"). The REVIEW second opinion is never skipped (see REVIEW).
 - **Owner instructions.** An explicit human instruction on parallelism or
   redundancy overrides this skill's defaults.
@@ -817,9 +811,8 @@ governed by the agreed width, ownership and dependencies, never by token cost or
   deploys, long side discussions) in the same orchestrator session: the plan
   file and RUN-STATE, not a long mixed context, carry the hand-over.
 - **Orchestrator tier.** Mechanical orchestration (dispatching, logging, gates,
-  git, tracker) runs on the economy or balanced tier (for example Sonnet as the
-  session model). Planning, review and reconciliation run as `strong` (Opus)
-  subagents.
+  git, tracker) can use economy or balanced where eligible. Route planning,
+  review and reconciliation through the configured strong tier.
 - **Ship threshold.** The plan records up front which residual findings ship
   with a follow-up ticket instead of another round. A residual is a finding this
   execution can no longer fix: one the confirmation reports, or one outside the
@@ -832,7 +825,7 @@ governed by the agreed width, ownership and dependencies, never by token cost or
 - **Concurrency routing.** A node that changes client or server async state
   ordering (state machines, optimistic concurrency or CAS, request ordering,
   client-side async state with races) carries the `concurrency` risk label and
-  routes `strong`. Its repair gets the second opinion (Codex, else Fable) before
+  routes `strong`. Its repair gets the second opinion before
   the primary confirmation, not after it; it returns `PASS` or `FAIL`. Record it as
   the confirmation's `second_opinion`: `gate review` requires it when the repair
   overlaps a `concurrency`- or `security`-labelled node, and counts it whenever supplied.
@@ -935,8 +928,8 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
   operation. Never force-push without explicit owner authority;
 - **unresolved blockers after bounded recovery:** a required native host mode
   transition that has no agent-callable control, no independent primary
-  reviewer, no usable second opinion from Codex or Fable, a PLAN debate
-  that neither Codex nor Fable could hold (unless the owner approved an exception), an
+  reviewer, no eligible required second opinion, a PLAN debate
+  without an available independent challenger (unless the owner approved an exception), an
   uncommitted or missing UI design reference, a refusal of a missing or
   invalid security catalog, or an applicable security check in plan section 3b
   whose status is still anything other than `verified` or `not applicable` at
@@ -954,15 +947,16 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
 whether the cause is the work, the run data or the gate. Fix the work or the run
 data inside the approved plan and retry under the corrective-iteration rule in
 "Bounded repair" (all failures first, one consolidated batch, continue while each
-round makes progress). Never bypass or waive a gate. STOP and return to the
-owner for an owner-reserved class (a change of the approved business objective, whose necessary technical changes are recorded deviations; a mandatory-check waiver is never accepted and in-scope security findings are the Factory's), for any category listed above, when the cause
-is the gate itself, a nonzero `ship-ready-check`, or when two consecutive rounds show no progress (a round count alone never stops it). The
+round makes progress). Never bypass or waive a gate. Diagnose gate failures and a nonzero
+`ship-ready-check`. Change approach or escalate when progress stalls. Reserve
+owner decisions for a changed business objective or owner-only authority.
+In-scope security findings are the Factory's. The
 judgment-code table in [references/execution-harness.md](references/execution-harness.md)
 says which codes go to the owner.
 
 Everything else inside the approved scope takes the recommended default and is
-recorded: for example, a fixable input refusal is corrected and rerun, a Codex
-outage switches to Fable.
+recorded: for example, a fixable input refusal is corrected and rerun, an outage
+switches to the next eligible route.
 
 **Standing corrective authority (project level).** In a repository the owner has put the
 Factory to work on (a run exists there under a native plan approval), a routine delivery
@@ -991,11 +985,11 @@ needs is a recorded technical deviation of the same run, also without a fresh ap
 
 It never authorizes: weakening, skipping or rewriting a failing check or test to pass; fabricating
 evidence; reducing security or VAPT coverage; a merge or a deploy (the corrective run's merge
-follows the run's merge mode, Owner Merge by default). Unchanged and still owner-reserved:
-security findings and any security review class, requirement or business decisions, a change of
-the approved business objective, destructive actions on protected user resources, credentials,
-permissions and external authorization only the owner has, and no meaningful progress (two
-rounds without it). A technical category (a new dependency, a CI or workflow file, a migration, an
+follows the run's merge mode, Owner Merge by default). Owner decisions cover changes to
+the approved business objective, destructive actions on protected user resources,
+credentials, permissions and external authorization only the owner has. The Factory
+repairs in-scope security findings and changes approach when progress stalls.
+A technical category (a new dependency, a CI or workflow file, a migration, an
 auth change, an API route, a source-file deletion) is not by itself business scope: authority
 follows the change's purpose and its relation to the approved objective. Such a lexical signal
 adds engineering scrutiny (reassess signals and added controls, security rows, the deviation's

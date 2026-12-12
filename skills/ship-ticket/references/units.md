@@ -17,7 +17,7 @@ would pass vacuously.
 run-wide figure (default 4) against which every unit re-check, unit re-review, unit repair
 and unit confirmation is recorded; the unit count never multiplies it. Spending past it is
 recorded in `status.unit_ceiling` (`used` may exceed `limit`) and never refused, so a unit
-FAIL always opens its one repair. A unit repair cycle records the repair and holds its
+FAIL opens a repair when its findings are repairable and no RCA is due. A unit repair cycle records the repair and holds its
 re-check and confirmation (cycle state, released when the cycle ends or goes stale); a stale
 upstream unit costs each dependent a re-check and a re-review. Record in the plan the cycles
 you expect (roughly 3 per unit that may need a repair plus 2 per dependent of a churning
@@ -133,10 +133,13 @@ also not through unit-less nodes.
   changed, added or removed entry inside it is outside the repair. A node re-run, a dependency unit's re-check, an upstream change or a base
   move instead marks the repair `unbound` (`UNIT_REPAIR_UNBOUND`) and the review stale. This
   bookkeeping is idempotent and runs on every `drive`, `resume`, `status` and gate, so a crash
-  between a re-check and its binding is recovered. A failed confirmation, an overflow FAIL, a FAIL
-  with nothing to fix, a failed repair and any FAIL after the freeze are
-  terminal: only a trusted RUN-STATE `RETRY {review_execution, predecessor: <the unit's
-  last execution>, authorized_by}` admits a new original. A re-review, a repair and a confirmation
+  between a re-check and its binding is recovered. Before the freeze, a failed confirmation
+  within the original write set opens the next repair (`repair-<rx>-<n>`) with its own
+  brief, re-check and confirmation. The third occurrence of a finding under the same
+  approach requires RCA and a changed approach first. A failure outside that write set,
+  overflow, a FAIL with nothing to fix, a failed repair or any FAIL after the freeze opens
+  no repair. A completed RCA remedy, corrective deviation or trusted RUN-STATE `RETRY`
+  can release the unit for a new original, subject to the RCA and evidence checks. A re-review, a repair and a confirmation
   are recorded against the allowance (D11: never refused). An opened repair records 1 and holds its
   re-check and confirmation for the unit until the cycle ends, goes stale or is cancelled
   (`UNIT_CEILING_RELEASED`). The hold is cycle state: a confirmation whose cycle hold was released
@@ -225,12 +228,12 @@ Eval report (card), metrics: `units` (the per-unit projection above) when the ru
 When the approved DAG splits the ticket into units and sets `config.unitReview: true`,
 per-unit independent review is the main code inspection. **Unit reviews do not
 replace the final review.** The final review in [review.md](review.md) is still mandatory on
-the exact assembled candidate, with the same Opus primary, the mandatory second
+the exact assembled candidate, with an independent primary, the mandatory second
 opinion and the same repair and confirmation policy; a RETRY of the final review follows the judgment table in [execution-harness.md](execution-harness.md), and a unit's own RETRY takes an owner or factory line (ASTF-133). Only its scope
 changes: it is risk-focused and consumes the verified unit evidence (Final review
 on unit evidence, below). The engine never dispatches a
 reviewer: the orchestrator relays each unit review, and the engine validates and
-records it. Under the supervisor (ASTF-137) `next` names each unit review as `gate unit-review` (the original, the targeted confirmation after the unit repair, and the one release review of a terminal unit whose RCA remedy was carried out), and the supervisor dispatches and collects it exactly like the final review (one extra command, no second lifecycle); a terminal unit with no remedy is the RETRY authority request, as for the final review.
+records it. Under the supervisor (ASTF-137) `next` names each unit review as `gate unit-review` (the original, the targeted confirmation after the unit repair, and the one release review of a terminal unit whose RCA remedy was carried out), and the supervisor dispatches and collects it exactly like the final review (one extra command, no second lifecycle); a terminal unit with no remedy takes the supervisor's corrective deviation when applicable.
 
 - **When.** A unit is ready once `status.units.<u>.state` is `verified` (its
   checks passed) and nothing is live. `status.unit_reviews_pending` lists the
@@ -238,23 +241,15 @@ records it. Under the supervisor (ASTF-137) `next` names each unit review as `ga
   outcome of `done` does not include pending unit reviews. Units may be reviewed in any order and
   concurrently, within the same width and memory limits as other dispatches.
   Each record is serialized by the engine lock: retry a `lock_held` refusal.
-- **Who.** An Opus primary reviewer that is independent of every builder, under the rules in [review.md](review.md). The gate refuses a reviewer whose identity equals a
+- **Who.** A strong primary reviewer that is independent of every builder, under the rules in [review.md](review.md). The gate refuses a reviewer whose identity equals a
   builder's. A **risky** unit (`status.units.<u>.review.risky`: a member node
   carries a risk label, or the ticket has `config.riskLabels`) also needs a
-  second opinion from a provider other than the primary's (Codex for the Opus
-  primary, whatever the host: on a Codex host the counterpart Claude would share
-  the primary's provider and is refused), on its review and on its confirmation. The
-  engine refuses a Fable second opinion here (`reviewers_same_provider`). So that
-  CodeRabbit never becomes required, leave `config.unitReview` off (it is opt-in, never
-  defaulted) whenever Codex is unavailable at PLAN; the final review then carries the
-  Codex-else-Fable second opinion. If Codex is lost after a plan with `config.unitReview`
-  was approved, CodeRabbit may stand in when it is available (route `coderabbit`,
-  identity `coderabbit:<model>`); otherwise stop and ask (`WAIT_FOR_USER`); never record
-  the risky unit without it. For a risky unit the
-  gate requires the second opinion to come from a different provider than the
-  primary (`reviewers_same_provider`) and records each reviewer's provider and
-  model. It does not check model names: assigning Opus as primary and Codex as
-  second is the orchestrator's duty under the owner rule. For a unit that is not
+  second opinion from a provider other than the primary's on its review and
+  confirmation. The engine refuses same-provider pairs (`reviewers_same_provider`).
+  At PLAN, leave the optional `config.unitReview` off if a required cross-provider
+  route is unavailable. After approval, use the next eligible route or wait for
+  availability. Never record a risky unit without its required independent pair.
+  For a unit that is not
   risky the second opinion is optional; when it is given, the gate validates it.
 - **Input.** Give the reviewer the unit's exact files and diff (its nodes'
   declared reads and writes), its acceptance ids, the contract versions it reads,
@@ -279,20 +274,20 @@ records it. Under the supervisor (ASTF-137) `next` names each unit review as `ga
   final review (for example `final-review`, never `fix`) and its rows judged on
   the unit alone, so the unit can PASS (a unit FAIL with nothing to fix is
   terminal), then carry the finding into the final review as a primary finding
-  to `fix`, whose one repair may cross units. `drive` runs the repair only while the unit's evidence is still
+  to `fix`, whose repair may cross units. `drive` runs the repair only while the unit's evidence is still
   the one that was reviewed; otherwise it cancels the repair and the review goes
   stale. Then `drive` re-checks the unit. The re-checked evidence becomes the
   repaired candidate only when the repair's own writes are the sole change; a node
   rebuild, a dependency unit's re-check or any other change makes the review stale
   instead, so a fresh review is due. The same primary (plus the second opinion
   when the unit is risky) then gives one targeted confirmation on the repaired
-  evidence (`kind: "confirmation"`). Each unit review execution gets one repair
-  and one confirmation. The following are terminal for the unit
-  (`unit_review_terminal`): a failed confirmation, an overflow FAIL, a FAIL with
-  nothing to fix, a failed repair, and any unit FAIL after the REVIEW freeze
-  (after the freeze, only the final review's repair may change the candidate).
-  Only an owner RUN-STATE `RETRY` linked to the unit's last execution continues,
-  never an automatic retry.
+  evidence (`kind: "confirmation"`). For a failed confirmation, include
+  the next repair brief in `repair_prompt_file`. The engine opens another
+  repair only within the original write set, then requires fresh checks and
+  confirmation. The same finding after two failed repairs with the same approach
+  requires RCA before further work. The supervisor resolves a terminal unit
+  through the applicable RCA or corrective deviation. Neither a retry nor a
+  remedy waives independent review or authorizes unit repairs after the freeze.
 - **Allowance (telemetry, D11).** A re-review, a repair and a confirmation are each
   recorded against the run-wide `config.unitRecheckCeiling`, the same allowance the
   unit re-checks are recorded against; none is refused by it. Opening a repair records
@@ -314,7 +309,7 @@ it. The write set of the repair and what must be reviewed again follow the class
 | Local defect inside one unit | that unit's declared writes (a unit FAIL: `gate unit-review`) | that unit's checks and its one targeted confirmation |
 | Shared contract (schema, API shape, event, generated client) | the contract's owner node plus the readers' closure (inside one unit: a unit repair; across units: the final review's repair) | the contract unit and every unit that reads it (their evidence goes stale), then their unit reviews |
 | Integration defect (the units are each right, the join is wrong) | the integration node and the affected tests (the final review's repair) | the integration node's checks and the final review's targeted confirmation |
-| Security or architecture | the full affected closure, through the final review's repair | the full closure, plus the second opinion (Codex, else Fable) on the repair before the confirmation |
+| Security or architecture | the full affected closure, through the final review's repair | the full closure, plus the second opinion on the repair before the confirmation |
 
 A finding whose write set leaves the unit is `repair_outside_unit` at the unit
 gate: leave it to the final review, whose one repair batch may cross units (record
@@ -325,9 +320,8 @@ repair is still recorded against the run's allowance; routing never adds a repai
 ## Final review on unit evidence
 
 When unit reviews exist (`config.unitReview`), the final review in [review.md](review.md) is
-mandatory and runs on the exact assembled candidate, with the same Opus primary,
-the mandatory second opinion (Codex; a fresh Fable session if it is unavailable
-or out of quota; if neither can run, stop and ask with `WAIT_FOR_USER`), and the same reconcile, one-repair, targeted-confirmation and
+mandatory and runs on the exact assembled candidate, with an independent primary,
+the second opinion when required, and the same reconcile, one-repair, targeted-confirmation and
 RETRY policy: on a supervised run a terminal unit review is released by a factory corrective deviation (ASTF-216 E2), otherwise a unit's RETRY takes an owner or factory line (ASTF-133); owner-reserved causes stay with the owner, while the final assembled review follows the Factory bounded-retry rule in the judgment table ([execution-harness.md](execution-harness.md)). Unit reviews do not replace it, and aggregated unit PASSes are
 never accepted in its place.
 

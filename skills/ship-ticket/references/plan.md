@@ -10,6 +10,11 @@ excluded from tiering; they run at constant effort.
 
 ## Native Plan Mode is the mechanical boundary
 
+For all hosts, references to `ExitPlanMode` outside the Claude procedure mean
+the host's native owner approval of the complete plan on a qualified surface.
+Require the same visibility, rendering safety and explicit approval guarantees on
+a different client. A mode transition alone grants no authority.
+
 Select the mode mechanism by host; missing Claude tools do not mean Codex lacks
 Plan Mode.
 
@@ -56,7 +61,7 @@ is not unavailable. The PLAN phase name, a read-only promise, and a model debate
 are not replacements for the host permission mode: Plan Mode mechanically
 restricts Claude to read-only exploration.
 
-Research subagents (Plan, Explore, Opus planning or architecture agents) work
+Research subagents (Plan, Explore, routed planning or architecture agents) work
 *inside* the orchestrator's Plan Mode: brief them read-only, tell them never to
 call `EnterPlanMode` or `ExitPlanMode`, and take back their findings. They never
 replace Plan Mode and never present the plan. The orchestrator writes the
@@ -135,7 +140,10 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
 
 The single approval never waives a security check or a per-ticket review; each
 ticket keeps its own tests, independent review and gates. Every approved task, one or N, executes through the same
-supervisor entry, `scripts/supervisor.mjs run --wave <manifest>` (BRD 9.1: a single task is a batch of one);
+supervisor entry, `scripts/supervisor.mjs run --wave <manifest>` (BRD 9.1: a single task is a batch of one).
+Commit the plan extract on its ticket branch before `run`. Keep the digest-bound DAG and wave manifest local.
+When saved in the worktree, exclude those exact files via Git's `info/exclude` before staging. Committing them
+adds protected plan artifacts to the product diff and can block reassessment. Check that the tree is clean because a ticket not started yet whose work tree has uncommitted files is never started (`waiting:corrupt`, cause `worktree_dirty`);
 `scripts/wave.mjs verify|status --wave <manifest>` and `scripts/host-admit.mjs` are helpers. For ONE task, before the plan is
 presented run `scripts/wave.mjs one --ticket <KEY> --run-id <id> --repo <worktree> --branch <branch> --dag <repo-relative DAG>
 --second-opinion <provider:model>[,...] [--merge owner|automatic]` (add `--tracker-sync false` for a Markdown document or direct request, and put the `tracker_note` it prints, "No tracker item is closed for <KEY>: its source has none (tracker_sync false).", in the owner-facing delivery text of the plan, so the approval covers it; a batch plan states it for each such ticket): name the second-opinion route for EVERY task, also one recorded light (a light task never launches it, but a risk raise after START, BRD 4.1, then owes two reviews, and the Factory never invents a route: without one that task is Blocked `second_opinion_route_missing`). It prints the one-ticket manifest, its file name and the
@@ -201,7 +209,7 @@ The YAML header above this body carries (plain text in this template; a debate_p
      host_agent: claude|codex|other|unknown
      counterpart_agent: codex|claude|fable|other|unavailable
      debate_policy: 2                    every new implementation plan except an explicit low + STANDARD one (START and the Engine's init refuse a plan that owes a debate without verified evidence)
-     plan_debate: {outcome: CONVERGED|UNRESOLVED|SKIPPED (LIMIT_REACHED is reserved and refused; SKIPPED only with an owner exception in the debate-dispositions-v1 line), carrier: {agent, kind, degraded}}   known before the freeze; round counts, calls, minutes and timing live only in the plan-resident attestation `metrics` (RUN-STATE body, outside the digest)
+     plan_debate: {outcome: CONVERGED|UNRESOLVED (a required debate needs a verified independent response), carrier: {agent, kind, degraded}}   known before the freeze; round counts, calls, minutes and timing live only in the plan-resident attestation `metrics` (RUN-STATE body, outside the digest)
      codex_route: {dispatch, fresh_result, resume, cancellation, coverage}   PLAN carrier probe: each pass|fail with class permission_denied|auth|provider|relay
      worker_width: <available concurrent workers>
      parallelism_degradations: []
@@ -236,6 +244,8 @@ hashes: those go in the Appendix.>
 <The expected behaviour after this ticket, in plain words, including what stays
 the same, what the change affects (features, APIs, data, security boundaries,
 deployment, performance) and how the approach follows from section 2.>
+
+Include applicable project requirements, explicit owner decisions and mandatory engineering constraints here or by stable project reference so independent reviewers can read them in the worktree.
 
 Acceptance criteria:
 - <a checkable statement of what must be true when this is done>
@@ -356,7 +366,7 @@ Not applicable: <check>: <one-line reason>, ...
 ### Appendix 7. Cross-model planning debate
 <Every implementation plan; the debate rules live in cross-model.md "PLAN debate". Freeze this section before the final confirmation request. The Markdown below is the human-readable ledger only and is never authoritative.>
 **Participants:** <host identity> ↔ <counterpart identity and CLI version>
-**Result:** <CONVERGED / UNRESOLVED / SKIPPED (only with the owner exception) and why, for the reader; the authoritative outcome is the one in the dispositions line below>
+**Result:** <CONVERGED / UNRESOLVED and why, for the reader; the authoritative outcome is the one in the dispositions line below>
 **Draft:** <the plan_version the final confirmation request names>
 <Session ids, the version each round checked, rejected rounds, retries, timing and cost live ONLY in the plan-resident attestation (`rounds`, `metrics`; RUN-STATE body, outside the digest). Never edit them into this section after the last round: a narrative edit changes the digest and needs another confirmation.>
 
@@ -364,7 +374,7 @@ Not applicable: <check>: <one-line reason>, ...
 |---|---|---|---|
 | <P1 / major> | <changed design or evidence-backed challenge> | <conceded / confirmed / maintained, with the note> | <resolved / unresolved> |
 
-<The owner-approved machine content is ONE line at column 1, printed by `brief.mjs debate-serialize --dispositions <json>`: debate_id; outcome (SKIPPED only with the owner exception); carrier_degraded and, when true, degradation_ack exactly "The owner accepts this degraded debate carrier for this ticket: it is a transport label, not cross-model agreement; it does not by itself resolve or waive any finding, and the same convergence checks apply."; exception null or {kind: SKIPPED with ack "The owner approves skipping the Planning Debate for this ticket only." | WAIVED with ack "The owner waives the listed debate findings for this ticket only.", reason, scope "this ticket"}; dispositions [{id (a canonical finding id, or LIMIT), kind accept_risk | decided | waived, resolution (the accepted-risk text, the actual decision, or the waiver), design_change true | false}]. A pending finding has no row. This is inspectable frozen content: approving the exact plan digest in `ExitPlanMode` is the owner's approval of it, and the line is part of the plan text the owner approves, and no hash is restated beside it. Only single-line HTML comments may appear in the narrative.>
+<The owner-approved machine content is ONE line at column 1, printed by `brief.mjs debate-serialize --dispositions <json>`: debate_id; outcome (SKIPPED is historical and never satisfies mandatory challenge); carrier_degraded false and degradation_ack null for eligible relay routes, including a different model from the same provider. Preserve historical carrier_degraded true records with degradation_ack exactly "The owner accepts this degraded debate carrier for this ticket: it is a transport label, not cross-model agreement; it does not by itself resolve or waive any finding, and the same convergence checks apply."; exception null or {kind: WAIVED with ack "The owner waives the listed debate findings for this ticket only.", reason, scope "this ticket"}; dispositions [{id (a canonical finding id, or LIMIT), kind accept_risk | decided | waived, resolution (the accepted-risk text, the actual decision, or the waiver), design_change true | false}]. A pending finding has no row. This is inspectable frozen content: approving the exact plan digest in `ExitPlanMode` is the owner's approval of it, and the line is part of the plan text the owner approves, and no hash is restated beside it. Only single-line HTML comments may appear in the narrative.>
 debate-dispositions-v1: <canonical JSON printed by debate-serialize --dispositions>
 
 **Outstanding decisions:** <remaining positions, recommendation and human choice
@@ -378,7 +388,7 @@ disposition row is pending and blocks START.
 | attack inventory + design | <trust boundaries, or not triggered> | inventory may fan out; live attacks stay serial per shared environment, while already-isolated environments may overlap |
 | rule coverage | <frontend/backend/shared families and stack references selected> | one primary workflow; material full-stack coverage partitions by ownership and joins at the contract seam |
 | builder, primary reviewer, second opinion, orchestrator | name the model for each side by side; the three review roles must differ (builder != primary reviewer != second opinion), checked at plan time, because the review gate refuses a reviewer equal to a builder (`reviewer_is_builder`). The orchestrator's model must also differ from the primary and second-opinion reviewers; orchestrator edits are not recorded as builders, so this is an instruction | state the routing here and in the unified plan header |
-| second opinion (mandatory) | every ticket | Codex in a fresh session when available and within quota, else a fresh Fable session (same-provider independent review); CodeRabbit optional extra coverage; concurrent with the primary workflow when resources allow |
+| second opinion | every ticket owed two reviews | use the Model Router's independent route in a fresh session. CodeRabbit optional extra coverage; concurrent with the primary workflow when resources allow |
 
 **Ship threshold:** <which residual findings (found by the confirmation, or outside the Design Contract) ship with a recorded follow-up tracker item instead of another round. Default: display-only stale-state, cosmetic or test-hygiene issues of medium severity or lower, with server data correct, ship with a follow-up; anything touching data integrity, security, tenancy or money blocks. In-scope findings found while the repair batch is unspent are fixed. Reconciliation applies this without asking the human.>
 

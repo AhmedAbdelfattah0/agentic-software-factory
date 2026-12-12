@@ -123,11 +123,10 @@ decision.
    ([review.md](review.md); no deadline or cancellation capability is needed:
    execution duration is passive telemetry).
    Select and preflight, using [cross-model.md](cross-model.md), the PLAN
-   counterpart for every plan owed a debate (Claude host uses Codex, Codex
-   host uses Claude; Fable as the declared degraded carrier when Codex is unavailable). For every ticket owed two reviews,
-   also check the REVIEW second-opinion route (Codex within quota, else Fable)
-   and whether it can run concurrently, and record the selected carrier. Missing
-   primary capability, or both Codex and Fable unavailable, is `WAIT_FOR_USER`.
+   counterpart for every plan owed a debate. For every ticket owed two reviews,
+   check the independent second-opinion route and whether it can run concurrently.
+   Record the selected carriers. If a required capability is missing, use the
+   next eligible route or wait for restored access.
 8. **A terminal decision here cancels concurrent work.** If triage cannot
    continue, cancel the design read rather than letting it finish into a run that
    will not happen.
