@@ -1671,7 +1671,7 @@ async function raisedReviewStep(J, ctx, t, S, facts) {
 /**
  * ASTF-140 (BRD 5.7, 7.1): a run whose classification rose after START owes a planning challenge of the approved objective. An independent
  * configured model challenges it; the engine verifies and records the answer; standing findings become one recorded technical deviation
- * (corrective work) and are challenged again. It parks (never Blocks) when no independent model exists or two rounds made no progress.
+ * (corrective work) and are challenged again. It parks (never Blocks) when no independent model exists or a stalled correction has exhausted the independent alternatives.
  * -> null when nothing is owed, else the tick's result.
  */
 /**
@@ -1687,6 +1687,11 @@ export function challengeStalled(rounds) {
 async function challengeStep(J, ctx, t, S, facts) {
   if (!challengeOwed({ S, ctx: { repoRoot: t.worktree } })) return null;
   const rounds = S.challenges ?? [], round = rounds.length + 1, last = rounds.at(-1);
+  const builders = facts.excluded_reviewers ?? [];
+  const eligible = distinctRoutes([...reviewRoutesOf(ctx.manifest, 'plan_challenger'), ...(ctx.secondRoutes ?? []), ...strongOf(S)]).filter((c) => !builtBy(builders, routeId(c)));
+  const stalled = challengeStalled(rounds);
+  const fresh = stalled ? eligible.filter(c => !rounds.some(r => sameReviewer(routeId(c), r.challenger))) : [];
+  const pool = fresh.length ? fresh : eligible;
   if (last) {
     // one correction per node the findings name (a deviation's work writes its node's files); the first node when they name none
     const standing = new Set(last.findings.map((f) => f.id)), notes = rounds.flatMap((c) => c.findings).filter((f) => standing.has(f.id)).map((f) => f.note ?? ''); // a maintained finding keeps the files it named
@@ -1698,16 +1703,14 @@ async function challengeStep(J, ctx, t, S, facts) {
       let id = base, taken;
       for (let n = 2; (taken = (S.deviations ?? []).find((d) => d.id === id)) && !['pending', 'running', 'failed', 'done'].includes(correctionState(S, taken, last)); n++) id = `${base}-r${n}`;
       if (taken) continue;
-      // ASTF-215 (the progress rule, challengeStalled): two rounds in a row whose standing findings were all seen before park the ticket naming
-      // them; a new input (an answer that changes them) or the operator's entry (one more round) wakes it; never a Block
-      if (challengeStalled(rounds) && !ctx.deps.newRun) return { parked: 'planning_challenge_unresolved', reason: `independent challengers request the same changes after ${rounds.length - 1} corrections: ${last.findings.map((f) => f.id).join(', ')}` };
-      return factoryDeviation(J, ctx, t, S, id, node, `Correct these findings of the independent planning challenge, inside the approved objective and plan (${t.plan}). Do not edit the plan.\n${JSON.stringify(last.findings, null, 1)}\n`, `planning challenge round ${last.round} requested changes within the approved objective`);
+      // A stalled correction can change approach while an independent challenger remains untried.
+      if (stalled && !fresh.length && !ctx.deps.newRun) return { parked: 'planning_challenge_unresolved', reason: `independent challengers request the same changes after ${rounds.length - 1} corrections: ${last.findings.map((f) => f.id).join(', ')}` };
+      const change = stalled ? 'The same findings still stand. Diagnose why the earlier corrections failed and take a different approach.\n' : '';
+      return factoryDeviation(J, ctx, t, S, id, node, `${change}Correct these findings of the independent planning challenge, inside the approved objective and plan (${t.plan}). Do not edit the plan.\n${JSON.stringify(last.findings, null, 1)}\n`, `planning challenge round ${last.round} requested changes within the approved objective`);
     }
   }
-  const builders = facts.excluded_reviewers ?? [];
-  const pool = distinctRoutes([...reviewRoutesOf(ctx.manifest, 'plan_challenger'), ...(ctx.secondRoutes ?? []), ...strongOf(S)]).filter((c) => !builtBy(builders, routeId(c)));
   // the challenger that raised the findings defends or concedes them; another configured model only after a failure, or after two corrections did not settle them
-  const at = Math.max(0, pool.findIndex((c) => routeId(c) === last?.challenger)) + (rounds.length > 2 ? 1 : 0); // after two corrections (this is round 4 on)
+  const at = fresh.length ? 0 : Math.max(0, pool.findIndex((c) => routeId(c) === last?.challenger)) + (rounds.length > 2 ? 1 : 0); // after two corrections (this is round 4 on)
   if (!pool.length) return { parked: 'planning_challenge_route_missing', reason: 'this run now owes a planning challenge and no configured model is independent of its builders: the owner adds one to an approved plan or wave' }; // ASTF-215: an external wait
   const repo = ctx.repo(t);
   // the answer's content is what is verified: key order and whitespace of a model's reply are not content (as for reviewer artifacts); nothing else is repaired
@@ -3006,6 +3009,10 @@ async function stepTicket(J, ctx, t) {
   if (n.code === 'retry_unauthorized' && n.phase === 'REVIEW' && openDeviations(S ?? {}).length) return fix(n.code, null, openDeviations(S).at(-1).id);
   // a rerun that refused the same way again is `no_progress`: what it reported is still corrected, or its prerequisite still named
   const gate = ['gate_refused', 'no_progress'].includes(n.code) ? n.facts?.key?.gate : null;
+  if (gate === 'ship-ready' && S && ['planning_debate_missing', 'second_review_missing'].includes(n.facts.key.code)) {
+    const raised = await raisedReviewStep(J, ctx, t, S, { excluded_reviewers: (S.builders ?? []).map(b => b.identity) });
+    if (raised) return raised;
+  }
   if (gate === 'prove' || gate === 'ship-ready') {
     // ship-ready is corrected only where its own re-proof is the pre-review one; a command that cannot start is named on every run
     const r = (gate === 'prove' || S?.config?.earlyChecks ? await proofCorrectionStep(J, ctx, t, S, n.facts.key, engineRun) : null) ?? await startStep(J, ctx, t, S, n.facts.key, engineRun);
