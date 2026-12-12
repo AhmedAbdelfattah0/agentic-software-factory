@@ -127,8 +127,16 @@ test('ASTF-176 BRD 24.4 Sprint Execution + Parallel Execution: two approved task
   const { fx: f1 } = w.byKey['T-1'];
   const meet = (n) => join(f1.root, `meet-${n}`);
   // a rendezvous: each builder finishes only once the OTHER ticket's builder has started, so both can finish only if they overlap
-  f1.behave({ a: { write: { 'src/a.txt': 'a1', [meet('a')]: '1' }, waitFor: meet('x') }, x: { write: { 'src/x.txt': 'x1', [meet('x')]: '1' }, waitFor: meet('a') },
-    q: { write: { 'src/q.txt': 'q1' } } });
+  // The projects own their disposable databases. Use the original file barrier
+  // on Node builds without SQLite. CI's Node 22 ships the native module.
+  const sqlite = process.getBuiltinModule?.('node:sqlite');
+  const database = key => join(w.byKey[key].fx.root, 'project.sqlite');
+  const worker = (id, key, peer) => {
+    const write = { ['src/' + id + '.txt']: id + '1' };
+    if (!sqlite) return { write: { ...write, [meet(id)]: '1' }, waitFor: meet(peer) };
+    return { write, migration: { file: database(key), ready: meet(id), peer: meet(peer) } };
+  };
+  f1.behave({ a: worker('a', 'T-1', 'x'), x: worker('x', 'T-2', 'a'), q: { write: { 'src/q.txt': 'q1' } } });
   await w.go(() => ['T-1', 'T-2'].every((k) => (w.decisions[k] ?? []).includes('ship_ready')));
   const J = w.J();
   assert.deepEqual(J.blocked, {}, 'nothing is Blocked');
@@ -150,6 +158,14 @@ test('ASTF-176 BRD 24.4 Sprint Execution + Parallel Execution: two approved task
   t.diagnostic(`measured overlap of the two tickets' builders: ${Math.min(a1, x1) - Math.max(a0, x0)} ms (a ${a1 - a0} ms, x ${x1 - x0} ms)`);
   // the rendezvous makes overlap a precondition of success: a builder that never saw the other's start would have timed out (non-zero exit)
   assert.deepEqual([A.envelope.exit_code, X.envelope.exit_code], [0, 0], 'each builder finished only after the other had started');
+  if (sqlite) {
+    for (const [key, id] of [['T-1', 'a'], ['T-2', 'x']]) {
+      const db = new sqlite.DatabaseSync(database(key), { readOnly: true });
+      try { assert.deepEqual(db.prepare('SELECT id FROM ledger').all().map(row => row.id), [id]); }
+      finally { db.close(); }
+    }
+    t.diagnostic('overlapping migrations committed in separate disposable SQLite files');
+  } else t.diagnostic('SQLite unavailable, verified worker overlap only');
   // evidence isolation: each ticket's proof, review and SHIP_READY name ITS OWN candidate, computed here from its own work tree
   const c1 = candidateOf(w.byKey['T-1']), c2 = candidateOf(w.byKey['T-2']);
   assert.notEqual(c1, c2);

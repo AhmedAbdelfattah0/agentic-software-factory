@@ -30,7 +30,7 @@ function world(t) {
     remoteHas: () => G(main, 'ls-remote', 'origin', 'refs/heads/feat/T1').startsWith(oid) };
 }
 
-test('a delivered, clean, pushed work tree and its branch are removed; the remote branch stays; archive ran once', async (t) => {
+test('a delivered, clean, pushed work tree and its branch are removed; the remote branch stays; archive runs once across two cleanups', async (t) => {
   const w = world(t);
   const r = await cleanupWorkspace(w.input());
   assert.equal(r.outcome, 'cleaned', JSON.stringify(r));
@@ -39,11 +39,6 @@ test('a delivered, clean, pushed work tree and its branch are removed; the remot
   assert.ok(!w.branches().includes('feat/T1'));
   assert.ok(w.remoteHas(), 'the remote branch (the open PR head) is untouched');
   assert.deepEqual(w.calls, ['archive']);
-});
-
-test('a second cleanup is a no-op and does not archive again', async (t) => {
-  const w = world(t);
-  await cleanupWorkspace(w.input());
   const again = await cleanupWorkspace(w.input());
   assert.deepEqual([again.outcome, again.noop, again.steps], ['cleaned', true, []]);
   assert.deepEqual(w.calls, ['archive']);

@@ -111,22 +111,40 @@ export function failuresOf(out) {
     name, infra: INFRA.test(block), error: (/error: (?:\|-?\n\s*)?(.+)/.exec(block)?.[1] ?? '').trim().slice(0, 160) }));
 }
 
+// Directed witnesses observed in run 48976899440. Avoid rebuilding unrelated
+// complete review chains for each edit to a single field.
+const witness = {
+  R1a: 'final review chain', R1b: 'gateReview without', R1c: 'DAG:', R1d: 'final review chain', R1e: 'telemetry-failure',
+  R2a: 'reconciliation', R2b: 'engine, switch on', R2c: 'engine, switch on',
+  R3a: 'gateReview:', R3b: 'gateReview:', R3c: 'engine:',
+  R4a: 'gateAuditFields', R4b: 'gateAuditFields', R4c: 'gateAuditFields', R4d: 'gateAuditFields',
+  R4e: 'GATE lines:', R4f: 'terminal attempts', R4g: 'terminal attempts',
+  R5a: 'stamps never', R5b: 'stamps never', R5c: 'ctx.now', R5d: 'ctx.now', R5e: 'stamps never',
+  R7a: 'carrier REPAIR', R7b: 'engine repair dispatch', R7c: 'ship-ready reads', R7d: 'unit reviewStates',
+};
+
 /** Copy the layout, apply `mutant` (null: the control), run the tagged tests; resolve exit code, failing test names and first messages. */
 async function runMutant(t, mutant) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'engine-rec-mutant-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = join(root, 'skills', 'ship-ticket', 'scripts');
   mkdirSync(dir, { recursive: true });
-  cpSync(HERE, dir, { recursive: true });
+  // Only start files containing this guard's tag. The unmodified control still runs them all.
+  const tests = mutant ? TESTS.filter(f => readFileSync(join(HERE, f), 'utf8').includes(`[${mutant.tag}]`)) : TESTS;
+  assert.ok(tests.length, 'a mutation needs a tagged witness');
+  cpSync(HERE, dir, { recursive: true, filter: path => !path.endsWith('.test.mjs') || tests.some(f => path === join(HERE, f)) });
   cpSync(VAPT, join(root, 'skills', 'vapt'), { recursive: true });
   if (mutant) {
     const file = join(dir, mutant.file), text = readFileSync(file, 'utf8');
     assert.equal(text.split(mutant.from).length, 2, `mutant ${mutant.id} "${mutant.name}": its target text occurs exactly once in ${mutant.file}`);
     writeFileSync(file, text.replace(mutant.from, () => mutant.to));
   }
-  const pattern = mutant ? `\\[${mutant.tag}\\]` : '\\[R\\d+\\]';
+  let pattern = mutant ? `\\[${mutant.tag}\\]` : '\\[R\\d+\\]';
+  // Distinguish the individual assertions sharing a broad R tag. Keep the
+  // original tag in the selector and verdict. A stale witness cannot pass.
+  if (mutant && witness[mutant.id]) pattern += ' ' + witness[mutant.id];
   const { NODE_TEST_CONTEXT: _nested, ...env } = process.env;
-  const child = spawn(process.execPath, ['--test', `--test-name-pattern=${pattern}`, ...TESTS], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['--test', `--test-name-pattern=${pattern}`, ...tests], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '', timedOut = false;
   child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { out += d; });
@@ -138,7 +156,7 @@ async function runMutant(t, mutant) {
   return { code, timedOut, failures, failed: failures.map(f => f.name), ran, tail: out.slice(-1500) };
 }
 
-test('W3-record mutation: the tagged record tests pass on the unpatched copy and each recording mutant fails a test carrying its tag', { skip: SKIP, timeout: 90 * 60 * 1000 }, async (t) => {
+test('effectiveness: W3-record mutation: the tagged record tests pass on the unpatched copy and each recording mutant fails a test carrying its tag', { skip: SKIP, timeout: 90 * 60 * 1000 }, async (t) => {
   const tags = [...new Set(RECORD_MUTANTS.map(m => m.tag))];
   assert.equal(new Set(RECORD_MUTANTS.map(m => m.id)).size, RECORD_MUTANTS.length, 'mutant ids are distinct');
   assert.equal(new Set(RECORD_MUTANTS.map(m => `${m.file}\u0000${m.from}\u0000${m.to}`)).size, RECORD_MUTANTS.length, 'mutants are distinct');

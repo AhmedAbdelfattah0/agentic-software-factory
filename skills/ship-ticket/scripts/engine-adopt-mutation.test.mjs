@@ -97,7 +97,7 @@ const SRC = { [PURE]: readFileSync(join(SKILLS, PURE), 'utf8'), [CLI]: readFileS
 const taggedCount = (file, tag) => [...SRC[file].matchAll(/^test\('([^']*)'/gm)].filter(([, n]) => (tag ? n.includes(`[${tag}]`) : /\[D\d+\]/.test(n))).length;
 const tapCount = (r, kind) => Number(new RegExp(`^# ${kind} (\\d+)$`, 'm').exec(r.stdout ?? '')?.[1] ?? NaN);
 
-test('S-13a mutation: the tagged adoption tests pass on the unpatched copy and each guard mutant is killed by its own tag', { skip: SKIP, timeout: 60 * 60 * 1000 }, async (t) => {
+test('effectiveness: S-13a mutation: the tagged adoption tests pass on the unpatched copy and each guard mutant is killed by its own tag', { skip: SKIP, timeout: 60 * 60 * 1000 }, async (t) => {
   for (const file of [PURE, CLI]) {
     const raw = await runMutantAsync({ root: SKILLS, testRel: file, env: CHILD_ENV, args: ['--test-name-pattern', '\\[D\\d+\\]'], timeout: TIMEOUT_MS });
     const control = classify(raw);

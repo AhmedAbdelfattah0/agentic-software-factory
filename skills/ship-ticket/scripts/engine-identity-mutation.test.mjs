@@ -125,7 +125,7 @@ test('S-28a mutation anchors: every edit of every identity mutant occurs exactly
   for (const m of IDENTITY_MUTANTS) assert.ok(taggedCount(m.tag) > 0, `${m.tag} has a tagged test`);
 });
 
-test('S-28a mutation: the tagged identity tests pass on the unpatched copy and each guard mutant is killed by its own tag', { skip: SKIP, timeout: 60 * 60 * 1000 }, async (t) => {
+test('effectiveness: S-28a mutation: the tagged identity tests pass on the unpatched copy and each guard mutant is killed by its own tag', { skip: SKIP, timeout: 60 * 60 * 1000 }, async (t) => {
   const raw = await runMutantAsync({ root: SKILLS, testRel: TEST, env: CHILD_ENV, args: ['--test-name-pattern', '\\[I\\d+\\]'], timeout: TIMEOUT_MS });
   const control = classify(raw);
   assert.equal(control.verdict, 'survived', `the control passes every tagged test: ${JSON.stringify(control)}`);

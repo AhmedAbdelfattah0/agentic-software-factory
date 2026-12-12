@@ -1217,7 +1217,6 @@ test('CI runs Node 22 only and every job in validate.yml has timeout-minutes', (
     }
     const lists = [...yml.matchAll(/^\s+node:\s*\[([^\]]*)\]/gm)].map((m) => m[1].replace(/['\s]/g, ''));
     for (const l of lists) assert.equal(l, String(NODE_FLOOR), `${f} matrix node list`);
-    if (f === 'validate.yml') assert.equal(lists.length, 1, 'only the three-OS behaviour matrix exists; mutation is Linux only (ASTF-193)');
     // Every top-level job (two-space indent under jobs:) declares a timeout.
     const jobsText = yml.slice(yml.indexOf('\njobs:'));
     const blocks = jobsText.split(/^  (?=[A-Za-z][\w-]*:\s*$)/m).slice(1);
@@ -1227,8 +1226,17 @@ test('CI runs Node 22 only and every job in validate.yml has timeout-minutes', (
       assert.match(b, /^    timeout-minutes:\s*\d+\s*$/m, `${f} job ${name} has timeout-minutes`);
     }
     if (f === 'validate.yml') {
-      assert.equal(blocks.length, 5, 'validate, behaviour, scope, mutation, exhaustive');
-      for (const j of ['mutation:', 'exhaustive:']) assert.match(blocks.find((b) => b.startsWith(j)), /^    runs-on:\s*ubuntu-latest\s*$/m, `${j} runs on Linux only`);
+      for (const job of ['validate', 'checks', 'behaviour', 'platform', 'mutation', 'exhaustive'])
+        assert.ok(blocks.some(b => b.startsWith(job + ':')), job);
+      const native = blocks.find(b => b.startsWith('platform:'));
+      for (const os of ['ubuntu-latest', 'macos-latest', 'windows-latest']) assert.ok(native.includes(os));
+      assert.ok(native.includes('fromJSON(needs.validate.outputs.native)'));
+      const checks = blocks.find(b => b.startsWith('checks:'));
+      assert.ok(checks.includes('needs.validate.outputs.changed') && checks.includes('["fast","changed"]'));
+      assert.equal(JSON.parse(readFileSync(join(REPO, 'package.json'))).scripts['verify:fast'], 'npm run verify:core && npm run verify:replay:failures');
+      assert.ok(checks.includes('npm run verify:${{ matrix.suite }}'));
+      assert.ok(native.includes('npm run verify:platform:${{ matrix.suite }}'));
+      for (const j of ['behaviour:', 'mutation:', 'exhaustive:']) assert.match(blocks.find((b) => b.startsWith(j)), /^    runs-on:\s*ubuntu-latest\s*$/m, `${j} runs on Linux only`);
     }
   }
 });
