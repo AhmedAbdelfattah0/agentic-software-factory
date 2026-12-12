@@ -1538,7 +1538,9 @@ export function buildBrief({ dag, nodeId, planText, planPath = 'plan.md', recon 
     '',
     `plan-digest ${planDigest(planText)}`,
     '',
-    'Work only inside the approved plan. If the plan and the code disagree, stop and report; do not improvise.',
+    'The plan digest is SHA-256 of the original bytes with both RUN-STATE markers kept and all bytes between them removed. A whole-file hash will differ.',
+    'Keep the approved business objective and mandatory checks intact. If technical assumptions conflict with the code, adapt the implementation within your ownership. Document and verify material technical deviations.',
+    'Continue independent work. Report required integration contract changes to the orchestrator in `blockers` so dependent work waits for coordination. Only the owner can change the business objective.',
   ]);
   section('Ownership', [
     'You may write only these paths:',
@@ -1566,6 +1568,7 @@ export function buildBrief({ dag, nodeId, planText, planPath = 'plan.md', recon 
     for (const s of f.redSpecs) tests.push(`- ${code(displayPath(s.file))}${s.name ? ` "${oneLine(s.name)}"` : ''}${s.kind ? ` (proves ${code(s.kind)})` : ''}`);
     tests.push('', 'Each test\'s result name (the TAP name) must equal the quoted name above exactly: no `describe` wrapper, no prefix.', '');
   }
+  if (f.redSpecs.length) tests.push('If your only task is to write RED tests and the sandbox denies a required local service, report the failed command and access limitation honestly. Leave red_seen empty for unobserved failures. Hand completed tests to the mandatory Engine RED gate. A pending host run alone is not a blocker. Never bypass isolation or start implementation without verified RED.', '');
   if (f.checks.length) tests.push(`Checks (named test commands): ${f.checks.map(code).join(', ')}`, '');
   if (risk.length) tests.push(`Risk labels: ${risk.join(', ')}. Evidence kinds these labels require: ${evidenceKinds.length ? evidenceKinds.map(code).join(', ') : 'none'}.`, '');
   if (f.evidence.length) tests.push(`Declared evidence: ${f.evidence.map(code).join(', ')}`, '');
@@ -1578,6 +1581,7 @@ export function buildBrief({ dag, nodeId, planText, planPath = 'plan.md', recon 
   section('Worker rules', bullets(dag?.config?.securityPolicy === 2 ? [...WORKER_RULES, SECURITY_DECLARATION_RULE] : WORKER_RULES, ''));
   section('Report block', [
     'End your final message with one fenced block like this, with exactly these four keys.',
+    'List only unresolved obstacles that prevent completion in `blockers`. Put advisories and resolved issues outside the block.',
     'Each test is a command and `pass` or `fail`. List the failing specs you saw in `red_seen`.',
     '',
     ...REPORT_EXAMPLE,

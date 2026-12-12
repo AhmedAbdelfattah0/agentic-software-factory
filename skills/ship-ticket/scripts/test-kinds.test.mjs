@@ -311,9 +311,9 @@ const BPLAN = ['# Plan', '', '| ID | Owner | Step | Files touched | Depends on |
 const BDAG = { nodes: [{ id: 'api', deps: [], writes: ['src/api.js'], risk: ['auth', 'concurrency'], redSpecs: [{ file: 'src/api.test.js', name: 'x' }], acceptance: ['AC1'] }] };
 const sha = (s) => createHash('sha256').update(s).digest('hex');
 const brief = (o = {}) => buildBrief({ dag: BDAG, nodeId: 'api', planText: BPLAN, ...o });
-test('AC8: with nothing declared the brief is stable and byte-identical to its goldens (pre-S-01b output plus the one TAP-name sentence added in the stabilization)', () => {
-  assert.equal(sha(brief()), '964572147921636e543ede7e1bdf8b7483e7598b317e6d403f8f69b5427ea046');
-  assert.equal(sha(brief({ t0: { checks: [{ name: 'lint' }] } })), '52855b0db2edb87c8726eb891e08a4cac04b8e8e81407c35c9b3b9c17de86976');
+test('AC8: with nothing declared the brief is stable and byte-identical to its goldens (including ASTF-216 builder guidance)', () => {
+  assert.equal(sha(brief()), '196d79a425c6e91fa21f4b7873b1746ff59c0f5fb87ccad5122da18a6086d48d');
+  assert.equal(sha(brief({ t0: { checks: [{ name: 'lint' }] } })), 'ec00a95d60502a3e858c792ebb7d7714120a8348ced94a9ebe5b4ec6f2817535');
   assert.equal(brief({ testKinds: req(plan('x')) }), brief(), 'a not_declared requirement adds nothing');
   assert.equal(brief({ testKinds: null }), brief());
 });
