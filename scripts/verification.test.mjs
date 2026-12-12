@@ -45,6 +45,14 @@ test('PR scope distinguishes portable, native, authorization, release and unknow
   assert.match(extra, /native workspace check/);
   assert.match(extra, /merged elsewhere/);
   assert.doesNotMatch(extra, /dag regression|dependency is merged(?! elsewhere)/);
+  for (const name of ['engine-test-fixture.mjs', 'mutation.test-helper.mjs', '../../../package.json']) {
+    writeFileSync(file(name), '{}');
+    commit();
+    assert.equal(scope(), 'full=true\nnative=[]', name);
+  }
+  writeFileSync(file('wave.mjs'), 'approval');
+  commit();
+  assert.equal(scope(), 'full=true\nnative=["io"]');
   writeFileSync(file('supervisor.mjs'), 'supervisor');
   commit();
   assert.equal(scope(), 'full=true\nnative=["io","process","recovery"]');
