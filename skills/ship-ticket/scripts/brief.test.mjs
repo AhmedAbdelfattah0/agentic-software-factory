@@ -333,6 +333,8 @@ test('ASTF-216: builders can correct technical assumptions within the objective 
   const text = build();
   const plan = sectionBody(text, 'Approved plan and digest');
   assert.doesNotMatch(plan, /stop and report|do not improvise/i);
+  assert.match(plan, /RUN-STATE markers kept.*brief\.mjs plan-digest --plan/);
+  assert.match(sectionBody(text, 'Report block'), /only unresolved obstacles that prevent completion/);
   assert.match(plan, /approved business objective/);
   assert.match(plan, /adapt the implementation within your ownership/);
   assert.match(plan, /Document and verify material technical deviations/);
