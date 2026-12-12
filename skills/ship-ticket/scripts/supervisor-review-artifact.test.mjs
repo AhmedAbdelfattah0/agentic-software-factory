@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { assembleDispositions, ARTIFACT_BRIEF, CONTRACT, gateReview } from './gate.mjs';
-import { reviewPrompt, liftEnvelope, carriedFor, refusedInput, preserve, mergeEvidence, originalRepairBrief } from './supervisor.mjs';
+import { reviewControls, reviewPrompt, liftEnvelope, carriedFor, refusedInput, preserve, mergeEvidence, originalRepairBrief } from './supervisor.mjs';
 
 const T = { key: 'K-1', run_id: 'run-1' };
 const C = 'c'.repeat(64);
@@ -380,4 +380,29 @@ test('successive refusals retain each reporter and adjudicate failed checks apar
   assert.equal(denied.repair, undefined);
   assert.ok(denied.rca_required.length);
   assert.deepEqual(denied.record.rca_verdict, clean.primary.rca_verdict);
+});
+
+test('ASTF-208 first primary brief supplies the gate control IDs, citations and only matching proof', async t => {
+  const OB = await import('./security-obligations.test-helper.mjs');
+  const SP = await import('./security-plan.mjs');
+  const worktree = mkdtempSync(join(tmpdir(), 'review-controls-'));
+  t.after(() => rmSync(worktree, { recursive: true, force: true }));
+  const ticket = { ...T, worktree, plan: 'plan.md' };
+  const sel = OB.sel3(OB.gated(), [OB.surf('A', 'request-handler', 'src/a.ts', ['persistent_write']), OB.surf('K', 'request-handler', 'src/k.ts')]);
+  writeFileSync(join(worktree, ticket.plan), SP.renderSection3a(sel));
+  const controlCoverage = sel.pairs.map(p => ({ boundary: p.boundary_id, control: p.control_id, specs: [{ file: 'test.mjs', name: p.pair_id }] }));
+  const S = { config: { securityPolicy: 2, controlCoverage }, local_proof: { candidate_id: C, commands: [{ name: 'api', result: 'pass' }],
+    spec_results: [{ file: 'test.mjs', name: 'K:VAPT-API-04', status: 'pass' }] } };
+  const controls = await reviewControls(ticket, S, C);
+  assert.deepEqual(controls.effective, sel.pairs.map(p => p.pair_id));
+  assert.deepEqual(controls.dropped, [{ subject_id: 'A:VAPT-API-04', citations: ['src/a.ts:persistent_writeFree'] }]);
+  const brief = (leg, kind) => reviewPrompt(ticket, leg, kind, 'rx-1', { candidate_id: C, controls, quality_rows: true });
+  const text = brief('primary', 'original');
+  assert.ok(text.includes(JSON.stringify(controls)) && text.includes('rule_rows') && text.includes('UNIVERSAL'));
+  assert.deepEqual(controls.spec_results, S.local_proof.spec_results);
+  assert.deepEqual(controls.commands, [['api', 'pass']]);
+  assert.doesNotMatch(brief('primary', 'confirmation') + brief('second', 'original'), /persistent_writeFree/);
+  const stale = await reviewControls(ticket, S, 'another');
+  assert.equal(stale.spec_results, undefined);
+  assert.equal(stale.commands, undefined);
 });

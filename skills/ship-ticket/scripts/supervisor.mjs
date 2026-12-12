@@ -118,7 +118,9 @@ import { isEntrypoint } from './harness.mjs';
 import { ownDigest, readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
 import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap, releasedTickets, DEFAULT_STATE_DIR, ownerJudgment } from './wave.mjs';
 import { readRun, nextStep, ARTIFACT_REFUSALS, PROOF_RED } from './engine-accepted.mjs';
-import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
+import { securityEvents } from './engine-authority.mjs';
+import { pendingNa, securityPlan } from './engine-gates.mjs';
+import { securityOn, pairKey, GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
 import { challengeOwed, openChallengeFindings, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
 import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDispositions, rejectionsToRevalidate, sameContent } from './gate.mjs';
@@ -1434,6 +1436,20 @@ function reviewArtifacts(t, S) {
   if (parity) paths.parity = parity;
   return Object.keys(paths).length ? paths : undefined;
 }
+// The original primary owes control rows in addition to quality and declaration rows.
+// Use the gate's addendum-aware sets. Proof results are observations, never reviewer verdicts.
+export async function reviewControls(t, S, candidate) {
+  if (!securityOn(S)) return;
+  const events = securityEvents(S);
+  const block = t.plan && inWorktreeFile(t, t.plan)
+    ? (await securityPlan()).parsePlanSecurityBlock(readFileSync(resolve(t.worktree, t.plan), 'utf8')) : null;
+  const proof = S.local_proof?.candidate_id === candidate ? S.local_proof : null;
+  return {
+    effective: events.pairs.map(pairKey),
+    dropped: pendingNa(block, events).map(n => ({ subject_id: n.pair_id, citations: n.facts.map(f => n.evidence[f]) })),
+    ...(proof ? { commands: proof.commands?.map(({ name, result }) => [name, result]), spec_results: proof.spec_results } : {}),
+  };
+}
 export function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier = [], rcaNote = null, asm = null, reval = []) {
   // UNQUALIFIED: the reviewer brief text. The gate (gate review) validates every field of what comes back.
   const unitLine = facts.unit ? ` This is the review of UNIT ${facts.unit} only (its evidence is the candidate above; its writes: ${JSON.stringify(facts.writes ?? [])}): review that unit, and keep every repair write set inside those writes.` : '';
@@ -1469,6 +1485,10 @@ export function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier 
     ...(leg === 'primary' && facts.security_subjects?.length ? ['Security rows: (in a confirmation, a FAIL on any surface: subject means the confirmation outcome must be FAIL) examine the code of this candidate yourself (the whole diff; for a confirmation the repair\'s changes in full context), whatever the builder declared. Judge each subject below against the code: each declared surface (is it a real boundary, correctly placed?), each declared classification (does it still hold for the code as it is now, e.g. the dependency actually in the manifest? A classification of a new-route, auth-or-middleware-change or migration-or-rls-change signal claims the file is no trust boundary: PASS only if you checked its content, who imports or registers it and its production behaviour; FAIL when it serves or changes a boundary or you cannot tell, whatever its name or folder. For a new-dependency classification, find the existing code that uses the dependency: FAIL "omissions" if it handles requests, parsing or authorization and is no approved or declared surface), "omissions" (any trust boundary nobody declared, including a second, distinct boundary in a file that already has a declared surface: a route, input, auth path or data store of its own), each "check:<sca|secrets|sast>" (read the approved config.securityChecks entry or the declared check spec: does what it runs really perform that verification on this change, or is the not-applicable reason true? A stub, a named CI job or a skipped tool is a FAIL), and each "omission:<id>" (is that earlier omission now declared and controlled in the code?). Add security_rows [{ subject, outcome: PASS | FAIL, evidence, paths? }] to your artifact, exactly one row per subject; a FAIL "omissions" row lists the undeclared boundary paths in paths. In an original review every FAIL row needs a finding to fix; the control is then added, implemented and proven before delivery.',
       `security_rows subjects: ${JSON.stringify(facts.security_subjects)}`, ...(facts.security_claims?.length ? [`No-boundary claims to verify (reason and cited code): ${JSON.stringify(facts.security_claims)}`] : []), ...(facts.security_checks?.length ? [`Security check sources: ${JSON.stringify(facts.security_checks)}`] : [])] : []),
     ...(leg !== 'reconcile' && kind === 'original' ? [leg === 'primary' ? SCOPE_BRIEF : SCOPE_BRIEF_SECOND] : []), // ASTF-180: both reviewers of an original are told its scope (a confirmation stays targeted)
+    ...(leg === 'primary' && kind === 'original' && facts.controls ? [
+      'In the same rule_rows array as any quality rows, include exactly one {subject_id, outcome, evidence} per security control below. These are separate from security_rows. Use each effective ID verbatim (PASS or FAIL, never NOT_APPLICABLE). For each dropped ID verify its cited facts (NOT_APPLICABLE with a cited path in evidence, or FAIL to dispute). Inspect the actual implementation and tests. Candidate proof results are evidence only. Keep each row concise and specific, cover every ID.',
+      JSON.stringify(facts.controls),
+    ] : []),
     // ASTF-167 (BRD 13): the quality rows the engine requires of an original primary (engine-quality.mjs), spelled exactly
     ...(leg === 'primary' && kind === 'original' && facts.quality_rows ? [QUALITY_BRIEF] : []),
     // ASTF-166 (BRD 10): the post-BUILD adversarial examination, by the independent primary reviewer on the built candidate
@@ -1942,7 +1962,8 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const released = unit && kind === 'original' ? unitRemedy(S, unit, (S?.unit_reviews?.[unit]?.chain ?? []).findLast((r) => ['original', 'confirmation'].includes(r.kind))?.review_execution) : null; // the remedy this unit review releases
   const rcaSrc = genRca ?? released?.rca ?? null;
   if (!unit) { const c = await challengeStep(J, ctx, t, S, facts); if (c) return c; } // before any review leg of this execution
-  if (!unit && S) facts = { ...facts, artifacts: reviewArtifacts(t, S) };
+  if (!unit && S) facts = { ...facts, artifacts: reviewArtifacts(t, S),
+    controls: kind === 'original' ? await reviewControls(t, S, facts.candidate_id) : undefined };
   const rcaNote = owedRemedies(S, { unit, kind, rca: rcaSrc });
   const soName = (i) => (i === 0 ? 'second' : `second-${i + 1}`);
   const soRoute = (r) => routeOf(S, r);

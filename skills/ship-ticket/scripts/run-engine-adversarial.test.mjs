@@ -23,8 +23,8 @@ const PROBE = { file: 'test/duplicate.test.mjs', name: NAME,
 const WEAKENED = head + `test('${NAME}', () => { assert.ok(true); });\n`;
 const row = (probe) => ({ subject: 'repeat-concurrency', outcome: 'FAIL', evidence: 'apply() has no idempotency: a repeated op id is added twice', probe });
 
-function built(t, repair = { 'src/ledger.mjs': FIXED, [PROBE.file]: PROBE.source }) {
-  const fx = fixture(t, { commit: true, config: { testCommands: { unit: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', 'test/ledger.test.mjs'], format: 'tap' } } },
+function built(t, repair = { 'src/ledger.mjs': FIXED, [PROBE.file]: PROBE.source }, isolated = false) {
+  const fx = fixture(t, { commit: true, config: { testCommands: { unit: { cmd: isolated ? 'env' : process.execPath, args: [...(isolated ? ['DB_CONTAINER=db_slot_2', 'node'] : []), '--test', '--test-reporter=tap', 'test/ledger.test.mjs'], format: 'tap' } } },
     nodes: [{ id: 'impl', writes: ['src', 'test'] }],
     behaviour: { impl: { write: { 'src/ledger.mjs': DEFECT, 'test/ledger.test.mjs': ORDINARY } }, fix: { write: repair } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
@@ -37,8 +37,8 @@ const examine = (fx, rows) => {
   return { ...failReview('rx-1', fx.candidate(), 'src/ledger.mjs', fx.prompt('fix')), adversarial_rows: examRows().map((r) => rows.find((x) => x.subject === r.subject) ?? r) };
 };
 
-test('A1 a defect the ordinary test misses fails the post-BUILD probe, is fixed and shipped; the first failure is kept unchanged', { skip: SKIP }, (t) => {
-  const fx = built(t);
+for (const isolated of [false, true]) test('A1 a defect the ordinary test misses fails the post-BUILD probe, is fixed and shipped; the first failure is kept unchanged' + (isolated ? ' with database selector' : ''), { skip: SKIP }, (t) => {
+  const fx = built(t, undefined, isolated);
   const reviewed = fx.candidate();
   ok(fx.gate('review', examine(fx, [row(PROBE)])));
   assert.ok(!existsSync(join(fx.repo, PROBE.file)), 'the probe is removed after the run');
