@@ -5,10 +5,10 @@
  * `publication: pull_request` gets, in order, three journal ops, each `intent -> direct-object probe -> conditional act ->
  * record`, op id `repo:ticket:op:generation` with generation `c<candidate_id>` (plus `.r<k>` after a proven nothing-ran):
  *
- *   commit  CREATE-OR-ADOPT (ASTF-153). The SHIP commit is the one commit of ship.md "One commit". When HEAD is still the recorded
- *           merge base and the work tree's candidate IS the reviewed X (and the live run state still proves it), the child makes the
- *           commit with plumbing and a compare-and-swap ref update (all pinned exclusions ride in it; the repository's own commit hooks run, never an amend). Otherwise it ADOPTS HEAD only when it is on the ticket branch, has ONE parent equal to the
- *           recorded merge base, the work tree has no delta outside S.pinned_exclusions, AND the engine's candidate id of that
+ *   commit  CREATE-OR-ADOPT (ASTF-153). When HEAD is on or descends from the recorded
+ *           branch head and the work tree's candidate IS the reviewed X (and the live run state still proves it), the child makes the
+ *           commit with plumbing and a compare-and-swap ref update (all pinned exclusions ride in it; the repository's own commit hooks run, never an amend). Otherwise it ADOPTS HEAD only when it is on the ticket branch, descends from the
+ *           recorded branch head, the work tree has no delta outside S.pinned_exclusions, AND the engine's candidate id of that
  *           content (bindContent: baseCandidate) equals X; a different content is refused `publish_candidate_mismatch`. A work
  *           tree that is not X is `parked` (bounded waits): never committed.
  *   push    the exact commit OID to refs/heads/<branch> of the run's remote, after verifying the remote names the run's
@@ -55,6 +55,8 @@
  *
  * CLI (the child; exit 0 with one JSON line on stdout, whatever the outcome): publish-ops.mjs run|probe --spec <file>
  */
+import { headOid } from './engine-succession.mjs';
+import { checkResults } from './engine-security-decl.mjs';
 import { outcomeLines } from './engine-security-outcomes.mjs'; // ASTF-164
 import { readFileSync, existsSync, openSync, writeSync, fsyncSync, closeSync, mkdirSync, writeFileSync, statSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -405,6 +407,20 @@ export function headFacts(worktree, branch, exclusions = []) {
     on_branch: sym.status === 0 && sym.stdout.trim() === `refs/heads/${branch}`, delta: statusPaths(st.stdout).filter((p) => !skip(p)) };
 }
 
+/** Check the whole unpublished ticket range. A safe tip message cannot hide a transition in an earlier commit. */
+function historyRefusal(s, head, oid, facts) {
+  const parent = shipParent(s);
+  const anc = git(s.worktree, ['merge-base', '--is-ancestor', parent, head], 30000);
+  if (anc.status === 1 || head === parent) return { outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'commit_unrecognized',
+    reason: `HEAD ${head} does not advance the recorded branch head ${parent}`, facts };
+  if (anc.status !== 0) return { outcome: 'not_applied', code: 'ancestry_unreadable', reason: 'could not verify the ticket history' };
+  const log = git(s.worktree, ['log', '--no-notes', '--no-show-signature', '-z', '--format=%B', `${parent}..${head}`], 30000);
+  if (log.status !== 0 || !log.stdout) return { outcome: 'not_applied', code: 'head_unreadable', reason: 'could not read the ticket commit messages' };
+  if (log.stdout.split('\0').some(hasClosingReference)) return { outcome: oid ? 'refused' : 'parked', code: 'commit_message_closes',
+    reason: 'a ticket commit message carries a closing reference or a Smart Commit command', facts };
+  return null;
+}
+
 /**
  * The CONTENT binding (round 1, Codex MAJOR): with HEAD == `oid` on the branch and no work-tree delta outside the pinned
  * exclusions, the work tree IS the commit's content on every candidate path, so the engine's own candidate id of it
@@ -422,17 +438,11 @@ export function bindContent(s, { oid = null } = {}) {
   // still bound to the reviewed candidate below); it was pushed by its author, so its parents and message are theirs, not checked here
   const asIs = typeof s.adopted_head === 'string' && h.head === s.adopted_head && !h.delta.length;
   if (!asIs && oid === null && h.head === shipParent(s)) return { ok: false, outcome: 'parked', code: 'awaiting_commit', reason: 'the SHIP commit does not exist yet and there is nothing to commit', facts };
-  if (!asIs && (h.parents.length !== 1 || h.parents[0] !== shipParent(s)))
-    return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'commit_unrecognized', reason: `HEAD ${h.head} is not ONE commit on the recorded ${s.parent ? `branch head ${s.parent} (on the merge base ${s.merge_base})` : `merge base ${s.merge_base}`}`, facts };
   const badParent = asIs ? null : parentRefusal(s); // ASTF-135: a merge-commit parent is accepted only with exactly the merge base's tree
   if (badParent) return { ok: false, outcome: 'refused', code: 'publish_parent_unrecognized', reason: badParent, facts };
   if (h.delta.length) return { ok: false, outcome: oid ? 'refused' : 'parked', code: oid ? 'publish_head_moved' : 'awaiting_commit', reason: `uncommitted candidate paths: ${h.delta.slice(0, 5).join(', ')}`, facts };
-  // ASTF-155: the SHIP commit message becomes merge-commit text; a closing reference or Smart Commit command in it would close
-  // or transition a ticket on push or merge (ASTF-132). Parked before the push (amend the unpushed message), refused after.
-  const msg = git(s.worktree, ['log', '-1', '--format=%B', h.head], 30000);
-  if (msg.status !== 0) return { ok: false, outcome: 'not_applied', code: 'head_unreadable', reason: 'git log of the SHIP commit failed' };
-  if (!asIs && hasClosingReference(msg.stdout)) return { ok: false, outcome: oid ? 'refused' : 'parked', code: 'commit_message_closes',
-    reason: `the SHIP commit message carries a closing reference or a Smart Commit command; reword it (the commit is not pushed yet): ${defuseClosingKeywords(msg.stdout).split('\n')[0].slice(0, 200)}`, facts };
+  const history = asIs ? null : historyRefusal(s, h.head, oid, facts);
+  if (history) return { ok: false, ...history };
   let c;
   try { c = baseCandidate(s.worktree, s.candidate_state, s.exclusions); } catch (e) { c = { reason: e.message }; }
   if (typeof c?.candidate_id !== 'string') return { ok: false, outcome: 'not_applied', code: 'candidate_unreadable', reason: String(c?.reason ?? 'unknown') };
@@ -559,7 +569,7 @@ export async function publishStep(J, ctx, t, S, n, sup) {
   const go = (op, g, spec, body) => sup.launch(J, ctx, t, { op, gen: g.gen, bound: PUBLISH_BOUND_MS, publish: { mode: 'run', spec, ...(body !== undefined ? { body } : {}) } });
   const step = async (op, g, prior, spec, body) => ({ publishing: await go(op, g, spec, body), ...telemetry(prior) });
 
-  // 1. commit: the child CREATES the one SHIP commit when the work tree IS the reviewed candidate (ASTF-153), else adopts or parks (HEAD on the branch, one parent = the merge base, clean, candidate == X)
+  // 1. commit: the child CREATES the SHIP commit when the work tree IS the reviewed candidate (ASTF-153), else adopts or parks (HEAD on the branch, recorded ancestry, clean, candidate == X)
   let { g, prior } = cur('commit');
   if (!prior || isWaiting(prior)) {
     // the existing no-progress rule, never a count: the same parked cause on the last two checks with the engine seq and the
@@ -577,6 +587,11 @@ export async function publishStep(J, ctx, t, S, n, sup) {
 
   // 2. push the exact OID (non-force); the child re-binds the content to X immediately before the act
   ({ g, prior } = cur('push'));
+  if (isWaiting(prior) && prior.wait?.cause === 'publish_history_unverified' && verifiedScanHead(S) !== commit) {
+    // Reprove the recorded range once it exists. A branch that moved again goes through the push child's normal OID refusal.
+    if (S.security_checks !== 1 || S.local_proof?.inputs?.head === commit) return { parked: prior.wait.cause, reason: prior.wait.reason };
+    if (headOid(t.worktree) === commit) return { reprove: true };
+  }
   if (!prior || isWaiting(prior)) return step('push', g, prior, { op: 'push', ...bind, remote: target.remote, identity: target.identity, oid: commit, ship_ready_seq: pre.ship_ready_seq });
   if (prior.result?.outcome !== 'published') return { parked: 'push_not_recorded', op_id: prior.op_id };
   const pushed = prior.result.oid;
@@ -793,7 +808,7 @@ function pushChild(mode, s) {
     if (anc.status === 1 || !known) return { outcome: 'refused', code: 'push_requires_force', reason: `refs/heads/${s.branch} on ${s.identity} is ${before.oid}, not an ancestor of ${s.oid}: a non-force push cannot publish it, and force needs explicit owner authority` };
     if (anc.status !== 0) return { outcome: 'not_applied', code: 'ancestry_unreadable', reason: `merge-base --is-ancestor exit ${anc.status}` };
   } else if (before.state !== 'absent') return { outcome: 'waiting', code: 'remote_unavailable', reason: `ls-remote ${before.state}` };
-  const late = actProofRefusal(s) ?? baseWait(s, rc.url); // B59: re-read IMMEDIATELY before the act (the remote reads above can take long); ASTF-135: and the base
+  const late = actProofRefusal(s, b.facts.tree) ?? baseWait(s, rc.url); // B59: re-read IMMEDIATELY before the act (the remote reads above can take long); ASTF-135: and the base
   if (late) return late;
   writeDurable(s.act_file, { op: 'push', oid: s.oid, ref: `refs/heads/${s.branch}`, remote: s.remote, from: before.oid ?? null });
   // ASTF-155 (Codex R2 #3): the push goes to the URL checkRemote validated and the probes read, never to the remote NAME (a
@@ -933,7 +948,7 @@ export function approvedPlan(t, S) {
  * index lock, entries nobody staged move to the commit, other staged work is kept, and a staged entry that conflicts refuses the whole
  * update with nothing written. The work tree is never touched. `dry` only asks whether it would succeed.
  */
-const syncIndex = (s, oid, dry = false) => git(s.worktree, ['read-tree', ...(dry ? ['-n'] : []), '-i', '-m', s.parent ?? s.merge_base, oid], 60000);
+const syncIndex = (s, parent, oid, dry = false) => git(s.worktree, ['read-tree', ...(dry ? ['-n'] : []), '-i', '-m', parent, oid], 60000);
 
 /**
  * The record that an index update is PENDING: the commit's id and what the index staged then, in this work tree's Git directory, written
@@ -973,28 +988,29 @@ function healIndex(s, h) {
   const marker = pendingIndex(s);
   let oid, staged;
   try { [oid, staged] = readFileSync(marker, 'utf8').trim().split(' '); } catch { return; }
-  if (oid !== h.head || h.parents.length !== 1 || h.parents[0] !== shipParent(s)) return;
+  if (oid !== h.head || h.parents.length !== 1) return;
+  if (h.parents[0] !== shipParent(s) && git(s.worktree, ['merge-base', '--is-ancestor', shipParent(s), h.parents[0]], 30000).status !== 0) return;
   const now = stagedDigest(s);
   if (!now) return; // unreadable: nothing is known, the record stays
   if (now !== staged) { rmSync(marker, { force: true }); return; } // already followed, or staged since: never written over
   if (git(s.worktree, ['symbolic-ref', '-q', 'HEAD'], 30000).stdout.trim() !== `refs/heads/${s.branch}`) return;
-  if (syncIndex(s, oid).status === 0) rmSync(marker, { force: true });
+  if (syncIndex(s, h.parents[0], oid).status === 0) rmSync(marker, { force: true });
 }
 
 /**
- * Create the one SHIP commit (ship.md "One commit") with Git PLUMBING, never `git commit`: the repository's own commit hooks are run
- * here (ASTF-159, below) and nothing but the reviewed candidate can be committed or moved. ONLY when HEAD is still the recorded merge base on the ticket branch, the
+ * Append the SHIP commit with Git PLUMBING, never `git commit`: the repository's own commit hooks are run
+ * here (ASTF-159, below) and nothing but the reviewed candidate can be committed or moved. ONLY when HEAD is on the ticket branch with verified ancestry, the
  * live run state still proves SHIP_READY for X (B59, the same check as the push), and the work tree's candidate (the engine's
  * own helper) IS the reviewed X, checked before AND after the tree is built. The tree is built in a TEMPORARY index (the real
  * index is never half-written), so every pinned exclusion (the plan, the session log) rides in it, as ship.md lists. The branch
- * moves only by a compare-and-swap `update-ref <new> <merge base>` (a moved or switched branch refuses it). Never an amend, a
+ * moves only by a compare-and-swap `update-ref <new> <observed head>` (a moved or switched branch refuses it). Never an amend, a
  * force or another branch. ASTF-159: the repository's MANDATORY commit hooks run like `git commit` runs them (pre-commit against the temporary index,
  * prepare-commit-msg and commit-msg on the message, post-commit after the ref moved) through native `git hook run`, so a hook is never
  * bypassed; a failing hook parks `commit_hook_failed` (its output named), and a hook (or a clean filter, or a concurrent write) that makes the TREE
  * differ from the reviewed candidate parks `commit_tree_mismatch`: the id of the written tree (what a checkout of it yields, smudge
  * filters applied; except a blob that IS the work-tree bytes with no filter, ident or encoding attribute, measured as stored, so
  * line-ending conversion alone does not count) must equal X before the ref moves. No act marker
- * is needed: a crash after the ref moved leaves HEAD on its one child of the merge base, which the next run ADOPTS; a crash before
+ * is needed: a crash after the ref moved leaves HEAD on the new commit, which the next run ADOPTS; a crash before
  * leaves only a temporary file.
  * -> null (nothing to create: adopt-or-park) | a parked / not_applied verdict | undefined (created; bind it)
  */
@@ -1110,7 +1126,7 @@ function attributeDrift(s, tree) {
 function createCommit(s) {
   const h = headFacts(s.worktree, s.branch, s.exclusions);
   if (h.ok && h.on_branch) healIndex(s, h);
-  if (!h.ok || !h.on_branch || h.head !== shipParent(s) || !h.delta.length || typeof s.message !== 'string' || !s.message.trim()) return null;
+  if (!h.ok || !h.on_branch || !h.delta.length || typeof s.message !== 'string' || !s.message.trim()) return null;
   const facts = { delta: h.delta.slice(0, 200) };
   const park = (code, reason) => ({ outcome: 'parked', code, reason, facts });
   const gone = liveRefusal(s); // B59: the live run state still proves SHIP_READY for X (the same preconditions as the push)
@@ -1122,11 +1138,20 @@ function createCommit(s) {
   const first = candidate();
   if (typeof first?.candidate_id !== 'string') return { outcome: 'not_applied', code: 'candidate_unreadable', reason: String(first?.reason ?? 'unknown') };
   if (!same(first)) return park('awaiting_commit', `the work tree has candidate ${first.candidate_id}, the reviewed candidate is ${s.candidate}: nothing is committed`);
+  if (h.head !== shipParent(s)) {
+    const history = historyRefusal(s, h.head, null, facts);
+    if (history) return history;
+    // A lagging or separately edited index must not make a second commit on a tip that already holds X.
+    let existing;
+    try { existing = baseTreeCandidate(s.worktree, s.candidate_state, s.exclusions, h.tree); } catch { /* unreadable below */ }
+    if (!existing?.candidate_id) return park('commit_tree_mismatch', 'could not verify the existing ticket tree');
+    if (same(existing)) return null;
+  }
   const dir = mkdtempSync(join(tmpdir(), 'ship-index-'));
   try {
     const env = { ...CHILD_ENV(), GIT_INDEX_FILE: join(dir, 'index') };
     const g = (args, timeout = 60000) => authGit(s.worktree, args, { timeout, env });
-    if (g(['read-tree', shipParent(s)]).status !== 0 || g(['add', '-A']).status !== 0) return park('commit_failed', 'git could not stage the work tree');
+    if (g(['read-tree', h.head]).status !== 0 || g(['add', '-A']).status !== 0) return park('commit_failed', 'git could not stage the work tree');
     // core.fileMode=false: the exec bit lives only in the index (`update-index --chmod`), so the real index's modes are the reviewed ones
     if (git(s.worktree, ['config', '--bool', 'core.fileMode'], 30000).stdout.trim() === 'false') {
       const modes = (r) => new Map(r.stdout.split('\0').filter(Boolean).map((l) => [l.slice(l.indexOf('\t') + 1), l.slice(0, 6)]));
@@ -1157,14 +1182,14 @@ function createCommit(s) {
     const message = readFileSync(msgFile, 'utf8');
     if (!message.trim()) return park('commit_hook_failed', 'a commit-message hook left the message empty: nothing is committed');
     if (!same(candidate())) return park('awaiting_commit', 'the work tree changed during the commit hooks: nothing is committed');
-    const made = authGit(s.worktree, ['commit-tree', tree.stdout.trim(), '-p', shipParent(s), '-F', msgFile], { timeout: 60000, env: CHILD_ENV() });
+    const made = authGit(s.worktree, ['commit-tree', tree.stdout.trim(), '-p', h.head, '-F', msgFile], { timeout: 60000, env: CHILD_ENV() });
     const oid = made.stdout.trim();
     if (made.status !== 0 || !OID.test(oid)) return park('commit_failed', `git commit-tree failed: ${String(made.stderr).trim().slice(0, 300)}`);
     // HEAD must still be this branch and the index must accept the commit BEFORE the ref moves (a held index lock, or staged content that
     // conflicts, stops here). The branch moves by compare-and-swap (a moved branch refuses it), then the index follows (syncIndex).
     const sym = git(s.worktree, ['symbolic-ref', '-q', 'HEAD'], 30000);
     if (sym.status !== 0 || sym.stdout.trim() !== `refs/heads/${s.branch}`) return park('awaiting_commit', `the work tree is no longer on ${s.branch}: nothing is committed`);
-    const fits = syncIndex(s, oid, true);
+    const fits = syncIndex(s, h.head, oid, true);
     if (fits.status !== 0) return park('awaiting_commit', `the index cannot take the commit (locked by another Git process, or staged content that differs from the reviewed work tree): nothing is committed: ${String(fits.stderr).trim().slice(0, 200)}`);
     const again = liveRefusal(s); // the authority is read again at the write, not only before the tree was built
     if (again) return again;
@@ -1172,11 +1197,11 @@ function createCommit(s) {
     const before = stagedDigest(s);
     if (!before) return park('commit_failed', 'the index could not be read: nothing is committed');
     try { writeFileSync(marker, `${oid} ${before}\n`, { flush: true }); } catch { return park('commit_failed', 'the pending index update could not be recorded: nothing is committed'); }
-    const moved = git(s.worktree, ['update-ref', '-m', 'ship commit', `refs/heads/${s.branch}`, oid, shipParent(s)], 30000);
+    const moved = git(s.worktree, ['update-ref', '-m', 'ship commit', `refs/heads/${s.branch}`, oid, h.head], 30000);
     if (moved.status !== 0) return park('awaiting_commit', `the branch moved while the commit was made: ${String(moved.stderr).trim().slice(0, 200)}`);
     const on = git(s.worktree, ['symbolic-ref', '-q', 'HEAD'], 30000); // switched away meanwhile: that branch's index is not ours to write
     if (on.stdout.trim() !== `refs/heads/${s.branch}`) return park('awaiting_commit', `the commit was made, but the work tree left ${s.branch}: its index is not written`);
-    const synced = syncIndex(s, oid);
+    const synced = syncIndex(s, h.head, oid);
     if (synced.status !== 0) return park('commit_failed', `the commit was made but the index could not follow (the next run retries it): ${String(synced.stderr).trim().slice(0, 200)}`);
     rmSync(marker, { force: true });
     runHook(s.worktree, CHILD_ENV(), 'post-commit'); // like `git commit`, a post-commit hook cannot undo the commit: its result is not a verdict
@@ -1211,13 +1236,18 @@ export function actRefusal(state, candidate) {
   return pre.candidate === candidate ? null : `SHIP_READY now names ${pre.candidate}, not ${candidate}`;
 }
 
+function verifiedScanHead(state) {
+  const head = state.local_proof?.inputs?.head;
+  return OID.test(head ?? '') && checkResults(state, state.local_proof).some(c => c.category === 'secrets' && c.status === 'verified') ? head : null;
+}
+
 /**
  * B59: the run state read right before a push or a PR is created, and its proof refusal as a wait (or null); an unreadable or
  * vanished state is not_applied. LIMIT (stated): publication is not
  * serialized with engine commands, so a gate that records a failure after this read and before the act is not seen; the merge
  * step and `next` re-check it.
  */
-function actProofRefusal(s) {
+function actProofRefusal(s, tree) {
   let state = null;
   try { state = readRunState(s.worktree, s.ticket, import.meta.url).S; } catch (e) {
     return { outcome: 'not_applied', code: e.code ?? 'runtime_unavailable', reason: e.message };
@@ -1226,7 +1256,17 @@ function actProofRefusal(s) {
   if (!state) return { outcome: 'not_applied', code: 'run_state_missing', reason: 'the run state is gone at the act: nothing was pushed' };
   const r = publishProofRefusal(state, s);
   // a WAIT, not a refusal: a gate in flight (a prove that unbound the proof) may restore it; the next tick's preconditions decide
-  return r ? { ...r, outcome: 'waiting' } : null;
+  if (r) return { ...r, outcome: 'waiting' };
+  if (s.op !== 'push' || s.oid === s.adopted_head) return null;
+  // ASTF-217: an intermediate commit can add and then remove a secret invisible in the final tree. Only accept
+  // blobs reachable from the recorded parent, the reviewed tree, or the range covered by the verified secrets check.
+  const head = verifiedScanHead(state);
+  const blobs = git(s.worktree, ['rev-list', '--objects', '--no-object-names', '--filter-provided-objects', '--filter=object:type=blob',
+    `${shipParent(s)}..${s.oid}`, `^${tree}`, ...(head ? [`^${head}`] : [])]);
+  if (blobs.status !== 0) return { outcome: 'not_applied', code: 'ancestry_unreadable', reason: 'could not check intermediate blobs' };
+  if (blobs.stdout) return { outcome: 'waiting', code: 'publish_history_unverified',
+    reason: 'ticket history includes transient content outside the reviewed tree and verified range. Publication awaits a verified range scan.' };
+  return null;
 }
 
 export function child(mode, spec) {

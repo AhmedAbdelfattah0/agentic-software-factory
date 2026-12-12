@@ -2993,6 +2993,7 @@ async function stepTicket(J, ctx, t) {
     const bound = await bindPublishTarget(J, t, S, deps); // ASTF-152: one target rule for a batch of one and of N (a run without a pinned identity)
     if (!bound.t) return bound;
     const p = await publishStep(J, ctx, bound.t, S, n, SUP); // PR-6a: push + PR (never a merge)
+    if (p.reprove) return engineRun('gate ship-ready', {});
     return p.published ? mergeStep(J, ctx, t, S, p.published) : p;
   }
   // ---- PR-6a / PR-6b (end) ----

@@ -19,7 +19,7 @@
  * NOT here (S6); a changed base is simply "not equal".
  *
  * The early checks are WORKING-TREE checks (scope 'working-tree', replaces_final false). History and commit-range checks (a
- * `gitleaks git base..HEAD`) see nothing before the single SHIP commit, so the repository's final committed/range run is kept: no
+ * `gitleaks git base..HEAD`) miss uncommitted work, so the repository's final committed/range run is kept: no
  * record here satisfies it, and SHIP_READY of such a run says `final_gates: 'required'`.
  *
  * UNQUALIFIED environment identity: platform, arch, the engine's Node version and the inherited environment minus invocation
@@ -35,6 +35,7 @@ import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { prepare, checkInvocation } from './fast-checks.mjs';
 import { note, sha, estimateMs, securityOn, entryAncestors, earlyChecksOn, judgment, PROOF_CLASSIFICATIONS, openFailure } from './engine-dag.mjs';
 import { baseCandidate, baseCommit, onBase } from './engine-base-read.mjs';
+import { headOid } from './engine-succession.mjs';
 import { LIVE, retire, retireRunner, leaderStart } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import * as io from './engine-io.mjs';
@@ -207,10 +208,14 @@ export function proofInputs(E, candidate) {
     commands[name] = proofCommandDigest(S, c, exe);
   }
   // B02: the merge base too: the candidate id is measured from merge-base(HEAD, base), so a rebase onto an unmoved base tip moves it
-  return { candidate_id: candidate, base_commit: baseOf(E), merge_base: mergeBase(E), environment_digest: environmentDigest(E), commands, resolved, unresolved };
+  // ASTF-217: bind the committed range available to the mandatory secrets check. Publication can still
+  // split the reviewed tree into commits without a rescan when they expose no additional blobs.
+  return { candidate_id: candidate, base_commit: baseOf(E), merge_base: mergeBase(E), environment_digest: environmentDigest(E),
+    ...(S.security_checks === 1 ? { head: headOid(E.ctx.repoRoot) } : {}), commands, resolved, unresolved };
 }
 
 const sameRunContext = (a, b) => Boolean(a && b) && typeof a.base_commit === 'string' && typeof a.merge_base === 'string' && a.candidate_id === b.candidate_id
+  && a.head === b.head && a.head !== null
   && a.base_commit === b.base_commit && a.merge_base === b.merge_base && a.environment_digest === b.environment_digest;
 /** Whether two proof input records are equal (every global input and every command identity). */
 export const sameInputs = (a, b) => sameRunContext(a, b) && J(Object.entries(a.commands ?? {})) === J(Object.entries(b.commands ?? {}))
@@ -507,7 +512,7 @@ export async function proveGate(E, input, candidate, hooks) {
   if (drift) { drop(drift.codes); return fail(drift.refusal); }
   if (!sameBinding(before, proofInputs(E, candidate))) { // B02: unconditionally (an unresolved entry is only never reused, rerunSet)
     drop(['proof_inputs_changed']);
-    return fail(gateNo('proof_inputs_changed', ['the proof inputs (base, environment or a command identity) changed while prove ran']));
+    return fail(gateNo('proof_inputs_changed', ['the proof inputs (base, scanned HEAD, environment or a command identity) changed while prove ran']));
   }
   const toolMoved = earlyExe(E, early.record).changed; // ASTF-191: an entry that rewrote an early check's tool binds nothing
   if (toolMoved.length) {
@@ -556,7 +561,7 @@ export async function proveRefusal(E, candidate, hooks) {
   if (why.length) return gateNo('prove_required', [`config.earlyChecks: REVIEW needs a passing pre-review prove of this candidate: ${why.join('; ')}`]);
   if (!proven(S, candidate)) why.push(`no passing proof of candidate ${candidate} (run gate prove)`);
   else if (!sameBinding(S.local_proof.inputs, proofInputs(E, candidate))) // an unfingerprinted executable (Windows, execute-only) binds its review and is re-run at ship-ready
-    why.push('the proof inputs (base, environment or a command identity) changed since prove: run gate prove again');
+    why.push('the proof inputs (base, scanned HEAD, environment or a command identity) changed since prove: run gate prove again');
   else if (securityOn(S)) for (const p of await hooks.unprovenControls(E, candidate)) why.push(`control ${p} is not proven by the prove of this candidate`);
   return why.length ? gateNo('prove_required', [`config.earlyChecks: REVIEW needs a passing pre-review prove of this candidate: ${why.join('; ')}`]) : null;
 }

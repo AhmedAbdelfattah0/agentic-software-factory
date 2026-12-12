@@ -1,4 +1,4 @@
-# SHIP — compact evidence, one commit, and external completion
+# SHIP — compact evidence, ticket commits and external completion
 
 Loaded when SHIP starts. REVIEW has already returned PASS for one exact candidate.
 
@@ -132,7 +132,7 @@ commit only for a SHIP_READY the Engine itself accepted, and nonzero stops (`WAI
 **Reuse valid evidence** (before REVIEW freezes the candidate). After a green run, a docs-only or otherwise unaffected delta
 re-runs only the gates whose inputs it changes; unchanged evidence is reused. A run
 made with a dirty-tree override (a repository gate's `--allow-dirty` or equivalent) is
-never final evidence (a gate script that diffs `merge-base...HEAD` checks nothing before the one commit), and the final validation still runs on the delivered candidate. Record timing through the existing run log only.
+never final evidence (a gate script that diffs `merge-base...HEAD` misses uncommitted work), and the final validation still runs on the delivered candidate. Record timing through the existing run log only.
 
 Append SHIP_READY and the one predeclared ticket-keyed session-log entry. Those two
 recording writes are excluded from candidate identity. No code, test, comment,
@@ -145,9 +145,9 @@ Neither step writes to the repository ([execution-harness.md](execution-harness.
 A run that ends in FAIL runs the same two steps (see "When execution may yield"
 in `SKILL.md`).
 
-## One commit
+## Ticket commits
 
-The commit contains:
+The complete change contains:
 
 - implementation and tests;
 - the approved plan and compact execution events;
@@ -159,12 +159,12 @@ The commit contains:
 Before anything is handed over or published, SHIP_READY is re-validated against the current base: on a succession run the
 supervisor recovers routine base drift first, and the generation that records it invalidates SHIP_READY until RED, the proof and
 (after a review) one fresh review are renewed on the new base ([execution-harness.md](execution-harness.md), Routine base drift).
-The supervisor creates this one commit itself (`publishStep`'s commit op), not the model: only when HEAD is still the recorded
-merge base on the ticket branch (or, after a base move of a branch that already carried commits, the generation's merge commit,
-whose tree is exactly the merge base's) and the work tree's candidate id, computed with the engine's own helper, IS the reviewed candidate.
-It stages the whole work tree (so the pinned exclusions, the plan and the session log, ride in it), commits once with the approved
-plan's title (closing keywords defused) and checks the content again right after (`bindContent`). A work tree that is not the
-reviewed candidate is never committed: the ticket parks `awaiting_commit` naming it. The repository's own commit hooks run as
+The supervisor's `publishStep` adopts the reviewed head on the ticket branch or appends a commit for the remaining
+reviewed work, including the pinned plan and session-log exclusions. Existing ticket commits must descend from the
+recorded base or authorized branch head. Each new message is checked for closing references and Smart Commit commands.
+The complete candidate must match the review, both in the work tree and in the stored tree. Keep mandatory range
+checks on the entire ticket history. If the new history contains file contents outside the reviewed tree and verified
+range, the push waits. The supervisor renews the mandatory proof on that head and resumes the same push only after it passes. The repository's own commit hooks run as
 `git commit` would run them (`pre-commit` on the staged tree, `prepare-commit-msg` and `commit-msg` on the message, `post-commit`
 after), through native `git hook run`, so a mandatory hook is never bypassed: a failing hook parks `commit_hook_failed` with its
 output. The tree written must itself be the reviewed candidate, measured as a checkout of it would write it (smudge filters
@@ -173,7 +173,7 @@ nothing is committed; a filter that round-trips (LFS-style) is fine. It never am
 touches another branch. It then publishes the commit once ("Open and link the PR"). Do not create a WIP commit or amend later
 merely to record external results.
 
-A task is one branch and one PR; the supervisor makes the single commit (current engine behavior, not a rule for agents). A batch of N tasks is N branches and N PRs, through the same supervisor, with a declared dependency
+One branch and one PR carry the ticket, regardless of commit count. A batch of N tasks is N branches and N PRs, through the same supervisor, with a declared dependency
 (`dep_mode: merged`) where one task needs another's merged code; nothing is stacked on a shared branch.
 
 Commit, push, PR, CI and tracker results do not exist before the commit. Report
@@ -182,7 +182,7 @@ and candidate ID; do not write another repository commit to backfill them.
 
 ## Supported delivery boundary
 
-The Engine's publication, merge observation and deployment evidence support **GitHub (github.com) remotes only**, one branch, one commit and
+The Engine's publication, merge observation and deployment evidence support **GitHub (github.com) remotes only**, one branch and
 one PR per task, for one task and for N alike. A remote that is not a github.com repository parks that task (`publish_target_unbound`) as
 its named blocker with its state and evidence kept: there is no hand route and no other host in this release. Extending delivery to
 another host is a separate owner decision, not a fallback.
@@ -191,7 +191,7 @@ another host is a separate owner decision, not a fallback.
 
 On GitHub the supervisor publishes every task, a batch of one or of N, through the Factory's one publication path
 (`publishStep` and its classifier, run by `supervisor.mjs run`); nobody runs a hand-written `git push` and `gh pr create`,
-and there is no separate single-ticket publication command. The one SHIP commit is the supervisor's too (above); a work tree that is not the
+and there is no separate single-ticket publication command. A work tree that is not the
 reviewed candidate parks the ticket (the stalled entry names it) and nothing is committed.
 
 It acts only when the engine accepts SHIP_READY for the current candidate. Authority comes from the run, never the caller:
@@ -202,7 +202,7 @@ evidence kept). On a run without a pinned repository identity, the remote's gith
 in the wave journal at the first publication, the recorded merge base must be in that remote branch (`publish_base_unverified`
 parks it: fetch the base, or fix the branch), and a re-pointed remote parks it (`publish_target_changed`). A remote that is
 not a github.com repository parks it `publish_target_unbound`: the Engine publishes to GitHub only, and another host is a named
-blocker for that task, not a hand route. It creates (or adopts, after a crash) the one SHIP commit (never an amend; a dirty work tree outside the reviewed candidate, or a
+blocker for that task, not a hand route. It creates or adopts the reviewed head (never an amend; a dirty work tree outside the reviewed candidate, or a
 commit message carrying a closing reference or a Smart Commit command, parks it and nothing is touched), pushes that exact
 commit without force and opens one PR. The PR body is built from the approved plan and the engine's records: objective,
 changes, verification, review, security and limitations; a missing record is printed as not recorded, and closing keywords are
