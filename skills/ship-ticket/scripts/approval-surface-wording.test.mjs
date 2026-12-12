@@ -84,3 +84,12 @@ test('ASTF-216/217: the Factory owns technical corrections and never offers a ma
   assert.match(review, /repair the violation.*block only that ticket/);
   assert.doesNotMatch(skill + review, /user waiver|\[NN\].{0,3}waiver|\| `human waiver` \||Changed scope, Design Contract or approved plan: return to human approval/);
 });
+
+test('ASTF-216: a risk raise after START keeps authorization and adds the missing challenge and reviews', () => {
+  const review = flat('references/review.md');
+  const risk = review.slice(review.indexOf('## Risk-proportional review'), review.indexOf('## The mandatory second opinion'));
+  const challenge = review.slice(review.indexOf('**A planning challenge owed after START'), review.indexOf('**A rejection is re-assessed'));
+  assert.match(risk, /planning_debate_missing.*post-START challenge.*fresh two-reviewer review/);
+  assert.match(challenge, /START and the plan stay as approved.*run-engine\.mjs challenge.*planning_challenge_unresolved/);
+  assert.doesNotMatch(risk + challenge, /re-planned with the debate|re-approved with a new START|the owner is asked only when|third correction/);
+});
