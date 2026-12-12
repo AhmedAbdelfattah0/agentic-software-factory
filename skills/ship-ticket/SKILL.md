@@ -390,7 +390,7 @@ Design Contract gates still refuse that). No mandatory gate changes at any level
 If the independent primary route is absent, follow the capability procedure in
 the review reference before REVIEW begins. Use the next eligible independent route on failure.
 A required second opinion is never waived. Missing concurrency only
-serializes the two reviews. Before the first ticket of an extended run starts, verify that permissions are pre-granted and, when any task owes two reviews (everything except an explicit low-complexity STANDARD task, ASTF-139), that a second reviewer can run through an eligible independent route; otherwise do not start.
+serializes the two reviews. Before the first ticket of an extended run starts, verify that permissions are pre-granted and, when any task owes two reviews (everything except an explicit low-complexity STANDARD task, ASTF-139), that a second reviewer can run through an eligible independent route. Hold only the affected ticket and genuine dependents while the required capability is unavailable.
 
 ## Security sensitivity
 
@@ -985,11 +985,11 @@ needs is a recorded technical deviation of the same run, also without a fresh ap
 
 It never authorizes: weakening, skipping or rewriting a failing check or test to pass; fabricating
 evidence; reducing security or VAPT coverage; a merge or a deploy (the corrective run's merge
-follows the run's merge mode, Owner Merge by default). Unchanged and still owner-reserved:
-security findings and any security review class, requirement or business decisions, a change of
-the approved business objective, destructive actions on protected user resources, credentials,
-permissions and external authorization only the owner has, and no meaningful progress (two
-rounds without it). A technical category (a new dependency, a CI or workflow file, a migration, an
+follows the run's merge mode, Owner Merge by default). Owner decisions cover changes to
+the approved business objective, destructive actions on protected user resources,
+credentials, permissions and external authorization only the owner has. The Factory
+repairs in-scope security findings and changes approach when progress stalls.
+A technical category (a new dependency, a CI or workflow file, a migration, an
 auth change, an API route, a source-file deletion) is not by itself business scope: authority
 follows the change's purpose and its relation to the approved objective. Such a lexical signal
 adds engineering scrutiny (reassess signals and added controls, security rows, the deviation's

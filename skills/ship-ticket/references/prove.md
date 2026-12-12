@@ -134,7 +134,7 @@ PROVE correction collects every failure from the full proof chain first, fixes t
 one consolidated batch, rederives affected inventories and reruns affected commands,
 and continues while each round makes progress (strictly fewer failures, or a failure
 set not seen before). When progress stalls, diagnose the cause and change
-approach or escalate through the Model Router. Report progress. Neither the round total nor token usage stops correction
+approach or escalate through the Model Router. For each correction the round total is reported, and neither it nor token usage ever stops it
 (`SKILL.md` "Bounded repair"). PROVE prepares
 screen classifications and pinned inputs; the complete screen comparison belongs
 to REVIEW's independent primary workflow.

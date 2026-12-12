@@ -324,7 +324,7 @@ function shipReady({ S, X, at }, rev) {
 // ---------------------------------------------------------------------------- refusals since the gate's last acceptance
 
 /** ASTF-165: review refusals of the REVIEWERS' artifact (not of the run): fresh reviewers can answer them. */
-export const ARTIFACT_REFUSALS = new Set(['security_rows_missing', 'security_rows_unbacked', 'security_row_escape', 'security_outcome_escape', 'incomplete_contract',
+export const ARTIFACT_REFUSALS = new Set(['second_opinion_unusable', 'security_rows_missing', 'security_rows_unbacked', 'security_row_escape', 'security_outcome_escape', 'incomplete_contract',
   'adversarial_rows_missing', 'adversarial_rows_unbacked', 'adversarial_probe_unsupported']); // ASTF-166
 
 /** null when `gate` has no refusal since its own last acceptance; else { kind: identity_unavailable | no_progress | refused, key, at }. */

@@ -536,7 +536,9 @@ export function assembleDispositions(primary, second, earlier = []) {
   for (const [source, mine, other] of sides) {
     for (const f of mine?.findings ?? []) {
       const ps = pathsOf(f);
-      const twin = other && mine.outcome === 'FAIL' && other.outcome === 'FAIL' ? (other.findings ?? []).find((g) => sameContent(bare(g), bare(f))) : null;
+      // A claim retained from another reviewer is evidence for the exchange, never the replacement's vote.
+      const twin = other && !f.carried_from && mine.outcome === 'FAIL' && other.outcome === 'FAIL'
+        ? (other.findings ?? []).find((g) => !g.carried_from && sameContent(bare(g), bare(f))) : null;
       const owes = earlier.length > 0; // a defect can move: once the run has an earlier fix finding, whether this one repeats it is a judgment, never a path comparison
       const approach = typeof f.fix === 'string' && f.fix.trim() ? f.fix.trim().slice(0, APPROACH_MAX) : null;
       if (twin && ps.length && ps.every(nonEmpty) && approach && !owes) {
@@ -729,6 +731,11 @@ export function gateReview(input, policy = {}) {
   if ([input.primary, input.second_opinion].some(a => isObj(a) && (Object.hasOwn(a, 'primary') || Object.hasOwn(a, 'second_opinion'))))
     return no('incomplete_contract', [WRAPPED]);
   if (input.kind === 'confirmation') {
+    for (const [leg, artifact] of [['primary', input.primary], ['second_opinion', input.second_opinion]]) {
+      const failed = artifact?.failed_findings;
+      if (failed !== undefined && (!Array.isArray(failed) || (artifact.outcome === 'PASS' && failed.length)))
+        return no('incomplete_contract', [`${leg}.failed_findings must be an array and must be empty on PASS`]);
+    }
     if (passesOver(input.primary) || passesOver(input.second_opinion)) return no('incomplete_contract', [OMITTED]);
     return confirm(input, state, rx, chain, policy.confirmationSecondOpinion ?? 'none', { recordVerdicts: policy.recordVerdicts === true }, policy.confirmationRepairs === true ? policy.rcaFirst : null);
   }
@@ -808,12 +815,13 @@ export function gateReview(input, policy = {}) {
   // A terminal (overflow) FAIL opens no ordinary repair: only an explicitly authorized retry continues.
   const repairable = p.outcome === 'FAIL' && fixes.length > 0 && !overflow;
   const findings = all.map(([f, pr]) => { const d = dispOf(f.id, pr); return { id: f.id, source: pr ? 'primary' : so.route, severity: nonEmpty(f.severity) ? f.severity : 'unknown',
+    ...(nonEmpty(f.carried_from) ? { carried_from: f.carried_from } : {}),
     paths: [...pathsOf(f)], disposition: d.disposition, ...(d.disposition === 'fix' && typeof d.repeats === 'string' ? { identity: rootOf(d.repeats) } : {}),
     ...(d.disposition === 'fix' && nonEmpty(d.approach) ? { approach: String(d.approach).slice(0, APPROACH_MAX) } : {}),
     ...(d.disposition === 'fix' && typeof d.repeats === 'string' && typeof d.same_approach === 'boolean' ? { same_approach: d.same_approach } : {}) }; });
   // ASTF-140: both reviewers' copies of one finding to fix (content for content, id aside) are ONE defect: one identity (the judged repeat from either row, else the
   // primary's own name) and one approach judgment (any copy judged the same approach counts), so recurrence is never split between two names
-  const claim = ({ id: _id, ...rest }) => rest;
+  const claim = ({ id: _id, carried_from: _origin, ...rest }) => rest;
   all.forEach(([f, pr], i) => {
     if (pr || findings[i].disposition !== 'fix') return;
     const j = all.findIndex(([g, gp], k) => gp && findings[k].disposition === 'fix' && sameContent(claim(g), claim(f)));

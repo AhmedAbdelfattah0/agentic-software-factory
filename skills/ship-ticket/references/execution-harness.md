@@ -1416,7 +1416,13 @@ provider facts, not token budgets.
   (`PROOF_DIAGNOSED`; given to `gate ship-ready` it runs the proof afresh even when the stored one is bound, as for a
   control-only failure). Only `classification: "transient_infrastructure"` re-runs the unchanged code, once, spent when
   that run completes; `flaky_test` and `implementation_defect` are final for the record (no later diagnosis relabels it)
-  and refused `proof_remediation_required`, since their remediation changes the code. A diagnosis that names no unresolved
+  and refused `proof_remediation_required`, since their remediation changes the code.
+  When a project command starts but fails because of a missing prerequisite, its corrective worker
+  restores the environment with native tooling and verifies the repair. For an environment-only fix,
+  attach the above `proof_diagnosis` to the successful prerequisite check in `ship-ticket-report.tests[]`.
+  Include the observed result in the remediation. The supervisor submits the matching diagnosis
+  for a fresh engine proof. A worker's report cannot supply a passing proof.
+  A diagnosis that names no unresolved
   failure of the current code is refused `proof_diagnosis_invalid` (with the gate's other reasons, `red_missing`
   included); a malformed one is a usage error. A base tip that advanced without HEAD moving, an environment change or an
   executable change alone does not release the hold; a merge base that could not be read (on the record or now) holds

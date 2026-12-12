@@ -128,7 +128,7 @@ test('ASTF-218: `stop` kills nothing already running; the stopped wave\'s ticks 
   const dir = world(t, [{ key: 'T1', behaviour: { drive: 'hang' } }]);
   await SUP.tick(opts(dir), worldDeps(dir));
   const [d] = drives(dir);
-  await waitFor(() => journal(dir).ops[d.op_id].pgid && alive(journal(dir).ops[d.op_id].pgid), 'the drive runs', { ms: 10000 });
+  await waitFor(() => launches(dir) === 1 && journal(dir).ops[d.op_id].pgid && alive(journal(dir).ops[d.op_id].pgid), 'the drive has recorded its launch', { ms: 10000 });
   assert.equal((await stopCmd(dir)).code, 0);
   const pgid = journal(dir).ops[d.op_id].pgid, before = launches(dir);
   // every signal silent, ticked well past the quiet window (the ASTF-148 recipe that cancels a confirmed stall): under a stop it is not cancelled
@@ -351,6 +351,7 @@ test('D2: a changed loaded job is bootstrapped again only once launchd has finis
   const out = sj.register();
   assert.equal(out.auto_resume, 'failed');
   assert.match(out.reason, /Input\/output error/);
+  assert.equal(sj.register().auto_resume, 'failed', 'a still-retiring job cannot count as already registered');
 });
 
 test('ASTF-218: `run` registers the jobs once, before its first tick, and removes them when every ticket has ended; a later job tick of a finished wave removes them too, its own label last', { skip: SKIP, timeout: 120000 }, async (t) => {

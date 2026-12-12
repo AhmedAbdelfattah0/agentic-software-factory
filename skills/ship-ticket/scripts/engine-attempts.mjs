@@ -17,7 +17,7 @@ import * as io from './engine-io.mjs';
 import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart, zombieOnly } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import { redOwed, builtBy, reviewPair } from './gate.mjs';
-import { judgment, note, closure, scope, under, overlap, providerOk, workerBlockers, estimateMs } from './engine-dag.mjs';
+import { judgment, note, closure, scope, under, overlap, providerOk, workerBlockers, estimateMs, gateInput } from './engine-dag.mjs';
 import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair, unitReviewOn, riskOf } from './engine-unit-review.mjs';
 import { baseCandidate, baseCommit } from './engine-base-read.mjs';
@@ -248,6 +248,19 @@ function recordOutcome(E, a, item, env) {
       }
     }
     else {
+      if (item.kind === 'deviation' && !changed.length && item.deviation?.startsWith('proof-failure-')) {
+        // Bind the successful prerequisite probe to this completed correction while its output is in hand.
+        // It can request a real proof, never supply the proof result.
+        const tests = parseWorkerReport(finalMessage(a.provider, out).text).report?.tests;
+        const probe = tests?.find(x => x.proof_diagnosis && x.result === 'pass' && x.cmd.trim());
+        const d = probe?.proof_diagnosis;
+        if (d?.classification === 'transient_infrastructure') {
+          try {
+            gateInput('prove', { proof_diagnosis: d });
+            item.proof_diagnosis = d;
+          } catch { /* malformed evidence leaves the failure held */ }
+        }
+      }
       if (item.kind === 'deviation') item.changed = [...changed]; // ASTF-156: what the corrective work ACTUALLY changed (ship-ready re-judges the RED specs among them)
       completeRepair(E, item, a, changed.length ? changed : item.writes);
     }

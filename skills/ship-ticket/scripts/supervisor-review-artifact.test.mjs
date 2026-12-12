@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
-import { ARTIFACT_BRIEF, CONTRACT, gateReview } from './gate.mjs';
+import { assembleDispositions, ARTIFACT_BRIEF, CONTRACT, gateReview } from './gate.mjs';
 import { reviewPrompt, liftEnvelope, carriedFor, refusedInput, preserve } from './supervisor.mjs';
 
 const T = { key: 'K-1', run_id: 'run-1' };
@@ -117,4 +117,58 @@ test('D3 mixed envelopes cannot hide a blocker in a flat PASS or lose it on a fr
     writeFileSync(op.files.input, JSON.stringify(harmless));
     assert.equal(gate(preserve(clean, refusedInput(op))).record.outcome, 'PASS', 'no negative evidence to lose');
   }
+});
+
+test('D3 neither confirmation can PASS with a failed fix, even after envelope lifting or carry', () => {
+  const review_execution = 'rx-1';
+  const state = { frozen_candidate: C, builders: [], review_chain: [
+    { kind: 'original', review_execution, outcome: 'FAIL', fix_findings: ['F1'] },
+    { kind: 'repair', review_execution, new_candidate: C }] };
+  const check = { candidate_id: C, checked_findings: ['F1'], outcome: 'PASS', evidence: 'checked' };
+  const clean = { kind: 'confirmation', review_execution, state, primary: { ...check, reviewer_identity: 'claude:m' },
+    second_opinion: { ...check, reviewer_identity: 'codex:m', route: 'codex:m' } };
+  const gate = input => gateReview(input, { confirmationSecondOpinion: 'required' });
+  for (const leg of ['primary', 'second_opinion']) {
+    const pass = clean[leg];
+    for (const bad of [{ [leg]: pass, failed_findings: ['F1'] }, { ...pass, failed_findings: ['F1'] }, { ...pass, failed_findings: 'F1' }]) {
+      const refused = { ...clean, [leg]: liftEnvelope(bad, leg) };
+      assert.equal(gate(refused).code, 'incomplete_contract');
+    }
+    const prior = { [leg]: { ...pass, failed_findings: ['F1'] } };
+    assert.equal(gate(preserve(clean, prior)).ok, false, 'a fresh PASS cannot erase the reported failure');
+    const corrected = preserve({ ...clean, [leg]: { ...pass, outcome: 'FAIL' } }, prior);
+    assert.equal(gate(corrected).record.outcome, 'FAIL');
+    assert.equal(gate({ ...clean, [leg]: { ...pass, failed_findings: [] } }).record.outcome, 'PASS');
+  }
+});
+
+test('fallback keeps the reporting model and adjudicates a carried claim even when that model changes roles', () => {
+  const f = { id: 'F1', severity: 'major', path: 'src/a.mjs', fix: 'check the return value' };
+  const old = { second_opinion: { reviewer_identity: 'codex:m', route: 'codex:m', outcome: 'FAIL', findings: [f] } };
+  const fresh = { primary: { ...flatPrimary(), reviewer_identity: 'codex:m', findings: [f], outcome: 'FAIL' },
+    second_opinion: { reviewer_identity: 'claude:m', route: 'claude:m', candidate_id: C, findings: [], overflow: false, outcome: 'PASS' } };
+  assert.deepEqual(carriedFor('second', old, 'claude:m'), {}, 'a replacement assesses the work independently');
+  assert.deepEqual(carriedFor('second', old, 'openai:m').findings, [f], 'the original model sees its own earlier claim');
+  const artifacts = preserve(fresh, preserve({}, old));
+  const asm = assembleDispositions(artifacts.primary, artifacts.second_opinion);
+  assert.deepEqual(asm.dispositions, [], 'the same model does not get two votes');
+  assert.equal(artifacts.second_opinion.outcome, 'PASS');
+  assert.equal(asm.disputed.length, 2);
+  const combined = preserve(preserve({}, old), artifacts);
+  assert.deepEqual(combined.second_opinion.findings, [f], 'another refusal does not duplicate the same claim under a new id');
+  assert.deepEqual(preserve(fresh, combined).second_opinion, artifacts.second_opinion);
+  assert.equal(asm.disputed[1].finding.carried_from, 'codex:m');
+  const prompt = reviewPrompt(T, 'reconcile', 'original', 'rx-1', { candidate_id: C }, artifacts, [], null, asm);
+  assert.match(prompt, /"carried_from":"codex:m"/);
+  const gate = dispositions => gateReview({ kind: 'original', review_execution: 'rx-1', state: { frozen_candidate: C, review_chain: [], builders: [] },
+    ...artifacts, reconciliation: { dispositions } });
+  assert.equal(gate([]).code, 'missing_reconciliation');
+  const result = gate(asm.disputed.map(({ source, finding }) => ({ source, finding_id: finding.id, disposition: 'fix', approach: f.fix })));
+  assert.equal(result.record.outcome, 'FAIL');
+  assert.equal(result.record.second_opinion_outcome, 'PASS');
+  assert.equal(result.record.findings[1].carried_from, 'codex:m');
+  assert.equal(result.record.findings[1].identity, 'rx-1:F1', 'one underlying defect');
+  const bothFail = preserve({ ...fresh, second_opinion: { ...fresh.second_opinion, outcome: 'FAIL', findings: [{ ...f, id: 'F2', fix: 'other defect' }] } }, old);
+  assert.equal(assembleDispositions(bothFail.primary, bothFail.second_opinion).disputed.length, 3);
+  assert.deepEqual(preserve(bothFail, old), bothFail);
 });
