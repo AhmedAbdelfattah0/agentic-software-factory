@@ -1408,3 +1408,22 @@ test('ASTF-208 plain rejection feedback directs the worker to cited evidence, ne
   assert.equal(securityRequest(S).id, req.id);
   assert.deepEqual(declaredInputs(S).classifications, []);
 });
+
+test('ASTF-208 an interrupted security spec correction distinguishes baseline RED from candidate tests', async () => {
+  const { securityRequest } = await import('./engine-security-decl.mjs');
+  const S = { authority_model: 2, config: { securityPolicy: 2 }, nodes: { ui: { writes: ['src/a'] } },
+    security: { pending: { kind: 'add_controls', delta_pairs: ['ui:VAPT-WEB-01'], boundary_paths: { ui: 'src/a' }, seq: 3 } },
+    repairs: [], deviations: [], events: [] };
+  const req = securityRequest(S);
+  assert.match(req.brief_text, /pinned base/);
+  S.deviations.push({ id: req.id, node: 'ui', work: 'prior', seq: 4 });
+  S.repairs.push({ id: 'prior', state: 'failed', unsuccessful: true });
+  S.events.push({ type: 'DISPATCH', seq: 5, node: 'prior' });
+  assert.equal(securityRequest(S), null);
+  S.events.push({ type: 'RUNTIME_HANDOVER', seq: 6 });
+  const replacement = securityRequest(S);
+  assert.deepEqual(replacement.replaces, ['prior']);
+  assert.notEqual(replacement.id, req.id);
+  assert.equal(replacement.node, req.node);
+  assert.equal(replacement.controls, undefined);
+});

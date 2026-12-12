@@ -416,9 +416,15 @@ export function securityRequest(S) {
       const upstream = coverage.filter(c => owner?.deps?.includes(c.node));
       const specNode = upstream.find(c => c.specs?.some(s => owner.reads?.includes(s.file)))?.node
         ?? upstream[0]?.node ?? coverage[0]?.node ?? Object.keys(S.nodes)[0];
-      return ask(p.seq, `controls ${delta.join(', ')} (${p.candidate_id})`, `sec-spec-${tag}-${h(delta)}`, { node: specNode, reason: `ADD_CONTROLS: write the failing specs of the new pairs ${delta.join(', ')} first (RED before the implementation)`,
+      const id = `sec-spec-${tag}-${h(delta)}`;
+      const prior = devOf(id);
+      const failed = prior && S.repairs.find(r => r.id === prior.work && r.state === 'failed' && r.unsuccessful && !r.deviation_request);
+      const dispatch = failed && S.events.findLast(e => e.type === 'DISPATCH' && e.node === failed.id);
+      const resume = dispatch && S.events.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > dispatch.seq);
+      return ask(p.seq, `controls ${delta.join(', ')} (${p.candidate_id})`, resume ? id + '-baseline' : id,
+        { node: specNode, ...(resume ? { replaces: [failed.id] } : {}), reason: `ADD_CONTROLS: write the failing specs of the new pairs ${delta.join(', ')} first (RED before the implementation)`,
         brief_text: [`NODE=sec-spec-${tag}`, '# ship-ticket security specs',
-          `The reassessment added these mandatory control pairs: ${JSON.stringify(delta)}. Write one failing test per pair, named exactly the pair id, in a spec file under your write set. Do NOT implement the controls.`,
+          `The reassessment added these mandatory control pairs: ${JSON.stringify(delta)}. Write or reuse one behavioral test per pair named exactly the pair id under your write set. For runs using the pinned base, the Engine runs RED there separately. Passing on the current candidate is expected for controls already implemented. Never manufacture a failure or claim RED from a setup error. Declare the tests for independent execution. Do NOT implement the controls.`,
           'Declare them in your ship-ticket-report under "security": { "controls": [{ "boundary", "control", "specs": [{ "file", "name" }] }] }.', ''].join('\n') });
     }
     return ask(p.seq, `controls ${delta.join(', ')} (${p.candidate_id})`, `sec-add-${tag}-${h(delta)}`, { node, controls: delta.map(k => ({ boundary: k.slice(0, k.lastIndexOf(':')), control: k.slice(k.lastIndexOf(':') + 1), node: specOf.get(k).node, specs: specOf.get(k).specs })),

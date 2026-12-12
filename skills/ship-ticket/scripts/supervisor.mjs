@@ -544,7 +544,7 @@ async function securityStep(J, ctx, t, req, S) {
   const brief = join(ctx.deps.runDir(t), 'security', `${req.id}.md`);
   mkdirSync(dirname(brief), { recursive: true });
   if (!existsSync(brief)) writeFileSync(brief, req.brief_text, { mode: 0o600 });
-  const input = { id: req.id, objective: S.plan_digest, authorized_by: 'factory:supervisor', node: req.node, reason: req.reason, brief, ...(req.controls ? { controls: req.controls } : {}) };
+  const input = { id: req.id, objective: S.plan_digest, authorized_by: 'factory:supervisor', node: req.node, reason: req.reason, brief, ...(req.replaces ? { replaces: req.replaces } : {}), ...(req.controls ? { controls: req.controls } : {}) };
   try {
     const r = await ctx.deps.deviate(t, input, { wave: ctx.manifest?.wave_id });
     await J.move(sid, 'recorded', { result: { outcome: 'recorded', code: r?.code ?? null } });
