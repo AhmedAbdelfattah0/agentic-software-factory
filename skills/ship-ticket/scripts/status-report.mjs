@@ -121,6 +121,8 @@ function verdict({ key, rec, blocked, handedOff, delivery, ended, wait, wave, no
     const why = codes(rec.validation?.failures) || codes(rec.failures) || codes(rec.reasons);
     return v('handoff', 'NOT DONE - HANDED TO THE OWNER', `a passing delivery${why ? ` (${why})` : ''}, merge${closure}`, 'no', `check ${pr ?? 'the branch'} and resolve ${why || 'what stopped its validation'}`);
   }
+  if (ended === 'parked:proof_command_unavailable') return v('open', 'NOT DONE', 'mandatory verification (parked:proof_command_unavailable)',
+    'this run stopped. A scheduled tick can retry after the executable is restored', 'if no automatic ticks are scheduled, resume after restoration');
   return v('open', 'NOT DONE', `delivery (current state: ${word(ended)}${wait ? `, waiting on ${code(wait.cause)}` : ''})`,
     ended ? 'no, this run stopped' : unseen, ended ? 'fix the cause the run result names, then run again' : resume);
 }

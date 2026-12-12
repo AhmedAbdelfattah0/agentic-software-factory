@@ -1740,12 +1740,11 @@ async function challengeStep(J, ctx, t, S, facts) {
   }
   if (!o) {
     // A format failure on one model says nothing about a different eligible challenger.
-    const next = (at + k) % pool.length;
-    const remaining = [...pool.slice(next), ...pool.slice(0, next)].find(c => !unread.some(x => x.route.provider === c.provider && x.route.modelMap.strong === c.model));
-    if (!remaining && unread.length >= ENVIRONMENT_RETRIES && !ctx.deps.newRun) return { parked: 'planning_challenge_unreadable', op_id: unread.at(-1).op_id, reason: `${unread.length} challenge replies did not answer the contract; asked again on the next run` }; // ASTF-200, ASTF-215
+    const allUnreadable = pool.every(c => unread.some(x => x.route.provider === c.provider && x.route.modelMap.strong === c.model));
+    if (allUnreadable && unread.length >= ENVIRONMENT_RETRIES && !ctx.deps.newRun) return { parked: 'planning_challenge_unreadable', op_id: unread.at(-1).op_id, reason: `${unread.length} challenge replies did not answer the contract; asked again on the next run` }; // ASTF-200, ASTF-215
     const w = prior && !stale(prior) ? providerWait(ctx, k, prior.result.at, 'challenge') : null; // a superseded answer is no failure: asked again at once
     if (w) return w;
-    const c = unread.length >= ENVIRONMENT_RETRIES && remaining ? remaining : pool[next];
+    const c = pool[(at + k) % pool.length];
     const request = { v: 1, request_id: challengeRequestId(round), plan_version: `v${round}`, plan_digest: S.plan_digest };
     return { dispatched: [await launch(J, ctx, t, { op: 'challenge', gen: `v${round}.r${k}`, bound: AGENT_BOUND_MS, route: routeOf(S, c), requested: { provider: c.provider, model: c.model }, nodeId: 'planning-challenge', record: { asked },
       prompt: `You are the independent planning challenger (BRD 5.7). The run's risk rose after it started. Challenge the approved plan ${t.plan} against the requirements and the changes now in the worktree: correctness, security, completeness. Do not edit anything.\n`
