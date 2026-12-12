@@ -2919,6 +2919,9 @@ async function stepTicket(J, ctx, t) {
     if ((S.deviations ?? []).some((d) => d.id === id)) return { parked: code, deviation: id };
     const nodes = Object.keys(S.nodes ?? {}).filter((x) => !u || S.nodes[x].unit === u), paths = (last.findings ?? []).flatMap((f) => f.paths ?? []);
     const node = nodes.find((x) => (S.nodes[x].writes ?? []).some((w) => paths.some((p) => p === w || p.startsWith(`${w.replace(/\/$/, '')}/`)))) ?? nodes[0];
+    if (code === 'security_review_stale') return factoryDeviation(J, ctx, t, S, id, node,
+      `Check the current security controls against the approved objective (${t.plan}). Correct only real defects. Do not weaken controls or edit the plan. No code change is required if the controls already hold.\n`,
+      `review ${last.review_execution} predates the current security controls: fresh independent review required`);
     return factoryDeviation(J, ctx, t, S, id, node, `${again ? `The corrective work of deviation ${again} left the work unchanged, so it cannot be reviewed again: find why and take a different approach. ` : ''}Independent review ${last.review_execution} of this work ended ${last.outcome === 'PASS' ? code : 'FAIL'}. ${code === 'candidate_moved' ? 'The work changed after its accepted review: check the change and correct only a real defect; changing nothing is a valid result.' : 'Correct what it found.'} Stay inside the approved objective and plan (${t.plan}); do not edit the plan, and never weaken, skip or delete a check.\nReview record: ${boundedDiagnosis(JSON.stringify(last), t.worktree, Infinity)}\n`,
       `review stop ${code} (${last.review_execution}): corrective work inside the approved objective`);
   };
@@ -2996,7 +2999,7 @@ async function stepTicket(J, ctx, t) {
   // ASTF-133: deviation_outside_objective is the owner's call (BRD 7.3): the same hand-off as every owner RETRY (the Block releases the marker)
   if (n.code === 'deviation_outside_objective') return requestAuthority(J, t.key, 'RETRY', `review stop ${n.code}`);
   // ASTF-216 (E2, BRD 7.1, 7.2): every other review stop is Factory corrective work (fix, above)
-  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'unit_review_terminal'].includes(n.code)) return fix(n.code, n.code === 'unit_review_terminal' ? n.facts?.judgments?.[0]?.node : null, null);
+  if (['review_terminal', 'review_fail_no_repair', 'confirmation_fail', 'candidate_moved', 'unit_review_terminal', 'security_review_stale'].includes(n.code)) return fix(n.code, n.code === 'unit_review_terminal' ? n.facts?.judgments?.[0]?.node : null, null);
   // (no progress is no authorization failure: corrective work that left the FAILed candidate unchanged, which the deviation's review
   // never re-reviews, gets the next corrective deviation, told to change its approach)
   if (n.code === 'retry_unauthorized' && n.phase === 'REVIEW' && openDeviations(S ?? {}).length) return fix(n.code, null, openDeviations(S).at(-1).id);

@@ -106,8 +106,8 @@ test('F-4 resume: understand.md routes on the START event, not on the approval_s
   assert.ok(!t.includes('`approval_status` literally'));
 });
 
-test('F-4 resume: a START with a digest mismatch routes to changed-plan re-approval via brief.mjs start-check', () => {
-  assert.ok(doc('understand.md').includes('a START whose digest does not match the plan is a changed plan: route to the changed-plan re-approval bullet; the check is `brief.mjs start-check`'));
+test('F-4 resume: a START with a digest mismatch cannot authorize execution', () => {
+  assert.ok(doc('understand.md').includes('verify with `brief.mjs start-check`, never execute on a digest mismatch'));
 });
 
 const EXCLUSION = "The Codex plugin's Companion path (`codex-rescue` forwarder, `codex-companion task`) is not a REVIEW carrier.";

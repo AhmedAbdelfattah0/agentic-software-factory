@@ -66,11 +66,11 @@ Finish these checks before announcing REVIEW or appending its start event:
   `deviation`, never as material. Only a change of the approved business objective is
   **WAIT_FOR_USER** and re-approval through `ExitPlanMode`. An engine-mode contract always needs `--dag` (`dag_required`),
   also after a failed engine init; a manual-mode contract (retired for new plans, still
-  verified on an older run) refuses `--dag` and any engine evidence of the run. A contract or mode change is a plan change: re-approval through `ExitPlanMode`.
-  Exit 2 or 3 is never a pass. When the plan text itself must change (a missing,
-  ambiguous, noncanonical or invalid contract block), the remedy is re-approval
-  through `ExitPlanMode`, since an edited plan changes the digest and gives
-  `approval_mismatch`; fix and rerun only a wrong flag, path or git state.
+  verified on an older run) refuses `--dag` and any engine evidence of the run. Never edit the bound contract or switch execution mode to pass the check.
+  Exit 2 or 3 is never a pass. Correct wrong flags, paths or git state and
+  rerun. For an invalid binding (a missing, ambiguous, noncanonical or invalid
+  contract block), follow Resume in the spine. Editing the approved text causes
+  `approval_mismatch`.
   Exit 0 proves only the path set, not the behaviour inside a planned file;
 - the Integration Contract digest, generated outputs, provider conformance and
   consumer conformance pass when a producer/consumer seam changed;
@@ -261,9 +261,11 @@ The Engine carries one recorded classification for every run (BRD 4.1, `status` 
 - **Explicit low complexity with STANDARD severity:** one independent review, no second opinion and no routine planning debate. The mandatory security, quality and proof checks are unchanged.
 - **Everything else, including a missing or unreadable record, medium or omitted complexity, high complexity and ELEVATED severity:** a planning debate and two independent reviews on different models. The gate refuses `missing_second_opinion` or `second_review_missing` without the second review and `planning_debate_missing` without the debate record.
 
-Light also requires that the run holds no risk label (config, recorded or node), no high-complexity node and no bound security selection (policy 2 itself is mandatory for new runs and does not make a task sensitive; its reassessment, review rows and proof still apply to a light task): a plan that records "low" never lightens work the Engine already treats as sensitive. A recorded line whose `final` is below its claim, assessment or floor, or a plan whose `review_profile:` is ELEVATED, is read as ELEVATED. Only declared risk classes raise severity automatically, and complexity is the plan's recorded claim: directory breadth is shown as `complexity_signals` in `status` for the reviewer and never raises anything. The planning-debate evidence is verified by the one existing check, `brief.mjs` `debateStartCheck`: `start-check` and wave verification run it, and the Engine's `init` runs the same function for every entry point (supervised or direct), so a run whose plan owes a debate cannot start without valid retained evidence (`debate_policy_missing`, `debate_attestation_*`, `debate_evidence_*`); a `debate_policy: 2` marker, a placeholder hash or a forged record is refused. The Engine records that evidence as verified (`debate_attested`); a plan that owed none (explicit low + STANDARD) is not credited with one, so a later raise is refused at ship-ready with `planning_debate_missing` until the plan is re-planned with the debate and re-approved.
+Light also requires that the run holds no risk label (config, recorded or node), no high-complexity node and no bound security selection (policy 2 itself is mandatory for new runs and does not make a task sensitive; its reassessment, review rows and proof still apply to a light task): a plan that records "low" never lightens work the Engine already treats as sensitive. A recorded line whose `final` is below its claim, assessment or floor, or a plan whose `review_profile:` is ELEVATED, is read as ELEVATED. Only declared risk classes raise severity automatically, and complexity is the plan's recorded claim: directory breadth is shown as `complexity_signals` in `status` for the reviewer and never raises anything. The planning-debate evidence is verified by the one existing check, `brief.mjs` `debateStartCheck`: `start-check` and wave verification run it, and the Engine's `init` runs the same function for every entry point (supervised or direct), so a run whose plan owes a debate cannot start without valid retained evidence (`debate_policy_missing`, `debate_attestation_*`, `debate_evidence_*`); a `debate_policy: 2` marker, a placeholder hash or a forged record is refused. The Engine records verified debate evidence as `debate_attested`. A light exemption supplies no such evidence.
 
-A raise after START cannot be undone inside the run: the raised task owes two reviews (a new original review after a RETRY if one was already accepted) and, when it had no planning debate, `planning_debate_missing` stays until the plan is re-planned with the debate and re-approved with a new START. That is the intended fail-closed outcome. A plan with no valid recorded classification is refused at init when it owes a debate it cannot show (post-cutoff) and otherwise keeps the full treatment. The supervised runner follows the same classification: it recomputes it before launching reviewers, launches only the primary reviewer for a light task (no second opinion leg; a clean PASS needs no reconciliation model, findings use the existing disposition, repair and targeted-confirmation path) and both reviewers, with the duplicate-model check before any launch, for every other task.
+A raise after START is irreversible in the run. If debate is newly owed, `planning_debate_missing` blocks shipping until the Engine verifies the post-START challenge described below. The raised task owes two independent reviews on different models. If a one-reviewer PASS was already accepted, the supervisor records a `raise-review` deviation for a fresh two-reviewer review of the combined candidate. Neither step changes the approved objective or requires owner approval.
+
+A plan with no valid recorded classification is refused at init when it owes a debate it cannot show (post-cutoff) and otherwise keeps the full treatment. The supervised runner follows the same classification: it recomputes it before launching reviewers, launches only the primary reviewer for a light task (no second opinion leg; a clean PASS needs no reconciliation model, findings use the existing disposition, repair and targeted-confirmation path) and both reviewers, with the duplicate-model check before any launch, for every other task.
 
 Before launching a reviewer, read `review_obligations` from `status` (it recomputes from the current changed paths, so a raise is visible before the first review is submitted): it names the reviewer count and the builder identities (ASTF-128 canonical `<provider>:<model>`). Choose a reviewer model that is not among them and, when two reviews are owed, not the other reviewer's; the gate refuses `reviewer_is_builder` and `reviewers_not_distinct` otherwise, so a duplicate-model launch is wasted work.
 
@@ -517,7 +519,9 @@ Give every finding one disposition:
 | `reject — factually wrong` | its premise is false | cited code or ticket fact |
 | `reject — out of scope` | real but excluded from this ticket | approved exclusion; a residual within the plan's recorded ship threshold plus the follow-up tracker item opened for it; a pre-existing problem unrelated to the objective that safe delivery does not need fixed (BRD 13.12, 14.6) plus the follow-up tracker item opened for it; or the user's same-run answer: queued as its own ticket in this run, or explicitly deferred (a gap the user folds in becomes `fix`) |
 | `not applicable` | a rule does not fire | named rule ID and applicability evidence |
-| `human waiver` | an `[NN]` invariant would bend | `WAIT_FOR_USER`; never self-approve; not a gate disposition (the gate refuses it) |
+
+For a violated `[NN]` invariant, repair the violation and verify it. If no safe
+correction is possible, block only that ticket. No one can waive the invariant.
 
 The gate accepts only these actions (a `human waiver` is never taken from a reconciliation
 record), requires non-blank `evidence` on every row except `fix` (which needs the finding's
@@ -540,8 +544,11 @@ parity must be included in the targeted confirmation even when no bytes change
 **A planning challenge owed after START (BRD 5.7, 7.1).** When the changed paths raise a run whose plan had no debate, nothing is re-approved and
 START and the plan stay as approved. Before the review legs, an independent configured model (never a builder) challenges the approved plan; the engine
 verifies the `counterpart-response-v1` answer and records it (`run-engine.mjs challenge --repo --ticket --run-id --input`, with `objective`,
-`authorized_by`, `challenger`, `response`; request id `post-start-<round>`, version `v<round>`). `CHANGES_REQUESTED` becomes one recorded technical
-deviation (corrective work) and another round. The same challenger defends or concedes; another configured model is asked after two corrections did not settle it, and the owner is asked only when no independent model is configured or the third correction did not settle it either.
+`authorized_by`, `challenger`, `response`; request id `post-start-<round>`, version `v<round>`). `CHANGES_REQUESTED` leads to recorded corrective deviations for the affected nodes, then another challenge.
+The same challenger defends or concedes its findings. The supervisor can use another eligible model after failure or two unsuccessful corrections.
+Continue while the challenge makes progress. Two consecutive rounds with only previously seen standing findings park that ticket
+(`planning_challenge_unresolved`). A missing independent route parks it as `planning_challenge_route_missing`. Preserve the evidence,
+resolve the blocker and resume without weakening assurance. Only a genuine change to the business objective needs renewed approval.
 
 A wave that names no `second_opinion` route uses the other independent models the owner already configured (the strong-tier alternates and the
 plan challenger); it is Blocked only when none is eligible.
@@ -786,8 +793,8 @@ dispatched is live (a line that appears while a worker or runner could run is ne
   continue immediately to SHIP.
 - Confirmation PASS → continue immediately to SHIP.
 - Unusable required reviewer → `WAIT_FOR_USER` with the single capability needed.
-- Contract expansion or a needed explicit `[NN]` waiver → `WAIT_FOR_USER`, as in
-  the spine; never treat waiting for that decision as permission to mutate.
+- Necessary technical expansion → record the deviation and reverify the
+  combined candidate. Only a changed business objective needs owner approval.
 - Failed confirmation, overflow or a non-waivable unresolved defect →
   `FAIL`; preserve the branch and report exactly what remains.
 

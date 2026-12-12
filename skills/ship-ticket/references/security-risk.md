@@ -238,7 +238,7 @@ classification's facts, reason or evidence (the reassess output lists only the i
 keeping them for review is the orchestrator's responsibility. An approved surface counts only at exactly the signal's path. Input `surfaces` are
 not stored: every later `gate reassess` call must supply them again, or the signal
 reopens (it fails closed). A surface outside the Design Contract is a REAPPROVAL basis
-(re-approval re-enters Plan Mode and presents the revised plan with `ExitPlanMode`).
+(for a necessary technical path, record the deviation and reassess as below).
 
 **A signal is not a surface (ASTF-199, BRD 4.2, 14.2-14.4).** A path or line match asks
 for an investigation. A test, or a helper nothing registers, under a route-like folder is
@@ -504,7 +504,7 @@ under `controls`), then a deviation carrying `controls` (an addendum applied by 
 `SECURITY_ADDENDUM`, accepted only for pairs the reassessment of the current candidate owes: `addendum_not_owed`) with the
 implementation brief; an open omission no declared surface covers gets corrective work that declares the boundary. The addendum's RED runs before the implementation, then reassess, proof and review. The same
 request after a reassessment that saw its work is no progress: the ticket parks with the evidence
-(`security_no_progress`). A declared surface outside the Design Contract is still a REAPPROVAL basis, the owner's.
+(`security_no_progress`). A declared surface outside the Design Contract follows the same `REAPPROVAL` path rule above.
 
 ### 7b. Mandatory checks beyond the control pairs (ASTF-165)
 
@@ -572,8 +572,10 @@ Recovery differs by code:
 
 - `reassess_stale` is cleared by running `gate reassess` again on the current
   candidate. No `RETRY` is needed.
-- `security_review_stale` needs an owner `RETRY` and a new independent review,
-  never a free refresh.
+- `security_review_stale` requires a fresh independent review of the current
+  controls. The supervisor records a Factory deviation to check the work and
+  open that review. Keep all required RED, reassessment and proof obligations.
+  A previous PASS cannot cover a later addendum.
 - A recorded `REAPPROVAL` is permanent for the run, with one exception: a technical deviation
   (`deviate`) whose paths cover its WHOLE basis of out-of-plan paths clears it and keeps it in the
   deviation record (ASTF-133). Any other latch (a catalog digest change, a path the deviation does

@@ -416,11 +416,15 @@ the profile, routing and labels above stay as written here.
 
 Load `code-quality` and the routed stack reference (`stack-angular.md`,
 `stack-backend.md`, or both) rather than recalling them. A rule claim cites a
-stable rule ID.
+stable rule ID. For Factory work this section replaces the Deviation Protocol
+and waiver instructions in imported skills and stack references. The Factory records
+and verifies necessary technical deviations without waiting for the owner.
+Keep mandatory checks intact. Workers stay within their assigned paths and
+report any needed expansion to the orchestrator for `run-engine.mjs deviate`.
 
 | Tier | Override |
 |---|---|
-| **[NN]** | only an explicit recorded user waiver |
+| **[NN]** | none, even with owner approval |
 | **[ARCH]** | a project-wide instruction or `code-quality`'s established-architecture test (STEP 0) |
 | **[D]** | a project instruction or demonstrated repository convention |
 
@@ -556,14 +560,11 @@ the host-specific procedure in the plan reference. On Claude, `EnterPlanMode` an
 `ExitPlanMode` are deferred tools: the first action of PLAN is to load them, when
 they are not already callable, with ToolSearch query
 `select:EnterPlanMode,ExitPlanMode`, then enter Plan Mode before any PLAN
-research. Codex uses its actual Plan collaboration mode; interactive Codex in
-Default mode must request the client's `/plan` switch when no native transition
-tool is exposed, not silently take the headless path. Calling this phase PLAN is
-not a substitute for changing the host mode. Research subagents (Plan, Explore,
-routed planning agents) work inside the orchestrator's Plan Mode and return
-findings; they never enter or exit it. Keep native Plan Mode active through
-research, drafting, deterministic prechecks, the read-only Planning Debate, and
-reconciliation.
+research. On Codex, follow the plan reference for read-only planning in
+the active collaboration mode. Research subagents work under the orchestrator's
+restrictions and return findings. They never change mode. When native Plan
+Mode is active, stay there through drafting, deterministic prechecks, required
+Planning Debate and reconciliation.
 
 In these instructions, `ExitPlanMode` denotes the host's native approval handoff.
 Only Claude uses that tool name. The qualified-surface safeguards in the plan
@@ -598,9 +599,8 @@ Never ask the user to also say “go”, “continue”, or “confirm”. In th
 fallback, the first explicit approval of the presented reconciled plan has the
 same effect and must not be followed by another approval prompt.
 
-Native Plan Mode is unavailable only when the ToolSearch query returns neither
-tool (a genuinely headless carrier) or the user explicitly opted out of Plan
-Mode. Only then follow the headless fallback below, record
+Use the headless fallback only when the host has no native interactive
+planning surface or the user explicitly opted out of Plan Mode. Record
 `native_plan_mode: unavailable` with the reason, and make the ordinary approval
 request **WAIT_FOR_USER**.
 
@@ -907,12 +907,12 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
   change of the approved business objective (requirements, product behaviour, external
   permissions; that ticket only, independent work continues). A technical path, contract or approach change the objective needs is a
   recorded deviation (`run-engine.mjs deviate`), never a stop by itself;
-- **security or assurance exceptions:** an explicit [NN] waiver, no safe local environment for
-  required attacks, an
-  `ADD_CONTROLS` reassessment no `SECURITY_ADDENDUM` can settle (an additive addendum is the
-  Factory's own, owner or factory class), or a
-  security-plan refusal of `plan_block_missing` or `plan_block_invalid`
-  ([references/security-risk.md](references/security-risk.md));
+- **security or assurance blockers:** request only the external access or
+  authority needed when the Factory cannot safely provide a required local
+  environment. Correct missing or invalid security-plan inputs and address
+  `ADD_CONTROLS` with an additive `SECURITY_ADDENDUM` or factory deviation
+  ([references/security-risk.md](references/security-risk.md)). If mandatory
+  assurance remains impossible, block only the affected ticket. Nobody can waive it.
 - **engine and gate safety refusals:** a nonzero `ship-ready-check` (a gate
   failure and forgery detection, never a bounded-repair case), a REPAIR the ledger does not
   authorize, an engine judgment point the judgment-code table sends to the owner (the
@@ -929,7 +929,7 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
 - **unresolved blockers after bounded recovery:** a required native host mode
   transition that has no agent-callable control, no independent primary
   reviewer, no eligible required second opinion, a PLAN debate
-  without an available independent challenger (unless the owner approved an exception), an
+  without an available independent challenger, an
   uncommitted or missing UI design reference, a refusal of a missing or
   invalid security catalog, or an applicable security check in plan section 3b
   whose status is still anything other than `verified` or `not applicable` at
@@ -1066,9 +1066,8 @@ message look like completion.
   Determine whether the cause is the plan, the implementation, the test or
   validation mechanism, the review finding itself, or the technical approach.
   Challenge a wrong finding with evidence (`reject — factually wrong`) and
-  reconsider the approach. A revised plan goes back through the one native
-  approval (changed plan, below); a change beyond the approved scope needs the
-  owner. This adds no repair batch or review round.
+  reconsider the approach. Record and verify technical adjustments, including
+  Design Contract changes, as deviations within the approved objective.
 - Failed REVIEW: preserve its event. A `RETRY` (the Factory's under the corrective-iteration rule, in-scope drift, a moved base and in-scope security remediation included) reuses the approved
   plan when scope is unchanged, reruns affected PROVE evidence, and starts one new
   bounded REVIEW execution with a new `review_execution` ID and predecessor under
@@ -1076,7 +1075,10 @@ message look like completion.
   UNDERSTAND or PLAN.
 - REVIEW PASS, SHIP incomplete: verify the same candidate ID and resume only the
   missing idempotent external operation. Never rerun REVIEW.
-- Changed scope, Design Contract or approved plan: return to human approval.
+- Changed plan on resume: verify the approved bytes with `brief.mjs start-check`.
+  Never execute against a mismatched digest. Recover the original approved
+  inputs without overwriting user work. Only a changed business objective
+  returns the affected ticket to human approval.
   On Claude that means re-entering Plan Mode (`EnterPlanMode`), updating the plan
   file and presenting the revised plan with `ExitPlanMode`; on Codex, the host's
   native plan handoff. A chat reply, an `AskUserQuestion` answer or the gap
@@ -1086,10 +1088,10 @@ message look like completion.
   Blocks that task alone, records a sanitized `factory_defects` entry and continues
   independent tasks ([execution-harness.md](references/execution-harness.md), Factory
   defects). Never edit the installed Factory source while running a project's task.
-  An approved plan that `init` refuses (a missing or wrong section, such as the
-  security-plan block, that preflight should have caught) is not a Factory defect:
-  it is a changed plan, the bullet above, and derived sections are never
-  auto-approved. After `init`, any narrative change needs a new approved START/run.
+  For a technical `init` refusal follow [execution-harness.md](references/execution-harness.md)
+  "A technical refusal after approval". Preserve the approved plan, START and DAG.
+  If no supported correction can retain valid authorization, block that ticket
+  with the evidence. Never auto-approve changed bytes.
 - Existing attack or parity evidence may be reused only when its inputs and
   candidate paths are unchanged; otherwise rerun the affected proof, not the
   entire workflow.

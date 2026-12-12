@@ -437,6 +437,8 @@ test('mode downgrade: engine needs --dag even with no state; editing to manual i
     const out = run(r);
     assert.equal(out.status, 2, name);
     assert.match(out.stderr, /manual_with_engine_evidence/, name);
+    assert.match(out.stderr, /needs its bound engine-mode contract/);
+    assert.doesNotMatch(out.stderr, /re-approve/);
     unlinkSync(join(base, name));
   }
 });
@@ -957,6 +959,15 @@ test('frozen two-parser corpus (regression evidence): every accepted document re
   assert.ok(accepted >= 40 && refusedMisrendered >= 40, `accepted ${accepted}, refused misrendered ${refusedMisrendered}`);
 });
 
+test('ASTF-216: a legacy scope block fails closed without suggesting routine reapproval', () => {
+  assert.throws(() => S.validatePlanText(P(`scope-contract: ${GOOD_BODY}`)), (e) => {
+    assert.equal(e.exit, 2);
+    assert.match(e.message, /check the approved inputs or correct the draft before approval/);
+    assert.doesNotMatch(e.message, /re-approve/);
+    return true;
+  });
+});
+
 test('Codex 2: a list-contained fence cannot hide or add a declaration', (t) => {
   const r = repo(t);
   writePlan(r, `- step one\n  \`\`\`\n${TABLE.split('\n').map((l) => `  ${l}`).join('\n')}\n  \`\`\`\n`);
@@ -1062,7 +1073,7 @@ test('S6 and F11 wording pins', () => {
   // ASTF-133: a necessary technical path is a recorded deviation (class `deviation`); only an objective change re-approves
   assert.ok(review.includes('Exit 1 (a material path) is a path outside the approved contract.'));
   assert.ok(review.includes('it is then listed as class `deviation`, never as material. Only a change of the approved business objective is **WAIT_FOR_USER** and re-approval through `ExitPlanMode`.'));
-  assert.ok(review.includes('A contract or mode change is a plan change: re-approval through `ExitPlanMode`.'));
+  assert.ok(review.includes('Never edit the bound contract or switch execution mode to pass the check.'));
   assert.ok(review.includes('ambiguous, noncanonical or invalid contract block)') && !review.includes('invalid contract line)'));
   assert.ok(review.includes('An engine-mode contract always needs `--dag`'));
   assert.ok(review.includes('native ExitPlanMode approval remains mandatory'));
@@ -1070,7 +1081,9 @@ test('S6 and F11 wording pins', () => {
   assert.ok(ship.includes('Rerun `check-pr-scope.mjs check` on the frozen candidate: its `candidate_id` must equal the reviewed ID and its outcome must be `CLEAN`; a stored record is never trusted.'));
   assert.ok(ship.includes('`scope: {outcome, material[], record_sha}`'));
   assert.ok(ship.includes('**Exit 0 is never a commit or freeze permission.**'));
-  assert.ok(ship.includes('At SHIP, exit 1 is **WAIT_FOR_USER**'));
+  assert.ok(ship.includes('At SHIP, exit 1 blocks publication.'));
+  assert.ok(ship.includes('record a deviation with `deviate`, rerun affected proof and obtain a fresh independent review'));
+  assert.ok(ship.includes('Only a changed business objective needs `WAIT_FOR_USER` for re-approval.'));
   assert.ok(ship.includes('`CLEAN` alone does not establish this line'));
   for (const [name, t] of [['plan', plan], ['review', review], ['ship', ship]]) assert.ok(t.includes(S.NOT_VERIFIED_REPORT), `${name} carries the fail-closed report`);
   assert.ok(plan.includes('| Component / flow / dependency touched | Risk (technical · security · business · data-integrity · regression) | Check that covers it (test type, security control id, review skill or gate) | Runs when | Re-runs when | Status |'));

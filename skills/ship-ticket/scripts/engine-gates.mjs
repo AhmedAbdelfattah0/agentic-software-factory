@@ -919,7 +919,7 @@ export function coverageRefusal(S, sec) {
   const original = chain.find(r => r.review_execution === last.review_execution && r.kind === 'original');
   if (JSON.stringify(original?.security_coverage) === JSON.stringify(coverageOf(sec))) return null;
   return gateNo('security_review_stale', [`review ${last.review_execution} covered ${JSON.stringify(original?.security_coverage ?? null)}, now `
-    + `${JSON.stringify(coverageOf(sec))}: an addendum or a catalog change needs a new independent review (an owner RETRY)`]);
+    + `${JSON.stringify(coverageOf(sec))}: the current controls need a fresh independent review after reassessment`]);
 }
 
 /**
