@@ -3053,6 +3053,15 @@ test('ASTF-216: a new challenge finding does not replace an earlier unresolved o
   assert.deepEqual([...openChallengeFindings(rounds).keys()], ['C2']);
 });
 
+test('ASTF-216: a minor note carries forward only if the finding becomes standing', () => {
+  const rounds = [{ findings: [{ id: 'C1', status: 'new', severity: 'minor', note: 'explain the boundary' }] }];
+  assert.equal(openChallengeFindings(rounds).size, 0);
+  rounds.push({ findings: [{ id: 'C1', status: 'maintained' }] });
+  assert.equal(openChallengeFindings(rounds).get('C1').note, 'explain the boundary');
+  rounds.push({ findings: [{ id: 'C1', status: 'conceded' }] });
+  assert.equal(openChallengeFindings(rounds).size, 0);
+});
+
 test('ASTF-216: a recurring major takes a changed approach and an eligible alternate challenger before parking', { skip: SKIP }, async (t) => {
   const w = raisedWave(t);
   for (const i of [1, 2, 3, 4]) {

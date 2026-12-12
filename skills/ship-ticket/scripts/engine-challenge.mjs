@@ -32,12 +32,17 @@ export const challengeRequestId = (round) => `post-start-${round}`;
 // The worker, challenger and settlement check must agree on what remains open.
 // A terse maintained reply can omit the original note or leave other findings unmentioned.
 export function openChallengeFindings(rounds) {
-  const open = new Map();
+  const open = new Map(), notes = new Map();
   for (const c of rounds) for (const f of c.findings) {
-    if (f.status === 'conceded' || f.status === 'confirmed') open.delete(f.id);
-    else if ((f.status === 'new' && f.severity !== 'minor') || f.status === 'maintained') {
-      const prior = open.get(f.id);
-      open.set(f.id, f.note?.trim() || !prior ? { ...prior, ...f } : { ...prior, ...f, note: prior.note });
+    if (f.status === 'conceded' || f.status === 'confirmed') {
+      open.delete(f.id);
+      notes.delete(f.id);
+      continue;
+    }
+    // A new minor is advisory until maintained. Keep its context without making it a blocker.
+    if (f.note?.trim()) notes.set(f.id, f.note);
+    if ((f.status === 'new' && f.severity !== 'minor') || f.status === 'maintained') {
+      open.set(f.id, { ...open.get(f.id), ...f, note: notes.get(f.id) });
     }
   }
   return open;
