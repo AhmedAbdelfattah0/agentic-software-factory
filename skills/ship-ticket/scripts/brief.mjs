@@ -832,7 +832,10 @@ function verifyDebate(planText, { bundleDir, repo = null }) {
   base.run_log_metrics = [...m('debate_outcome', outcome.toLowerCase()), ...m('debate_carrier', carrier.agent), ...m('debate_carrier_degraded', carrier.degraded),
     ...m('debate_rounds', metrics.rounds), ...m('debate_calls', metrics.calls), ...m('debate_minutes', metrics.minutes),
     ...m('plan_debate_started_at', metrics.started_at), ...m('plan_debate_ended_at', metrics.ended_at), ...(typeof metrics.tokens === 'number' ? [`debate_tokens=${metrics.tokens}`] : [])];
-  return done({ attestation: att, line: got.line, byId, D, rounds, needsLimit });
+  // BRD 4.4, 5.7, 7.4: an acknowledgement, a failed call or a rejected answer
+  // cannot stand in for independent challenge. Agreement is a separate question.
+  const challenged = [...perRound.values()].some(r => r.response);
+  return done({ attestation: att, line: got.line, byId, D, rounds, needsLimit, challenged });
 }
 
 /**
@@ -951,7 +954,7 @@ function relayShapeProblem(res) {
 export function debateCheck(planText, { bundleDir = null, repo = null } = {}) {
   const v = verifyDebate(planText, { bundleDir, repo });
   return {
-    ok: v.ok, phase: 'preapproval', outcome: v.outcome, debate_qualified: v.debate_qualified, presentable: v.ok, outstanding: v.outstanding, pending: v.pending,
+    ok: v.ok, phase: 'preapproval', outcome: v.outcome, debate_qualified: v.debate_qualified, presentable: v.ok && (v.challenged || isLightPlan(planText.split(RUN_STATE_BEGIN)[0])), outstanding: v.outstanding, pending: v.pending,
     carrier: v.carrier, diversity: v.diversity, attestation_sha256: v.attestation_sha256, digest: v.digest, run_log_metrics: v.run_log_metrics, errors: v.errors, warnings: v.warnings,
   };
 }
@@ -971,9 +974,8 @@ export function debateCheck(planText, { bundleDir = null, repo = null } = {}) {
 export function debateEvidence(planText, start, { repo } = {}) {
   const errors = [];
   const bundleDir = repo ? retainedDirFor(planText, repo)?.dir ?? null : null;
-  debateStartCheck(planText, start, { bundleDir, repo: repo ?? null, digest: planDigest(planText), add: (code, message) => errors.push({ code, message }) });
-  const policy2 = debatePolicy(narrativeOf(planText)).value === '2';
-  return { errors, attested: errors.length === 0 && (policy2 || debateLegacyApproval(start)) };
+  const challenged = debateStartCheck(planText, start, { bundleDir, repo: repo ?? null, digest: planDigest(planText), add: (code, message) => errors.push({ code, message }) });
+  return { errors, attested: errors.length === 0 && challenged === true };
 }
 
 /** BRD 4.4 / 5.7 (ASTF-139): only an explicit recorded low complexity with STANDARD severity is exempt from the planning debate. Anything unreadable or missing is not light. */
@@ -985,10 +987,11 @@ function debateStartCheck(planText, start, { bundleDir, repo, digest, add }) {
   let added = 0;
   const put = (code, message) => { added += 1; add(code, message); };
   const policy = debatePolicy(narrativeOf(planText));
+  const light = isLightPlan(planText.slice(0, planText.indexOf(RUN_STATE_BEGIN)));
   if (policy.count === 0) {
-    if (isLightPlan(planText.slice(0, planText.indexOf(RUN_STATE_BEGIN)))) { const hidden = hiddenMarkup(narrativeOf(planText)); if (hidden) add('debate_narrative_hidden_markup', hidden); return; } // explicit low + STANDARD: no routine planning debate; a recorded debate is still verified below when the plan carries debate_policy
+    if (light) { const hidden = hiddenMarkup(narrativeOf(planText)); if (hidden) add('debate_narrative_hidden_markup', hidden); return; } // explicit low + STANDARD: no routine planning debate; a recorded debate is still verified below when the plan carries debate_policy
     if (!debateLegacyApproval(start)) add('debate_policy_missing', `a plan approved from ${DEBATE_POLICY_CUTOFF} on must carry debate_policy: 2; omission is never an implicit legacy fallback`);
-    return;
+    return debateLegacyApproval(start);
   }
   if (policy.value !== '2') { put('debate_policy_missing', policy.count > 1 ? 'the plan header holds more than one debate_policy line' : `debate_policy ${policy.value} is unknown (expected 2)`); return; }
   if (!nonEmpty(start.debate_attestation_sha256)) { put('debate_attestation_missing', 'START has no debate_attestation_sha256 (the attestation hash `brief.mjs debate-check` printed on the final pre-approval run)'); return; }
@@ -1006,12 +1009,15 @@ function debateStartCheck(planText, start, { bundleDir, repo, digest, add }) {
   if (!lineFile.bytes.equals(want)) { put('debate_evidence_mismatch', 'the retained attestation.line is not byte-identical to the plan line'); return; }
   const v = verifyDebate(planText, { bundleDir, repo });
   for (const e of v.errors) put(e.code, e.message);
-  if (added || v.outcome === 'CONVERGED' || v.outcome === 'SKIPPED') return;
+  if (added) return;
+  if (!v.challenged && !light) put('debate_evidence_missing', 'mandatory planning debate needs a verified independent response before implementation');
+  if (v.outcome === 'CONVERGED' || v.outcome === 'SKIPPED') return v.challenged;
   const need = [...v.outstanding, ...(v.needsLimit ? [LIMIT_ID] : [])];
   for (const id of need) {
     const p = dispositionProblem(id, v.byId.get(id), v.D, v.rounds, digest);
     if (p) add(p[0], p[1]);
   }
+  return v.challenged;
 }
 
 /**

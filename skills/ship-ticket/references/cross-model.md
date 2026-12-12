@@ -20,10 +20,8 @@ primary REVIEW workflow stays independent of all builders, even if it uses the
 host's family. Never reuse a PLAN or BUILD session for REVIEW.
 
 Record `host_agent`, `counterpart_agent`, CLI version, carrier and exact session
-ID. The PLAN debate is the default for every plan except a recorded explicit low complexity with STANDARD severity and no sensitivity fact (risk label, high-complexity node, security pair) (BRD 4.4, 5.7; ASTF-139); any other classification keeps it. `SKIPPED` is valid only with an explicit owner-approved exception frozen in
-the plan (the `debate-dispositions-v1:` line, below), and the
-exception covers this ticket only. The debate requires actual counterpart
-participation. If a route is unavailable, automatically use the next eligible model.
+ID. The PLAN debate is the default for every plan except a recorded explicit low complexity with STANDARD severity and no sensitivity fact (risk label, high-complexity node, security pair) (BRD 4.4, 5.7; ASTF-139); any other classification keeps it. A required debate needs a verified independent response before implementation.
+An owner decision on the objective cannot replace that evidence. If a route is unavailable, automatically use the next eligible model.
 A different model from the same provider is eligible through a verified read-only relay.
 Use explicit model identities, including the host's. An alias, a new session on the same
 model, or an unresolved provider default cannot establish independence. Record the
@@ -50,7 +48,7 @@ others were passed over. A route that fails mid-debate is named in `--exclude <p
 Use it at PLAN start for each configured role, in place of the single-carrier `debate-probe` below; it accepts a route only
 with a fresh answer to its own request. After a mid-debate failure, write a new attestation for the replacement carrier (one
 attestation holds one carrier's rounds) and put the earlier transcript and findings in its brief to be re-verified. The host's own model is never its challenger. `no_eligible_route` leaves the debate requirement as it is
-(`WAIT_FOR_USER` or an owner exception). With no configured route, use the selection procedure above. This covers **delegated**
+and blocks only the affected task until a compliant route is available. With no configured route, use the selection procedure above. This covers **delegated**
 participants only: if the host model itself is unavailable the session cannot run, and nothing here replaces it.
 
 ## Read-only carriers
@@ -181,8 +179,7 @@ owner's choice, is one exact-command rule for the relay invocation. A failed pro
 is reported with its class, then the authorized policy follows: with configured
 planning routes, `plan-route` ("Configured planning routes") picks the next one; otherwise try the next independent challenger
 through its read-only relay. A different eligible model from the same provider
-requires no owner acknowledgement. Without an eligible route, `WAIT_FOR_USER` or an explicit
-owner exception, without exiting Plan Mode early to run anything. The REVIEW probe
+requires no owner acknowledgement. If no eligible route is available, keep the affected task in planning and report the cause. The REVIEW probe
 is unchanged; this governs only the PLAN probe.
 
 ## PLAN debate
@@ -302,12 +299,11 @@ Outcomes, independent of the carrier:
   permission error, a timeout) is recorded as `UNRESOLVED` with
   `incomplete_review: true`: the retained relay result of the last attempt must
   show the actual failure (status not `completed`, or exit code not 0), or the last round is `rejected` (its relay completed but the answer failed the schema), the
-  findings may be empty, `debate_qualified` is false, and it reaches START only
-  through the owner's disposition of id `LIMIT`; no text is classified.
+  findings may be empty and `debate_qualified` is false. A disposition of `LIMIT`
+  cannot replace the required challenge. The existing disposition path still applies after a verified response.
   `incomplete_review` is derived from the retained results (the last round has no
   retained relay result, a failed one, or is `rejected`); a host flag that disagrees is refused.
-  A dispatch failure that left no `result.json` at all has no valid outcome except `SKIPPED` with the owner exception: as before, use the substitute carrier, `WAIT_FOR_USER`, or an owner
-  exception (fail closed, no new outcome). Every untrusted JSON value (the
+  A dispatch failure without a result supplies no challenge. Use the next eligible route. Every untrusted JSON value (the
   attestation, each response object, the dispositions line and each retained
   `result.json`) passes one structural bounds gate before any processing: at most
   64 levels deep, 100,000 nodes, 1,024 array elements and 1,000,000 characters per
@@ -319,7 +315,8 @@ Outcomes, independent of the carrier:
   narrative scans (the `debate_policy:` header, the single-line comment rule and the
   placeholder test of a resolution or exception reason) run in linear time.
   `LIMIT` is a reserved id: a counterpart finding named `LIMIT` is refused (`debate_response_invalid`), so one owner row never settles both a finding and the incomplete review.
-- `SKIPPED`: only with the owner exception frozen in the plan.
+- Historical `SKIPPED` records retain their frozen exception for inspection and never count as challenge.
+  Omit the debate for exempt low-risk tasks. Do not request a waiver.
 
 Historical `carrier.degraded: true` records retain their frozen acknowledgement.
 A change of model through a verified relay does not degrade the carrier.
@@ -356,7 +353,7 @@ worktree of the base created for the debate is fine; the sandbox is read-only, s
 counterpart cannot change it). A snapshot copy never qualifies.
 
 Run `node scripts/brief.mjs debate-check --plan <frozen plan> --bundle <bundle root> --repo <repo>`
-at PLAN preflight, before `ExitPlanMode`. It verifies the evidence hashes (every
+at PLAN preflight, before `ExitPlanMode`. Require `presentable: true`. A structurally valid record of a failed attempt alone is insufficient for mandatory challenge. It verifies the evidence hashes (every
 evidence file a regular file inside the bundle, no symbolic link), the relay
 `status`, exit code (0 for a completed round, in the record and the result), the
 non-empty thread or session id bound to the result, read-only on every round (the

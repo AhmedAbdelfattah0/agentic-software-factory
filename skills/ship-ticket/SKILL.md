@@ -797,8 +797,8 @@ governed by the agreed width, ownership and dependencies, never by token cost or
   ([execution-harness.md](references/execution-harness.md)).
 - **Survey and planning.** Use one survey agent. The reciprocal Planning Debate
   is the default for every plan except a recorded explicit low complexity with STANDARD severity and no sensitivity fact (risk label, high-complexity node, security pair) (BRD 4.4, 5.7; ASTF-139);
-  any other risk classification keeps it. `SKIPPED` needs an explicit owner
-  exception frozen in the plan ([references/cross-model.md](references/cross-model.md)
+  any other risk classification keeps it. An owner acknowledgement cannot replace a required
+  independent response ([references/cross-model.md](references/cross-model.md)
   "PLAN debate"). The REVIEW second opinion is never skipped (see REVIEW).
 - **Owner instructions.** An explicit human instruction on parallelism or
   redundancy overrides this skill's defaults.

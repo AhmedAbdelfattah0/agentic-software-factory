@@ -1022,8 +1022,10 @@ for (const [name, find, replace, make] of MUTANTS) {
   });
 }
 const START_MUTANTS = [
+  ['mandatory challenge cannot be skipped', 'if (!v.challenged && !light) put(\'debate_evidence_missing\'', 'if (false) put(\'debate_evidence_missing\'',
+    (t) => ({ x: skipped(t), code: 'debate_evidence_missing' })],
   ['an incomplete review needs the LIMIT disposition', "const needsLimit = outcome === 'UNRESOLVED' && att.incomplete_review === true;", 'const needsLimit = false;',
-    (t) => ({ x: incomplete(t), code: 'debate_disposition_pending' })],
+    (t) => ({ x: incomplete(t), code: 'debate_disposition_pending', rest: ['debate_evidence_missing'] })],
   ['waived needs the frozen exception', "if (row.kind === 'waived' && !exceptionOk(D, 'WAIVED') && !exceptionOk(D, 'SKIPPED')) return ['debate_disposition_pending'", "if (false) return ['debate_disposition_pending'",
     (t) => ({ x: unresolved(t, { narr: narrative({ rows: [['P3', 'waived', 'Out of scope.', 'no']] }) }), code: 'debate_disposition_pending' })],
   ['pending disposition', "if (placeholder(row.resolution)) return ['debate_disposition_pending'", "if (false) return ['debate_disposition_pending'",
@@ -1728,20 +1730,21 @@ test('[a10] untrusted JSON depth never overflows the stack: a 5,000-deep attesta
   assert.doesNotThrow(() => { r = pre(x, planText(x.narr, [attField])); });
   assert.ok(codes(r).includes('debate_attestation_invalid'));
 });
-test('[a10] start-check: an incomplete review reaches START only through the owner disposition of LIMIT', (t) => {
+test('[a10] start-check: a LIMIT disposition cannot replace a missing independent challenge', (t) => {
   const go = (rows) => { const narr = withResult(narrative({ rows }), 'UNRESOLVED'); const x = incomplete(t); const y = { ...x, narr, text: planText(narr, [x.line]) };
     const att = { ...x.att, plan_digest: digestOf(narr) }; const line = B.serializeAttestation(att); const z = { ...y, att, line, D: digestOf(narr), text: planText(narr, [line]) };
     return codes(sc(planText(z.narr, [z.line, startLine(z)]), retain(t, z))); };
-  assert.deepEqual(go([]), ['debate_disposition_pending']);
-  assert.deepEqual(go([['LIMIT', 'accept_risk', 'The owner accepts planning without a completed counterpart review: quota exhausted.', 'no']]), []);
+  assert.deepEqual(go([]), ['debate_evidence_missing', 'debate_disposition_pending']);
+  assert.deepEqual(go([['LIMIT', 'accept_risk', 'The owner accepts planning without a completed counterpart review: quota exhausted.', 'no']]), ['debate_evidence_missing']);
 });
 
 // ================================================================== attempt B Round 1 repair: no host-stated limit evidence
 const DEEP_ARR = (n, leaf) => { let v = leaf; for (let k = 0; k < n; k += 1) v = [v]; return v; };
 const OPEN_P1 = () => FIND({ status: 'open', closed_by: undefined, closed_round: undefined, evidence: undefined, host_position: 'h', counterpart_position: 'c' });
-test('start-check: SKIPPED with its exception may START', (t) => {
+test('start-check: a frozen SKIPPED exception cannot authorize mandatory debate', (t) => {
   const s2 = skipped(t);
-  assert.deepEqual(codes(sc(planText(s2.narr, [s2.line, startLine(s2)]), retain(t, s2))), []);
+  assert.equal(pre(s2).presentable, false);
+  assert.deepEqual(codes(sc(planText(s2.narr, [s2.line, startLine(s2)]), retain(t, s2))), ['debate_evidence_missing']);
 });
 
 test('[b1-incomplete] incomplete_review is derived from the retained results; a disagreeing host flag is refused', (t) => {
