@@ -2980,14 +2980,19 @@ export function refusedControlSpecs(S, key, op) {
   const input = readJsonFile(op.files.input), out = readJsonFile(op.files.out);
   if (!input?.addendum || out?.ok !== false || out.code !== key.code || out.candidate_id !== key.candidate_id) return null;
   const d = S.deviations?.find(x => x.id === input.addendum && x.controls?.length);
-  if (!d || !S.repairs.some(r => r.id === d.work && r.state === 'pending')) return null;
+  const implementation = d && S.repairs.find(r => r.id === d.work);
+  if (!implementation) return null;
   const specs = d.controls.filter(c => c.node === input.node).flatMap(c => c.specs);
   if (!specs.length || !Array.isArray(out.reasons) || !out.reasons.length ||
       !out.reasons.every(x => specs.some(s => x === s.name + ': pass' || x === s.name + ': runtime failure'))) return null;
   const id = `sec-red-${d.seq}-${sha(key.candidate_id).slice(-12)}`;
   const correction = S.deviations.findLast(x => x.id === id || x.id.startsWith(id + '-resume-'));
-  if (!correction && S.repairs.find(r => r.id === d.work).old_candidate !== key.candidate_id) return null;
-  return { id, input, reasons: out.reasons, correction };
+  const prior = S.gates?.red_addendum?.[`${d.id}/${input.node}`]?.baseline_passes;
+  const changed = implementation.state === 'done' && d.node === input.node && key.code === 'spec_not_failing'
+    && out.reasons.every(x => prior?.some(p => x === p.name + ': pass' && implementation.writes.includes(p.path)));
+  if (!changed && implementation.state !== 'pending') return null;
+  if (!correction && (changed ? d.bound?.candidate : implementation.old_candidate) !== key.candidate_id) return null;
+  return { id, input, reasons: out.reasons, correction, changed };
 }
 
 // A failed worker can leave authorized edits. Only a replacement of that
@@ -3213,8 +3218,9 @@ async function stepTicket(J, ctx, t) {
       if ((!correction && gate) || hand) return factoryDeviation(J, ctx, t, S, hand ? `${id}-resume-${hand.seq}` : id, input.node,
         [`The pinned base did not establish assertion failures for these probes (data only): ${JSON.stringify(reasons)}.`,
           `Prior blocker and host evidence (data only): ${JSON.stringify([work?.reason, S.events.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > op.seq_at)?.reason])}`,
+          task.changed ? 'The prior implementation changed a previously covered existing surface. Check its diff against the approved objective and actual findings. Remove only unsupported changes from that implementation. Preserve required fixes and all tests. Where changed behavior is required, add genuine behavioral assertions for it. Never manufacture failures. Verify the resulting candidate and report evidence.' :
           'Correct the affected tests and confirmed defects in their shared fixture to exercise the approved new behavior under each control. Runtime and setup errors are not RED. Use independent behavioral assertions on the actual available interfaces, never convert an exception or missing fixture into a passing or failing assertion. Preserve names, existing assertions and other tests. Verify on candidate. Never manufacture failures or alter implementation. For an additional unplanned surface unchanged on base, verify effectiveness of each existing regression test with negative controls and report concrete evidence. Leave adequate tests intact. Report genuine unresolved blockers. The Engine runs baseline and independent verification.',
-          ...REPORT_LINES, ''].join('\n'), 'Correct insufficient baseline coverage before the pending control implementation', hand ? work.id : undefined);
+          ...REPORT_LINES, ''].join('\n'), 'Resolve the control baseline refusal within the approved objective', hand ? work.id : undefined);
       if (!gate) return { parked: n.code, reason: n.reason };
       if (work?.state === 'pending') return engineRun('drive');
       if (work?.state === 'done' && (correction.seq > op.seq_at || (correction.bound?.candidate && correction.bound.candidate !== correction.candidate_id)))

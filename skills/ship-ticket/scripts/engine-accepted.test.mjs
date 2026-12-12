@@ -1104,6 +1104,17 @@ test('ASTF-208 refused addendum RED routes only the pinned probes and retains th
   assert.equal(refusedControlSpecs(S, { ...key, candidate_id: 'elsewhere' }, { files }), null);
   const req = refusedControlSpecs(S, key, { files });
   assert.deepEqual(req.input, input);
+  work.state = 'done';
+  work.writes = ['existing'];
+  S.deviations[0].node = 'api';
+  S.deviations[0].bound = { candidate: 'before' };
+  assert.equal(refusedControlSpecs(S, key, { files }), null);
+  S.gates.red_addendum = { 'add/api': { baseline_passes: [{ name: 'pair', path: 'existing' }] } };
+  assert.equal(refusedControlSpecs(S, key, { files }).changed, true);
+  work.writes = [];
+  assert.equal(refusedControlSpecs(S, key, { files }), null);
+  work.state = 'pending';
+  delete S.gates.red_addendum;
   const fix = { id: req.id, node: 'api', candidate_id: 'before', bound: { candidate: 'after' } };
   S.deviations.push(fix);
   await runRepairs({ S }, []);

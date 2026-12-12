@@ -482,7 +482,7 @@ export function securityRequest(S) {
     return ask(p.seq, `controls ${delta.join(', ')} (${p.candidate_id})`, `sec-add-${tag}-${h(delta)}`, { node, controls: delta.map(k => ({ boundary: k.slice(0, k.lastIndexOf(':')), control: k.slice(k.lastIndexOf(':') + 1), node: specOf.get(k).node, specs: specOf.get(k).specs })),
       reason: `ADD_CONTROLS: the new pairs ${delta.join(', ')} are added (add-only) and implemented`,
       brief_text: [`NODE=sec-implement-${tag}`, '# ship-ticket security controls',
-        `Implement the controls of these pairs so their specs pass: ${JSON.stringify(delta.map(k => ({ pair: k, specs: specOf.get(k).specs })))}. Never edit, skip or weaken a spec.`, ''].join('\n') });
+        `Check the existing behavior first. Implement only missing controls or evidenced defects. Preserve existing behavior when adequate, including where regression checks already pass on the base. Report evidence without speculative changes. Required pairs: ${JSON.stringify(delta.map(k => ({ pair: k, specs: specOf.get(k).specs })))}. Never edit, skip or weaken a spec.`, ''].join('\n') });
   }
   return null;
 }
