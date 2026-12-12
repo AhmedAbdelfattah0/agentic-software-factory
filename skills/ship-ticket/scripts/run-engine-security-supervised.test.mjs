@@ -1172,10 +1172,35 @@ test('ASTF-210: a security correction may return just its validated declaration,
   submit({ security: declaration }, { id: 'ordinary-repair' });
   submit({ security: { waive: [] } });
   submit({ security: declaration, blockers: ['unfinished'] });
+  const narrative = { security: declaration, tests: [{ cmd: 'inspect imports', result: 'PASS: no registrations' }], red_seen: [], blockers: [], needs_outside_ownership: [] };
+  submit({ ...narrative, blockers: ['unfinished'] });
+  submit({ ...narrative, needs_outside_ownership: ['other.ts'] });
   submit({ security: { classifications: [{ signal_id }] } });
   assert.equal(S.security.declarations, undefined);
-  submit({ security: declaration });
+  Object.assign(S.deviations[0], { brief: 'classify.md', brief_digest: 'original' });
+  const replacement = { id: 'deviation-dev-r', writes: item.writes };
+  S.deviations.push({ id: 'dev-r', work: replacement.id, node: req.node, replaces: [item.id], brief: 'classify.md', brief_digest: 'different' });
+  submit({ security: declaration }, replacement);
+  assert.equal(S.security.declarations, undefined);
+  S.deviations[1].brief_digest = 'original';
+  submit({ security: declaration }, replacement);
   assert.deepEqual(S.security.declarations?.[0].classifications, declaration.classifications);
   assert.deepEqual(S.events.map(e => e.type), ['SECURITY_DECLARED']);
+  S.security.declarations = [];
+  submit(narrative);
+  assert.deepEqual(S.security.declarations[0].classifications, declaration.classifications);
+  S.security.declarations = [];
+  submit({ security: declaration });
+  assert.deepEqual(S.security.declarations[0].classifications, declaration.classifications);
   assert.equal(parseWorkerReport(req.brief_text).status, 'structured', 'the example gives all worker report fields');
+});
+
+test('F4 new boundary specs follow the implementation dependency and spec it reads even with database coverage first', async () => {
+  const { securityRequest } = await import('./engine-security-decl.mjs');
+  const S = { authority_model: 2, config: { securityPolicy: 2, controlCoverage: ['db', 'ui'].map(node => ({
+    boundary: node, control: 'VAPT-API-01', node, specs: [{ file: node + '.spec.ts', name: 'x' }]
+  })) }, nodes: { db: { writes: ['db.spec.ts'] }, ui: { writes: ['ui.spec.ts'] },
+    checkout: { writes: ['checkout.ts'], deps: ['db', 'ui'], reads: ['ui.spec.ts'] } }, repairs: [], deviations: [],
+    security: { pending: { kind: 'add_controls', delta_pairs: ['checkout:VAPT-API-01'], boundary_paths: { checkout: 'checkout.ts' }, candidate_id: 'c1', seq: 5 } } };
+  assert.equal(securityRequest(S).node, 'ui');
 });

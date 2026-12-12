@@ -325,3 +325,36 @@ test('E2 supervised: a unit whose corrective work left its FAILed evidence uncha
   assert.ok(!runStateEvents(fx.planFile).some((e) => e.event === 'RETRY'));
   assert.deepEqual(Jd().blocked, {});
 });
+
+test('F4 a corrective worker can request an exact path before writing it, retaining the original obligation and brief', { skip: SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { testCommands: PROOF },
+    nodes: [{ id: 'db', writes: ['src/db.txt'] }, { id: 'a', writes: ['src/a.txt'] }],
+    behaviour: {
+    db: { write: { 'src/db.txt': 'db' } },
+    a: { write: { 'src/a.txt': 'a1' } },
+    fix: { report: { blockers: ['need helper'], needs_outside_ownership: ['src/a.txt', 'src/extra.txt'] } }
+  } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  const brief = fx.prompt('fix');
+  ok(deviate(fx, { id: 'sec-spec-test', node: 'a', brief }));
+  fx.cli('drive');
+  const status = fx.cli('status').out;
+  assert.deepEqual(status.deviation_requests, [{ node: 'a', paths: ['src/extra.txt'], cause: 'needs_outside_ownership', replaces: 'deviation-sec-spec-test', brief }]);
+  assert.equal(deriveTicketState({ status, runId: 'run-1' }).state, 'pending');
+  assert.ok(!fx.readState().nodes.a.writes.includes('src/extra.txt'));
+  const q = status.deviation_requests[0];
+  ok(deviate(fx, { id: 'dev-r', node: q.node, paths: q.paths, replaces: [q.replaces], brief: q.brief }));
+  fx.behave({ fix: { write: { 'src/extra.txt': 'helper' } } });
+  ok(fx.cli('drive'));
+  const prompts = readFileSync(join(fx.root, 'prompts.log'), 'utf8').split('NODE=fix');
+  assert.doesNotMatch(prompts[1], /src\/extra/);
+  assert.match(prompts[2], /Current corrective write set/);
+  assert.match(prompts[2], /src\/extra\.txt/);
+  assert.doesNotMatch(prompts[2], /src\/db\.txt/);
+  assert.doesNotMatch(readFileSync(brief, 'utf8'), /src\/extra/);
+  assert.deepEqual(fx.readState().repairs.map(r => r.state), ['replaced', 'done']);
+  ok(fx.gate('prove', {}));
+  const next = nextOf(fx);
+  assert.deepEqual([next.phase, next.action, next.role], ['REVIEW', 'dispatch', 'reviewer']);
+});

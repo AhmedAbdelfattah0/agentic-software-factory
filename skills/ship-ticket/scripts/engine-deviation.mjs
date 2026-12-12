@@ -519,13 +519,17 @@ export function deviationRequests(S) {
     const q = n?.deviation_request;
     if (n?.state === 'failed' && isObj(q) && Array.isArray(q.paths) && q.paths.length && q.paths.every(exactRel)) out.push({ node: id, paths: [...q.paths], cause: q.cause, ...(q.owned ? { owned: true } : {}) });
   }
-  // ASTF-216 (E2, BRD 7.1, 7.2): a failed repair that wrote outside its write set is replaced by a deviation carrying its obligation and
+  // ASTF-216 (E2, BRD 7.1, 7.2): a failed repair that requested or wrote paths outside its write set is replaced by a deviation carrying its obligation and
   // brief with those paths; a security REAPPROVAL latch whose whole basis is out-of-plan paths is answered by a deviation adding them
   // (recordDeviation clears only a latch the node's writes then cover; reassess runs again on the new contract, never waived)
   const nodeOf = (paths) => Object.keys(S.nodes).find(id => (S.nodes[id].writes ?? []).some(w => paths.some(p => under(p, [w]) || posix.dirname(p) === posix.dirname(w)))) ?? Object.keys(S.nodes)[0];
   for (const r of S.repairs ?? []) {
     const q = r?.deviation_request;
-    if (r?.state === 'failed' && r.kind !== 'rca' && isObj(q) && q.paths?.length && q.paths.every(exactRel) && typeof r.promptFile === 'string') out.push({ node: nodeOf(r.writes ?? q.paths), paths: [...q.paths], cause: q.cause, replaces: r.id, brief: r.promptFile });
+    if (r?.state === 'failed' && r.kind !== 'rca' && isObj(q) && q.paths?.length && q.paths.every(exactRel) && typeof r.promptFile === 'string') {
+      // A replacement keeps the recorded owner even if other nodes write in the same directory.
+      const node = S.deviations?.find(d => d.work === r.id)?.node ?? nodeOf(r.writes ?? q.paths);
+      out.push({ node, paths: [...q.paths], cause: q.cause, replaces: r.id, brief: r.promptFile });
+    }
     // an RCA remedy's stray writes: a paths-only request (the remedy itself is superseded by the next RCA, engine-rca.mjs, once they are covered)
     else if (r?.state === 'failed' && r.kind === 'rca' && r.outside?.length && r.outside.every(exactRel) && S.judgments.some(j => j.node === r.id)) out.push({ node: nodeOf(r.outside), paths: [...r.outside], cause: 'repair_outside_findings', remedy: r.id });
   }
