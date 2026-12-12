@@ -17,7 +17,7 @@
  *   deviation carrying `controls` (an addendum applied by the same add-only securityEvents loop, bound to the candidate the
  *   reassessment owed it on) and the implementation brief, one owner's boundaries per round; an open omission no declared surface
  *   covers -> corrective work that declares the boundary. Finished work makes both stale. The same request after a reassessment that saw its
- *   work is no progress: the ticket is Blocked with evidence.
+ *   work is no progress: the ticket parks with evidence.
  */
 import { createHash } from 'node:crypto';
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
@@ -42,12 +42,13 @@ export function recordDeclaration(S, a, item, out) {
   if (!declarationsOn(S)) return;
   if (S.security) { delete S.security.pending; delete S.security.reassessed; }
   if (typeof out !== 'string') return;
-  const r = parseWorkerReport(finalMessage(a.provider, out).text);
-  if (r.status !== 'structured' || !isObj(r.report.security)) return;
+  const dev = (S.deviations ?? []).find(d => d.work === item.id);
+  const securityDeclaration = a.kind === 'repair' && dev?.id?.startsWith('sec-');
+  const r = parseWorkerReport(finalMessage(a.provider, out).text, { securityDeclaration });
+  const sec = r.status === 'declaration' ? r.security : r.report?.security;
+  if (!isObj(sec)) return;
   const id = `decl-${a.attempt_id}`;
   if (decls(S).some(d => d.id === id)) return;
-  const sec = r.report.security;
-  const dev = (S.deviations ?? []).find(d => d.work === item.id);
   const node = a.kind === 'node' ? a.node : dev?.node ?? null;
   S.security ??= {};
   (S.security.declarations ??= []).push({ id, source: item.id, kind: a.kind, node, writes: [...(item.writes ?? [])], seq: S.seq ?? 0,
@@ -305,7 +306,10 @@ export function securityRequest(S) {
   const devOf = (id) => (S.deviations ?? []).find(d => d.id === id);
   const ask = (seq, what, id, req) => {
     const d = devOf(id);
-    if (!d) return { id, ...req };
+    if (!d) return { id, ...req, brief_text: req.brief_text + [
+      'End with one fenced JSON report. Fill security with your actual declarations. List only tests run and report any blockers.',
+      '```ship-ticket-report', '{"tests":[],"red_seen":[],"blockers":[],"needs_outside_ownership":[],"security":{}}', '```', '',
+    ].join('\n') };
     if (!workDone(S, d) || seq <= d.seq) return null; // its work, then a fresh reassessment, come first
     return { blocked: `${id} was recorded and its work done, yet the reassessment still owes ${what}`, deviation: id };
   };

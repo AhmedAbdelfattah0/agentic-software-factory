@@ -74,6 +74,9 @@ export function parseWorkerReport(text, opts = {}) {
   try { report = JSON.parse(blocks[blocks.length - 1][1]); } catch (e) { return { status: 'unstructured', failure: 'invalid JSON: ' + e.message }; }
   if (!report || typeof report !== 'object' || Array.isArray(report)) return { status: 'unstructured', failure: 'report is not an object' };
   const keys = Object.keys(report);
+  // A dedicated security task can return the declaration alone. This never satisfies a worker report.
+  if (opts?.securityDeclaration === true && keys.length === 1 && keys[0] === 'security' && !securityProblem(report.security))
+    return { status: 'declaration', security: report.security };
   if (t0Declared && !keys.includes('t0')) return { status: 'unstructured', failure: 'fast_check_missing' };
   if (opts?.testKindsDeclared === true && !keys.includes('test_titles')) return { status: 'unstructured', failure: 'test_titles_missing' };
   const allowed = [...REPORT_KEYS, 't0', 'test_titles', 'security'];

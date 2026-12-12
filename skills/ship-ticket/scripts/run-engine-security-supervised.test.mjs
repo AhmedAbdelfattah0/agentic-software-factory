@@ -1153,3 +1153,29 @@ for (const restored of [true, false]) test(`U11 supervised: project runner insta
     assert.match(readFileSync(S.deviations[0].brief, 'utf8'), /proof_diagnosis/);
   }
 });
+
+test('ASTF-210: a security correction may return just its validated declaration, never verification credit', async () => {
+  const { securityRequest, recordDeclaration } = await import('./engine-security-decl.mjs');
+  const signal_id = 'migration-or-rls-change@tests/run.sh';
+  const S = { authority_model: 2, config: { securityPolicy: 2 }, events: [], nodes: { db: { writes: ['tests/run.sh'] } },
+    security: { pending: { kind: 'unclassified', signals: [signal_id], paths: ['tests/run.sh'] } } };
+  const req = securityRequest(S);
+  const item = { id: 'deviation-' + req.id, writes: S.nodes.db.writes };
+  S.deviations = [{ id: req.id, work: item.id, node: req.node }];
+  const declaration = { classifications: [{ signal_id, reason: 'Test runner only. No production registration.', no_boundary: 'tests/run.sh' }] };
+  const submit = (report, work = item) => {
+    const text = ['```ship-ticket-report', J(report), '```'].join('\n');
+    assert.equal(parseWorkerReport(text).status, 'unstructured', 'never a full worker report');
+    recordDeclaration(S, { kind: 'repair', provider: 'codex', attempt_id: 'r1' }, work,
+      J({ type: 'item.completed', item: { type: 'agent_message', text } }));
+  };
+  submit({ security: declaration }, { id: 'ordinary-repair' });
+  submit({ security: { waive: [] } });
+  submit({ security: declaration, blockers: ['unfinished'] });
+  submit({ security: { classifications: [{ signal_id }] } });
+  assert.equal(S.security.declarations, undefined);
+  submit({ security: declaration });
+  assert.deepEqual(S.security.declarations?.[0].classifications, declaration.classifications);
+  assert.deepEqual(S.events.map(e => e.type), ['SECURITY_DECLARED']);
+  assert.equal(parseWorkerReport(req.brief_text).status, 'structured', 'the example gives all worker report fields');
+});

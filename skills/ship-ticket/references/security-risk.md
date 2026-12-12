@@ -488,7 +488,9 @@ The end-to-end paths are covered by the ubuntu and macOS harness legs.
 A builder's done attempt (a node, a repair or deviation work) may add `security` to its ship-ticket-report:
 `{ surfaces?: [{ boundary_id, kind, path, principals }], classifications?: [{ signal_id, reason?, facts?, evidence? }],
 controls?: [{ boundary, control, specs: [{ file, name }] }] }` (strictly validated; anything else makes the report
-unstructured). The engine records it once per attempt (`S.security.declarations`) and `gate reassess` unites it with its
+unstructured). For a dedicated security correction, a fenced object containing only the validated `security`
+declaration contributes that declaration alone. It supplies no test, review or verification credit.
+The engine records it once per attempt (`S.security.declarations`) and `gate reassess` unites it with its
 input. It only adds: a declared surface never redefines an approved or input boundary, no classification closes a
 surface signal off every approved surface (unchanged), a signal whose classification the review rejected is never
 closed by a declaration again, every review (original or confirmation) judges each declared surface and classification
