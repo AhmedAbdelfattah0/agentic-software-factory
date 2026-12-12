@@ -75,6 +75,12 @@ export function parseWorkerReport(text, opts = {}) {
   try { report = JSON.parse(blocks[blocks.length - 1][1]); } catch (e) { return { status: 'unstructured', failure: 'invalid JSON: ' + e.message }; }
   if (!report || typeof report !== 'object' || Array.isArray(report)) return { status: 'unstructured', failure: 'report is not an object' };
   const keys = Object.keys(report);
+  // A disclosure of verification limits earns no proof credit. Keep only the
+  // independently verified declaration, never interpret the prose as a result.
+  if (opts?.securityDeclaration === true && exactKeys(report, [...REPORT_KEYS, 'security', 'verification_limits'])
+      && stringList(report.verification_limits) && Array.isArray(report.tests) && Array.isArray(report.red_seen)
+      && [report.blockers, report.needs_outside_ownership].every(v => Array.isArray(v) && !v.length)
+      && !securityProblem(report.security)) return { status: 'declaration', security: report.security };
   // Free-text status cannot attest to a check or control. Extract only the
   // validated surfaces from a dedicated, otherwise empty declaration.
   if (opts?.securityDeclaration === true && exactKeys(report, [...REPORT_KEYS, 'security']) &&

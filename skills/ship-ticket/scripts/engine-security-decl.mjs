@@ -68,19 +68,26 @@ export function recordDeclaration(S, a, item, out) {
  */
 export function reconsiderClassification({ S, P }) {
   const p = S.security?.pending;
-  const a = S.attempts.at(-1);
-  const request = p?.kind === 'unclassified' && securityRequest(S);
-  const specs = !p && S.deviations?.at(-1)?.id.startsWith('sec-spec-') && S.deviations.at(-1);
+  const request = ['unclassified', 'add_controls'].includes(p?.kind) && securityRequest(S);
+  // A later classification can be required before reassessment notices the
+  // missing specs. Recover only the exact requested declaration on the same
+  // candidate, across classification work that did not change it.
+  const prior = p?.kind === 'add_controls' && request?.blocked && request.deviation?.startsWith('sec-spec-')
+    && S.deviations.find(d => d.id === request.deviation);
+  if (p?.kind === 'add_controls' && (!prior || !p.candidate_id || prior.bound?.candidate !== p.candidate_id ||
+      S.deviations.some(d => d.seq > prior.seq && (!d.id.startsWith('sec-classify-') || d.candidate_id !== p.candidate_id)))) return false;
+  const a = prior ? S.attempts.findLast(x => x.node === prior.work) : S.attempts.at(-1);
+  const specs = prior || !p && S.deviations?.at(-1)?.id.startsWith('sec-spec-') && S.deviations.at(-1);
   const last = S.deviations?.at(-1);
   const omission = !p && last?.id.startsWith('sec-declare-') && last.bound?.candidate &&
     last.bound.candidate === S.security?.reassessed?.candidate_id && openOmissions(S).find(o =>
       last.seq > o.seq && last.id === `sec-declare-${last.node}-${h(uncoveredPaths(S, o))}` && !coveredOmission(S, o));
   const d = specs || (omission && last) || (request?.blocked && S.deviations.find(x => x.id === request.deviation));
-  if (!d || (!omission && (specs ? d.bound?.seq !== S.seq : !p.candidate_id || p.candidate_id !== d.candidate_id))) return false;
+  if (!d || (!prior && !omission && (specs ? d.bound?.seq !== S.seq : !p.candidate_id || p.candidate_id !== d.candidate_id))) return false;
   const item = S.repairs.find(r => r.id === d.work);
   if (item?.state !== 'done' || item.deviation !== d.id ||
       a?.kind !== 'repair' || a.node !== item.id || a.status !== 'exited' || !a.quiesced ||
-      !S.events.some(e => e.type === 'DISPATCH' && e.seq === (specs || omission ? d.bound.seq : p.seq) && e.attempt_id === a.attempt_id && e.node === a.node)) return false;
+      !S.events.some(e => e.type === 'DISPATCH' && (prior ? e.seq > prior.seq && e.seq <= prior.bound.seq : e.seq === (specs || omission ? d.bound.seq : p.seq)) && e.attempt_id === a.attempt_id && e.node === a.node)) return false;
   if (!/^att-[a-zA-Z0-9-]+$/.test(a.attempt_id) || a.out_file !== join(P.attempts, a.attempt_id + '.out') ||
       a.envelope_file !== join(P.attempts, a.attempt_id + '.envelope.json')) return false;
   // Legacy envelopes bind the output path, not its digest. The launcher writes stdout immediately before
@@ -101,6 +108,8 @@ export function reconsiderClassification({ S, P }) {
   recordDeclaration(trial, a, item, out);
   if (!trial.events.length) return false;
   const added = trial.security.declarations.at(-1);
+  if (prior && (!added.controls.some(c => p.delta_pairs.includes(`${c.boundary}:${c.control}`)) ||
+      added.surfaces.length || added.classifications.length || added.checks?.length)) return false;
   if (omission ? !added.surfaces.some(s => omission.paths.includes(s.path)) : specs ? !added.controls.length : !added.classifications.some(c => p.signals.includes(c.signal_id)) && !added.surfaces.some(s => p.paths.includes(s.path))) return false;
   S.security = trial.security;
   S.seq = trial.seq;
