@@ -1136,7 +1136,7 @@ inherits the prerequisites of every node whose writes it overlaps) like a node.
 
 **Round counters.** PROVE correction follows the corrective-iteration rule in `SKILL.md` "Bounded repair"
 (instructions, not engine checks): strictly fewer failures or a failure set not seen before counts as progress,
-two consecutive rounds without progress stop it; the round total is counted and reported, never a
+when progress stalls change approach or escalate through the Model Router. the round total is counted and reported, never a
 stop (D11). Token usage
 never gates anything, a correction round included (see Token telemetry). The Factory makes routine corrections
 as an edit plus a gate re-run; a failed pre-review proof is corrected through a recorded deviation

@@ -32,13 +32,14 @@ test('ASTF-215: the third occurrence of a finding stops automatic repair of that
   assert.ok(section.includes('Root-Cause / Architecture Assessment'));
 });
 
-test('ASTF-215: a failed confirmation opens the next repair inside the execution; the Factory resumes on progress and the owner decides when none is made', () => {
+test('ASTF-215: a failed confirmation opens the next repair inside the execution; the Factory resumes on progress and changes approach on a stall', () => {
   assert.ok(section.includes('A confirmation FAIL opens the next finding-bound repair over the original write set'));
   assert.ok(section.includes('A failed confirmation is not terminal while its findings have failed fewer than three times'));
   assert.ok(!section.includes('There is no third repair cycle inside one review execution'));
   assert.ok(section.includes('the Factory resumes on its own'));
-  assert.ok(section.includes('Owner approval is required when two consecutive rounds show no progress'));
-  assert.ok(section.includes('a revised plan returns to the owner'));
+  assert.ok(section.includes('change approach or escalate through the Model Router'));
+  assert.ok(section.includes('Only a change to the approved business objective or an owner-reserved action needs owner approval'));
+  assert.doesNotMatch(section, /Owner approval is required when two consecutive rounds|a revised plan returns to the owner/);
 });
 
 test('the limit never waives a gate, downgrades a severity or approves shipping', () => {

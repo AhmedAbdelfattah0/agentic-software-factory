@@ -436,10 +436,10 @@ PROVE and REVIEW have separate limits:
   proof chain first, fixes them in one consolidated batch, reruns the chain, and
 keeps correcting while each round makes progress. Progress means strictly FEWER
   failures, or a failure set not seen in an earlier round; an oscillation
-  (A, then B, then A again) is not progress. It stops and returns to the owner when
-  two consecutive rounds show no progress,
-  or the fix would change the approved business objective (requirements, product
-  behaviour), security guarantees or an owner-reserved decision. A necessary
+  (A, then B, then A again) is not progress. When progress stalls, diagnose the cause,
+  change approach or escalate through the Model Router. Return to the owner only
+  for a change to the approved business objective or an owner-reserved decision.
+  Keep security guarantees mandatory. A necessary
   technical deviation inside the objective (a file outside the write set, a
   replaced approach, corrective work the plan omitted) is not a scope stop: it is
   recorded with `run-engine.mjs deviate` and the work continues (BRD 7.2; see
@@ -947,9 +947,10 @@ these categories and still stops. Use **WAIT_FOR_USER** only for:
 whether the cause is the work, the run data or the gate. Fix the work or the run
 data inside the approved plan and retry under the corrective-iteration rule in
 "Bounded repair" (all failures first, one consolidated batch, continue while each
-round makes progress). Never bypass or waive a gate. STOP and return to the
-owner for an owner-reserved class (a change of the approved business objective, whose necessary technical changes are recorded deviations; a mandatory-check waiver is never accepted and in-scope security findings are the Factory's), for any category listed above, when the cause
-is the gate itself, a nonzero `ship-ready-check`, or when two consecutive rounds show no progress (a round count alone never stops it). The
+round makes progress). Never bypass or waive a gate. Diagnose gate failures and a nonzero
+`ship-ready-check`. Change approach or escalate when progress stalls. Reserve
+owner decisions for a changed business objective or owner-only authority.
+In-scope security findings are the Factory's. The
 judgment-code table in [references/execution-harness.md](references/execution-harness.md)
 says which codes go to the owner.
 

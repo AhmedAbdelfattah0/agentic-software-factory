@@ -709,14 +709,13 @@ history staying in the chain). That generation owes its ONE fresh review, author
 before its RCA. Unit reviews follow the same rule. A failed confirmation of the first repair can open a second repair within the original write set. In a run with no frozen review (unit reviews
 only) a carried-out remedy releases the unit it answered once, without a generation or a RETRY.
 
-Owner approval is required when two consecutive rounds
-show no progress, when the fix would change requirements,
-scope, security guarantees or an owner-reserved decision (a revised plan returns to the owner). In-scope security remediation is the Factory's (ASTF-134): a FAIL
+When progress stalls, diagnose the cause and change approach or escalate through the Model Router.
+Only a change to the approved business objective or an owner-reserved action needs owner approval.
+In-scope security remediation is the Factory's (ASTF-134): a FAIL
 carrying a security finding is repaired, confirmed and, after a failed confirmation, re-reviewed on changed work (a factory
 corrective deviation on a supervised run, ASTF-216 E2; a factory `RETRY` otherwise); a waiver of a security finding or control is never accepted (BRD 7.4). A path outside the
 approved writes is stopped by the existing downstream scope gates, not by an owner RETRY. An overflow FAIL (`review_terminal`) is routine: change the work (a factory corrective deviation on a supervised run, otherwise a factory RETRY). An
-in-scope post-freeze drift `RETRY` is the Factory's (`factory:bounded-retry`, probe P4; ASTF-133). For Factory-dev
-PRs, owner approval is required before resuming with a revised plan or an explicitly justified corrective strategy.
+in-scope post-freeze drift `RETRY` is the Factory's (`factory:bounded-retry`, probe P4; ASTF-133).
 Never waive a failing
 mandatory gate, never downgrade a severity to meet the limit, and never treat the escalation as approval to
 ship. Preserve the unresolved findings, the primary review and the confirmation in the record. Challenge a
