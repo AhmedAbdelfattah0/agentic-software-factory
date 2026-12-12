@@ -604,6 +604,21 @@ test('ASTF-208: confirmation binds reviewed evidence for the repaired candidate'
   assert.deepEqual(confirmed.record.graded_artifacts, graded_artifacts);
 });
 
+test('ASTF-208: missing parity can enter repair, but only a positive parity grade confirms it', () => {
+  const artifacts = { parity: 'missing.md' };
+  const failure = gateReview(reviewInput({ artifacts, graded_artifacts: {},
+    primary: primary({ outcome: 'FAIL', parity_outcome: 'FAIL', findings: [{ ...FINDING, path: artifacts.parity }] }),
+    reconciliation: { dispositions: [{ finding_id: 'F1', source: 'primary', disposition: 'fix', approach: 'supply missing comparison' }] },
+  }));
+  assert.equal(failure.record?.outcome, 'FAIL', JSON.stringify(failure));
+  assert.ok(failure.repair);
+  for (const parity_outcome of [undefined, 'FAIL', 'NOT_TRIGGERED', 'PASS']) {
+    const r = gateReview(confirmInput({ artifacts, graded_artifacts: { parity: 'sha256:' + 'a'.repeat(64) },
+      primary: { ...confirmInput().primary, parity_outcome } }));
+    assert.equal(r.code, parity_outcome === 'PASS' ? 'review_accepted' : 'incomplete_contract');
+  }
+});
+
 test('a complete, bound review is accepted and recorded with its route and graded artifact digests', () => {
   const r = gateReview(reviewInput());
   assert.equal(r.ok, true);

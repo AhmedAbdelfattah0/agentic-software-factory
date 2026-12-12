@@ -741,6 +741,8 @@ export function gateReview(input, policy = {}) {
   // A nested verdict must never be hidden by a complete flat PASS, on either leg.
   if ([input.primary, input.second_opinion].some(a => isObj(a) && (Object.hasOwn(a, 'primary') || Object.hasOwn(a, 'second_opinion'))))
     return no('incomplete_contract', [WRAPPED]);
+  if (input.artifacts?.parity && input.primary?.outcome === 'PASS' && input.primary.parity_outcome !== 'PASS')
+    return no('incomplete_contract', ['parity_outcome: a passing UI review or confirmation requires a passing parity assessment']);
   for (const key of Object.keys(input.artifacts ?? {})) {
     if (input.primary?.outcome === 'PASS' && !/^sha256:[0-9a-f]{64}$/.test(input.graded_artifacts?.[key] ?? ''))
       return no('incomplete_contract', [`graded_artifacts.${key}: provide the sha256:<hex> digest of the evidence you reviewed`]);
@@ -760,9 +762,7 @@ export function gateReview(input, policy = {}) {
   const gaps = contractGaps(p);
   if (gaps.length) return no('incomplete_contract', gaps);
   if (passesOver(p) || passesOver(input.second_opinion)) return no('incomplete_contract', [OMITTED]);
-  if (input.artifacts?.parity && p.parity_outcome === 'NOT_TRIGGERED')
-    return no('incomplete_contract', ['parity_outcome: this UI candidate requires a parity assessment']);
-  if (p.parity_outcome !== 'NOT_TRIGGERED' && !nonEmpty(input.graded_artifacts?.parity)) {
+  if (p.parity_outcome !== 'NOT_TRIGGERED' && !(input.artifacts?.parity && p.outcome === 'FAIL' && p.parity_outcome === 'FAIL') && !nonEmpty(input.graded_artifacts?.parity)) {
     return no('incomplete_contract', ['graded_artifacts.parity: the digest of the graded parity artifact is required when parity is triggered']);
   }
   if (chain.some((r) => r.review_execution === rx)) return no('chain_broken', [`review_execution ${rx} already has records; start a new execution`]);
