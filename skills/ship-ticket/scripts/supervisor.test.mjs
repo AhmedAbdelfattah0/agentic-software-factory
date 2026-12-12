@@ -831,7 +831,7 @@ test('ASTF-140 on ASTF-137 (real engine): a finding rejected by a UNIT review is
 
 // the unit's RCA -> remedy -> release, through the supervisor (a unit-only run: no review has frozen the work, so no generation is recorded)
 async function unitRca(t) {
-  const w = unitWave(t, { 'repair-urx-u1-1': { write: { 'src/a.txt': 'fixed' } }, remedy: { write: { 'src/a.txt': 'the different approach' } }, halfway: { write: { 'src/a.txt': 'half of the remedy' }, exit: 1 } }); // halfway: writes, then the provider fails
+  const w = unitWave(t, { 'repair-urx-u1-1-2': { write: { 'src/a.txt': 'another fix' } }, 'repair-urx-u1-1': { write: { 'src/a.txt': 'fixed' } }, remedy: { write: { 'src/a.txt': 'the different approach' } }, halfway: { write: { 'src/a.txt': 'half of the remedy' }, exit: 1 } }); // halfway: writes, then the provider fails
   await w.run(() => Boolean(w.evidence()), 12);
   const ev = w.evidence(), fail = stampedFail(ev);
   w.art('primary-original', fail.primary);
@@ -839,8 +839,11 @@ async function unitRca(t) {
   w.art('rca-rca', { cause: 'the writer patched the symptom: the fixture seeds stale data', evidence: ['urx-u1-1:F1 failed its unit review and its confirmation: the patch to the writer did not hold'],
     remedy: 'reseed the fixture where the value is produced instead of patching the writer', verification: 'the unit check passes after the reseed', paths: ['src/a.txt'], path: 'succession' });
   await w.run(() => w.chain().some((r) => r.kind === 'repair'), 24);
+  w.art('primary-confirmation', { reviewer_identity: 'claude:claude-strong-x', candidate_id: w.evidence(), checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 is still there' });
+  await w.run(() => w.chain().filter((r) => r.kind === 'repair').length === 2, 24);
+  assert.equal(w.S().repairs.some(r => r.kind === 'rca'), false, 'a second repair precedes RCA');
   const repaired = w.evidence();
-  w.art('primary-confirmation', { reviewer_identity: 'claude:claude-strong-x', candidate_id: repaired, checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 is still there' });
+  w.art('primary-confirmation', { reviewer_identity: 'claude:claude-strong-x', candidate_id: repaired, checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 persists after two repairs' });
   await w.run((J) => Object.values(J.ops).some((o) => o.op === 'rcarec' && o.state === 'recorded'), 30);
   const remedy = w.S().repairs.find((r) => r.kind === 'rca');
   assert.ok(remedy, 'the engine holds the remedy repair: ' + JSON.stringify(w.S().repairs.map((r) => [r.id, r.kind, r.state])));
@@ -854,7 +857,7 @@ test('ASTF-137 e2e (real engine): a unit whose confirmation failed -> RCA -> rem
   w.art('primary-original', unitPrimary(w.evidence(), { rca_verdict: { remedy_carried_out: true, approach_changed: true, evidence: 'src/a.txt now holds the reseeded value; the formatter patch is gone' } }));
   await w.run(() => w.chain().some((r) => r.kind === 'original' && r.outcome === 'PASS'), 24);
   assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
-  assert.deepEqual(w.chain().map((r) => [r.kind, r.outcome ?? null]), [['original', 'FAIL'], ['repair', null], ['confirmation', 'FAIL'], ['retry', null], ['original', 'PASS']]);
+  assert.deepEqual(w.chain().map((r) => [r.kind, r.outcome ?? null]), [['original', 'FAIL'], ['repair', null], ['confirmation', 'FAIL'], ['repair', null], ['confirmation', 'FAIL'], ['retry', null], ['original', 'PASS']]);
   const retry = w.chain().find((r) => r.kind === 'retry');
   assert.deepEqual([retry.authorized_by, retry.rca_repair], ['factory:rca-remedy', remedy.id], 'released by the carried-out remedy, not by a RETRY');
   assert.equal(Object.values(w.J().ops).filter((o) => o.op === 'succeed').length, 0, 'no generation was recorded: nothing was frozen');
@@ -899,14 +902,14 @@ test('ASTF-137 e2e (real engine): a remedy that FAILED after editing is recovere
   w.art('primary-original', unitPrimary(w.evidence(), { rca_verdict: { remedy_carried_out: true, approach_changed: true, evidence: 'src/a.txt now holds the reseeded value; the formatter patch is gone' } }));
   await w.run(() => w.chain().some((r) => r.kind === 'original' && r.outcome === 'PASS'), 24);
   assert.equal(w.J().blocked['T-1'], undefined, JSON.stringify(w.J().blocked));
-  assert.deepEqual(w.chain().map((r) => [r.kind, r.outcome ?? null]), [['original', 'FAIL'], ['repair', null], ['confirmation', 'FAIL'], ['retry', null], ['original', 'PASS']]);
+  assert.deepEqual(w.chain().map((r) => [r.kind, r.outcome ?? null]), [['original', 'FAIL'], ['repair', null], ['confirmation', 'FAIL'], ['repair', null], ['confirmation', 'FAIL'], ['retry', null], ['original', 'PASS']]);
   assert.equal(w.chain().find((r) => r.kind === 'retry').rca_repair, second.id, 'released by the second remedy');
   assert.equal(readFileSync(join(w.fx.repo, 'src/a.txt'), 'utf8'), 'the different approach');
   await w.run(() => true, 1);
 });
 
 test('ASTF-141 e2e (real engine): an unavailable diagnosis route falls back to the configured alternate, and the RCA is recorded once', { skip: SKIP, timeout: 900000 }, async (t) => {
-  const w = unitWave(t, { 'repair-urx-u1-1': { write: { 'src/a.txt': 'fixed' } } }, { modelMap: { strong: ['claude-strong-x', 'claude-strong-y'], inherit: 'claude-build-5' } });
+  const w = unitWave(t, { 'repair-urx-u1-1-2': { write: { 'src/a.txt': 'another fix' } }, 'repair-urx-u1-1': { write: { 'src/a.txt': 'fixed' } } }, { modelMap: { strong: ['claude-strong-x', 'claude-strong-y'], inherit: 'claude-build-5' } });
   await w.run(() => Boolean(w.evidence()), 12);
   const fail = stampedFail(w.evidence());
   w.art('primary-original', fail.primary);
@@ -915,7 +918,11 @@ test('ASTF-141 e2e (real engine): an unavailable diagnosis route falls back to t
     remedy: 'reseed the fixture where the value is produced instead of patching the writer', verification: 'the unit check passes after the reseed', paths: ['src/a.txt'], path: 'succession' });
   await w.run(() => w.chain().some((r) => r.kind === 'repair'), 24);
   w.art('primary-confirmation', { reviewer_identity: 'claude:claude-strong-x', candidate_id: w.evidence(), checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 is still there' });
-  await w.run(() => w.chain().some((r) => r.kind === 'confirmation'), 24);
+  await w.run(() => w.chain().filter((r) => r.kind === 'repair').length === 2, 24);
+  assert.equal(w.S().repairs.some(r => r.kind === 'rca'), false, 'a second repair precedes RCA');
+  const repaired = w.evidence();
+  w.art('primary-confirmation', { reviewer_identity: 'claude:claude-strong-x', candidate_id: repaired, checked_findings: ['F1'], outcome: 'FAIL', evidence: 'F1 persists after two repairs' });
+  await w.run(() => w.chain().some((r) => r.kind === 'confirmation' && r.round === 2), 24);
   w.down('claude-strong-x');
   await w.run((J) => Object.values(J.ops).some((o) => o.op === 'rcarec' && o.state === 'recorded'), 30);
   assert.deepEqual(w.launches().filter((l) => l.startsWith('rca')), ['rca rca claude:claude-strong-x', 'rca rca claude:claude-strong-y']);

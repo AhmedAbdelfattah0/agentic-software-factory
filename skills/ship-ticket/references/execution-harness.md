@@ -193,10 +193,11 @@ What it enforces:
   review round being repaired). It may declare `redSpecs` (repo-relative spec
   paths); then `redEvidence` must be an absolute path to a non-empty file with
   the failing-run output, written by the orchestrator, or dispatch is refused.
-  The supervisor's read-only review legs and RCA (`scripts/supervisor.mjs`, not
-  installed or activated) are not writers: `prepareAgentTask` routes them through
+  The supervisor's read-only review legs and RCA (`scripts/supervisor.mjs`) are not writers: `prepareAgentTask` routes them through
   the same tier-to-`modelMap` code (REVIEW is always `strong`), forces the codex
   `read-only` sandbox and the claude `dontAsk` mode, and accepts no ownership.
+  Primary review uses eligible strong routes and approved `primary` routes,
+  excluding builders and preserving an independent pair when two are owed.
   Its second-opinion legs take the ordered `review_routes` of role
   `second_opinion` in the approved wave manifest (`{role, provider, model,
   budget_ms?}`; a provider id must have a verified carrier adapter), one
@@ -358,7 +359,7 @@ launcher's own envelope for that attempt (schema, attempt id, stdout bound to th
 attempt), and only once the launcher itself is done (awaited by this engine process, or its leader pid gone or reused);
 anything else is no result (strict path), and while the launcher runs an on-disk envelope is never a reason to signal. A state holding such a note is refused by a pre-D10 engine (`legacy_state`). The timing log `<TICKET>.jsonl` stays owned by `run-log.mjs`.
 
-A node that fails (`node_failed` after the engine's one automatic retry within a drive, `MAX_RETRIES`; that ends the attempt, never the work) with no other judgment than its failure (or an inside-write-set `crash_with_writes`, ASTF-216) and no owner-class judgment on the run is re-armed by the supervisor (`mark failed->pending`, journaled) while its retries report a failure not seen before, and parked `node_failed_no_progress`, naming its reason, after two consecutive retries that do not (ASTF-210).
+A node that fails (`node_failed` when an infrastructure cause repeats or an attempt leaves relevant writes) with no other judgment than its failure (or an inside-write-set `crash_with_writes`, ASTF-216) and no owner-class judgment on the run is re-armed by the supervisor (`mark failed->pending`, journaled) while its retries report a failure not seen before, and parked `node_failed_no_progress`, naming its reason, after two consecutive retries that do not (ASTF-210).
 
 **Stage obligations** (PR-3, S4-min: `config.stagePolicy: { version: 1 }`, opt-in, UNQUALIFIED; `scripts/stage-obligations.mjs`).
 The stage policy is ONE visible `stage-policy-v1: <json>` line of the approved narrative (never inside an HTML comment or
@@ -992,7 +993,7 @@ of its attempts in a live status, is proven gone (a recorded process group the p
 gone; anything else leaves it as it is), then copies the files out untouched (`original`), then makes
 the retire archive and moves the state into it; a new run of the same approved plan adopts its work
 with `adopt --from <archive>`). Retries cover only spawn failures and provider errors with proven
-quiescence and no relevant writes, at most 1 per node, logged. A tree-kill alone never retries (no
+quiescence and no relevant writes. A new cause can be retried even after a different one. A tree-kill alone never retries (no
 attempt is ever ended by elapsed time).
 
 **Ownership.** Worker snapshots include the ticket plan file; its only allowed change
@@ -1218,15 +1219,15 @@ transition or extra key is `mark_refused`. `failed->pending` clears the node's j
 and every **spent** judgment: a `quiescence_unknown` whose every attempt has since been retired
 (its group proven gone), such as a RED or proof runner's. `resume` clears
 spent judgments the same way and records them on its RESUME event, so a spent runner judgment on
-a run with no failed node is not a dead end. The engine's own automatic infra retry stays one per node within a command
-(and none once `retries` is non-zero): a provider-failed node then waits, visibly `failed`, for a `mark`.
+a run with no failed node is not a dead end. The engine logs each automatic infrastructure retry as `INFRA_RETRY`.
+A repeated cause returns that node to the supervisor for diagnosis and `mark`.
 
 **Stops and how to continue (D11).** Counters (node `retries`, the unit allowance `status.unit_ceiling`, invalidations,
 nothing-ran and launch-failure counts, probe counts, review and recon rounds) are recorded and reported; none stops work.
 What remains: G1 an ambiguous effect is never replayed (it is re-probed read-only; only a succession call, which no probe
 can resolve, and an ambiguous launch with no envelope whose group is gone Block after `MAX_PROBES` with the evidence); G2 ownership is judged
 from the attempt's own snapshot; G3 nothing executes for a terminal or Blocked ticket (not even a probe); G4 every
-automatic re-attempt is bounded within one command (one infra retry) and paced across commands (one launch per tick,
+automatic re-attempt is bounded within one command (no repeated infrastructure cause) and paced across commands (one launch per tick,
 holds 60 s doubling to 30 min); G5 a finding's third failed review, or its confirmation failing a second time, leads to the RCA (`gate rca`: a recorded, digest-bound remedy the carrier carries out, then a generation that owes its one fresh review), then a park when two RCAs in a row are refused for the same reason or one names no different path (ASTF-215); a finding's identity is the reconciler's recorded `repeats`/`distinct`, so an unrelated finding never shares its count, and its `same_approach` judgment (with the successor review's `rca_verdict`) decides whether an approach changed (ASTF-137); a remedy that failed, even after editing, is recovered by a new RCA that keeps the partial work (no owner decision); every unit review is dispatched and collected by the same supervisor path (`gate unit-review`); G6 every
 stop is visible with its cause. An engine stop is PARKED in the supervisor and recomputed every tick: the supervising
 agent reads `status` (judgments, node `reason`, counters) and decides; an agent never runs

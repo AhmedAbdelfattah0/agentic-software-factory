@@ -468,7 +468,7 @@ process.stdin.on('end', () => {
   if (unbacked) fs.rmSync(unbackedFlag);
   let out;
   if (kind === 'confirmation') {
-    const ids = (S.review_chain.filter((r) => r.kind === 'original' && r.review_execution === rx).at(-1) || {}).fix_findings || [];
+    const ids = JSON.parse(prompt.split('exact ids in checked_findings: ')[1].split('\n')[0]).map(f => f.id);
     out = { reviewer_identity: leg, candidate_id: cand, checked_findings: ids, outcome: 'PASS', evidence: 'fixed', ...(leg === 'second' ? { route: provider } : {}),
       ...(leg === 'primary' && subjects.length ? { security_rows: subjects.map((s) => (s === 'omissions' && omitConf
         ? { subject: s, outcome: 'FAIL', evidence: 'the repair added an undeclared export endpoint', paths: ['src/lib/exporter.ts'] }

@@ -865,8 +865,7 @@ const confirmationOk = (c) => isObj(c) && nonEmpty(c.reviewer_identity) && nonEm
  * generations), a FAIL decides the next step from the existing recurrence count alone, never a round counter: while no finding has
  * failed the same approach three times (findingRecurrence run < 3) the next finding-bound repair opens over the ORIGINAL write set
  * (`repair`, never wider); at the third occurrence no repair opens and the RCA comes first (`rca_required`, BRD 12.9, 12.10).
- * Only the final review sets policy.confirmationRepairs; without it (a unit review, whose failed confirmation is terminal and goes to
- * the RCA path as `stalled`) a FAIL opens nothing, as before. With `secondOpinion`
+ * Final and pre-freeze unit reviews set policy.confirmationRepairs. Without it a FAIL opens nothing. With `secondOpinion`
  * 'required' (or 'optional' and present) a second confirmation of the same shape plus `route`, by a
  * different non-builder reviewer on the same candidate, is validated too; the record's outcome is
  * PASS only when both are. `recording.recordVerdicts` (a recording policy, separate from the

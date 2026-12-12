@@ -270,6 +270,10 @@ export class Driver {
         const { id, ...b } = this.bound(u);
         const c = confirmReview(rx, id);
         c.primary.outcome = a.kind === 'uconf' ? 'PASS' : 'FAIL';
+        if (a.kind === 'uconfFail' && a.sameFinding) {
+          this.setBehaviour('secondFix', { write: { [this.firstWrite(u)]: 'second fix' } });
+          c.repair_prompt_file = fx.prompt('secondFix');
+        } else if (a.kind === 'uconfFail') c.primary.failed_findings = ['unrelated']; // terminal regression outside the original findings
         return this.gate({ ...a, rx }, 'unit-review', { ...b, ...c });
       }
       case 'final': case 'finalFail': {

@@ -4,17 +4,14 @@ Load once, during UNDERSTAND; PLAN (debate) and REVIEW (second opinion) reuse
 it, reloading only if it is no longer in context (a fresh session resuming at
 PLAN or REVIEW, or after a compaction). [codex-cli.md](codex-cli.md) owns Codex transport details.
 
-## Select from the host
+## Select through the Model Router
 
-Use the current orchestrator's known identity, not installed binaries or folder
-names. Record the selection once:
-
-| Orchestrator | PLAN counterpart (every plan owed a debate) | REVIEW second opinion (mandatory, every ticket owed two reviews) |
-|---|---|---|
-| Claude | Codex, else Fable (`carrier.degraded: true`) | fresh Codex session, else fresh Fable session |
-| Codex | Claude | fresh Codex session, else fresh Fable session (both differ from the Opus primary) |
-| another known host | available different model family, preferring Codex | fresh Codex session, else fresh Fable session |
-| unknown | explicitly configured counterpart, otherwise declare identity unavailable | fresh Codex session, else fresh Fable session; do not claim cross-model independence for Fable |
+Record the actual host identity. Use the existing Model Router for every delegated role.
+Choose eligible routes by role, classification, required capability, availability, previous failures
+and independence. Use the configured role order below. Without configured planning routes,
+probe an available independent challenger through its supported read-only relay, preferring
+provider diversity. Never infer the host from installation paths or select a reviewer by host brand.
+If the host identity is unknown, establish it before claiming independence.
 
 The host drafts, challenges the counterpart's reasoning, and reconciles evidence.
 The counterpart critiques and defends or concedes its findings. These are the two
@@ -26,26 +23,16 @@ Record `host_agent`, `counterpart_agent`, CLI version, carrier and exact session
 ID. The PLAN debate is the default for every plan except a recorded explicit low complexity with STANDARD severity and no sensitivity fact (risk label, high-complexity node, security pair) (BRD 4.4, 5.7; ASTF-139); any other classification keeps it. `SKIPPED` is valid only with an explicit owner-approved exception frozen in
 the plan (the `debate-dispositions-v1:` line, below), and the
 exception covers this ticket only. The debate requires actual counterpart
-participation. If Codex is unavailable or fails after bounded recovery, hold the
-same debate with a fresh Fable session as the declared substitute: the attestation
-records `carrier: {agent: fable, degraded: true}` and the plan carries the frozen
-degradation acknowledgement. That is a same-provider challenge, never cross-model
-agreement, and a transport label only: the degraded carrier does not by itself
-resolve or waive any finding, and the same convergence, limit and disposition
-checks apply (a substitute's verified concession counts exactly like any other). Only if Fable cannot run either
-is it `WAIT_FOR_USER`, unless the owner approves an exception. On a Codex host the
-counterpart is already a Claude session; if no Claude session can run, that is
-`WAIT_FOR_USER` likewise, and Fable stands in only as the declared degraded
-carrier. A degraded carrier is never permission to skip the debate. Both profiles get two
-reviewers: the primary workflow plus the mandatory second opinion; ELEVATED
-changes partitioning and the required security outcome, not the reviewer count.
-Human approval remains the PLAN gate.
+participation. A same-provider challenger must use a different model and be
+declared with `carrier.degraded: true` and the frozen acknowledgement. The same convergence checks apply, and the degraded carrier does not by itself resolve or waive any finding.
+Exhausted routes leave the debate pending until access is restored or the owner
+explicitly grants the ticket-specific exception.
 
 ## Configured planning routes
 
 A delegated planner or planning challenger comes from the wave manifest's `review_routes` entries of role `planner` or
 `plan_challenger` (`{ role, provider, model }`, preferred first, approved with the plan). When they are configured, they
-replace the table's defaults:
+govern dispatch:
 
 ```bash
 node <skill>/scripts/brief.mjs plan-route --manifest <wave.json> --role plan_challenger --host <provider:model> \
@@ -57,7 +44,7 @@ others were passed over. A route that fails mid-debate is named in `--exclude <p
 Use it at PLAN start for each configured role, in place of the single-carrier `debate-probe` below; it accepts a route only
 with a fresh answer to its own request. After a mid-debate failure, write a new attestation for the replacement carrier (one
 attestation holds one carrier's rounds) and put the earlier transcript and findings in its brief to be re-verified. The host's own model is never its challenger. `no_eligible_route` leaves the debate requirement as it is
-(`WAIT_FOR_USER` or an owner exception). With no configured route, the table above applies. This covers **delegated**
+(`WAIT_FOR_USER` or an owner exception). With no configured route, use the selection procedure above. This covers **delegated**
 participants only: if the host model itself is unavailable the session cannot run, and nothing here replaces it.
 
 ## Read-only carriers
@@ -162,8 +149,8 @@ a reviewer brief.
 
 Host Plan Mode restrictions also apply to the carrier. Temporary files do not
 make a forbidden shell write permissible. The one supported PLAN debate route is
-the read-only relay (`codex_relay` on a Claude host, `claude_relay` on a Codex host;
-Fable only as the declared substitute, through the same relay with `--model`, kind `claude_relay`). The
+the read-only relay (`codex_relay` or `claude_relay`, selected by route).
+Pass the selected model through the relay with `--model`. The
 relay's own out-dir under the host session scratchpad is the one write besides
 the plan file and the staged per-ticket drafts (also under the host session scratchpad, never in the repository); the orchestrator writes nothing else (no host-side scratch file).
 Dispatch goes through the host's normal permission flow: a permission prompt is the
@@ -186,9 +173,9 @@ A host permission prompt is the owner's normal approval. Never ask for a broad
 allow rule or a Plan Mode bypass; the only permission you may suggest, as the
 owner's choice, is one exact-command rule for the relay invocation. A failed probe
 is reported with its class, then the authorized policy follows: with configured
-planning routes, `plan-route` ("Configured planning routes") picks the next one; otherwise the Fable
-substitute (through the same read-only relay, kind `claude_relay`) with `carrier.degraded: true` and the
-frozen acknowledgement; if Fable cannot run either, `WAIT_FOR_USER` or an explicit
+planning routes, `plan-route` ("Configured planning routes") picks the next one; otherwise try the next independent challenger
+through its read-only relay. A same-provider substitute requires `carrier.degraded: true` and the
+frozen acknowledgement. Without an eligible route, `WAIT_FOR_USER` or an explicit
 owner exception, without exiting Plan Mode early to run anything. The REVIEW probe
 is unchanged; this governs only the PLAN probe.
 
@@ -444,33 +431,19 @@ exchange in [review.md](review.md) shares findings. It returns at most twelve ac
 minors, each with `file:line`, quoted evidence, consequence and fix shape.
 Excess material findings set `overflow: true`.
 
-Route, in order:
+Use the Model Router's ordered `second_opinion` routes in the approved wave's
+`review_routes`. For a hand-run review, use the same selection criteria and the
+preflighted read-only route. Dispatch the selected model in a fresh session with
+no PLAN, BUILD or primary-review context. Record the actual `provider:model`
+and whether it shares the primary's provider. Map builder tiers to explicit model
+ids. Exclude every builder and the primary, including aliases of the same model.
+Never infer independence from a fresh session or a different spelling.
 
-1. **Codex** in a fresh session, when available and within quota (preferred, on
-   any host): `second_opinion: codex`, identity `codex:<model>`. Duration is
-   telemetry only: a slow leg keeps its ticket waiting.
-2. Otherwise a fresh **Fable** session (`second_opinion: fable`, identity as
-   recorded under "Dispatching Fable" below), run only after an actual Codex
-   failure: unavailable, failed, refused or its usage limit reported (a route
-   falls back only on an actual failure, never because a leg is slow). Record it accurately as a
-   same-provider independent review, never as cross-provider or cross-model
-   agreement. The gate accepts it because it differs from the Opus primary by
-   `provider:model`; a builder recorded as `claude:provider-default` would make
-   it `reviewer_is_builder`, so map builder tiers to explicit models.
-3. If neither Codex nor Fable produces a usable result, `WAIT_FOR_USER`. Never
-   continue on primary coverage alone. Before an extended run, check this availability for the whole run; if neither route can run, do not start ([sprint.md](sprint.md)).
-
-**Dispatching Fable.** On a Claude host, start a new subagent with `model: fable`
-and no PLAN, BUILD or primary-review context: the same frozen scope packet,
-read-only; its duration is telemetry only. Elsewhere use the `claude-delegate`
-read-only relay with the Fable model selected. Record the model id the carrier
-reports (`claude:fable-<version>`), or `claude:fable` when it reports none. The
-identity must differ from every builder identity, and the gate compares
-`provider:model`, so an unversioned `claude:fable` does not catch a builder
-recorded as `claude:fable-<version>`: if any builder ran on Fable, Fable cannot be
-the second opinion (use Codex, or `WAIT_FOR_USER`). Likewise on a Codex host whose builders ran
-Codex, the Codex second opinion must be a model no builder used; otherwise use
-Fable.
+Fall back only on an actual failure (unavailable, failed, refused or out of quota).
+A slow leg keeps its ticket waiting. Keep the same frozen candidate and scope
+across attempts. If no eligible route remains, preserve the required review and
+resume when available. Never continue on primary coverage alone when two are
+required. Before an extended run, check this availability for the whole run. If no eligible route can run, do not start ([sprint.md](sprint.md)).
 
 **CodeRabbit is optional extra coverage**: it may run on the same candidate
 (`coderabbit review --agent --include-untracked` or the CLI's equivalent), and

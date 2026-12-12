@@ -28,9 +28,9 @@
  * Repair: an accepted unit FAIL (before the freeze, with findings to fix) enqueues repair
  *   `repair-<rx>` (kind unit-review) through the review-repair authorization; drive dispatches it only
  *   while the unit's evidence is the reviewed one (else it is cancelled and the review is stale),
- *   re-checks the unit and binds the new evidence as the confirmation's candidate. One repair and one
- *   confirmation per unit review execution. A failed confirmation, an overflow FAIL, a FAIL with
- *   nothing to fix and a FAIL after the freeze are terminal (owner RETRY only).
+ *   re-checks the unit and binds the new evidence as the confirmation's candidate. One confirmation per repair.
+ *   A failure outside the original write set, an overflow FAIL, a FAIL with
+ *   nothing to fix and a FAIL after the freeze open no repair.
  * Allowance (D11: telemetry): a re-review, a unit repair and a confirmation are recorded against the
  *   run-wide config.unitRecheckCeiling in UNIT_REVIEW_CYCLE with kind
  *   unit_rereview|unit_repair|unit_confirmation and its trigger; spending past it is never refused.
@@ -280,14 +280,16 @@ test('repair: a pending unit repair whose evidence changed is cancelled, never d
 
 // ------------------------------------------------------------------ terminal, RETRY and the allowance (D11: telemetry)
 
-test('allowance: a failed confirmation is terminal (no automatic retry); after an owner RETRY a FAIL past the allowance still opens its one repair (D11)', { skip: WIN_SKIP }, (t) => {
+test('allowance: a confirmation reporting an unrelated regression is terminal (no automatic retry); after an owner RETRY a FAIL past the allowance still opens its one repair (D11)', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true, config: { unitReview: true, testCommands: { ok: PASS } }, nodes: [node('a', { unit: 'api' })],
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   // ASTF-137: two different defects (the fixture's rows are `distinct`), so the FAIL past the allowance is not a third occurrence of one finding
   ok(fx.gate('unit-review', unitReview(fx, 'api', 'urx-1', { fail: 'src/a.txt' })));
   ok(fx.cli('drive'));
-  const c = fx.gate('unit-review', unitConfirm(fx, 'api', 'urx-1', { outcome: 'FAIL' }));
+  const regression = unitConfirm(fx, 'api', 'urx-1', { outcome: 'FAIL' });
+  regression.primary.failed_findings = ['unrelated'];
+  const c = fx.gate('unit-review', regression);
   assert.equal(c.status, 2, c.stdout);
   assert.deepEqual([c.out.ok, c.out.code, c.out.judgment_point], [true, 'unit_review_terminal', true]);
   const s = fx.cli('status').out;
@@ -316,13 +318,39 @@ test('allowance: a failed confirmation is terminal (no automatic retry); after a
   assert.equal(fx.runs('fix').length, 1);
 });
 
+test('ASTF-215: a failed unit confirmation opens the next repair on its own evidence and still requires an independent confirmation', { skip: WIN_SKIP }, (t) => {
+  const fx = fixture(t, { commit: true, config: { unitReview: true, testCommands: { ok: PASS } }, nodes: [node('a', { unit: 'api' })],
+    behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'first' } }, again: { write: { 'src/a.txt': 'second' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  ok(fx.gate('unit-review', unitReview(fx, 'api', 'urx-1', { fail: 'src/a.txt' })));
+  ok(fx.cli('drive'));
+  const retry = unitConfirm(fx, 'api', 'urx-1', { outcome: 'FAIL' });
+  refused(fx.gate('unit-review', retry), 'repair_prompt_missing');
+  const result = fx.gate('unit-review', { ...retry, repair_prompt_file: fx.prompt('again') });
+  ok(result);
+  assert.deepEqual(result.out.repair, { id: 'repair-urx-1-2', write_set: ['src/a.txt'] });
+  assert.equal(fx.cli('status').out.units.api.review.awaiting, 'repair');
+  refused(fx.gate('unit-review', unitConfirm(fx, 'api', 'urx-1')), 'unit_review_open');
+  ok(fx.cli('drive'));
+  assert.equal(fx.runs('again').length, 1);
+  assert.equal(fx.cli('status').out.units.api.review.awaiting, 'confirmation');
+  refused(fx.gate('unit-review', retry), 'stale_evidence');
+  refused(fx.gate('review', passReview('rx-1', fx.candidate())), 'unit_reviews_missing');
+  ok(fx.gate('unit-review', unitConfirm(fx, 'api', 'urx-1')));
+  const s = fx.cli('status').out;
+  assert.equal(s.units.api.review.state, 'pass');
+  assert.equal(s.unit_ceiling.reserved, undefined);
+});
+
 test('ASTF-137: a unit finding failing review a third time opens no repair, says so, and a RETRY is refused until the RCA', { skip: WIN_SKIP }, (t) => {
   const fx = fixture(t, { commit: true, config: { unitReview: true, testCommands: { ok: PASS } }, nodes: [node('a', { unit: 'api' })],
     behaviour: { a: { write: { 'src/a.txt': 'a1' } }, fix: { write: { 'src/a.txt': 'fixed' } } } });
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
   ok(fx.gate('unit-review', unitReview(fx, 'api', 'urx-1', { fail: 'src/a.txt', row: { distinct: true, approach: 'patch the symptom in the writer' } })));
   ok(fx.cli('drive'));
-  const c = fx.gate('unit-review', unitConfirm(fx, 'api', 'urx-1', { outcome: 'FAIL' })); // the second occurrence
+  const regression = unitConfirm(fx, 'api', 'urx-1', { outcome: 'FAIL' });
+  regression.primary.failed_findings = ['F1', 'unrelated']; // second occurrence plus an issue outside the repair
+  const c = fx.gate('unit-review', regression);
   assert.equal(c.out.code, 'unit_review_terminal', c.stdout);
   fx.appendRunState({ run_id: 'run-1', event: 'RETRY', review_execution: 'urx-2', predecessor: 'urx-1', authorized_by: 'owner' });
   const third = fx.gate('unit-review', unitReview(fx, 'api', 'urx-2', { fail: 'src/a.txt', row: { repeats: 'urx-1:F1' } }));

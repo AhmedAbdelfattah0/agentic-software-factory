@@ -356,6 +356,11 @@ test('carrier.degraded: acknowledged Fable is a transport label; it does not qua
   assert.ok(codes(B.debateCheck(mk({ att: { outcome: 'DEGRADED' } }), { bundleDir: bundle, repo: REPO })).includes('debate_outcome_invalid'), 'DEGRADED is not an outcome');
 });
 
+test('a configured cross-provider relay can challenge another host without degradation', (t) => {
+  const x = converged(t, { over: { host: { agent: 'other', identity: 'other:host' } } });
+  assert.deepEqual(pre(x).errors, []);
+});
+
 test('Codex-host pairing: a Claude relay counterpart with subscription auth converges; api-key auth or a writable session is refused', (t) => {
   const claude = { agent: 'claude', kind: 'claude_relay', identity: 'claude:opus-5-5', degraded: false };
   const host = { agent: 'codex', identity: 'codex:gpt-5.5' };
@@ -809,7 +814,7 @@ const MUTANTS = [
     (t) => ({ x: converged(t, { narr: narrative({ carrier: { degraded: true } }), over: { carrier: { agent: 'codex', kind: 'codex_relay', identity: 'codex:gpt-5.5', degraded: true } } }), code: 'debate_degradation_unacknowledged' })],
   ['replayed request_id', "if (seen.has(r.request_id)) add('debate_request_mismatch'", "if (false) add('debate_request_mismatch'",
     (t) => ({ x: converged(t, { r1: { request_id: 'req-final' } }), code: 'debate_request_mismatch' })],
-  ['carrier pairing', "if (!carrier.degraded && (carrier.agent !== PAIRED[host.agent] || base.diversity === 'same_provider')) {", 'if (false) {',
+  ['carrier pairing', "if (!carrier.degraded && (carrier.agent !== canonicalProvider(carrier.identity) || base.diversity === 'same_provider')) {", 'if (false) {',
     (t) => ({ x: converged(t, { over: { carrier: { agent: 'claude', kind: 'claude_relay', identity: 'claude:sonnet-5-5', degraded: false } }, r1: { kind: 'claude_relay', session: 's' }, r2: { kind: 'claude_relay', session: 's' } }), code: 'debate_carrier_invalid' })],
   ['Claude subscription auth', "if (r.auth_method !== 'claude.ai') add('debate_carrier_invalid'", "if (false) add('debate_carrier_invalid'",
     (t) => ({ x: converged(t, { over: { host: { agent: 'codex', identity: 'codex:gpt-5.5' }, carrier: { agent: 'claude', kind: 'claude_relay', identity: 'claude:opus-5-5', degraded: false } }, r1: { kind: 'claude_relay', session: 's' }, r2: { kind: 'claude_relay', session: 's', auth_method: 'api_key' } }), code: 'debate_carrier_invalid' })],

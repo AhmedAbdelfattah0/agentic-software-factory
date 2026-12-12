@@ -20,16 +20,16 @@ test('F-1: direct Vitest applies only with a vitest config; the Angular unit-tes
   assert.ok(t.includes('cat "$f"; rm -f "$f"; exit $rc'));
 });
 
-test('F-2/F-13 positive: the Fable PLAN route is claude_relay and native_session is unsupported for PLAN', () => {
+test('F-2/F-13 positive: PLAN uses the selected relay model and native_session is unsupported for PLAN', () => {
   const t = doc('cross-model.md');
-  assert.ok(t.includes('through the same relay with `--model`, kind `claude_relay`)'));
-  assert.ok(t.includes('(through the same read-only relay, kind `claude_relay`)'));
+  assert.ok(t.includes('Pass the selected model through the relay with `--model`.'));
+  assert.ok(t.includes('A same-provider substitute requires `carrier.degraded: true` and the frozen acknowledgement.'));
   assert.ok(t.includes('The `native_session` carrier kind is unsupported for PLAN'));
 });
 
 test('F-2/F-13: one supported PLAN debate route (the read-only relay); native_session is unsupported for PLAN', () => {
   const t = doc('cross-model.md');
-  assert.ok(t.includes('The one supported PLAN debate route is the read-only relay (`codex_relay` on a Claude host, `claude_relay` on a Codex host;'));
+  assert.ok(t.includes('The one supported PLAN debate route is the read-only relay (`codex_relay` or `claude_relay`, selected by route).'));
   assert.ok(t.includes("The relay's own out-dir under the host session scratchpad is the one write besides the plan file and the staged per-ticket drafts (also under the host session scratchpad, never in the repository); the orchestrator writes nothing else (no host-side scratch file)."));
   assert.ok(t.includes("a permission prompt is the owner's approval, a refusal is reported with its class and the degradation policy below applies, and the relay's out-dir writes are disclosed next to the approval request."));
   assert.ok(t.includes('The `native_session` carrier kind is unsupported for PLAN on a host without a defined evidence writer (the verifier code stays; nothing is deleted).'));

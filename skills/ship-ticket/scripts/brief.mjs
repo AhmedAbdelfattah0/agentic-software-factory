@@ -195,7 +195,6 @@ const ATTEST_TAIL = ' -->';
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const DEBATE_ID_FORMAT = /^debate-[A-Za-z0-9][A-Za-z0-9._-]{0,100}-\d{8}T\d{4}Z$/;
 const CARRIER_KINDS = { codex: ['codex_relay'], claude: ['claude_relay', 'native_session'], fable: ['native_session', 'claude_relay'] };
-const PAIRED = { claude: 'codex', codex: 'claude' };
 /**
  * The actual status of an attempted round. `rejected` (STAB-410 F-7): the relay completed with exit code 0, but the answer is
  * not a valid counterpart-response-v1 object. Its evidence stays hash-bound like a completed round's; it is never in the
@@ -725,8 +724,7 @@ function verifyDebate(planText, { bundleDir, repo = null }) {
     return done();
   }
   base.carrier = { agent: carrier.agent, kind: carrier.kind, identity: carrier.identity, degraded: carrier.degraded };
-  const provider = (id) => String(id).split(':')[0];
-  base.diversity = provider(host.identity) === provider(carrier.identity) ? 'same_provider' : 'cross_provider';
+  base.diversity = canonicalProvider(host.identity) === canonicalProvider(carrier.identity) ? 'same_provider' : 'cross_provider';
   const rounds = asList(att.rounds);
   const findings = asList(att.findings);
   const metrics = isObject(att.metrics) ? att.metrics : {};
@@ -739,8 +737,8 @@ function verifyDebate(planText, { bundleDir, repo = null }) {
   // ---- carrier: a transport label, never an outcome; Fable or any substitute only as the declared degraded carrier
   if (!asList(CARRIER_KINDS[carrier.agent]).includes(carrier.kind)) add('debate_carrier_invalid', `carrier ${carrier.agent} cannot use kind ${carrier.kind}`);
   if (sameReviewer(host.identity, carrier.identity)) add('debate_carrier_invalid', `the counterpart ${carrier.identity} is the host's own model: not an independent challenger`);
-  if (!carrier.degraded && (carrier.agent !== PAIRED[host.agent] || base.diversity === 'same_provider')) {
-    add('debate_carrier_invalid', `a ${host.agent} host pairs with ${PAIRED[host.agent] ?? 'its configured counterpart'}; any substitute (Fable or a same-provider session) is carrier.degraded: true`);
+  if (!carrier.degraded && (carrier.agent !== canonicalProvider(carrier.identity) || base.diversity === 'same_provider')) {
+    add('debate_carrier_invalid', `a same-provider challenger or substitute carrier requires carrier.degraded: true`);
   }
   if (D && D.carrier_degraded !== carrier.degraded) add('debate_carrier_invalid', `the ${DISPO_TOKEN} line disagrees with the attestation carrier.degraded`);
   if (att.carrier.degraded && !(D?.carrier_degraded === true && D.degradation_ack === DEGRADED_ACK)) add('debate_degradation_unacknowledged', `a degraded carrier needs the frozen acknowledgement in the ${DISPO_TOKEN} line`);
@@ -1348,7 +1346,7 @@ export async function planRoute({ routes, role, host, repo, outDir, relays, excl
     const d = ['dispatch', 'fresh_result'].map((k) => res.codex_route[k]).find((c) => c.result !== 'pass'); // a dispatch alone is no answer
     if (d) { tried.push({ route: id, outcome: 'unavailable', why: `${d.class ?? d.result}: ${d.detail ?? ''}`.trim() }); continue; }
     return { ok: true, role, route: { provider: r.provider, model: r.model }, kind: `${r.provider}_relay`,
-      degraded: role === 'plan_challenger' && r.provider !== PAIRED[hostProvider], codex_route: res.codex_route, tried };
+      degraded: role === 'plan_challenger' && r.provider === hostProvider, codex_route: res.codex_route, tried };
   }
   return { ok: false, role, code: 'no_eligible_route', tried: list.length ? tried : [{ route: null, outcome: 'ineligible', why: `no configured ${role} route` }] };
 }

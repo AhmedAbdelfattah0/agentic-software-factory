@@ -10,6 +10,11 @@ excluded from tiering; they run at constant effort.
 
 ## Native Plan Mode is the mechanical boundary
 
+For all hosts, references to `ExitPlanMode` outside the Claude procedure mean
+the host's native owner approval of the complete plan on a qualified surface.
+Require the same visibility, rendering safety and explicit approval guarantees on
+a different client. A mode transition alone grants no authority.
+
 Select the mode mechanism by host; missing Claude tools do not mean Codex lacks
 Plan Mode.
 
@@ -56,7 +61,7 @@ is not unavailable. The PLAN phase name, a read-only promise, and a model debate
 are not replacements for the host permission mode: Plan Mode mechanically
 restricts Claude to read-only exploration.
 
-Research subagents (Plan, Explore, Opus planning or architecture agents) work
+Research subagents (Plan, Explore, routed planning or architecture agents) work
 *inside* the orchestrator's Plan Mode: brief them read-only, tell them never to
 call `EnterPlanMode` or `ExitPlanMode`, and take back their findings. They never
 replace Plan Mode and never present the plan. The orchestrator writes the
@@ -239,6 +244,8 @@ hashes: those go in the Appendix.>
 the same, what the change affects (features, APIs, data, security boundaries,
 deployment, performance) and how the approach follows from section 2.>
 
+Include applicable project requirements, explicit owner decisions and mandatory engineering constraints here or by stable project reference so independent reviewers can read them in the worktree.
+
 Acceptance criteria:
 - <a checkable statement of what must be true when this is done>
 
@@ -380,7 +387,7 @@ disposition row is pending and blocks START.
 | attack inventory + design | <trust boundaries, or not triggered> | inventory may fan out; live attacks stay serial per shared environment, while already-isolated environments may overlap |
 | rule coverage | <frontend/backend/shared families and stack references selected> | one primary workflow; material full-stack coverage partitions by ownership and joins at the contract seam |
 | builder, primary reviewer, second opinion, orchestrator | name the model for each side by side; the three review roles must differ (builder != primary reviewer != second opinion), checked at plan time, because the review gate refuses a reviewer equal to a builder (`reviewer_is_builder`). The orchestrator's model must also differ from the primary and second-opinion reviewers; orchestrator edits are not recorded as builders, so this is an instruction | state the routing here and in the unified plan header |
-| second opinion (mandatory) | every ticket | Codex in a fresh session when available and within quota, else a fresh Fable session (same-provider independent review); CodeRabbit optional extra coverage; concurrent with the primary workflow when resources allow |
+| second opinion | every ticket owed two reviews | use the Model Router's independent route in a fresh session. CodeRabbit optional extra coverage; concurrent with the primary workflow when resources allow |
 
 **Ship threshold:** <which residual findings (found by the confirmation, or outside the Design Contract) ship with a recorded follow-up tracker item instead of another round. Default: display-only stale-state, cosmetic or test-hygiene issues of medium severity or lower, with server data correct, ship with a follow-up; anything touching data integrity, security, tenancy or money blocks. In-scope findings found while the repair batch is unspent are fixed. Reconciliation applies this without asking the human.>
 

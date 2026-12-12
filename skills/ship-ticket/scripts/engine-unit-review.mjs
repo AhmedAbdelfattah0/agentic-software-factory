@@ -2,7 +2,7 @@
  * Per-unit independent review of the durable run engine (AIS-HARNESS-3 Wave 2b-ii), opt-in through
  * the bound DAG's `config.unitReview: true` (it needs units). Without it `S.unit_reviews` never
  * exists and nothing here runs. The engine never dispatches a reviewer: the orchestrator relays the
- * unit review (Opus primary, plus the opposite-model second opinion when the unit is risky) and
+ * unit review (router-selected primary, plus an independent second opinion when the unit is risky) and
  * `run-engine.mjs gate unit-review` validates and records it under the engine lock.
  *
  * A unit review artifact is gate.mjs's review contract with `candidate_id` = the unit's evidence id
@@ -73,9 +73,9 @@ export function reviewStates(S, states) {
     const stale = { ...base, state: 'stale' };
     if (last.outcome === 'PASS') { out[u] = last.candidate_id === now ? { ...base, state: 'pass' } : stale; continue; }
     const terminal = { ...base, state: 'fail', terminal: true };
-    if (last.kind === 'confirmation' || !last.repair_opened) { out[u] = terminal; continue; }
-    const rec = chain.find(r => r.kind === 'repair' && r.review_execution === last.review_execution);
-    const queued = S.repairs.find(r => r.id === `repair-${last.review_execution}`);
+    if (!last.repair_opened) { out[u] = terminal; continue; }
+    const rec = chain.at(-1)?.kind === 'repair' ? chain.at(-1) : null;
+    const queued = S.repairs.findLast(r => r.kind === 'unit-review' && r.review_execution === last.review_execution);
     if (!rec) {
       if (queued?.state === 'cancelled') out[u] = stale;
       else if (queued?.state === 'failed' || queued?.state === 'done') out[u] = terminal; // done without a record: no repaired candidate
@@ -120,8 +120,7 @@ const modelOf = (id) => String(id).split(':').slice(1).join(':') || null;
 /**
  * A risky unit's second opinion must come from a different provider than its primary (cross-model;
  * a CodeRabbit fallback is recorded as provider `coderabbit`, and only it may use route
- * `coderabbit`). Which model holds which role (Opus primary, Codex second) is the orchestrator's
- * duty under the owner rule; the engine records provider and model and enforces only this.
+ * `coderabbit`). The Model Router selects the models for both roles; the engine records provider and model and enforces only this.
  */
 function crossModel(p, so, risky) {
   if (!risky || !so) return null;
@@ -147,7 +146,7 @@ export const unitExecution = (S, rx) => unitReviewOn(S) && Object.values(S.unit_
 export const fixId = (key) => `fix-${createHash('sha256').update(key).digest('hex').slice(0, 16)}`;
 /** ASTF-137: the carried-out RCA remedy, or (ASTF-216) the done corrective work of the factory deviation `fixId`, that answers unit `u`'s terminal review `rx` and has not released it yet (the one release, no RETRY). */
 export const unitRemedy = (S, u, rx) => [...rcaRepairs(S), ...S.repairs.filter(r => r.deviation === fixId(`unit:${u}:${rx}`))].find(r => r.state === 'done' && (!r.consumed || r.consumed === 'pre-review')
-  && (r.kind === 'deviation' || (r.rca?.record_ids ?? []).some(id => id === `${rx}:original` || id === `${rx}:confirmation`))
+  && (r.kind === 'deviation' || (r.rca?.record_ids ?? []).some(id => id === `${rx}:original` || id === `${rx}:confirmation` || id.startsWith(`${rx}:confirmation-`)))
   && !(S.unit_reviews?.[u]?.chain ?? []).some(c => c.rca_repair === r.id));
 
 /**
@@ -178,6 +177,7 @@ export function unitReviewGate(E, input, candidate) {
   const R = S.unit_reviews[u], rv = reviewStates(S, states)[u];
   const { approved_plan_digest: _a, dag_digest: _d, base_commit: _b, unit: _u, ...review } = input;
   // ASTF-136: a unit's third occurrence of a finding opens no repair either; its RCA is the same succession generation
+  policy.confirmationRepairs = !S.freeze;
   policy.rcaFirst = { records: reviewRecordsOf(S), generations: answeredGenerations(S) };
   // ASTF-137: the review that RELEASES a terminal unit by its carried-out RCA remedy is judged for that remedy (the independent reviewer's verdict, as for a generation)
   const pre = rv.terminal && input.kind === 'original' ? unitRemedy(S, u, rv.review_execution) : null;
@@ -190,7 +190,7 @@ export function unitReviewGate(E, input, candidate) {
     if (cross) return cross;
     Object.assign(bind, roles(input.primary, input.second_opinion ?? null));
   }
-  return input.kind === 'confirmation' ? confirmation(E, input, u, rv, v, bind) : original(E, input, u, rv, v, bind, candidate);
+  return input.kind === 'confirmation' ? confirmation(E, input, u, rv, v, bind, candidate) : original(E, input, u, rv, v, bind, candidate);
 }
 
 function original(E, input, u, rv, v, bind, candidate) {
@@ -252,19 +252,11 @@ function original(E, input, u, rv, v, bind, candidate) {
   } else if (rereview) spendCeiling(S, u, 'unit_rereview', retry ? { cause: 'retry', predecessor: retry.predecessor, authorized_by: retry.authorized_by }
     : { cause: 'stale', predecessor: rv.review_execution, from_evidence: rv.reviewed_evidence, to_evidence: bind.evidence_id,
       invalidations: (S.unit_checks[u].causes ?? []).filter(c => c.evidence === rv.reviewed_evidence).map(c => c.cause) });
-  const ev = S.unit_checks[u].evidence;
   const record = { ...v.record, ...bind, second_opinion_identity: input.second_opinion?.reviewer_identity ?? null,
-    repair_opened: opensNow, seq: S.seq,
-    ...(opensNow ? { binding: structuredClone(ev.binding), trees: dirTrees(E.ctx.repoRoot, ev.binding.fps) } : {}) };
+    repair_opened: opensNow, seq: S.seq };
   R.chain.push(record);
   note(S, 'UNIT_REVIEWED', { unit: u, review_execution: rx, kind: 'original', outcome: record.outcome, evidence: bind.evidence_id });
-  if (opensNow) {
-    spendCeiling(S, u, 'unit_repair', { cause: 'fail', review_execution: rx, findings: [...v.record.fix_findings] },
-      { hold: { review_execution: rx, slots: ['recheck', 'confirmation'] } });
-    S.repairs.push({ id: `repair-${rx}`, kind: 'unit-review', unit: u, review_execution: rx, writes: [...write_set], promptFile: brief,
-      state: 'pending', old_candidate: candidate, evidence_id: bind.evidence_id });
-    note(S, 'UNIT_REPAIR_ENQUEUED', { unit: u, review_execution: rx });
-  }
+  if (opensNow) return enqueue(E, record, write_set, brief, candidate);
   if (record.outcome === 'FAIL' && !opensNow) {
     return { ok: true, code: 'unit_review_terminal', judgment_point: true, record, reasons: [v.record.overflow ? 'overflow FAIL: no repair opens'
       : S.freeze ? 'a unit FAIL after the REVIEW freeze opens no repair'
@@ -273,10 +265,31 @@ function original(E, input, u, rv, v, bind, candidate) {
       : v.rca_required ? `finding ${v.rca_required.join(', ')} failed review a third time: no repair opens, the RCA and a changed approach (a succession generation) come first`
       : 'FAIL with no finding to fix: no repair opens', v.rca_required ? 'then an owner or factory RETRY linked to this execution' : 'continuing needs a RETRY linked to this execution (owner or factory), or a factory corrective deviation that releases the unit'] };
   }
-  return { ok: true, code: 'unit_review_accepted', judgment_point: false, reasons: [], record, ...(opensNow ? { repair: { id: `repair-${rx}`, write_set: [...write_set] } } : {}) };
+  return { ok: true, code: 'unit_review_accepted', judgment_point: false, reasons: [], record };
 }
 
-function confirmation(E, input, u, rv, v, bind) {
+// Every repair binds the evidence of the FAIL that opened it, including a failed targeted confirmation.
+function enqueue(E, record, write_set, brief, candidate) {
+  const { S } = E, { unit: u, review_execution: rx, evidence_id } = record;
+  const ev = S.unit_checks[u].evidence;
+  record.binding = structuredClone(ev.binding);
+  record.trees = dirTrees(E.ctx.repoRoot, ev.binding.fps);
+  const original = S.unit_reviews[u].chain.find(r => r.kind === 'original' && r.review_execution === rx);
+  const id = nextRepairId(S, rx);
+  spendCeiling(S, u, 'unit_repair', { cause: 'fail', review_execution: rx, findings: [...original.fix_findings] },
+    { hold: { review_execution: rx, slots: ['recheck', 'confirmation'] } });
+  S.repairs.push({ id, kind: 'unit-review', unit: u, review_execution: rx, writes: [...write_set], promptFile: brief,
+    state: 'pending', old_candidate: candidate, evidence_id });
+  note(S, 'UNIT_REPAIR_ENQUEUED', { unit: u, review_execution: rx });
+  return { ok: true, code: 'unit_review_accepted', judgment_point: false, reasons: [], record, repair: { id, write_set: [...write_set] } };
+}
+
+export function nextRepairId(S, rx) {
+  const n = S.repairs.filter(r => r.review_execution === rx).length;
+  return n ? `repair-${rx}-${n + 1}` : `repair-${rx}`;
+}
+
+function confirmation(E, input, u, rv, v, bind, candidate) {
   const { S } = E, R = S.unit_reviews[u], rx = input.review_execution;
   if (rv.state !== 'fail' || rv.terminal || rv.awaiting !== 'confirmation' || rv.review_execution !== rx) {
     return no('unit_review_open', [`unit ${u} has no repaired review ${rx} awaiting confirmation (review state ${rv.state}`
@@ -287,12 +300,15 @@ function confirmation(E, input, u, rv, v, bind) {
   // went stale ends that cycle even when the bytes are restored later; the unit then needs a fresh original review.
   if (!confirmationHeld(S, u, rx)) return no('unit_review_open', [`unit ${u} review ${rx}: its repair cycle ended (its evidence went stale since the FAIL); `
     + 'record a fresh original unit review']);
+  const brief = input.repair_prompt_file;
+  if (v.repair && !(nonEmpty(brief) && isAbsolute(brief) && existsSync(brief) && statSync(brief).isFile())) return no('repair_prompt_missing', ['a failed unit confirmation opening a repair needs the absolute path of its brief']);
   spendCeiling(S, u, 'unit_confirmation', { cause: 'repair', review_execution: rx }, { slot: 'confirmation' });
   const record = { ...v.record, ...bind, seq: S.seq };
   R.chain.push(record);
   note(S, 'UNIT_REVIEWED', { unit: u, review_execution: rx, kind: 'confirmation', outcome: record.outcome, evidence: bind.evidence_id });
+  if (v.repair) return enqueue(E, record, v.repair.write_set, brief, candidate);
   if (record.outcome === 'FAIL') {
-    return { ok: true, code: 'unit_review_terminal', judgment_point: true, record, reasons: ['a failed targeted confirmation is terminal for this unit: a RETRY (owner or factory), or a factory corrective deviation that releases the unit, continues'] };
+    return { ok: true, code: 'unit_review_terminal', judgment_point: true, record, reasons: v.reasons.length ? v.reasons : ['a failed targeted confirmation is terminal for this unit: a RETRY (owner or factory), or a factory corrective deviation that releases the unit, continues'] };
   }
   return { ok: true, code: 'unit_review_accepted', judgment_point: false, reasons: [], record };
 }
@@ -385,7 +401,7 @@ export function reconcileReviews(E) {
     if (states[u].state !== 'verified') continue;
     const ev = S.unit_checks[u].evidence;
     for (const rec of R.chain) if (rec.kind === 'repair' && rec.new_candidate === null && !rec.unbound) {
-      const fail = R.chain.find(r => r.kind === 'original' && r.review_execution === rec.review_execution);
+      const fail = R.chain.slice(0, R.chain.indexOf(rec)).findLast(r => r.repair_opened && r.review_execution === rec.review_execution);
       const why = unbound(E.ctx.repoRoot, fail, rec, ev);
       if (why) { rec.unbound = { evidence: ev.id, reason: why }; note(S, 'UNIT_REPAIR_UNBOUND', { unit: u, review_execution: rec.review_execution, evidence: ev.id, reason: why }); }
       else { rec.new_candidate = ev.id; note(S, 'UNIT_REPAIR_BOUND', { unit: u, review_execution: rec.review_execution, evidence: rec.new_candidate }); }

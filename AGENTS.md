@@ -43,7 +43,12 @@ section as its own runtime behavior.
   Jira defines the assigned implementation scope. Existing code, tests and docs are
   evidence of current behavior, not requirements.
 - Read the relevant BRD sections before planning, implementing, reviewing and
-  disposing of findings. Give reviewers the same sections.
+  disposing of findings. Give each independent reviewer those sections, the applicable later
+  owner decisions, Jira acceptance criteria and engineering constraints. Distinguish
+  demonstrated defects (including technical failures the BRD need not spell out)
+  from optional suggestions and proposed scope changes. Reviewers assess correctness
+  without redefining the objective. Engineers evaluate the evidence before acting
+  and may choose a simpler remedy while retaining independent confirmation.
 - Correct legacy behavior that contradicts the BRD. If the BRD and a source genuinely
   conflict, report the exact gap; do not guess.
 

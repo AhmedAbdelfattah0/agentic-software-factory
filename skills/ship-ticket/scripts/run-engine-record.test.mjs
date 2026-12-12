@@ -188,7 +188,7 @@ async function unitRun(t, mode, soConfirm = 'PASS') {
   await pinnedDrive(fx);
   const { id: repaired, ...b } = bound(fx, 'api');
   const c = confirmReview('urx-1', repaired);
-  const apiConfirmation = fx.gate('unit-review', { ...b, ...c, second_opinion: { route: 'codex', reviewer_identity: 'codex:gpt',
+  const apiConfirmation = fx.gate('unit-review', { ...b, ...c, repair_prompt_file: fx.prompt('fix'), second_opinion: { route: 'codex', reviewer_identity: 'codex:gpt',
     candidate_id: repaired, checked_findings: ['F1'], outcome: soConfirm, evidence: 'F1 checked' } });
   const s = fx.readState(), norm = normalizer(fx.root);
   return { fx, cliOriginal, apiOriginal, apiConfirmation, chains: { api: norm(s.unit_reviews.api.chain), cli: norm(s.unit_reviews.cli.chain) } };
@@ -487,11 +487,12 @@ test('[R3] engine: a final and a unit confirmation with primary PASS and second-
   assert.equal(f.shipReady.out.code, 'review_not_accepted');
 
   const u = await unitRun(t, true, 'FAIL');
-  assert.equal(u.apiConfirmation.status, 2, 'a failed unit confirmation is terminal');
-  assert.equal(u.apiConfirmation.out.code, 'unit_review_terminal');
+  ok(u.apiConfirmation);
+  assert.equal(u.apiConfirmation.out.code, 'unit_review_accepted');
   const uc = u.chains.api[2];
   assert.deepEqual([uc.kind, uc.outcome, uc.primary_outcome, uc.second_opinion_outcome], ['confirmation', 'FAIL', 'PASS', 'FAIL']);
-  assert.equal(J(without(uc, ['primary_outcome'])), J({ ...BASE_UNIT_CHAINS.api[2], outcome: 'FAIL', second_opinion_outcome: 'FAIL' }));
+  assert.deepEqual(without(uc, ['primary_outcome', 'binding', 'trees']), { ...BASE_UNIT_CHAINS.api[2], outcome: 'FAIL', second_opinion_outcome: 'FAIL', repair_opened: true });
+  assert.deepEqual(u.fx.readState().unit_reviews.api.chain.at(-1).binding, u.fx.readState().unit_checks.api.evidence.binding, 'bind the next repair to this evidence');
 });
 
 // =====================================================================================

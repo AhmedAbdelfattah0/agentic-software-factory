@@ -49,7 +49,7 @@ For a delta or a timeout recovery, use that exact `--session <threadId>` and
 repeat directory, read-only and effort flags. One resume is allowed per timeout;
 a timeout alone is never a debate limit. Without a usable session, start a fresh
 session carrying the delta and the ledger (the stopping ladder in cross-model
-policy), or follow the Fable fallback, rather than restarting the repository read.
+policy), or use the next eligible route, rather than restarting the repository read.
 
 ### PLAN carrier probe
 
@@ -66,7 +66,7 @@ node <SHIP_TICKET_SKILL>/scripts/brief.mjs debate-probe --carrier codex \
   --repo "<target-repo>" --out-dir "<session scratch>/plan-probe"
 ```
 
-On a Codex host, probe the Claude relay instead: `--carrier claude --relay
+For a selected Claude route, probe the Claude relay instead: `--carrier claude --relay
 "<installed-claude-delegate>/scripts/relay.mjs"`. The probe then runs `claude
 --version` and `claude auth status` with `ANTHROPIC_API_KEY` and
 `ANTHROPIC_AUTH_TOKEN` removed from the child environment, and binds `sessionId` and
@@ -129,9 +129,8 @@ probe still passes (an edit to it makes `coverage` fail). A host permission
 prompt for the relay is the owner's normal approval; never request a broad allow
 rule or a Plan Mode bypass. The only permission you may suggest, as the owner's
 choice, is one exact-command rule for the relay invocation. A failed capability
-is reported with its class and the authorized policy follows: the Fable
-substitute with `carrier.degraded: true` and the frozen acknowledgement, else
-`WAIT_FOR_USER` or an explicit owner exception.
+is reported with its class. Follow the configured planning routes in
+[cross-model.md](cross-model.md), including acknowledgement for a degraded carrier.
 
 ## REVIEW carrier
 
@@ -145,8 +144,8 @@ packet on stdin. Do not use `codex review`: it does not accept the reviewer's li
 For bare binary commands, verify an external cancellation route before launch;
 these commands have no relay timeout flag, and a native timed wait is not a
 cancellation route. Without a cancellation route (a launch precondition, not a
-time rule), treat Codex as unavailable: run the Fable fallback, and `WAIT_FOR_USER` if Fable cannot
-produce a result. The second opinion is never skipped; required primary
+time rule), treat Codex as unavailable: select the next eligible route or wait for
+restored access. The second opinion is never skipped; required primary
 handling is in [review.md](review.md).
 Supply the exact merge-base-to-working-tree retrieval recipe,
 all untracked candidate files, candidate ID, ACs and exclusions. Start fresh,

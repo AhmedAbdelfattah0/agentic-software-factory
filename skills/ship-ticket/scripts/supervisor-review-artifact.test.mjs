@@ -65,3 +65,18 @@ test('D3 the retry after a refusal names every reason and shows what was carried
   assert.doesNotMatch(p, /\{"primary":/, 'never the gate\'s envelope');
   assert.deepEqual(carriedFor('second', carried), { outcome: 'FAIL', findings: [{ id: 'S1' }] }, 'the second opinion sees its own carried artifact');
 });
+
+test('every review leg receives the ticket-specific authority and separates defects from preferences', () => {
+  const t = { ...T, plan: '.specs/plans/approved-K-1.md' };
+  for (const kind of ['original', 'confirmation']) {
+    for (const leg of kind === 'original' ? ['primary', 'second', 'reconcile'] : ['primary', 'second']) {
+      const prompt = reviewPrompt(t, leg, kind, 'rx-1', { candidate_id: C });
+      assert.ok(prompt.includes(t.plan));
+      assert.match(prompt, /approved objective and ticket acceptance criteria/);
+      assert.match(prompt, /owner decisions and engineering constraints/);
+      assert.match(prompt, /mandatory Factory safety and verification/);
+      assert.match(prompt, /optional suggestions or scope expansion/);
+      assert.match(prompt, leg === 'reconcile' ? /Reject unsupported demands with evidence/ : /Assess independently/);
+    }
+  }
+});

@@ -150,7 +150,7 @@ test('ASTF-178 BRD 23.1/24.1: a copy install of the REAL library puts every skil
   for (const phase of ['UNDERSTAND', 'PLAN', 'BUILD', 'PROVE', 'REVIEW', 'SHIP']) assert.match(spine, new RegExp(`\\| \\*\\*${phase}\\*\\* \\|`), `the phase table names ${phase}`);
   const review = read('ship-ticket', 'references', 'review.md');
   assert.match(review, /mandatory second opinion/i, 'the second-opinion requirement is installed');
-  assert.match(review, /Codex in a fresh session first; if/, 'the Codex-else-Fable second-opinion rule is installed');
+  assert.match(review, /Use the Model Router for the primary and any required second opinion/, 'independent review routing is installed');
   const cq = read('code-quality', 'SKILL.md');
   assert.match(cq, /STEP 0 → STEP 0B → the stack's rules → the/, 'code-quality keeps its step order');
   assert.match(cq, /Verification Pass/);

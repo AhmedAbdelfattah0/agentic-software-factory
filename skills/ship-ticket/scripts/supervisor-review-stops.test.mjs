@@ -86,7 +86,7 @@ test('E2 engine: a terminal unit review is released once by the done work of its
   ok(fx.gate('unit-review', { ...b1, ...f }));
   ok(fx.cli('drive'));
   const { id: ev2, ...b2 } = unitBound(fx, 'api');
-  const c = confirmReview('urx-1', ev2); c.primary.outcome = 'FAIL';
+  const c = confirmReview('urx-1', ev2); c.primary.outcome = 'FAIL'; c.primary.failed_findings = ['unrelated'];
   assert.equal(fx.gate('unit-review', { ...b2, ...c }).out.code, 'unit_review_terminal');
   assert.equal(fx.gate('unit-review', review('urx-2')).out.code, 'retry_unauthorized', 'terminal');
   ok(deviate(fx, { id: fixId('unit:api:urx-1'), node: 'a', brief: fx.prompt('fix2') }));

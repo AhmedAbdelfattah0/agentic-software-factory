@@ -194,3 +194,12 @@ test('a route whose isolation cannot be set up is unavailable and the next one i
   assert.equal(r.route.model, 'two');
   assert.match(r.tried[0].why, /setup: no launcher/);
 });
+
+test('planning routes use provider diversity independently of the orchestrator brand', async () => {
+  for (const [host, degraded] of [['other:host', false], ['openai:host', true]]) {
+    const r = await planRoute({ routes: [route('plan_challenger', 'codex', 'challenger')], role: 'plan_challenger',
+      host, repo: '.', outDir: tmpdir(), relays: { codex: 'r' },
+      probe: async () => ({ codex_route: { dispatch: { result: 'pass' }, fresh_result: { result: 'pass' } } }) });
+    assert.equal(r.degraded, degraded);
+  }
+});

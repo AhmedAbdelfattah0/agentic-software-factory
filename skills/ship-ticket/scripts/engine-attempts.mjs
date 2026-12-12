@@ -26,7 +26,9 @@ import { neededPaths, openDeviations, owns, deviationWaits, deviationReady, work
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
 import { recordDeclaration } from './engine-security-decl.mjs'; // ASTF-134
 
-const MAX_RETRIES = 1;
+// ASTF-215: a new infrastructure failure can recover even after an earlier, different one.
+// The same no-write cause goes back to the supervisor for diagnosis instead of spinning in drive.
+const repeatedInfra = (S, a, cause) => S.events.some(e => e.type === 'INFRA_RETRY' && e.node === a.node && e.cause === cause);
 const UNSETTLED = ['intent', 'launched'];
 /** The schema of the completion envelope the engine's own launcher writes (launcher.mjs). */
 const ENVELOPE_SCHEMA = 'ship-ticket-engine-envelope-v1';
@@ -263,10 +265,11 @@ function recordOutcome(E, a, item, env) {
     return;
   }
   if (!env.spawn_error) item.unsuccessful = true; // ASTF-141 (BRD 17.6): the model's attempt failed: any further attempt is routed up
-  if (!changed.length && (item.retries ?? 0) < MAX_RETRIES) {
+  const cause = env.spawn_error ?? 'provider_error';
+  if (!changed.length && !repeatedInfra(S, a, cause)) {
     item.retries = (item.retries ?? 0) + 1; item.state = 'pending'; a.status = 'retried';
     item.reason = `automatic retry after ${env.spawn_error ?? 'provider error'}`;
-    note(S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause: env.spawn_error ?? 'provider_error' });
+    note(S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause });
     return;
   }
   item.state = 'failed';
@@ -670,10 +673,10 @@ async function runAttempt(E, job) {
   } finally { E.live.delete(id); }
 }
 
-/** The launcher itself failed to start (no pid recorded, nothing ran): retired, retried once, then failed. */
+/** The launcher itself failed to start (no pid recorded, nothing ran): retired before the same progress check as a provider failure. */
 async function settleSpawnFailure(E, a, item) {
   if (!(await retire(E.S, a, E.alive, 'spawn_failed', { owned: true }))) { unquiet(E.S, a, item); await E.commit(); return; }
-  if ((item.retries ?? 0) < MAX_RETRIES) {
+  if (!repeatedInfra(E.S, a, 'launcher_spawn_failed')) {
     item.retries = (item.retries ?? 0) + 1; item.state = 'pending';
     note(E.S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause: 'launcher_spawn_failed' });
   } else { item.state = 'failed'; item.reason = 'launcher spawn failed'; }

@@ -18,7 +18,7 @@ test('the two-cycle limit section exists and replaces the tripwire heading', () 
 
 test('a cycle is counted per implementation revision, not per reviewer', () => {
   assert.ok(section.includes('per implementation revision (head), not per reviewer'));
-  assert.ok(section.includes('Opus and Codex on the same head are one cycle'));
+  assert.ok(section.includes('Both reviewers on the same head are one cycle'));
 });
 
 test('cycle 1 yields ONE consolidated repair plan; cycle 2 is an independent review of the repair', () => {

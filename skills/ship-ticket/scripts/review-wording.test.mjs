@@ -113,7 +113,7 @@ test('no ship-ticket instruction names or depends on a retired code-quality spec
   assert.ok(load(join(dir, 'references/prove.md')).includes('`code-quality`\nor the applicable stack reference not installed'));
 });
 
-// RC-1 reviewer policy: Codex, else a fresh Fable session; CodeRabbit is optional. The final gate only
+// Example of a same-provider independent review. The final gate only
 // requires the two reviewers to differ by provider:model, so an Opus primary and a Fable second pass.
 test('gate accepts a Fable second opinion beside the Opus primary and refuses the same model twice', () => {
   const opus = { reviewer_identity: 'claude:opus-5-5', coverage_partitions: [{ identity: 'claude:opus-5-5', owned: ['src/'], outcome: 'PASS' }] };
@@ -123,21 +123,23 @@ test('gate accepts a Fable second opinion beside the Opus primary and refuses th
   assert.equal(gateReview(twin).code, 'reviewers_not_distinct');
 });
 
-test('the second-opinion policy names Codex then Fable and never requires CodeRabbit', () => {
+test('the second-opinion policy follows the router and never requires CodeRabbit', () => {
   const flat = (text) => text.replace(/\s+/g, ' ');
   const x = flat(ref('cross-model.md'));
-  assert.ok(x.includes('Record the model id the carrier reports (`claude:fable-<version>`), or `claude:fable` when it reports none.'));
-  assert.ok(x.includes('if any builder ran on Fable, Fable cannot be the second opinion'));
+  assert.ok(x.includes("Model Router's ordered `second_opinion` routes"));
+  assert.ok(x.includes("Exclude every builder and the primary, including aliases of the same model."));
+  assert.ok(x.includes('Dispatch the selected model in a fresh session'));
   assert.ok(x.includes('**CodeRabbit is optional extra coverage**'));
-  assert.ok(x.includes('start a new subagent with `model: fable`'), 'the Fable route has dispatch instructions');
   const skill = load(fileURLToPath(new URL('../SKILL.md', import.meta.url)));
   const texts = { 'SKILL.md': skill, ...Object.fromEntries(['review.md', 'cross-model.md', 'understand.md', 'codex-cli.md', 'plan.md', 'units.md'].map((n) => [n, ref(n)])) };
   for (const [name, text] of Object.entries(texts)) {
     assert.doesNotMatch(flat(text), /CodeRabbit (fallback|on the same candidate;)|falls back to CodeRabbit|run the CodeRabbit fallback|CodeRabbit is still a required route/, name);
   }
-  // Risky unit reviews need a cross-provider second opinion (engine-enforced), so unitReview stays off without Codex.
-  assert.ok(flat(ref('units.md')).includes('leave `config.unitReview` off (it is opt-in, never defaulted) whenever Codex is unavailable at PLAN'));
-  assert.ok(flat(skill).includes('`config.unitReview` stays off when Codex is unavailable'));
+  assert.ok(flat(ref('units.md')).includes("second opinion from a provider other than the primary's"));
+  assert.ok(flat(skill).includes('For risky unit reviews preflight provider diversity'));
+  for (const [name, text] of Object.entries(texts)) {
+    assert.doesNotMatch(flat(text), /Codex[,;] else Fable|Opus primary|Fable fallback|start Codex in a fresh session/i, name);
+  }
 });
 
 test('a targeted confirmation accepts a Fable second opinion on the repair beside the Opus primary', () => {

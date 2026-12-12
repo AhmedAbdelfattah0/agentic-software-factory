@@ -6,6 +6,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn as nativeSpawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { fixture, POSIX } from './engine-test-fixture.mjs';
 
@@ -42,6 +43,23 @@ test('ASTF-212: a spawn that returns no pid and no stdin (EMFILE) is an infra re
   assert.ok(calls >= 1);
   const types = fx.readState().events.map(e => e.type);
   assert.ok(types.includes('INFRA_RETRY'), JSON.stringify(types));
+});
+
+test('ASTF-215: launcher recovery does not exhaust recovery from a later provider failure', { skip: !POSIX }, async (t) => {
+  const fx = fixture(t, { commit: true, nodes: [{ id: 'a', writes: ['src/a.txt'] }], behaviour: { a: { exit: 1 } } });
+  const engine = await fx.engine();
+  await engine.init(fx.ctx());
+  let calls = 0;
+  const spawn = (...args) => {
+    if (++calls > 1) return nativeSpawn(...args);
+    const e = new EventEmitter();
+    setImmediate(() => e.emit('error', Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' })));
+    return e;
+  };
+  const out = await engine.drive(fx.ctx({ spawn }));
+  assert.equal(out.nodes.a.state, 'failed', 'the repeated provider error returns for diagnosis');
+  assert.equal(fx.runs('a').length, 2, 'the provider was retried after launcher recovery');
+  assert.deepEqual(fx.readState().events.filter(e => e.type === 'INFRA_RETRY').map(e => e.cause), ['launcher_spawn_failed', 'provider_error']);
 });
 
 test('ASTF-212: a runner spawned after descriptors are used up (no pid, no stdin) hits the launcher-failed-to-spawn error, not a TypeError', async (t) => {
