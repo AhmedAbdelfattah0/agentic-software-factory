@@ -595,6 +595,15 @@ const confirmInput = (over = {}) => ({
   ...over,
 });
 
+test('ASTF-208: confirmation binds reviewed evidence for the repaired candidate', () => {
+  const artifacts = { 'replay-check': 'tmp/replay.log' };
+  const graded_artifacts = { 'replay-check': 'sha256:' + 'a'.repeat(64) };
+  assert.equal(gateReview(confirmInput({ artifacts })).code, 'incomplete_contract');
+  const confirmed = gateReview(confirmInput({ artifacts, graded_artifacts }));
+  assert.equal(confirmed.record.outcome, 'PASS');
+  assert.deepEqual(confirmed.record.graded_artifacts, graded_artifacts);
+});
+
 test('a complete, bound review is accepted and recorded with its route and graded artifact digests', () => {
   const r = gateReview(reviewInput());
   assert.equal(r.ok, true);

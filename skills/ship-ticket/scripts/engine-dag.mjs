@@ -686,7 +686,7 @@ export const PROOF_CLASSIFICATIONS = ['transient_infrastructure', 'flaky_test', 
 export const GATE_FIELDS = {
   red: ['node', 'command', 'specs', 'addendum'],
   reassess: ['classifications', 'surfaces'],
-  review: ['review_execution', 'kind', 'primary', 'second_opinion', 'reconciliation', 'graded_artifacts', 'repair_ownership', 'repair_prompt_file',
+  review: ['review_execution', 'kind', 'artifacts', 'primary', 'second_opinion', 'reconciliation', 'graded_artifacts', 'repair_ownership', 'repair_prompt_file',
     'units_consumed', 'reviewed_merge_base'],
   'ship-ready': ['risk_evidence', 'artifacts', 'exclusions', 'candidate_id', 'proof_diagnosis'],
   rca: ['cause', 'evidence', 'remedy', 'verification', 'paths', 'finding_keys', 'ref'], // ASTF-137: the root-cause analysis and its remedy (engine-rca.mjs)
@@ -734,10 +734,10 @@ export function gateInput(kind, doc) {
     if (!PROOF_CLASSIFICATIONS.includes(d.classification)) bad(`proof_diagnosis.classification must be one of ${PROOF_CLASSIFICATIONS.join(', ')}`);
     for (const k of ['diagnosis', 'remediation']) if (typeof d[k] !== 'string' || !d[k].trim() || d[k].length > 4000) bad(`proof_diagnosis.${k} must be a non-empty string of at most 4000 characters`);
   }
+  if (doc.artifacts !== undefined && !(isObj(doc.artifacts) && Object.values(doc.artifacts).every(v => typeof v === 'string'))) bad('artifacts must map name -> path');
   if (kind === 'ship-ready') {
     if (doc.exclusions !== undefined && !strings(doc.exclusions)) bad('exclusions must be strings');
     if (doc.candidate_id !== undefined && typeof doc.candidate_id !== 'string') bad('candidate_id must be a string');
-    if (doc.artifacts !== undefined && !(isObj(doc.artifacts) && Object.values(doc.artifacts).every(v => typeof v === 'string'))) bad('artifacts must map name -> path');
     if (doc.risk_evidence !== undefined && !(Array.isArray(doc.risk_evidence)
       && doc.risk_evidence.every(e => isObj(e) && typeof e.kind === 'string' && typeof e.path === 'string' && Object.keys(e).length === 2)))
       bad('risk_evidence must be [{ kind, path }] (red_accepted is derived from engine state)');

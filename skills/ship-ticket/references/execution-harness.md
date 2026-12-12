@@ -1476,7 +1476,9 @@ provider facts, not token budgets.
   `rollback-compat-check`; ui → `parity-measurements`. Each needs a path.
   For a supervised ticket put non-spec evidence paths in the wave ticket's `risk_evidence` list
   (for example `[{"kind":"parity-measurements","path":"tmp/ui/measurements.json"}]`).
-  Produce the files before review. The reviewers check adequacy against the candidate. The supervisor
+  Produce the files before review. The reviewers check adequacy against the candidate. On a pass,
+  including confirmation after repairs, the primary returns `graded_artifacts` with a `sha256:<hex>`
+  digest for each listed kind and any required `parity` file. Shipping checks those bytes again. The supervisor
   supplies the named spec paths from the DAG and the UI parity artifact from the Design Contract.
   Kinds ending in `-spec` also need an accepted RED of a named `redSpecs` entry that declares that
   kind (`{ file, name, kind }`) in that file; a RED of another spec or kind in the same file does not count (ASTF-184).
