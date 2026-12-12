@@ -453,8 +453,8 @@ async function rearmStep(J, ctx, t, S) {
   return parked.length ? { parked: 'node_failed_no_progress', reason: `two consecutive retries reported a failure already seen, so no further retry is made: ${parked.join('; ')}. Resolve that blocker, then run again.` } : null;
 }
 
-const repairRole = 'You own the implementation repair and its focused tests. Keep supplied regression tests unchanged in the worktree. The Factory handles staging, commits, host-only proof (including Docker), independent review and protected documents. Do not perform those roles or request write access to .specs/ or .spec/. Report outstanding host checks separately, never as passed. Report any actual unresolved implementation or test failure as a blocker.';
-const protectedRequest = ask => ask?.replaces && ask.cause === 'needs_outside_ownership' && ask.paths.length && ask.paths.every(planArtifactPath);
+const repairRole = 'You own the implementation repair and its focused tests. Preserve supplied regression test names, setup, assertions and behavior. Only nonsemantic lint or formatting corrections such as an explanatory comment inside an intentionally empty function are permitted. Both the original recorded probe and the committed test must pass. The Factory handles staging, commits, host-only proof (including Docker), independent review and protected documents. Do not perform those roles or request write access to .specs/ or .spec/. Report outstanding host checks separately, never as passed. Report any actual unresolved implementation or test failure as a blocker.';
+const protectedRequest = ask => ask?.replaces && ask.cause === 'needs_outside_ownership' && ask.paths.some(planArtifactPath);
 
 export function restoredRepair(S, root, ask) {
   if (!ask.replaces || ask.cause !== 'repair_outside_findings' || !ask.paths.length || !ask.paths.every(planArtifactPath)) return false;
@@ -470,17 +470,20 @@ export function restoredRepair(S, root, ask) {
  * idempotent by its id, so an interrupted one is simply made again; a refusal Blocks this ticket alone.
  */
 async function deviateStep(J, ctx, t, S, ask) {
-  // A restored plan citation never becomes worker-owned. Replace the failed attempt
-  // under its original scope, retaining its judgment and requiring fresh review.
-  if (protectedRequest(ask) || restoredRepair(S, t.worktree, ask)) {
+  // Requested plan citations belong to the host. Actual unauthorized edits
+  // still require exact restoration. Preserve reservations for technical paths.
+  const requested = protectedRequest(ask);
+  if (requested) ask = { ...ask, paths: ask.paths.filter(p => !planArtifactPath(p)) };
+  let replacement;
+  if (ask.replaces) {
     const previous = inputBytes(t, ask.brief);
     const prior = S.repairs.find(r => r.id === ask.replaces);
     if (!previous || (prior?.brief_digest && sha(previous) !== prior.brief_digest)) return { parked: 'repair_brief_unreadable' };
-    if (protectedRequest(ask) && prior?.deviation?.startsWith('host-evidence-'))
+    if (requested && !ask.paths.length && prior?.deviation?.startsWith('host-evidence-'))
       return { parked: 'deviation_no_progress', reason: prior.reason };
-    const requested = protectedRequest(ask);
-    const text = `${previous}\nKeep valid changes and verify the repair in place. ${repairRole} See tmp/${t.key}/ for available host observations.\n${REPORT_LINES.join('\n')}\n`;
-    return factoryDeviation(J, ctx, t, S, (requested ? 'host-evidence-' : 'restore-') + ask.replaces, ask.node, text, 'Verify the in-scope repair without granting protected artifact ownership', ask.replaces);
+    replacement = `${previous}\nThese worker responsibilities supersede earlier staging and formatting instructions. Keep valid changes and verify the repair in place. ${repairRole} See tmp/${t.key}/ for available host observations.\n${REPORT_LINES.join('\n')}\n`;
+    if (!ask.paths.length || restoredRepair(S, t.worktree, ask))
+      return factoryDeviation(J, ctx, t, S, (requested ? 'host-evidence-' : 'restore-') + ask.replaces, ask.node, replacement, 'Verify the in-scope repair without granting protected artifact ownership', ask.replaces);
   }
   // Codex 4: the builder asks again for paths it already owns (a recorded deviation did not help): no deviation can, so this ticket parks
   // (ASTF-215: recomputed every tick from the engine's request, so a changed request resumes it)
@@ -499,8 +502,10 @@ async function deviateStep(J, ctx, t, S, ask) {
   const held = ctx.reservedBy?.(t.key, ask.paths); // reservation first: nothing is recorded while another ticket holds a requested path
   if (held) return { parked: 'held_reservation', by: held, paths: ask.paths };
   if (!o && last) { const w = providerWait(ctx, k, last.result.at, 'deviate'); if (w) return w; } // ASTF-147 pacing of a transient refusal
+  const brief = replacement && join(ctx.deps.runDir(t), id + '.brief.md');
+  if (brief) writeFileSync(brief, replacement, { mode: 0o600 });
   if (!o) await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: 'deviate', gen: k ? `${id}.r${k}` : id });
-  const input = { id, objective: S.plan_digest, authorized_by: 'factory:supervisor', node: ask.node, paths: ask.paths, ...(ask.replaces ? { replaces: [ask.replaces], brief: ask.brief } : {}),
+  const input = { id, objective: S.plan_digest, authorized_by: 'factory:supervisor', node: ask.node, paths: ask.paths, ...(ask.replaces ? { replaces: [ask.replaces], brief } : {}),
     reason: `node ${ask.node} needs ${ask.paths.join(', ')} to reach the approved objective (${ask.cause}); the combined candidate is reviewed with this deviation's row` };
   try {
     const r = await ctx.deps.deviate(t, input, { wave: ctx.manifest?.wave_id });
@@ -2481,7 +2486,7 @@ function repairBrief(t, rx, findings, probes = [], node = `repair-${rx}`) {
     repairRole,
     ...findings.map((f) => `- ${f.source} ${f.id}: ${JSON.stringify(f)}`),
     // ASTF-166: the probes that showed a defect on the reviewed candidate; the repair includes them and makes them pass
-    ...probes.map((p) => `\nWrite this test unchanged as ${p.file} and fix the root cause until it passes (it fails on the reviewed code; never weaken it):\n\n\`\`\`\n${p.source}\n\`\`\``), ''].join('\n');
+    ...probes.map((p) => `\nWrite this test as ${p.file} and fix the root cause until it passes (it fails on the reviewed code; never weaken it):\n\n\`\`\`\n${p.source}\n\`\`\``), ''].join('\n');
 }
 
 /**

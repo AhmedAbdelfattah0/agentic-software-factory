@@ -1952,9 +1952,9 @@ test('ASTF-208 protected citations must be restored exactly before a replacement
   assert.ok(status().includes('post_freeze_drift'));
 });
 
-test('ASTF-208 repair requesting a protected evidence update keeps the worker scope and independent review', { skip: WIN_SKIP }, async t => {
+for (const extra of [[], ['src/extra.txt']]) test('ASTF-208 repair requesting a protected evidence update keeps the worker scope and independent review ' + extra.length, { skip: WIN_SKIP }, async t => {
   const fx = fixture(t, { commit: true, nodes: [{ id: 'a', writes: ['src/a.txt'] }],
-    behaviour: { a: { write: { 'src/a.txt': 'first' } }, fix: { report: { needs_outside_ownership: ['.specs/design-parity/T-1.md'] } } } });
+    behaviour: { a: { write: { 'src/a.txt': 'first' } }, fix: { report: { needs_outside_ownership: ['.specs/design-parity/T-1.md', ...extra] } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
   ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
@@ -1963,7 +1963,7 @@ test('ASTF-208 repair requesting a protected evidence update keeps the worker sc
   assert.deepEqual(journal.blocked, {});
   const S = fx.readState();
   assert.equal(S.repairs[0].state, 'replaced');
-  assert.deepEqual(S.repairs[1].writes, ['src/a.txt']);
+  assert.deepEqual([...S.repairs[1].writes].sort(), ['src/a.txt', ...extra]);
   assert.equal(S.repairs[1].state, 'pending');
   assert.match(readFileSync(S.repairs[1].promptFile, 'utf8'), /independent review/);
   assert.equal(S.review_chain.at(-1).outcome, 'FAIL');
