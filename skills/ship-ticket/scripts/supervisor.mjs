@@ -410,14 +410,18 @@ async function rearmStep(J, ctx, t, S) {
     const n = S.nodes[node], reason = String(n.reason ?? 'terminal failure'), retries = n.retries ?? 0;
     const gen = `${createHash('sha256').update(node).digest('hex').slice(0, 16)}.${retries}`; // bounded: a node id may be long; the record keeps it
     const sid = opId(repo, t.key, REARM_OP, gen), o = J.op(sid);
-    const seen = opsOf(J, t.key).filter((x) => x.kind === 'call' && x.op === REARM_OP && x.node === node && x.op_id !== sid).sort((a, b) => a.retries - b.retries).map((x) => x.sig);
-    const reasons = [...seen, sig(reason)];
+    const seen = opsOf(J, t.key).filter((x) => x.kind === 'call' && x.op === REARM_OP && x.node === node && x.op_id !== sid).sort((a, b) => a.retries - b.retries);
+    // A corrected builder brief is new input even when the last worker repeated its blocker.
+    const brief = n.brief_digest || !n.promptFile ? null : inputBytes(t, n.promptFile);
+    const briefHash = brief?.length ? createHash('sha256').update(brief).digest('hex') : null;
+    const corrected = briefHash && !seen.some(x => x.briefHash === briefHash);
+    const reasons = [...seen.map(x => x.sig), sig(reason)];
     let stalled = 0;
     reasons.forEach((r, i) => { stalled = reasons.slice(0, i).includes(r) ? stalled + 1 : 0; });
-    if (!o && stalled >= 2 && !allow) { parked.push(`${node}: ${boundedDiagnosis(reason, t.worktree, 300)}`); continue; }
+    if (!o && stalled >= 2 && !allow && !corrected) { parked.push(`${node}: ${boundedDiagnosis(reason, t.worktree, 300)}`); continue; }
     if (o?.state === 'recorded') { if (o.result?.outcome === 'refused') return { parked: 'rearm_refused', code: o.result.code, reason: `the engine refused the re-arm of ${node}: ${o.result.code}` }; continue; }
     if (!o) {
-      await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: REARM_OP, gen, node, retries, sig: sig(reason), reason: boundedDiagnosis(reason, t.worktree, 300) });
+      await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: REARM_OP, gen, node, retries, sig: sig(reason), briefHash, reason: boundedDiagnosis(reason, t.worktree, 300) });
     }
     try {
       await ctx.deps.mark(t, { node, reason: `supervisor re-arm (ASTF-210) of failed node ${node}: ${boundedDiagnosis(reason, t.worktree, 200)}` }, { wave: ctx.manifest?.wave_id });
@@ -3073,13 +3077,20 @@ function willPin(deps, t) {
   const placement = doc.config.durableRun === false || (deps.env ?? process.env).SHIP_TICKET_PLACEMENT === 'legacy' ? 'legacy' : 'durable'; // run-engine.mjs initPlacement
   try { return defaultRecovery(t.worktree, doc, placement).applied.includes('pinnedBase'); } catch { return false; }
 }
+// Read a bounded regular file without following a swapped symlink or blocking the wave on a pipe.
+function inputBytes(t, file) {
+  let fd;
+  try {
+    fd = openSync(resolve(t.worktree, file), FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK);
+    const st = fstatSync(fd);
+    return st.isFile() && st.size <= OUTPUT_CAP ? readFileSync(fd) : null;
+  } catch { return null; } finally { if (fd !== undefined) closeSync(fd); }
+}
 /** The digest of what init would approve (the plan and the DAG bytes): a corrected plan or DAG is a new init op, never a stale refusal. */
 const initDigest = (t) => {
   const h = createHash('sha256');
   for (const f of [t.plan, t.dag]) {
-    let fd = null; // no symlink, no blocking open, a regular file within the output cap: a swap after inWorktreeFile cannot stall the tick
-    try { fd = openSync(resolve(t.worktree, f), FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK); const st = fstatSync(fd); h.update(st.isFile() && st.size <= OUTPUT_CAP ? readFileSync(fd) : '?'); }
-    catch { h.update('?'); } finally { if (fd !== null) closeSync(fd); }
+    h.update(inputBytes(t, f) ?? '?');
     h.update('\0');
   }
   return h.digest('hex').slice(0, 12);
