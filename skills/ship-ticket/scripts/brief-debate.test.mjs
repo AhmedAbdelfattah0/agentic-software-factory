@@ -449,6 +449,7 @@ test('ASTF-139: debateEvidence (the engine-init entry) is start-check\'s own deb
   assert.deepEqual([legacy.errors, legacy.attested], [[], true], 'legacy START');
   const fresh = ev(narrative({ policy: null }), AFTER);
   assert.deepEqual([codes(fresh), fresh.attested], [['debate_policy_missing'], false], 'a non-light post-cutoff plan with no debate is refused');
+  assert.equal(ev(rec + narrative({ policy: null }), iso(CUT - 60_000)).attested, true, 'pre-policy compatibility also applies to a light narrative');
   const light = ev(rec + narrative({ policy: null }), AFTER);
   assert.deepEqual([light.errors, light.attested], [[], false], 'explicit low + STANDARD owes none and is NOT credited with one');
   const forged = ev(narrative(), AFTER); // debate_policy: 2 with no valid attestation
@@ -1744,6 +1745,7 @@ const OPEN_P1 = () => FIND({ status: 'open', closed_by: undefined, closed_round:
 test('start-check: a frozen SKIPPED exception cannot authorize mandatory debate', (t) => {
   const s2 = skipped(t);
   assert.equal(pre(s2).presentable, false);
+  assert.deepEqual(codes(sc(planText(s2.narr, [s2.line, startLine(s2, { approved_at: iso(CUT - 60_000) })]), retain(t, s2))), ['debate_evidence_missing'], 'a policy-2 skip never inherits legacy credit');
   assert.deepEqual(codes(sc(planText(s2.narr, [s2.line, startLine(s2)]), retain(t, s2))), ['debate_evidence_missing']);
 });
 

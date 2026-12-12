@@ -989,8 +989,10 @@ function debateStartCheck(planText, start, { bundleDir, repo, digest, add }) {
   const policy = debatePolicy(narrativeOf(planText));
   const light = isLightPlan(planText.slice(0, planText.indexOf(RUN_STATE_BEGIN)));
   if (policy.count === 0) {
-    if (light) { const hidden = hiddenMarkup(narrativeOf(planText)); if (hidden) add('debate_narrative_hidden_markup', hidden); return; } // explicit low + STANDARD: no routine planning debate; a recorded debate is still verified below when the plan carries debate_policy
-    if (!debateLegacyApproval(start)) add('debate_policy_missing', `a plan approved from ${DEBATE_POLICY_CUTOFF} on must carry debate_policy: 2; omission is never an implicit legacy fallback`);
+    if (light) {
+      const hidden = hiddenMarkup(narrativeOf(planText));
+      if (hidden) add('debate_narrative_hidden_markup', hidden);
+    } else if (!debateLegacyApproval(start)) add('debate_policy_missing', `a plan approved from ${DEBATE_POLICY_CUTOFF} on must carry debate_policy: 2; omission is never an implicit legacy fallback`);
     return debateLegacyApproval(start);
   }
   if (policy.value !== '2') { put('debate_policy_missing', policy.count > 1 ? 'the plan header holds more than one debate_policy line' : `debate_policy ${policy.value} is unknown (expected 2)`); return; }
