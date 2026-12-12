@@ -599,7 +599,7 @@ export function closure(S, ids) {
   const out = new Set(ids);
   for (let grew = true; grew;) {
     grew = false;
-    for (const [id, n] of Object.entries(S.nodes)) if (!out.has(id) && n.deps.some(d => out.has(d))) { out.add(id); grew = true; }
+    for (const [id, n] of Object.entries(S.nodes)) if (!out.has(id) && n.deps?.some(d => out.has(d))) { out.add(id); grew = true; }
   }
   return [...out].sort();
 }

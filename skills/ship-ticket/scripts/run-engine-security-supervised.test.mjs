@@ -1485,3 +1485,27 @@ test('ASTF-208 failed security check authoring resumes after handover without cr
   S.repairs[0].deviation_request = { paths: ['outside'] };
   assert.equal(securityRequest(S), null);
 });
+
+test('ASTF-208 route misplaced controls through indirect implementation dependencies and restore prior RED first', async () => {
+  const { securityRequest } = await import('./engine-security-decl.mjs');
+  const S = { authority_model: 2, config: { securityPolicy: 2, controlCoverage: [{ node: 'ui' }, { node: 'api' }] },
+    nodes: { ui: { deps: [], writes: ['ui.test'] }, api: { deps: [], writes: ['api.test'] }, mid: { deps: ['api'] }, edge: { deps: ['mid'], writes: ['gateway'] } },
+    security: { pending: { kind: 'add_controls', delta_pairs: ['edge:a:VAPT-WEB-01'], boundary_paths: { 'edge:a': 'gateway' }, seq: 8 },
+      declarations: [{ id: 'd', node: 'ui', seq: 5, surfaces: [{ boundary_id: 'edge:a', path: 'gateway' }],
+        controls: [{ boundary: 'edge:a', control: 'VAPT-WEB-01', specs: [{ file: 'ui.test', name: 'x' }] }] }] },
+    repairs: [], deviations: [], events: [] };
+  const original = securityRequest(S);
+  assert.equal(original.node, 'api');
+  S.deviations.push({ id: original.id, node: 'ui', seq: 4 });
+  S.gates = { red_invalid: { ui: { seq: 6, changed: ['ui.test'], evidence: { seq: 2, spec_digests: { 'ui.test': 'expected' } }, rerun: { code: 'red_helper_dependency' } } } };
+  const restore = securityRequest(S);
+  assert.equal(restore.node, 'ui');
+  assert.match(restore.brief_text, /expected/);
+  delete S.gates.red_invalid.ui;
+  const next = securityRequest(S);
+  assert.notEqual(next.id, original.id);
+  assert.equal(next.node, 'api');
+  assert.equal(next.controls, undefined);
+  S.security.declarations.push({ node: 'api', controls: [{ boundary: 'edge:a', control: 'VAPT-WEB-01', specs: [{ file: 'api.test', name: 'x' }] }] });
+  assert.equal(securityRequest(S).controls[0].node, 'api');
+});

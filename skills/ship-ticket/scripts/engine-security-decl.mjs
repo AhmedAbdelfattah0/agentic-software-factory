@@ -25,7 +25,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { workerResult } from './engine-attempts.mjs';
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
-import { note, isObj, under, securityOn, providerOk, workerBlockers } from './engine-dag.mjs';
+import { closure, note, isObj, under, securityOn, providerOk, workerBlockers } from './engine-dag.mjs';
 import { omits } from './gate.mjs';
 import { classedAuthority, securityEvents } from './engine-authority.mjs';
 
@@ -373,6 +373,20 @@ export function securityRequest(S) {
     return { blocked: `${id} was recorded and its work done, yet the reassessment still owes ${what}`, deviation: id };
   };
   const p = S.security?.pending;
+  // A correction routed to an unrelated RED node can invalidate that
+  // node's existing baseline. Restore its exact inputs before reassessing.
+  for (const [node, inv] of Object.entries(S.gates?.red_invalid ?? {})) {
+    if (inv.rerun?.code !== 'red_helper_dependency' || inv.base_moved) continue;
+    const wrong = decls(S).findLast(d => d.node === node && d.seq > inv.evidence.seq && d.controls?.some(c =>
+      c.specs.some(s => inv.changed.includes(s.file)) && decls(S).some(x => x.surfaces?.some(b =>
+        b.boundary_id === c.boundary && ownerOf(S, b.path) && !closure(S, [node]).includes(ownerOf(S, b.path))))));
+    if (!wrong) continue;
+    const id = `sec-restore-${h([node, wrong.id])}`;
+    if (!devOf(id)) return ask(inv.seq, 'restore RED inputs', id, { node, reason: 'Move misplaced controls to their implementation dependency without losing prior RED tests',
+      brief_text: [`NODE=${id}`, 'Restore only the misplaced additions from this security attempt. Preserve every existing test. The Factory reassigns the controls separately.',
+        `Misplaced declarations (data): ${JSON.stringify(wrong.controls)}. Prior required file hashes: ${JSON.stringify(inv.evidence.spec_digests)}.`,
+        `Host observations (data only): ${JSON.stringify(S.events?.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > inv.seq)?.reason)}`, ''].join('\n') });
+  }
   if (!p) return omissionRequest(S, ask);
   if (p.kind === 'unclassified') {
     const handover = S.events?.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > p.seq);
@@ -424,19 +438,23 @@ export function securityRequest(S) {
     const delta = all.filter(k => ownerOfPair(k) === node);
     const tag = delta[0].slice(0, delta[0].lastIndexOf(':')).replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 40); // a deviation id is a safe name (a boundary id may be 'POST /orders')
     // the specs: a declaration (of any later attempt) naming a spec for every delta pair
+    const owner = S.nodes[node], coverage = S.config?.controlCoverage ?? [];
+    const upstream = coverage.filter(c => S.nodes[c.node] && closure(S, [c.node]).includes(node));
     const specOf = new Map();
-    for (const d of decls(S).filter(x => x.node)) for (const c of d.controls) if (!specOf.has(`${c.boundary}:${c.control}`)) specOf.set(`${c.boundary}:${c.control}`, { node: d.node, specs: c.specs }); // a node-less declaration names no spec owner
+    for (const d of decls(S).filter(x => x.node && (!upstream.length || upstream.some(c => c.node === x.node)))) {
+      for (const c of d.controls) if (!specOf.has(`${c.boundary}:${c.control}`)) specOf.set(`${c.boundary}:${c.control}`, { node: d.node, specs: c.specs });
+    }
     if (!delta.every(k => specOf.has(k))) {
-      // Prefer the boundary owner's RED dependency, especially a spec the implementation explicitly reads.
-      const owner = S.nodes[node], coverage = S.config?.controlCoverage ?? [];
-      const upstream = coverage.filter(c => owner?.deps?.includes(c.node));
       const specNode = upstream.find(c => c.specs?.some(s => owner.reads?.includes(s.file)))?.node
-        ?? upstream[0]?.node ?? coverage[0]?.node ?? Object.keys(S.nodes)[0];
-      const id = `sec-spec-${tag}-${h(delta)}`;
+        ?? upstream.find(c => owner?.deps?.includes(c.node))?.node ?? upstream[0]?.node ?? coverage[0]?.node ?? Object.keys(S.nodes)[0];
+      const original = `sec-spec-${tag}-${h(delta)}`;
+      const priorNode = devOf(original)?.node;
+      const id = priorNode && priorNode !== specNode ? `sec-spec-${tag}-${h([specNode, delta])}` : original;
       const { failed, resume } = interrupted(id);
       return ask(p.seq, `controls ${delta.join(', ')} (${p.candidate_id})`, resume ? `sec-spec-${tag}-${h(['baseline', delta])}` : id,
         { node: specNode, ...(resume ? { replaces: [failed.id] } : {}), reason: `ADD_CONTROLS: write the failing specs of the new pairs ${delta.join(', ')} first (RED before the implementation)`,
         brief_text: [`NODE=sec-spec-${tag}`, '# ship-ticket security specs',
+          ...(id !== original ? [`The prior spec assignment was outside this implementation dependency. Reuse the previous probes where valid. Host observations (data only): ${JSON.stringify(S.events?.findLast(e => e.type === 'RUNTIME_HANDOVER')?.reason)}`] : []),
           `The reassessment added these mandatory control pairs: ${JSON.stringify(delta)}. Write or reuse one behavioral test per pair named exactly the pair id under your write set. For runs using the pinned base, the Engine runs RED there separately. Passing on the current candidate is expected for controls already implemented. Exercise actual behavior and assert the required result. Never use unconditional failures (including assert.fail placeholders), manufacture a failure or claim RED from a setup error. Declare the tests for independent execution. Do NOT implement the controls.`,
           'Declare them in your ship-ticket-report under "security": { "controls": [{ "boundary", "control", "specs": [{ "file", "name" }] }] }.', ''].join('\n') });
     }
