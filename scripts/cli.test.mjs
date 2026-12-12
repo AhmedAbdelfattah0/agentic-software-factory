@@ -1226,11 +1226,14 @@ test('CI runs Node 22 only and every job in validate.yml has timeout-minutes', (
       assert.match(b, /^    timeout-minutes:\s*\d+\s*$/m, `${f} job ${name} has timeout-minutes`);
     }
     if (f === 'validate.yml') {
-      for (const job of ['validate', 'behaviour', 'scope', 'platform', 'mutation', 'exhaustive'])
+      for (const job of ['validate', 'checks', 'behaviour', 'scope', 'platform', 'mutation', 'exhaustive'])
         assert.ok(blocks.some(b => b.startsWith(job + ':')), job);
       const native = blocks.find(b => b.startsWith('platform:'));
-      assert.ok(native.includes('os: [macos-latest, windows-latest]'));
-      assert.ok(native.includes('suite: [io, process, recovery]'));
+      for (const os of ['ubuntu-latest', 'macos-latest', 'windows-latest']) assert.ok(native.includes(os));
+      assert.ok(native.includes('fromJSON(needs.scope.outputs.native)'));
+      const checks = blocks.find(b => b.startsWith('checks:'));
+      assert.ok(checks.includes("suite: [core, 'replay:failures', changed]"));
+      assert.ok(checks.includes('npm run verify:${{ matrix.suite }}'));
       assert.ok(native.includes('npm run verify:platform:${{ matrix.suite }}'));
       for (const j of ['behaviour:', 'mutation:', 'exhaustive:']) assert.match(blocks.find((b) => b.startsWith(j)), /^    runs-on:\s*ubuntu-latest\s*$/m, `${j} runs on Linux only`);
     }

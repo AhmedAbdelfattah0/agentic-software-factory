@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -29,8 +30,31 @@ jobs:
       - name: Replay engineering outputs through the Factory
         run: npm run verify:replay
 
-  # Every ordinary file once, including the focused core and failure cases.
+  # The broad jobs already include every focused case.
+  checks:
+    needs: scope
+    if: needs.scope.outputs.full == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [core, 'replay:failures', changed]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm run verify:${{ matrix.suite }}
+        env:
+          VERIFY_BASE: ${{ github.event.pull_request.base.sha }}
+
+  # Full discovery on main, explicit release runs and trust-boundary changes.
   behaviour:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -48,12 +72,14 @@ jobs:
 
   # Exercise native boundaries separately from the complete Linux run.
   platform:
+    needs: scope
+    if: needs.scope.outputs.native != '[]'
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
-        suite: [io, process, recovery]
+        os: ${{ fromJSON(needs.scope.outputs.full == 'true' && '["macos-latest","windows-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
+        suite: ${{ fromJSON(needs.scope.outputs.native) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -64,33 +90,29 @@ jobs:
           node-version: '22'
       - run: npm run verify:platform:${{ matrix.suite }}
 
-  # Does this change touch what the test-effectiveness checks protect? Push to main always runs them.
+  # Immutable event revisions, including every commit of a push.
   scope:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      mutation: ${{ steps.scope.outputs.mutation }}
+      full: ${{ steps.scope.outputs.full }}
+      native: ${{ steps.scope.outputs.native }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - id: scope
         env:
-          VERIFY_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
-        run: |
-          if [ "$(npm run -s verify:scope)" = "mutation" ] || [ "${{ github.event_name }}" = "push" ]; then echo "mutation=true" >> "$GITHUB_OUTPUT"; else echo "mutation=false" >> "$GITHUB_OUTPUT"; fi
+          VERIFY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: npm run -s verify:scope >> "$GITHUB_OUTPUT"
 
-  # Test-effectiveness checks: each engine guard patched out in a temp copy must fail the property harness or a tagged
-  # test, plus the seeded CLI layer and the in-file mutation runs. One test file at a time (the suites spawn many real
-  # engine and worker processes); the POSIX-only engine suites skip themselves on Windows. Required before merge when a
-  # PR changes engine, gate, security, catalog or workflow code (`npm run verify:scope`); a push to main always runs it
-  # (additional assurance, not a substitute).
+  # Keep the seeded corpus, controls and guard mutations together.
   mutation:
     needs: scope
-    if: needs.scope.outputs.mutation == 'true'
+    if: needs.scope.outputs.full == 'true'
     timeout-minutes: 90
     # Linux only: a mutant patches source text and asks whether a tagged test fails, which does not depend on the OS, and the
-    # POSIX-only suites skip themselves elsewhere. Platform behaviour is covered by the three-OS `behaviour` job.
+    # POSIX-only suites skip themselves elsewhere. Native checks run separately.
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -108,12 +130,10 @@ jobs:
       - name: Test-effectiveness (mutation) checks
         run: npm run verify:mutation:shard${{ matrix.shard }}
 
-  # Exhaustive recovery sweeps (every hit of every crash boundary, the engine state search): the three-OS `behaviour` job
-  # runs a representative of each, this job runs the whole sweep on Linux when the code it protects changes (same trigger as
-  # `mutation`, via `verify:scope`) and on every push to main.
+  # Complete crash and state-search sweeps complement representative PR cases.
   exhaustive:
     needs: scope
-    if: needs.scope.outputs.mutation == 'true'
+    if: needs.scope.outputs.full == 'true'
     timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:

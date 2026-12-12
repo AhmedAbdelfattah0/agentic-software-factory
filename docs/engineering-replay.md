@@ -8,17 +8,25 @@ Use a disposable checkout on Node 22 or newer with Git. The supervised replay us
 
 | Command | Use | Where CI runs it |
 | --- | --- | --- |
-| `npm run verify:core` | Focused START and digest, candidate identity, security gate and CI recovery checks | Inside the full Linux behaviour run |
-| `npm run verify:replay` | Mixed engineering batch from worktree preparation to SHIP_READY including authorization refusal and provider fallback | Linux validate job immediately after skill validation, also in local `npm run verify` |
-| `npm run verify:replay:failures` | Selected planning, recovery, review, project proof, contention and delivery cases | The existing behaviour shards run these files in full. The named subset is for local diagnosis. If a title changes, update the selector and inspect the named TAP results. |
-| `npm run verify` | Full local definition | Linux runs all ordinary tests. Exhaustive and mutation run on scoped PRs and every main push. |
-| `npm run verify:platform` | Native io, process and recovery groups | macOS and Windows on each PR and main push. Run individual groups with the corresponding suffix, e.g. `npm run verify:platform:io`. |
+| `npm run verify:pr` | Ordinary PR checks in sequence on a committed branch with origin/main available | Linux validates then runs replay. Core, failure replay and edited tests run in parallel after scope. |
+| `npm run verify:core` | START, authority, state, DAG, candidate identity, security, durable writes, CI recovery and verification wiring | Ordinary PR or included in full discovery |
+| `npm run verify:replay` | Mixed engineering batch through SHIP_READY with authorization refusal and provider fallback | Linux after validation |
+| `npm run verify:replay:failures` | Planning, recovery, review, project proof, contention and delivery cases | Ordinary PR or included in full discovery. Inspect named results when cases change. |
+| `npm run verify:changed` | Added or edited test files, including any new regression outside the selections | Ordinary PR. The complete replay directory and scope tests run separately. |
+| `npm run verify` | Full regression discovery, replay, exhaustive and mutation | Main, manual dispatch and elevated changes. The full suite replaces the focused subsets. |
+| `npm run verify:platform` | Native install, io, process and recovery groups | Only affected groups. Use suffixes such as `npm run verify:platform:io`. |
 
-### Platform coverage and replacement decisions
+### Selecting evidence
 
-Linux discovers all ordinary tests through the unchanged globs. Native Node shards partition those files. This covers portable policy, risk classification, graph decisions, evidence schemas, review adjudication, authorization and recording playback once. The public batch runs separately during validation. Local core and failure selections are shortcuts, never extra CI passes.
+Use `VERIFY_BASE=<base SHA> npm run -s verify:scope` on a committed candidate. Run the commands above for the returned scope. Git compares the whole branch against the merge base including both sides of renames. The [filters](../scripts/verify-scope.sh) keep authorization, publication, identity, proof and trusted state changes on the full path. A missing comparison base selects everything. The ordinary path uses focused assertions and the real lifecycle instead of repeating the state search or seeded and mutation campaigns. Its five-minute objective is a measurement, never a timeout or permission to ignore failures.
 
-On the two other systems, io covers CLI install/update, Git and worktree paths, file identity, copies, links and durable writes. Process covers shells, shims, sealed runners, host admission, shared services and platform-specific verification channels. Recovery covers real child termination, restart, cleanup, ownership, locks, publication, migration of worktrees and concurrent workers. Mixed suites use named cases including the macOS LaunchAgents check. Keep new OS-dependent tests in these groups. Check named results after renames. Windows skips POSIX process groups and cannot establish Unix quiescence. Use full `npm run verify:behaviour` on affected release hosts for changes spanning these boundaries or a new supported environment. Retain the live checks below for provider or instruction changes.
+The native groups exercise installation and update, filesystem and Git identity, child processes and shells, and recovery respectively. A CLI installer change selects install. A launcher change selects process and recovery. Shared runtime changes can select all runtime groups. Linux joins the native groups on ordinary PRs and already covers them during full discovery. Portable classification and DAG rules alone need no extra OS. Windows skips POSIX process groups and cannot establish Unix quiescence.
+
+Retain passing results for unchanged implementation, dependencies, platform and inputs. Review the selected scope alongside the diff. Run any affected suite the paths do not capture, including a changed native fixture, a new platform boundary or a runner image change. Use Actions → validate-skills → Run workflow for a broad release check or environment change. For a new OS or cross-cutting port, run full `npm run verify:behaviour` on the affected host too. No evidence is inferred from a skipped job.
+
+### Consolidation and cleanup
+
+The public replay stops at SHIP_READY with publication disabled. The original checkout must remain intact. Test teardown removes the sandbox and proves nothing about Factory cleanup. The [delivery cleanup regression](../skills/ship-ticket/scripts/workspace-cleanup.test.mjs) invokes Factory cleanup twice before teardown, observes removal of the linked worktree and local branch, checks the remote head survives and the archive callback runs once. The second call must be a no-op. Both assertions now share one real Git setup. Retain dirty-work, unpushed-work, archive failure and interruption cases. The separate routing regression checks same-drive fallback and builder attribution, which the batch alone cannot establish.
 
 The effectiveness prefix excludes incidental mentions of mutants in ordinary tests. The same seeded runs, tagged mutants and exhaustive searches remain required at their existing scope. Each engine mutation must violate its own property on a directed trace with a passing control. This replaces repeating the entire exploration per guard. Event mutants run relevant assertions first, retry survivors against the full file and reject invalid runs. The complete event control and ordinary corpus remain. No release depends on a mutation percentage.
 
@@ -49,7 +57,7 @@ For changes to instructions, native approval, judgment, authentication or a prov
 
 Record the candidate and runtime revision, provider identities, relevant BRD outcomes, interventions, wall time and reported usage in existing acceptance evidence. Mark missing telemetry unknown. Run only the live checks affected by the change and relevant supported environments before release. Replays consume zero model tokens. Fixture token fields are simulated usage.
 
-ASTF-215 is included in the merged baseline d0e340fe. Apply the verification commits together. Compare all required check names against the new behaviour and platform jobs before adoption. Keep protection in force. No installer, secret or service is needed. If a replay fails, retain the TAP output, baseline and exact command, identify the failed boundary, and send production defects to Session A. Re-run the affected case after correction without repeating unrelated live work.
+ASTF-215 is included in the merged baseline d0e340fe. Apply the verification commits together. Compare required check names against the new checks, behaviour and platform jobs before adoption. Keep protection in force. No installer, secret or service is needed. If a replay fails, retain the TAP output, baseline and exact command, identify the failed boundary, and send production defects to Session A. Re-run the affected case after correction without repeating unrelated live work.
 
 ## Initial measurements and replacement evidence
 
