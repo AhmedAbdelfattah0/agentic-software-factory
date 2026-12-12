@@ -2126,6 +2126,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const asm = assembleDispositions(artifacts.primary, light ? null : artifacts.second_opinion, earlierFixFindings(reviewRecordsOf(S)));
   // the gate-level fields only the primary reviewer can know ride on its own artifact; the reconciler can no longer supply (or invent) them
   const gen = { ...lift, ...ub, ...uc, ...(generation ? { generation } : {}), ...(mb ? { reviewed_merge_base: mb } : {}) }; // the unit binding and consumed evidence are the engine's, over anything lifted
+  if (!asm) return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts, ...gen, ...rows }, provenance, unit, opx });
   if (!asm.disputed.length) {
     const summary = asm.dispositions.length ? `deterministic: ${asm.dispositions.length} finding(s) agreed by both reviewers` : 'deterministic: no findings';
     return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts, reconciliation: { dispositions: asm.dispositions, summary }, ...gen, ...rows }, provenance, unit, opx }); // ASTF-133: the primary's deviation rows, as on the exchange path
@@ -2182,6 +2183,9 @@ export const refusedInput = (o) => {
     if (negative(leg.primary) || negative(leg.second_opinion)) return null;
     delete leg.primary;
     delete leg.second_opinion;
+    // The gate has refused this empty object. It has no claim to carry. A nonempty malformed
+    // value stays on the refused op and blocks automatic recollection below.
+    if (isObj(leg.findings) && !Object.keys(leg.findings).length) delete leg.findings;
   }
   const lists = [i, i.primary ?? {}, i.second_opinion ?? {}].flatMap((a) => [...Object.keys(ROW_KEYS), 'findings', 'failed_findings'].map((k) => [k, a[k]]));
   return lists.some(([k, v]) => (v !== undefined && !Array.isArray(v) && negative(v, k)) || (k === 'findings' && list(v).some((f) => !isObj(f)))) ? null : i;
@@ -2225,6 +2229,8 @@ const failedBy = (a) => {
 const notLess = (fresh, old, k) => {
   if (old === undefined) return fresh;
   if (old === 'FAIL' || (Object.hasOwn(NEGATIVE_WHEN, k ?? '') && old === NEGATIVE_WHEN[k])) return old;
+  // Never coerce a malformed reply to a clean array by merging a previous finding into it.
+  if (k === 'findings' && fresh !== undefined && !Array.isArray(fresh)) return fresh;
   if (k === 'findings') return list(old).length ? carryFindings(fresh, old) : fresh;
   if (k === 'failed_findings') return union(list(fresh), list(old));
   if (k === 'paths') return union(list(fresh).filter(exactRel), list(old).filter(exactRel)); // the gate's own path rule
@@ -2259,8 +2265,8 @@ export const preserve = (next, old) => {
     if (fresh?.reviewer_identity && prior?.reviewer_identity && !sameReviewer(fresh.reviewer_identity, prior.reviewer_identity) && list(prior.findings).length) {
       const findings = prior.findings.map(({ carried_from = prior.reviewer_identity, ...f }) =>
         sameReviewer(carried_from, fresh.reviewer_identity) ? f : { ...f, carried_from });
-      // Retain the claims for adjudication without assigning a prior second opinion's verdict to the new reviewer.
-      out[k] = notLess(fresh, { ...prior, findings, ...(k === 'second_opinion' && !prior.overflow ? { outcome: fresh.outcome } : {}) }, k);
+      // Retain the claims for adjudication without assigning a prior reviewer's verdict to the new reviewer.
+      out[k] = notLess(fresh, { ...prior, findings, ...(!prior.overflow ? { outcome: fresh.outcome } : {}) }, k);
     } else out[k] = notLess(fresh, prior, k);
   }
   return out;
@@ -2287,12 +2293,15 @@ function confirmationContext(J, repo, t, chain, rx, unit) {
   return { fixed, rejections };
 }
 
-/** The fixed findings of an original FAIL input (reconciliation disposition `fix`), from both reviewers. */
-function fixFindings(input) {
+/** Reconciliation may confirm a carried finding even with two replacement PASS votes. The gate alone authorizes repair. */
+export function originalRepairBrief(t, rx, input) {
+  if (list(input.deviation_rows).some((r) => r?.outcome === 'FAIL')) return null; // ASTF-133
   const disp = Array.isArray(input.reconciliation?.dispositions) ? input.reconciliation.dispositions : [];
   const fixed = (f, primary) => disp.some((d) => isObj(d) && d.finding_id === f.id && d.disposition === 'fix' && (primary ? d.source === 'primary' : d.source !== 'primary'));
-  return [...(input.primary?.findings ?? []).filter((f) => isObj(f) && fixed(f, true)).map((f) => ({ source: 'primary', ...f })),
-    ...(input.second_opinion?.findings ?? []).filter((f) => isObj(f) && fixed(f, false)).map((f) => ({ source: 'second_opinion', ...f }))];
+  const findings = [...list(input.primary?.findings).filter((f) => isObj(f) && fixed(f, true)).map((f) => ({ source: 'primary', ...f })),
+    ...list(input.second_opinion?.findings).filter((f) => isObj(f) && fixed(f, false)).map((f) => ({ source: 'second_opinion', ...f }))];
+  if (!findings.length) return null;
+  return repairBrief(t, rx, findings, list(input.adversarial_rows).filter((r) => r?.outcome === 'FAIL' && r.probe).map((r) => r.probe));
 }
 
 /**
@@ -2333,12 +2342,12 @@ async function collect(J, ctx, t, { prefix, kind, rx, opx = rx, input, provenanc
   const wait = prior ? null : heldWait(ctx, g);
   if (wait) return wait;
   let full = input;
-  if (kind === 'original' && input.primary?.outcome === 'FAIL' && !(Array.isArray(input.deviation_rows) && input.deviation_rows.some((r) => r?.outcome === 'FAIL'))) { // ASTF-133: a FAIL row opens no repair (the gate validates the shape)
-    const findings = fixFindings(input);
-    if (findings.length) {
+  if (kind === 'original') {
+    const text = originalRepairBrief(t, rx, input);
+    if (text) {
       const brief = opFiles(ctx.deps.runDir(t), opId(repo, t.key, prefix, opx)).brief;
       mkdirSync(dirname(brief), { recursive: true });
-      if (!existsSync(brief)) writeFileSync(brief, repairBrief(t, rx, findings, list(input.adversarial_rows).filter((r) => r?.outcome === 'FAIL' && r.probe).map((r) => r.probe)), { mode: 0o600 });
+      if (!existsSync(brief)) writeFileSync(brief, text, { mode: 0o600 });
       full = { ...input, repair_prompt_file: brief };
     }
   } else if (kind === 'confirmation') {
@@ -3787,29 +3796,28 @@ export function resumeJobs({ manifestPath, stateDir, home = homedir(), launchctl
   const attempt = (fn) => { try { return fn(); } catch (e) { return { auto_resume: 'failed', reason: e.message }; } };
   return {
     register: () => (platform !== 'darwin' ? unavailable : attempt(() => {
-      const dry = installPlan({ manifestPath, stateDir, home, envPath }, deps);
-      if (dry.code !== 0) return { auto_resume: 'failed', reason: `the jobs could not be written: ${dry.out.code}` };
-      const before = new Map(dry.out.jobs.map((j) => [j.path, onDisk(j.path)])); // what launchd loaded from, if it is loaded
-      const plan = installPlan({ manifestPath, stateDir, home, write: true, envPath }, deps);
+      const plan = installPlan({ manifestPath, stateDir, home, envPath }, deps);
+      if (plan.code !== 0) return { auto_resume: 'failed', reason: `the jobs could not be written: ${plan.out.code}` };
       const failed = [], already = [];
       for (const j of plan.out.jobs) {
-        const st = state(j.label);
-        if (st === 'loaded' && before.get(j.path) === j.xml) { already.push(j.label); continue; }
-        // Keep the on-disk comparison honest if launchd is still retiring a changed job.
-        const restore = () => {
-          if (before.get(j.path) === null) rmSync(j.path, { force: true });
-          else writeFileSync(j.path, before.get(j.path), { mode: 0o644 });
-        };
+        let st = state(j.label);
+        if (st === 'loaded' && onDisk(j.path) === j.xml) { already.push(j.label); continue; }
+        // Leave the old bytes in place until launchd has retired that job. Even a crash
+        // immediately after bootout must not make the retiring label look up to date.
         if (st === 'loaded') {
           const out = launchctl(['bootout', `${domain}/${j.label}`]);
-          if (out?.status !== 0) { restore(); failed.push(`${j.label} (changed, reload): ${said(out)}`); continue; }
-          for (let waited = 0; waited < BOOTOUT_SETTLE_MS && state(j.label) === 'loaded'; waited += BOOTOUT_POLL_MS) nap(BOOTOUT_POLL_MS);
+          if (out?.status !== 0) { failed.push(`${j.label} (changed, reload): ${said(out)}`); continue; }
+          st = state(j.label);
+          for (let waited = 0; waited < BOOTOUT_SETTLE_MS && st === 'loaded'; waited += BOOTOUT_POLL_MS) {
+            nap(BOOTOUT_POLL_MS);
+            st = state(j.label);
+          }
         }
+        if (st !== 'absent') { failed.push(`${j.label}: cannot confirm removal (${st})`); continue; }
+        mkdirSync(dirname(j.path), { recursive: true });
+        writeFileSync(j.path, j.xml, { mode: 0o644 });
         const r = launchctl(['bootstrap', domain, j.path]);
-        if (r?.status !== 0) {
-          if (st !== 'absent' && state(j.label) !== 'absent') restore();
-          failed.push(`${j.label}: ${said(r)}`);
-        }
+        if (r?.status !== 0) failed.push(`${j.label}: ${said(r)}`);
       }
       return failed.length ? { auto_resume: 'failed', reason: `launchctl bootstrap failed (${failed.join('; ')}): after a crash or a reboot, run the wave again`, paths: plan.out.jobs.map((j) => j.path) }
         : { auto_resume: already.length === plan.out.jobs.length ? 'already_registered' : 'registered', labels: plan.out.jobs.map((j) => j.label) };

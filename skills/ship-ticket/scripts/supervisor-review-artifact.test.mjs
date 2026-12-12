@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { assembleDispositions, ARTIFACT_BRIEF, CONTRACT, gateReview } from './gate.mjs';
-import { reviewPrompt, liftEnvelope, carriedFor, refusedInput, preserve } from './supervisor.mjs';
+import { reviewPrompt, liftEnvelope, carriedFor, refusedInput, preserve, originalRepairBrief } from './supervisor.mjs';
 
 const T = { key: 'K-1', run_id: 'run-1' };
 const C = 'c'.repeat(64);
@@ -171,4 +171,57 @@ test('fallback keeps the reporting model and adjudicates a carried claim even wh
   const bothFail = preserve({ ...fresh, second_opinion: { ...fresh.second_opinion, outcome: 'FAIL', findings: [{ ...f, id: 'F2', fix: 'other defect' }] } }, old);
   assert.equal(assembleDispositions(bothFail.primary, bothFail.second_opinion).disputed.length, 3);
   assert.deepEqual(preserve(bothFail, old), bothFail);
+});
+
+test('fallback keeps both PASS votes while reconciliation decides carried fixes and the repair brief', () => {
+  const f = { id: 'F1', severity: 'major', path: 'src/a.mjs', fix: 'check the return value' };
+  const fresh = { primary: { ...flatPrimary(), reviewer_identity: 'codex:m' },
+    second_opinion: { reviewer_identity: 'claude:m', route: 'claude:m', candidate_id: C, findings: [], overflow: false, outcome: 'PASS' } };
+  for (const leg of ['primary', 'second_opinion']) {
+    const old = { [leg]: { reviewer_identity: 'codex:old', findings: [f], outcome: 'FAIL' } };
+    const artifacts = preserve(fresh, preserve({}, old));
+    const asm = assembleDispositions(artifacts.primary, artifacts.second_opinion);
+    assert.equal(asm.disputed.length, 1);
+    assert.equal(artifacts[leg].outcome, 'PASS');
+    const row = { source: asm.disputed[0].source, finding_id: f.id, disposition: 'fix', approach: f.fix };
+    const input = { kind: 'original', review_execution: 'rx-1', state: { frozen_candidate: C, review_chain: [], builders: [] },
+      ...artifacts, reconciliation: { dispositions: [row] } };
+    const result = gateReview(input, { recordVerdicts: true });
+    assert.equal(result.record.outcome, 'FAIL');
+    assert.equal(result.record.primary_outcome, 'PASS');
+    assert.equal(result.record.second_opinion_outcome, 'PASS');
+    assert.equal(result.record.findings[0].carried_from, 'codex:old');
+    assert.deepEqual(result.repair.write_set, [f.path]);
+    const brief = originalRepairBrief(T, 'rx-1', input);
+    assert.match(brief, /^NODE=repair-rx-1/);
+    assert.match(brief, /F1: .*"carried_from":"codex:old"/);
+
+    const rejected = { ...input, reconciliation: { dispositions: [{ ...row, disposition: 'reject — factually wrong', evidence: 'src/a.mjs:8 checks the return value' }] } };
+    assert.equal(gateReview(rejected).record.outcome, 'PASS');
+    assert.equal(originalRepairBrief(T, 'rx-1', rejected), null);
+    for (const extra of [{ rule_rows: [{ ...input.primary.rule_rows[0], outcome: 'FAIL' }] }, { overflow: true }])
+      assert.equal(gateReview({ ...input, primary: { ...input.primary, ...extra } }).code, 'outcome_inconsistent');
+    const mixed = { ...input, primary: { ...input.primary, findings: [...input.primary.findings, { ...f, id: 'F2' }] },
+      reconciliation: { dispositions: [row, { ...row, source: 'primary', finding_id: 'F2' }] } };
+    assert.equal(gateReview(mixed).code, 'outcome_inconsistent');
+  }
+});
+
+test('D3 malformed findings go to the gate before assembly and cannot hide adverse evidence', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-shape-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const op = { files: { input: join(dir, 'input.json') } };
+  const clean = { kind: 'original', review_execution: 'rx-1', state: { frozen_candidate: C },
+    primary: { ...flatPrimary(), reviewer_identity: 'claude:m' },
+    second_opinion: { candidate_id: C, route: 'codex:m', reviewer_identity: 'codex:m', findings: [], overflow: false, outcome: 'PASS' } };
+  for (const leg of ['primary', 'second_opinion']) {
+    const finding = { id: 'F1', severity: 'major', path: 'src/a.mjs' };
+    const bad = { ...clean, [leg]: { ...clean[leg], findings: finding } };
+    const input = preserve(bad, { [leg]: { findings: [{ ...finding, id: 'F2' }] } });
+    assert.equal(assembleDispositions(input.primary, input.second_opinion), null);
+    assert.equal(gateReview(input).code, leg === 'primary' ? 'incomplete_contract' : 'second_opinion_unusable');
+    writeFileSync(op.files.input, JSON.stringify(input));
+    assert.equal(refusedInput(op), null, 'an uncarryable claim remains on the refused op');
+    assert.deepEqual(input[leg].findings, finding);
+  }
 });

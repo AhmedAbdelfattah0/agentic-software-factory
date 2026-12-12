@@ -517,6 +517,7 @@ export function canonicalJson(v) {
   return JSON.stringify(v) ?? 'null';
 }
 export const sameContent = (a, b) => canonicalJson(a) === canonicalJson(b);
+const findingsOk = (xs) => Array.isArray(xs) && xs.every((f) => isObj(f) && nonEmpty(f.id));
 
 /**
  * ASTF-140 (BRD 12.4-12.6, 20.4): the deterministic part of reconciling two reviewers' findings. No reviewer finding is dropped or reworded; this
@@ -528,8 +529,10 @@ export const sameContent = (a, b) => canonicalJson(a) === canonicalJson(b);
  *  - DISPUTED: everything else. Only these go to ONE targeted, evidence-based exchange (the reconciler's judgment, as before).
  * `second` is null for a single-reviewer review: every finding is then the reviewer's alone and is disputed (a disposition leg, never a debate).
  * -> { dispositions: [row], disputed: [{ source, finding }] }, sources 'primary' | the second opinion's route.
+ * A malformed findings list returns null so the gate can refuse the original artifacts before reconciliation.
  */
 export function assembleDispositions(primary, second, earlier = []) {
+  if (!findingsOk(primary?.findings) || (second && !findingsOk(second.findings))) return null;
   const sides = [['primary', primary, second], ...(second ? [[second.route, second, primary]] : [])];
   const bare = (f) => { const { id: _id, ...rest } = f; return rest; };
   const dispositions = [], disputed = [];
@@ -641,7 +644,7 @@ function contractGaps(p) {
     && c.owned.length > 0 && c.owned.every(nonEmpty) && OUTCOMES.has(c.outcome)))) gaps.push('primary.coverage_partitions must be non-empty [{ identity, owned: [path], outcome: PASS|FAIL }]');
   if (!rowsOk(p.acceptance_criteria, ['criterion', 'evidence'], ROW_OUTCOMES)) gaps.push('primary.acceptance_criteria must be non-empty [{ criterion, outcome: PASS|FAIL|NOT_APPLICABLE, evidence }]');
   if (!rowsOk(p.rule_rows, ['subject_id', 'evidence'], ROW_OUTCOMES)) gaps.push('primary.rule_rows must be non-empty [{ subject_id, outcome: PASS|FAIL|NOT_APPLICABLE, evidence }]');
-  if (!p.findings.every((f) => isObj(f) && nonEmpty(f.id))) gaps.push('primary.findings need ids');
+  if (!findingsOk(p.findings)) gaps.push('primary.findings need ids');
   else if (!p.findings.every((f) => nonEmpty(f.severity))) gaps.push('primary.findings need a severity (review.md findings[]: id · severity · path)');
   return gaps;
 }
@@ -768,8 +771,8 @@ export function gateReview(input, policy = {}) {
   const hasSo = so !== undefined && so !== null;
   if (!hasSo && policy.secondOpinion !== 'optional') return no('missing_second_opinion', ['no second-opinion artifact']);
   if (hasSo) {
-    const soOk = isObj(so) && nonEmpty(so.route) && nonEmpty(so.reviewer_identity) && nonEmpty(so.candidate_id) && Array.isArray(so.findings)
-      && so.findings.every((f) => isObj(f) && nonEmpty(f.id)) && typeof so.overflow === 'boolean' && OUTCOMES.has(so.outcome)
+    const soOk = isObj(so) && nonEmpty(so.route) && nonEmpty(so.reviewer_identity) && nonEmpty(so.candidate_id) && findingsOk(so.findings)
+      && typeof so.overflow === 'boolean' && OUTCOMES.has(so.outcome)
       && !(so.outcome === 'FAIL' && !so.findings.length) && !(so.outcome === 'PASS' && so.overflow);
     if (!soOk) return no('second_opinion_unusable', ['second opinion must carry route, reviewer_identity, candidate_id, findings, overflow and a consistent outcome']);
     const sb = builderOf(state, so.reviewer_identity);
@@ -792,28 +795,33 @@ export function gateReview(input, policy = {}) {
   if (dupes.length) return no('invalid_disposition', dupes);
   const badDisp = all.flatMap(([f, pr]) => dispositionGaps(f, dispOf(f.id, pr), `${pr ? 'primary' : so.route}:${f.id}`));
   if (badDisp.length) return no('invalid_disposition', badDisp);
-  const fixes = all.filter(([f, pr]) => dispOf(f.id, pr).disposition === 'fix').map(([f]) => f);
+  const fixed = all.filter(([f, pr]) => dispOf(f.id, pr).disposition === 'fix');
+  const fixes = fixed.map(([f]) => f);
+  // A replacement reviewer did not vote on the earlier reporter's claims. Only reconciliation
+  // can turn those claims into fixes. A PASS still cannot accompany any fresh fix or failed check.
+  const freshFix = fixed.some(([f, pr]) => !nonEmpty(f.carried_from) || sameReviewer(f.carried_from, pr ? p.reviewer_identity : so.reviewer_identity));
 
   const failed = [['parity_outcome', p.parity_outcome], ['attack_review_outcome', p.attack_review_outcome], ['security_outcome', p.security_outcome],
     ...['coverage_partitions', 'acceptance_criteria', 'rule_rows'].flatMap((k) => p[k].map((row, i) => [`${k}[${i}]`, row?.outcome]))]
     .filter(([, o]) => o === 'FAIL').map(([k]) => k);
   // Overflow (either reviewer) means unlisted material findings: the review cannot PASS, and a FAIL is terminal.
   const overflow = p.overflow || (hasSo && so.overflow);
-  if (p.outcome === 'PASS' && (failed.length || overflow || fixes.length)) {
-    return no('outcome_inconsistent', [...failed.map((k) => `PASS with ${k} FAIL`), ...(overflow ? ['PASS with overflow'] : []), ...(fixes.length ? ['PASS with findings to fix'] : [])]);
+  if (p.outcome === 'PASS' && (failed.length || overflow || freshFix)) {
+    return no('outcome_inconsistent', [...failed.map((k) => `PASS with ${k} FAIL`), ...(overflow ? ['PASS with overflow'] : []), ...(freshFix ? ['PASS with findings to fix'] : [])]);
   }
   const unbound = fixes.filter((f) => { const ps = pathsOf(f); return !ps.length || !ps.every(nonEmpty); });
   if (unbound.length) return no('incomplete_contract', unbound.map((f) => `finding ${f.id} to fix has no path`));
   // ASTF-137: the identity judgment a fix finding owes against the earlier fix findings of the run (every chain)
   const earlierFix = earlierFixFindings(policy.rcaFirst?.records ?? state.review_chain ?? []);
-  const judged = reviewJudgment(all.filter(([f, pr]) => dispOf(f.id, pr).disposition === 'fix').map(([f, pr]) => ({ label: `${pr ? 'primary' : so.route}:${f.id}`, finding: f, row: dispOf(f.id, pr) })), earlierFix);
+  const judged = reviewJudgment(fixed.map(([f, pr]) => ({ label: `${pr ? 'primary' : so.route}:${f.id}`, finding: f, row: dispOf(f.id, pr) })), earlierFix);
   if (judged.length) return no('incomplete_contract', judged);
   // a repeat keeps the ROOT identity of the finding it names (naming an earlier repeat by its own id never starts a new count)
   const rootOf = (name) => earlierFix.find((e) => e.identity === name || e.own === name)?.identity ?? name;
 
   // Canonical review-chain record: the engine's finding-bound REPAIR authorization and eval read exactly this.
   // A terminal (overflow) FAIL opens no ordinary repair: only an explicitly authorized retry continues.
-  const repairable = p.outcome === 'FAIL' && fixes.length > 0 && !overflow;
+  const outcome = fixes.length ? 'FAIL' : p.outcome;
+  const repairable = fixes.length > 0 && !overflow;
   const findings = all.map(([f, pr]) => { const d = dispOf(f.id, pr); return { id: f.id, source: pr ? 'primary' : so.route, severity: nonEmpty(f.severity) ? f.severity : 'unknown',
     ...(nonEmpty(f.carried_from) ? { carried_from: f.carried_from } : {}),
     paths: [...pathsOf(f)], disposition: d.disposition, ...(d.disposition === 'fix' && typeof d.repeats === 'string' ? { identity: rootOf(d.repeats) } : {}),
@@ -839,7 +847,7 @@ export function gateReview(input, policy = {}) {
   if (deniedRca && !rcaFirst.length) rcaFirst.push(...[...new Set(findings.filter((x) => x.disposition === 'fix').map((x) => identityOf(rx, x)))].map((key) => ({ key, denied: true })));
   const repairs = repairable && !rcaFirst.length;
   const write_set = repairs ? [...new Set([...fixes.flatMap(pathsOf), ...(input.repair_ownership ?? [])])].sort() : [];
-  const record = { review_execution: rx, kind: 'original', outcome: p.outcome, candidate_id: p.candidate_id, reviewer_identity: p.reviewer_identity,
+  const record = { review_execution: rx, kind: 'original', outcome, candidate_id: p.candidate_id, reviewer_identity: p.reviewer_identity,
     second_opinion_route: hasSo ? so.route : null, graded_artifacts: { ...(input.graded_artifacts ?? {}) }, fix_findings: fixes.map((f) => f.id), findings, write_set, overflow,
     ...(rcaFirst.length ? { rca_required: rcaFirst.map((k) => k.key) } : {}),
     // ASTF-180 (BRD 13.12, 14.5, 14.6): unrelated pre-existing problems either reviewer reported separately (reasoned_exclusions with

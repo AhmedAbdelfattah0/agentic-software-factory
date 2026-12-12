@@ -59,8 +59,8 @@ export const RECORD_MUTANTS = [
     from: ", { recordVerdicts: policy.recordVerdicts === true }, policy.confirmationRepairs", to: ', {}, policy.confirmationRepairs' }, // (ASTF-215: confirm() also takes rcaFirst)
   { id: 'R3c', tag: 'R3', name: 'confirmation: the final review gate drops the recording policy beside the confirmation policy', file: 'engine-gates.mjs',
     from: 'confirmationPolicy(S, input.review_execution), ...recording, rcaFirst', to: 'confirmationPolicy(S, input.review_execution), rcaFirst' }, // (ASTF-215: beside rcaFirst)
-  { id: 'R6a', tag: 'R6', name: 'a primary PASS with findings to fix is accepted', file: 'gate.mjs',
-    from: "if (p.outcome === 'PASS' && (failed.length || overflow || fixes.length)) {", to: "if (p.outcome === 'PASS' && (failed.length || overflow)) {" },
+  { id: 'R6a', tag: 'R6', name: 'a primary PASS with fresh findings to fix is accepted', file: 'gate.mjs',
+    from: "if (p.outcome === 'PASS' && (failed.length || overflow || freshFix)) {", to: "if (p.outcome === 'PASS' && (failed.length || overflow)) {" },
   // ---- GATE lines and timestamps (builder B: A4-A5)
   { id: 'R4a', tag: 'R4', name: 'GATE line: reasons are not recorded', file: 'run-engine.mjs',
     from: '  if (reasons.length) out.reasons = reasons;\n', to: '' },

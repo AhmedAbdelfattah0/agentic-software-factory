@@ -343,14 +343,24 @@ test('D2: a changed loaded job is bootstrapped again only once launchd has finis
   assert.deepEqual(seq.slice(seq.indexOf('bootout')), ['bootout', 'print', 'print', 'print', 'print', 'bootstrap', 'print'], 'polled until the label is gone, then bootstrapped');
   assert.equal(naps.length, 3, 'one short nap per poll that still saw it loaded');
   assert.ok(f.loaded.has(labels[0]), 'the changed job is loaded again in the same run');
-  // a label that never leaves within the bound: bootstrap is still tried once and its failure reported, never thrown
+  const changed = join(agentsDir(home), `${labels[0]}.plist`);
+  writeFileSync(changed, '<!-- prior job -->');
+  const interrupted = SUP.resumeJobs({ ...opts(dir), home, launchctl: f.launchctl, platform: 'darwin', uid: 501,
+    nap: () => { throw new Error('interrupted after bootout'); } }, worldDeps(dir));
+  assert.match(interrupted.register().reason, /interrupted after bootout/);
+  assert.equal(readFileSync(changed, 'utf8'), '<!-- prior job -->');
+  assert.equal(jobs.register().auto_resume, 'registered');
+  assert.ok(f.loaded.has(labels[0]));
+  // a label that never leaves within the bound: never replace its plist or bootstrap against a retiring label
   const stuck = fakeLaunchctl({ lag: 1e9 });
   const sj = SUP.resumeJobs({ ...opts(dir), home, launchctl: stuck.launchctl, platform: 'darwin', uid: 501, nap: () => {} }, worldDeps(dir));
   sj.register();
   writeFileSync(join(agentsDir(home), `${labels[0]}.plist`), '<!-- older -->');
   const out = sj.register();
   assert.equal(out.auto_resume, 'failed');
-  assert.match(out.reason, /Input\/output error/);
+  assert.match(out.reason, /cannot confirm removal/);
+  assert.equal(verbs(stuck.calls, 'bootstrap').length, 2, 'only the initial registration');
+  assert.equal(readFileSync(join(agentsDir(home), `${labels[0]}.plist`), 'utf8'), '<!-- older -->');
   assert.equal(sj.register().auto_resume, 'failed', 'a still-retiring job cannot count as already registered');
 });
 

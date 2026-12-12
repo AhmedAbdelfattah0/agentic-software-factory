@@ -28,7 +28,11 @@ import { recordDeclaration } from './engine-security-decl.mjs'; // ASTF-134
 
 // ASTF-215: a new infrastructure failure can recover even after an earlier, different one.
 // The same no-write cause goes back to the supervisor for diagnosis instead of spinning in drive.
-const repeatedInfra = (S, a, cause) => S.events.some(e => e.type === 'INFRA_RETRY' && e.node === a.node && e.cause === cause);
+// A failed provider attempt that wrote files is also evidence. A later mark can
+// reproduce that failure without a diff when the same bytes are written again.
+const repeatedInfra = (S, a, cause) => S.events.some(e => e.type === 'INFRA_RETRY' && e.node === a.node && e.cause === cause)
+  || (cause === 'provider_error' && S.attempts.some(b => b !== a && b.node === a.node && b.status !== 'unavailable'
+    && b.envelope?.exit_code && !b.envelope.spawn_error));
 const UNSETTLED = ['intent', 'launched'];
 /** The schema of the completion envelope the engine's own launcher writes (launcher.mjs). */
 const ENVELOPE_SCHEMA = 'ship-ticket-engine-envelope-v1';

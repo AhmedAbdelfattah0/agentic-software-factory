@@ -488,6 +488,7 @@ process.stdin.on('end', () => {
     out = { kind, review_execution: rx, reconciliation: { dispositions: disputed.map((f) => ({ finding_id: f.id, source: f.source, disposition: 'fix', approach: 'declare and control it', distinct: true, evidence: 'undeclared boundary' })) } };
   }
   if (leg === 'second' && fs.existsSync(path.join(root, 'empty-' + model))) out = {};
+  if (leg === 'second' && fs.existsSync(path.join(root, 'malformed-' + model))) out.findings = {};
   // D3: a primary that knows only the fields its brief names (the review procedure is not readable from the target work tree)
   if (kind === 'original' && leg === 'primary' && fs.existsSync(path.join(root, 'schema-from-prompt')))
     for (const k of ${JSON.stringify(['candidate_id', 'reviewed_paths', 'reasoned_exclusions', 'coverage_partitions', 'acceptance_criteria', 'rule_rows', 'parity_outcome', 'attack_review_outcome', 'security_outcome', 'findings', 'overflow', 'outcome'])}) if (!prompt.includes('"' + k + '"')) delete out[k];
@@ -768,9 +769,9 @@ test('C7b supervised: repeated artifact refusal switches to an eligible independ
   assert.deepEqual(Jd().blocked, {});
 });
 
-test('C7c supervised: an empty second opinion is refused by the gate and replaced by an eligible distinct route', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+for (const shape of ['empty', 'malformed']) test(`C7c supervised: ${shape} second opinion is refused by the gate and replaced by an eligible distinct route`, { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
   const fx = secRun(t, quiet, { runners: [] });
-  writeFileSync(join(fx.root, 'empty-codex-strong-5'), '');
+  writeFileSync(join(fx.root, shape + '-codex-strong-5'), '');
   ok(fx.cli('init', { dag: fx.dagFile }));
   const { until, Jd, trail } = await supervise(t, fx, [], [
     { role: 'second_opinion', provider: 'codex', model: 'codex-strong-5-20260305' }, // same reviewer
