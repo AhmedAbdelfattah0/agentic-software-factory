@@ -20,11 +20,21 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+      native: ${{ steps.scope.outputs.native }}
+      changed: ${{ steps.scope.outputs.changed }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - id: scope
+        env:
+          VERIFY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: npm run -s verify:scope >> "$GITHUB_OUTPUT"
       - name: Validate every skill (the library validator)
         run: npm run verify:validate
       - name: Replay engineering outputs through the Factory
@@ -32,14 +42,14 @@ jobs:
 
   # The broad jobs already include every focused case.
   checks:
-    needs: scope
-    if: needs.scope.outputs.full == 'false'
+    needs: validate
+    if: needs.validate.outputs.full == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        suite: [core, 'replay:failures', changed]
+        suite: ${{ fromJSON(needs.validate.outputs.changed == 'true' && '["fast","changed"]' || '["fast"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,13 +59,14 @@ jobs:
           node-version: '22'
       - run: npm run verify:${{ matrix.suite }}
         env:
-          PARTITION_PR_TESTS: true
+          PARTITION_PR_TESTS: 'true'
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile
           VERIFY_BASE: ${{ github.event.pull_request.base.sha }}
 
   # Full discovery on main, explicit release runs and trust-boundary changes.
   behaviour:
-    needs: scope
-    if: needs.scope.outputs.full == 'true'
+    needs: validate
+    if: needs.validate.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -73,14 +84,14 @@ jobs:
 
   # Exercise native boundaries separately from the complete Linux run.
   platform:
-    needs: scope
-    if: needs.scope.outputs.native != '[]'
+    needs: validate
+    if: needs.validate.outputs.native != '[]'
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.scope.outputs.full == 'true' && '["macos-latest","windows-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
-        suite: ${{ fromJSON(needs.scope.outputs.native) }}
+        os: ${{ fromJSON(needs.validate.outputs.full == 'true' && '["macos-latest","windows-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
+        suite: ${{ fromJSON(needs.validate.outputs.native) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -91,26 +102,10 @@ jobs:
           node-version: '22'
       - run: npm run verify:platform:${{ matrix.suite }}
 
-  # Immutable event revisions, including every commit of a push.
-  scope:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      full: ${{ steps.scope.outputs.full }}
-      native: ${{ steps.scope.outputs.native }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - id: scope
-        env:
-          VERIFY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: npm run -s verify:scope >> "$GITHUB_OUTPUT"
-
   # Keep the seeded corpus, controls and guard mutations together.
   mutation:
-    needs: scope
-    if: needs.scope.outputs.full == 'true'
+    needs: validate
+    if: needs.validate.outputs.full == 'true'
     timeout-minutes: 90
     # Linux only: a mutant patches source text and asks whether a tagged test fails, which does not depend on the OS, and the
     # POSIX-only suites skip themselves elsewhere. Native checks run separately.
@@ -133,8 +128,8 @@ jobs:
 
   # Complete crash and state-search sweeps complement representative PR cases.
   exhaustive:
-    needs: scope
-    if: needs.scope.outputs.full == 'true'
+    needs: validate
+    if: needs.validate.outputs.full == 'true'
     timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:

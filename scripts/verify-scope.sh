@@ -23,6 +23,7 @@ if [[ ${GITHUB_EVENT_NAME:-} == push ]] || grep -Eq '^skills/vapt/' <<<"$files" 
   echo 'full=true'
 else
   echo 'full=false'
+  if grep -Eq '^(skills/.+|scripts/[^/]+)\.test\.mjs$' <<<"$files"; then echo 'changed=true'; fi
 fi
 
 native=()
