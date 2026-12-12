@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildBrief, lintBrief, REQUIRED_SECTIONS, planDigest } from './brief.mjs';
 import { parseWorkerReport } from './worker-report.mjs';
-import { planNarrativeDigest } from './engine-dag.mjs';
+import { planNarrativeDigest, workerBlockers } from './engine-dag.mjs';
 
 const CLI = fileURLToPath(new URL('./brief.mjs', import.meta.url));
 
@@ -333,11 +333,20 @@ test('ASTF-216: builders can correct technical assumptions within the objective 
   const text = build();
   const plan = sectionBody(text, 'Approved plan and digest');
   assert.doesNotMatch(plan, /stop and report|do not improvise/i);
-  assert.match(plan, /RUN-STATE markers kept.*brief\.mjs plan-digest --plan/);
+  assert.match(plan, /RUN-STATE markers kept and all bytes between them removed/);
   assert.match(sectionBody(text, 'Report block'), /only unresolved obstacles that prevent completion/);
   assert.match(plan, /approved business objective/);
   assert.match(plan, /adapt the implementation within your ownership/);
   assert.match(plan, /Document and verify material technical deviations/);
-  assert.match(plan, /integration contract changes to the orchestrator/);
+  assert.match(plan, /integration contract changes to the orchestrator in `blockers`/);
   assert.match(sectionBody(text, 'Forbidden paths'), /needs_outside_ownership/);
+});
+
+test('the generated report distinguishes a contract blocker from a nonblocking advisory', () => {
+  const report = parseWorkerReport(build()).report;
+  const message = () => JSON.stringify({ type: 'item.completed', item: { type: 'agent_message',
+    text: ['Advisory: file size', '```ship-ticket-report', JSON.stringify(report), '```'].join('\n') } });
+  assert.deepEqual(workerBlockers('codex', message()), []);
+  report.blockers.push('Integration contract needs coordination');
+  assert.deepEqual(workerBlockers('codex', message()), ['blocker: Integration contract needs coordination']);
 });
