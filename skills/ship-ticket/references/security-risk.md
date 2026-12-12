@@ -520,7 +520,8 @@ A run initialized with this rule (policy 2) owes a source for all three:
   declares it as `security.checks: [{ category, specs: [{ file, name }] }]`. A formatted test command must run that file.
   A correction that adds nothing parks the ticket (`security_no_progress`). No owner line is needed.
 - Every review judges `check:sca`, `check:secrets` and `check:sast`: does what runs really perform that verification, or is
-  the reason true? A rejected source never answers again.
+  the reason true? For `check:secrets`, verify that the source covers existing ticket commits and working-tree
+  changes. A clean tip alone misses secrets removed in later commits. A rejected source never answers again.
 - `gate ship-ready` refuses `security_check_unproven` unless each category is `verified` in the candidate's own proof or
   `not_applicable`; the others are `failed`, `skipped` and `missing`. The three results are recorded on `SHIP_READY`.
 

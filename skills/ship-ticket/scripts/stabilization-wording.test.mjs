@@ -56,9 +56,9 @@ test('F-4: the template header value is fixed and no instruction flips it', () =
   assert.ok(!raw.includes('approval_status: pending|approved'));
 });
 
-test('F-10: a gate script that diffs merge-base...HEAD proves nothing before the commit (prove.md and ship.md)', () => {
-  assert.ok(doc('prove.md').includes('A repository gate script that diffs `merge-base...HEAD` (for example a `local-gates.sh`) proves nothing before the one commit exists: run the underlying commands on the working tree instead. A rehearsal with `--allow-dirty` is never evidence.'));
-  assert.ok(doc('ship.md').includes('(a gate script that diffs `merge-base...HEAD` checks nothing before the one commit)'));
+test('F-10: a gate script that diffs merge-base...HEAD misses uncommitted work (prove.md and ship.md)', () => {
+  assert.ok(doc('prove.md').includes('A repository gate script that diffs `merge-base...HEAD` (for example a `local-gates.sh`) misses uncommitted work: run the underlying commands on the working tree instead. A rehearsal with `--allow-dirty` is never evidence.'));
+  assert.ok(doc('ship.md').includes('(a gate script that diffs `merge-base...HEAD` misses uncommitted work)'));
 });
 
 test('F-11: the same RED rule appears in SKILL.md, review.md and ship.md', () => {

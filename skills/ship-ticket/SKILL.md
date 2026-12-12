@@ -5,7 +5,7 @@ description: |
   in the repository. Fetch and triage the task specification, obtain human
   approval for a repo-grounded plan, build on a ticket branch, run the repository's
   own checks and applicable security/UI proof, perform a bounded independent
-  review, then create one commit and PR, and close the ticket only after its PR
+  review, then publish the reviewed commits through one PR, and close the ticket only after its PR
   is merged and any required deployment is verified, never on green CI alone. A
   Markdown document or direct request has no ticket to close.
 
@@ -97,7 +97,7 @@ and execution continues; measurement must never become a new blocker.
 | **BUILD** | implementation and tests on the ticket branch |
 | **PROVE** | green task-specific proof commands (the ticket's acceptance and RED/GREEN checks, and the checks its affected surface or risk requires), applicable static/runtime security evidence, truthful docs and UI evidence; project-wide verification is the project's CI (see PROVE) |
 | **REVIEW** | one bounded independent semantic review workflow, internally partitioned only for a material full-stack diff, plus a second opinion when required by classification; one bounded challenge exchange on findings only one reviewer reported, before repair; finding-bound repair and targeted confirmation |
-| **SHIP** | one commit, one push, one PR, green CI and the permitted tracker action (completed only after merge and any required deployment) |
+| **SHIP** | one branch, one PR, green CI and the permitted tracker action (completed only after merge and any required deployment) |
 
 Phases are ordered, but independent work inside every phase is dependency-driven
 and concurrent by default. At each scheduling point, dispatch every material
@@ -876,11 +876,11 @@ Load [references/ship.md](references/ship.md).
 
 The Engine verifies the approved-plan digest and the candidate ID (it must equal the reviewed final candidate) and records the
 **SHIP_READY** decision itself. The predeclared session-log entry is written before SHIP_READY (it is outside the candidate identity),
-and the supervisor then creates the ONE SHIP commit itself, only when the work tree IS the reviewed candidate (otherwise the ticket
-parks with that cause and nothing is committed); you never run `git commit` for a supervised task.
+and the supervisor commits any remaining reviewed work or adopts the reviewed ticket head. Never substitute a manual
+publication for this step.
 
 Publication is the supervisor's, for one task and for N alike ([references/ship.md](references/ship.md)
-"Open and link the PR"): the same entry that ran the ticket creates the one SHIP commit, pushes that exact commit and opens one PR
+"Open and link the PR"): the same entry that ran the ticket pushes that exact head and opens one PR
 with the evidence body, then applies the chosen delivery; you never push or open a PR by hand. Link the PR in the tracker. Wait for the enumerated CI
 gate, not optional PR review bots. When CI is green, apply the tracker action the
 delivery obligations permit ([references/ship.md](references/ship.md) "Complete the

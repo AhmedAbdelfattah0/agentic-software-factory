@@ -24,6 +24,7 @@ import { parseLsRemote, matchPrs, publishPreconditions, publishTarget, publishTi
 /** D11: the former count limits, kept here only so the tests prove the work goes past them. */
 const FORMER_NOTHING_RAN_LIMIT = 4;
 import { pinBaseRecord, baseCandidate } from './engine-base-read.mjs';
+import { proofInputs } from './engine-prove.mjs';
 import { planNarrativeDigest } from './engine-dag.mjs';
 import { planSync, applySync } from './base-recovery.mjs';
 import { durablePaths } from './lib/run-placement.mjs';
@@ -1530,6 +1531,94 @@ test('ASTF-155 pure: the PR body carries objective, changes, verification, revie
   assert.equal(defuseClosingKeywords('resolves https://github.com/a/b/issues/4'), 'resolves (reference only) https://github.com/a/b/issues/4');
   assert.equal(publishTitle('# Fixes #12: widget\n', 'T1'), 'T1: Fixes (reference only) #12: widget', 'the title is defused too');
   assert.equal(planSection('## Limitations\nA\n## Next\nB', /^limitations?\b/i), 'A');
+});
+
+test('ASTF-217: two reviewed commits survive a push crash and a lost PR response on one branch and one PR', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false, extra: { 'src/test.txt': 'expected\n' }, pub: { kill_after: { push: 1 }, lost_create: true } });
+  sh(w.wt, 'add', 'src/test.txt'); sh(w.wt, 'commit', '-qm', 'T1: test');
+  sh(w.wt, 'add', '-A'); sh(w.wt, 'commit', '-qm', 'T1: implementation');
+  const tip = sh(w.wt, 'rev-parse', 'HEAD');
+  let r = await publishOnce(w);
+  assert.ok(existsSync(join(w.dir, 'killed')), JSON.stringify(r.out));
+  for (let i = 0; i < 4 && r.out.outcome !== 'published'; i++) r = await publishOnce(w);
+  assert.equal(r.out.outcome, 'published', JSON.stringify(r.out));
+  assert.equal((await publishOnce(w)).out.publication.commit, tip);
+  assert.equal(sh(w.wt, 'rev-list', '--count', `${w.base}..${tip}`), '2');
+  assert.equal(remoteHead(w), tip);
+  assert.deepEqual(prsOf(w).map((p) => p.headRefOid), [tip]);
+  assert.deepEqual([count(w.dir, 'git:push'), count(w.dir, 'gh:create')], [1, 1]);
+});
+
+test('ASTF-217: the supervisor appends reviewed work to the ticket plan through native hooks', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  sh(w.wt, 'add', '.specs/plans/T1.md'); sh(w.wt, 'commit', '-qm', 'T1: approved plan');
+  const plan = sh(w.wt, 'rev-parse', 'HEAD');
+  putHook(w, 'pre-commit', 'git diff --cached --name-only > .git/hook-files');
+  const r = await publishOnce(w);
+  assert.equal(r.out.outcome, 'published', JSON.stringify(r.out));
+  assert.equal(sh(w.wt, 'rev-parse', 'HEAD^'), plan);
+  assert.equal(readFileSync(join(w.wt, '.git/hook-files'), 'utf8'), 'src/T1.txt\n');
+  assert.equal(sh(w.wt, 'status', '--porcelain'), '');
+  assert.equal(remoteHead(w), sh(w.wt, 'rev-parse', 'HEAD'));
+});
+
+test('ASTF-217: publication rejects a divergent base, an earlier closing message and an unreviewed tip', { skip: SKIP }, async (t) => {
+  for (const [kind, code] of [['orphan', 'commit_unrecognized'], ['closes', 'commit_message_closes'], ['drift', 'publish_candidate_mismatch']]) {
+    const w = pubWorld(t, { commit: false });
+    if (kind === 'orphan') sh(w.wt, 'checkout', '--orphan', 'other');
+    sh(w.wt, 'add', 'src/T1.txt');
+    sh(w.wt, 'commit', '-qm', kind === 'closes' ? 'T1: implementation\n\nFixes #12' : 'T1: implementation');
+    if (kind === 'drift') writeFileSync(join(w.wt, 'src/T1.txt'), 'unreviewed\n');
+    sh(w.wt, 'add', '-A'); sh(w.wt, 'commit', '-qm', 'T1: final');
+    if (kind === 'orphan') sh(w.wt, 'branch', '-M', 'feat/T1');
+    const r = await publishOnce(w);
+    assert.equal(r.out.ticket?.cause ?? r.out.code, code, JSON.stringify(r.out));
+    assert.deepEqual([count(w.dir, 'git:push'), count(w.dir, 'gh:create')], [0, 0]);
+    assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), null);
+  }
+});
+
+function recordRangeProof(w) {
+  const S = readState(w.dir, 'T1');
+  S.authority_model = 2;
+  S.security_checks = 1;
+  S.config.securityPolicy = 2;
+  S.config.securityChecks = { secrets: { command: 'range' } };
+  const args = ['-ec', `changes=$(git log -p ${w.base}..HEAD && git diff HEAD)
+! echo "$changes" | grep -q '^+SECRET-'`];
+  S.config.testCommands = { range: { cmd: 'sh', args } };
+  S.local_proof.inputs = proofInputs({ ctx: { repoRoot: w.wt }, S }, w.X);
+  assert.equal(S.local_proof.inputs.head, sh(w.wt, 'rev-parse', 'HEAD'));
+  const scan = spawnSync('sh', args, { cwd: w.wt });
+  assert.equal(scan.status, 0);
+  S.local_proof.commands.push({ name: 'range', result: 'pass', exit_code: scan.status });
+  writeState(w.dir, 'T1', S);
+}
+
+test('ASTF-217: transient bytes introduced after proof are not pushed even when the final reviewed tree is restored', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t);
+  recordRangeProof(w);
+  writeFileSync(join(w.wt, 'temporary.txt'), 'SECRET-test-fixture\n');
+  sh(w.wt, 'add', 'temporary.txt'); sh(w.wt, 'commit', '-qm', 'T1: first');
+  sh(w.wt, 'rm', '-q', 'temporary.txt'); sh(w.wt, 'commit', '-qm', 'T1: second');
+  const r = await publishOnce(w);
+  assert.equal(r.out.code, 'publish_candidate_mismatch', JSON.stringify(r.out));
+  assert.match(r.out.reason, /transient content/);
+  assert.deepEqual([count(w.dir, 'git:push'), count(w.dir, 'gh:create')], [0, 0]);
+  assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), null);
+});
+
+test('ASTF-217: a verified range can include earlier edits of one file, with the native pre-push range hook still enforced', { skip: SKIP }, async (t) => {
+  const w = pubWorld(t, { commit: false });
+  const plan = join(w.wt, '.specs/plans/T1.md');
+  sh(w.wt, 'add', '.specs/plans/T1.md'); sh(w.wt, 'commit', '-qm', 'T1: plan');
+  recordRangeProof(w);
+  writeFileSync(plan, readFileSync(plan, 'utf8').replace('<!-- RUN-STATE:END -->', '{}\n<!-- RUN-STATE:END -->'));
+  putHook(w, 'pre-push', `git log -p ${w.base}..HEAD > .git/range\nexit 1`);
+  await runTicks(w.dir, 5);
+  assert.match(readFileSync(join(w.wt, '.git/range'), 'utf8'), /the plan/);
+  assert.equal(remoteRef(w.bare, 'refs/heads/feat/T1'), null);
+  assert.equal(count(w.dir, 'gh:create'), 0);
 });
 
 test('ASTF-155 V-07: the normal SHIP handoff publishes once; a crash after the push and again after PR creation resumes to exactly one push, one PR, one commit, a verified body and the journal record', { skip: SKIP }, async (t) => {

@@ -19,7 +19,7 @@
  * NOT here (S6); a changed base is simply "not equal".
  *
  * The early checks are WORKING-TREE checks (scope 'working-tree', replaces_final false). History and commit-range checks (a
- * `gitleaks git base..HEAD`) see nothing before the single SHIP commit, so the repository's final committed/range run is kept: no
+ * `gitleaks git base..HEAD`) miss uncommitted work, so the repository's final committed/range run is kept: no
  * record here satisfies it, and SHIP_READY of such a run says `final_gates: 'required'`.
  *
  * UNQUALIFIED environment identity: platform, arch, the engine's Node version and the inherited environment minus invocation
@@ -35,6 +35,7 @@ import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { prepare, checkInvocation } from './fast-checks.mjs';
 import { note, sha, estimateMs, securityOn, entryAncestors, earlyChecksOn, judgment, PROOF_CLASSIFICATIONS, openFailure } from './engine-dag.mjs';
 import { baseCandidate, baseCommit, onBase } from './engine-base-read.mjs';
+import { headOid } from './engine-succession.mjs';
 import { LIVE, retire, retireRunner, leaderStart } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
 import * as io from './engine-io.mjs';
@@ -205,7 +206,10 @@ export function proofInputs(E, candidate) {
     commands[name] = sha(J({ cmd: c.cmd, args: c.args ?? [], timeout_ms: entryTimeout(S, c), evidence: c.evidence ?? null, exe }));
   }
   // B02: the merge base too: the candidate id is measured from merge-base(HEAD, base), so a rebase onto an unmoved base tip moves it
-  return { candidate_id: candidate, base_commit: baseOf(E), merge_base: mergeBase(E), environment_digest: environmentDigest(E), commands, resolved, unresolved };
+  // ASTF-217: publication needs the committed range available to the mandatory secrets check. Splitting the reviewed
+  // tree into commits later does not change the proof inputs unless it introduces bytes outside that tree and range.
+  return { candidate_id: candidate, base_commit: baseOf(E), merge_base: mergeBase(E), environment_digest: environmentDigest(E),
+    ...(S.security_checks === 1 ? { head: headOid(E.ctx.repoRoot) } : {}), commands, resolved, unresolved };
 }
 
 const sameRunContext = (a, b) => Boolean(a && b) && typeof a.base_commit === 'string' && typeof a.merge_base === 'string' && a.candidate_id === b.candidate_id
