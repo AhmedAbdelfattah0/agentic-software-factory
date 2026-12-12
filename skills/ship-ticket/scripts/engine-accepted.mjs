@@ -347,8 +347,6 @@ function refusalOf(S, gate, ix, X = null) {
   // ASTF-133 (Codex-3/4, D1): a refusal whose cause is gone is filtered BEFORE the latch is selected, so it never masks a newer one: a deviation
   // refusal whose prerequisite no longer holds (deviationLatchHolds), and a prove refusal of another candidate than X (scoped to the proof it rejected)
   const resolved = (e) => e.ok === false && ((e.code && !deviationLatchHolds(S, e.code, X))
-    // Candidate computation failed before the gate ran. A fresh identity permits the gate itself, never credit.
-    || (e.code === 'candidate_unavailable' && X && ix.get(`gate-${S.run_id}-${e.seq}`)?.candidate_id === null)
     || ((gate === 'prove' || (gate === 'ship-ready' && earlyChecksOn(S) && PROOF_RED.has(e.code))) && X !== null && (ix.get(`gate-${S.run_id}-${e.seq}`)?.candidate_id ?? X) !== X)
     // ASTF-134: what reassess owed is answered through recorded deviations and declarations: a refusal before one is no latch
     || (gate === 'reassess' && classedAuthority(S) && securityOn(S) && ['reassess_unclassified', 'addendum_required', 'surface_inventory_incomplete', 'security_check_missing'].includes(e.code)
@@ -381,7 +379,10 @@ function refusalOf(S, gate, ix, X = null) {
     const row = ix.get(`gate-${S.run_id}-${e.seq}`);
     return { key: { candidate_id: row?.candidate_id ?? null, gate, code: e.code, subject }, seq: e.seq, at: row?.at ?? null };
   };
-  const unjoined = refusals.map(keyOf).find(k => !k.key.candidate_id);
+  // Computation failed before the gate ran. A fresh identity permits running the gate, never credit.
+  // Keep these attempts in the progress window: the gate subprocess may still be unable to compute it.
+  const outstanding = refusals.filter(e => !(X && e.code === 'candidate_unavailable' && ix.get(`gate-${S.run_id}-${e.seq}`)?.candidate_id === null));
+  const unjoined = outstanding.map(keyOf).find(k => !k.key.candidate_id);
   if (unjoined) return { kind: 'identity_unavailable', ...unjoined };
   for (let i = 1; i < window.length; i++) {
     const a = window[i - 1], b = window[i];
@@ -391,7 +392,8 @@ function refusalOf(S, gate, ix, X = null) {
     const progress = events.some(e => e.seq > a.seq && e.seq < b.seq && (PROGRESS.has(e.type) || (e.type === 'GATE' && e.ok === true)));
     if (same && !progress) return { kind: 'no_progress', key: kb.key, seqs: [a.seq, b.seq], at: [ka.at, kb.at] };
   }
-  const last = keyOf(refusals.at(-1));
+  if (!outstanding.length) return null;
+  const last = keyOf(outstanding.at(-1));
   return { kind: 'refused', key: last.key, seqs: [last.seq], at: [last.at] };
 }
 

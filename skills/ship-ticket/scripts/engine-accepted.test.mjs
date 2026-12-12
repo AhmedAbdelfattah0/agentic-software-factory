@@ -899,6 +899,8 @@ test('F5 RED resumes when candidate computation recovers without crediting a fai
     refusal(1, 'red', 'candidate_unavailable', null)(i);
   };
   assert.equal(pureNext(i => { interrupted(i); i.candidate = null; }).code, 'candidate_unavailable');
+  const repeated = pureNext(i => { interrupted(i); refusal(2, 'red', 'candidate_unavailable', null)(i); });
+  assert.deepEqual([repeated.action, repeated.code], ['stop', 'no_progress']);
   const recovered = pureNext(interrupted);
   assert.deepEqual([recovered.action, recovered.command?.cmd, recovered.command?.input], ['run', 'gate red', { node: 'a', command: 'unit' }]);
   assert.equal(pureNext(i => { interrupted(i); i.S.outbox = []; }).code, 'identity_unavailable');
