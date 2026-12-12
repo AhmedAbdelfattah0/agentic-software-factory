@@ -844,22 +844,29 @@ function startsFrom(E, r, transient) {
 export function retainedControlInputs(S, r, candidate, root) {
   const d = S.deviations?.find(x => x.work === r.id && x.controls?.length);
   const fix = S.deviations?.at(-1);
-  if (!d || !fix.id.startsWith(`sec-red-${d.seq}-`) || fix.actor !== 'factory'
+  if (!d || fix.actor !== 'factory'
       || fix.bound?.candidate !== candidate || !S.repairs.some(x => x.id === fix.work && x.state === 'done')) return false;
   let first = fix;
+  const chain = new Set([fix.work]);
   while (first.replaces?.length === 1) {
     const prev = S.deviations.find(x => x.work === first.replaces[0] && x.seq < first.seq);
-    if (!prev || prev.node !== fix.node || prev.actor !== 'factory' || !prev.id.startsWith(`sec-red-${d.seq}-`)) return false;
+    if (!prev || prev.node !== fix.node || prev.actor !== 'factory') return false;
+    chain.add(prev.work);
     first = prev;
   }
-  if (first.candidate_id !== r.old_candidate || first.replaces?.length) return false;
+  if (!first.id.startsWith(`sec-red-${d.seq}-`) || first.candidate_id !== r.old_candidate || first.replaces?.length) return false;
   const a = S.attempts.find(x => x.node === first.work);
   if (!a?.quiesced || !a.pre_snapshot || io.sha(JSON.stringify(a.pre_snapshot)) !== a.pre_snapshot_digest) return false;
   const now = io.snapshot(root);
   if (!now) return false;
   const paths = io.diffSnapshots(a.pre_snapshot, now);
   const spec = p => d.controls.some(c => c.node === fix.node && c.specs.some(s => s.file === p));
-  return paths.some(spec) && paths.every(p => a.allowed.includes(p) && (spec(p) || r.writes.includes(p)));
+  // A replacement may extend ownership to another test fixture. Require an
+  // actual authorized attempt and a verified overlay for such additional inputs.
+  const allowed = new Set(S.attempts.filter(x => chain.has(x.node) && x.quiesced).flatMap(x => x.allowed));
+  const tree = S.gates?.red?.[fix.node]?.base_tree;
+  return paths.some(spec) && paths.every(p => allowed.has(p) && (spec(p) || r.writes.includes(p) ||
+    (tree?.verified && tree.overlay.some(x => x.from === p))));
 }
 
 // Only the authorized spec edit between the two frozen candidates can

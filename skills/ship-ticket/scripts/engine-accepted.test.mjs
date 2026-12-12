@@ -1183,4 +1183,12 @@ test('ASTF-208 a completed replacement binds its exact test and shared fixture d
   work.writes = ['fixture', 'other'];
   writeFileSync(join(dir, 'other'), 'extra');
   assert.equal(valid(), false);
+  work.writes = ['fixture'];
+  S.deviations[2].id = 'dev-red-ownership-extension';
+  S.attempts.push({ node: 'resume', quiesced: true, allowed: ['other'] });
+  assert.equal(valid(), false);
+  S.gates = { red: { red: { base_tree: { verified: true, overlay: [{ from: 'other' }] } } } };
+  assert.equal(valid(), true);
+  S.deviations[2].replaces = ['unrelated'];
+  assert.equal(valid(), false);
 });
