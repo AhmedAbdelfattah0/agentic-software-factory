@@ -3194,6 +3194,11 @@ async function stepTicket(J, ctx, t) {
   // never re-reviews, gets the next corrective deviation, told to change its approach)
   if (n.code === 'retry_unauthorized' && n.phase === 'REVIEW' && openDeviations(S ?? {}).length) return fix(n.code, null, openDeviations(S).at(-1).id);
   // a rerun that refused the same way again is `no_progress`: what it reported is still corrected, or its prerequisite still named
+  // Re-evaluate a previous runtime's control drift once on the new runtime.
+  // Drive still checks the candidate and every dispatch prerequisite.
+  if (n.code === 'drive_judgment' && n.facts?.judgments?.length && S?.events.some(e => e.type === 'RUNTIME_HANDOVER' && e.seq > lastDrive?.seq_at)
+      && n.facts.judgments.every(j => j.code === 'post_freeze_drift' && S.deviations?.some(d => d.work === j.node && d.controls?.length)))
+    return engineRun('drive');
   const gate = ['gate_refused', 'no_progress'].includes(n.code) ? n.facts?.key?.gate : null;
   if (S && (gate === 'red' || ['deviation_work_failed', 'post_freeze_drift'].includes(n.code))) {
     const op = ops.findLast(o => o.op === 'gate.red' && o.state === 'recorded');

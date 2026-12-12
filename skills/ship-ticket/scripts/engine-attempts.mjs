@@ -828,8 +828,36 @@ function startsFromFreeze(E, r, transient) {
 function startsFrom(E, r, transient) {
   const c = baseCandidate(E.ctx.repoRoot, E.S, E.S.pinned_exclusions);
   if (c.candidate_id && c.candidate_id === r.old_candidate) return true;
+  if (c.candidate_id && retainedControlInputs(E.S, r, c.candidate_id, E.ctx.repoRoot)) {
+    r.old_candidate = c.candidate_id;
+    return true;
+  }
   transientOnce(transient, 'post_freeze_drift', r.id, `work tree is ${c.candidate_id ?? c.reason}, the deviation was recorded on ${r.old_candidate}: unexpected drift; the work waits`);
   return false;
+}
+
+// A resumed test correction may also repair a shared fixture. Verify the
+// entire delta from the original attempt, including writes left by a failed
+// predecessor. Never inherit a new candidate from the worktree alone.
+export function retainedControlInputs(S, r, candidate, root) {
+  const d = S.deviations?.find(x => x.work === r.id && x.controls?.length);
+  const fix = S.deviations?.at(-1);
+  if (!d || !fix.id.startsWith(`sec-red-${d.seq}-`) || fix.actor !== 'factory'
+      || fix.bound?.candidate !== candidate || !S.repairs.some(x => x.id === fix.work && x.state === 'done')) return false;
+  let first = fix;
+  while (first.replaces?.length === 1) {
+    const prev = S.deviations.find(x => x.work === first.replaces[0] && x.seq < first.seq);
+    if (!prev || prev.node !== fix.node || prev.actor !== 'factory' || !prev.id.startsWith(`sec-red-${d.seq}-`)) return false;
+    first = prev;
+  }
+  if (first.candidate_id !== r.old_candidate || first.replaces?.length) return false;
+  const a = S.attempts.find(x => x.node === first.work);
+  if (!a?.quiesced || !a.pre_snapshot || io.sha(JSON.stringify(a.pre_snapshot)) !== a.pre_snapshot_digest) return false;
+  const now = io.snapshot(root);
+  if (!now) return false;
+  const paths = io.diffSnapshots(a.pre_snapshot, now);
+  const spec = p => d.controls.some(c => c.node === fix.node && c.specs.some(s => s.file === p));
+  return paths.some(spec) && paths.every(p => a.allowed.includes(p) && (spec(p) || r.writes.includes(p)));
 }
 
 // Only the authorized spec edit between the two frozen candidates can

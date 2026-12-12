@@ -1141,3 +1141,27 @@ test('ASTF-208 stopped control correction inherits only authorized edits from th
   writeFileSync(join(dir, 'unrelated.js'), 'other');
   assert.equal(allowed(), false);
 });
+
+test('ASTF-208 a completed replacement binds its exact test and shared fixture delta only', async t => {
+  const { retainedControlInputs } = await import('./engine-attempts.mjs');
+  const { snapshot, sha } = await import('./engine-io.mjs');
+  const dir = (await import('node:fs')).mkdtempSync(join((await import('node:os')).tmpdir(), 'shared-inputs-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  (await import('node:child_process')).execFileSync('git', ['init', '-q'], { cwd: dir });
+  const pre = snapshot(dir);
+  const work = { id: 'controls', old_candidate: 'original', writes: ['fixture'] };
+  const first = { id: 'sec-red-12-fix', node: 'red', actor: 'factory', work: 'spec', seq: 13, candidate_id: 'original' };
+  const S = { deviations: [{ seq: 12, work: work.id, controls: [{ node: 'red', specs: [{ file: 'test' }] }] }, first,
+    { ...first, id: first.id + '-resume-15', seq: 16, replaces: ['spec'], work: 'resume', candidate_id: 'partial', bound: { candidate: 'fixed' } }],
+    repairs: [work, { id: 'resume', state: 'done' }], attempts: [{ node: 'spec', allowed: ['fixture', 'test'], quiesced: true, pre_snapshot: pre, pre_snapshot_digest: sha(JSON.stringify(pre)) }] };
+  const valid = (candidate = 'fixed') => retainedControlInputs(S, work, candidate, dir);
+  writeFileSync(join(dir, 'test'), 'test');
+  writeFileSync(join(dir, 'fixture'), 'fixture');
+  assert.equal(valid(), true);
+  assert.equal(valid('other'), false);
+  work.writes = [];
+  assert.equal(valid(), false);
+  work.writes = ['fixture', 'other'];
+  writeFileSync(join(dir, 'other'), 'extra');
+  assert.equal(valid(), false);
+});
