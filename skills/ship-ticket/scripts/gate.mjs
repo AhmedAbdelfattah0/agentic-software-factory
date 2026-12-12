@@ -917,13 +917,14 @@ function confirm(input, state, rx, chain, secondOpinion = 'none', recording = {}
   const rowOf = (o) => rows.find((r) => r.finding_id === o.id && r.source === o.source);
   const dupRows = owed.filter((o) => rows.filter((r) => r.finding_id === o.id && r.source === o.source).length > 1);
   if (dupRows.length) return no('incomplete_contract', dupRows.map((o) => `rejected finding ${o.key} has more than one revalidated_rejections row`));
-  const unrevalidated = owed.filter((o) => !(rowOf(o) && typeof rowOf(o).holds === 'boolean' && /[\p{L}\p{N}]/u.test(visible(rowOf(o).evidence))));
+  const supported = r => typeof r?.holds === 'boolean' && /[\p{L}\p{N}]/u.test(visible(r.evidence));
+  const unrevalidated = owed.filter(o => !supported(rowOf(o)));
   if (unrevalidated.length) return no('incomplete_contract', unrevalidated.map((o) => `rejected finding ${o.key} (${o.disposition}) was rejected by the repaired review: revalidated_rejections needs { finding_id: "${o.id}", source: "${o.source}", holds: true|false, evidence }`));
   // A past rejection may have been reopened by a refused submission. Its evidence
   // cannot supply the current reviewer's mandatory revalidation row above.
   const primaryFailures = carriedFailures(p);
   const priorRows = primaryFailures.flatMap((r) => Array.isArray(r.revalidated_rejections) ? r.revalidated_rejections : []);
-  const decision = (o) => priorRows.find((r) => r?.finding_id === o.id && r.source === o.source && r.holds === false) ?? rowOf(o);
+  const decision = (o) => priorRows.find((r) => r?.finding_id === o.id && r.source === o.source && r.holds === false && supported(r)) ?? rowOf(o);
   const reopened = owed.filter((o) => decision(o).holds === false);
   const unchecked = (original.fix_findings ?? []).filter((id) => !p.checked_findings.includes(id));
   if (!p.checked_findings.length || unchecked.length) return no('incomplete_contract', [`confirmation must check every fixed finding: ${unchecked.join(', ') || '(none listed)'}`]);
@@ -953,12 +954,14 @@ function confirm(input, state, rx, chain, secondOpinion = 'none', recording = {}
   if (hasSo) Object.assign(record, { outcome: record.outcome === 'PASS' && p.outcome === 'PASS' && so.outcome === 'PASS' ? 'PASS' : 'FAIL',
     second_opinion_route: so.route, second_opinion_identity: so.reviewer_identity, second_opinion_outcome: so.outcome });
   const carried = [...primaryFailures, ...(hasSo ? carriedFailures(so) : [])];
-  if (carried.some(r => r.outcome === 'FAIL')) record.outcome = 'FAIL';
+  // A refused vote can still name a failed fix. Never transfer that claim to the fresh vote.
+  const failedFix = r => r.outcome === 'FAIL' || (Array.isArray(r.failed_findings) && r.failed_findings.length > 0);
+  if (carried.some(failedFix)) record.outcome = 'FAIL';
   if (record.outcome === 'FAIL') {
     // ASTF-136: which fixes did not hold. A reviewer names them (failed_findings, among the fixes); naming none means every fix; a failure
     // that is none of the fixes (a new regression) counts against the one shared unattributed key, never against a fix that held.
     const fixIds = original.fix_findings ?? [];
-    const failing = [p, ...(hasSo ? [so] : []), ...carried].filter((r) => r.outcome === 'FAIL');
+    const failing = [p, ...(hasSo ? [so] : []), ...carried].filter(failedFix);
     const named = failing.map((r) => (Array.isArray(r.failed_findings) && (r.failed_findings.length || (reopened.length && (r === p || primaryFailures.includes(r)))) ? r.failed_findings : fixIds)); // ASTF-140: an explicit empty list from the primary that reopened a rejection says every fix held; no list still counts them all
     const failedIds = new Set(named.flat().filter((id) => fixIds.includes(id)));
     const strays = named.flat().some((id) => !fixIds.includes(id) && !reopened.some((o) => o.id === id)); // a failure that is none of the fixes and no reopened rejection (a new regression)

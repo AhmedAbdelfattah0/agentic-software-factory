@@ -135,7 +135,7 @@ test('D3 neither confirmation can PASS with a failed fix, even after envelope li
       assert.equal(gate(refused).code, 'incomplete_contract');
     }
     const prior = { [leg]: { ...pass, failed_findings: ['F1'] } };
-    assert.equal(gate(preserve(clean, prior)).ok, false, 'a fresh PASS cannot erase the reported failure');
+    assert.equal(gate(preserve(clean, prior)).record.outcome, 'FAIL', 'a fresh PASS cannot erase the reported failure');
     const corrected = preserve({ ...clean, [leg]: { ...pass, outcome: 'FAIL' } }, prior);
     assert.equal(gate(corrected).record.outcome, 'FAIL');
     assert.equal(gate({ ...clean, [leg]: { ...pass, failed_findings: [] } }).record.outcome, 'PASS');
@@ -295,7 +295,21 @@ test('confirmation fallback requires complete fresh votes and carries only the e
     const old = { ...clean, [leg]: prior };
     const code = leg === 'primary' ? 'incomplete_contract' : 'second_opinion_unusable';
     assert.equal(gate(old).code, code);
-    const carried = preserve({}, old);
+    const carried = mergeEvidence({}, old);
+    for (const outcome of [undefined, 'PASS']) {
+      const refused = { ...clean, [leg]: { ...clean[leg], outcome, failed_findings: ['F2'] } };
+      assert.equal(gate(refused).code, !outcome ? code : 'incomplete_contract');
+      for (const acc of [{}, carried]) {
+        const merged = preserve(clean, mergeEvidence(acc, refused));
+        assert.equal(merged[leg].failed_findings, undefined);
+        const { record } = gate(merged);
+        assert.equal(record.outcome, 'FAIL');
+        assert.equal(record.primary_outcome, 'PASS');
+        assert.equal(record.second_opinion_outcome, 'PASS');
+        // The gate omits finding_keys precisely when all fixes failed.
+        assert.deepEqual(record.finding_keys, acc === carried ? undefined : ['rx-1:F2']);
+      }
+    }
     for (const field of Object.keys(clean[leg])) {
       const bad = { ...clean, [leg]: { ...clean[leg] } };
       delete bad[leg][field];
@@ -321,6 +335,11 @@ test('confirmation fallback requires complete fresh votes and carries only the e
   const carried = preserve({}, reopened);
   assert.equal(gate(preserve(clean, carried)).code, 'incomplete_contract', 'a prior row cannot replace mandatory revalidation');
   const fresh = { ...clean, primary: { ...clean.primary, revalidated_rejections: [{ ...rejection, holds: true, evidence: 'rechecked' }] } };
+  const blank = { ...clean, primary: { ...clean.primary, revalidated_rejections: [{ ...rejection, evidence: ' ' }] } };
+  assert.equal(gate(blank).code, 'incomplete_contract');
+  const rechecked = gate(preserve(fresh, mergeEvidence({}, blank)));
+  assert.equal(rechecked.record.outcome, 'PASS');
+  assert.equal(rechecked.repair, undefined);
   const result = gate(preserve(fresh, carried));
   assert.equal(result.record.primary_outcome, 'PASS');
   assert.equal(result.record.outcome, 'FAIL');

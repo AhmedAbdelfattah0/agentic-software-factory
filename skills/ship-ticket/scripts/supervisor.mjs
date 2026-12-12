@@ -2283,11 +2283,11 @@ export const mergeEvidence = (next, old, kind) => {
     if (prior === undefined || !negative(prior, k)) continue;
     if (kind && k === 'second_opinion' && fresh == null) continue; // never resurrect an absent leg
     if ((kind === 'confirmation' || (!kind && old.kind === 'confirmation')) && (k === 'primary' || k === 'second_opinion')
-      && (prior.outcome === 'FAIL' || list(prior.carried_failures).length || list(prior.revalidated_rejections).some(r => r?.holds === false))) {
+      && !prior?.primary && !prior?.second_opinion) {
       // Keep the adverse reports separate even across multiple refused submissions.
       const failures = [...list(fresh?.carried_failures)];
       const reports = [...list(prior.carried_failures)];
-      if (prior.outcome === 'FAIL' || list(prior.revalidated_rejections).some(r => r?.holds === false)) {
+      if (prior.outcome === 'FAIL' || list(prior.failed_findings).length || list(prior.revalidated_rejections).some(r => r?.holds === false)) {
         reports.push({ reviewer_identity: prior.reviewer_identity, outcome: prior.outcome, evidence: prior.evidence,
           failed_findings: failedBy(prior), revalidated_rejections: prior.revalidated_rejections });
       }
