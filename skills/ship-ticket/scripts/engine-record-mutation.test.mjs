@@ -138,7 +138,7 @@ async function runMutant(t, mutant) {
   return { code, timedOut, failures, failed: failures.map(f => f.name), ran, tail: out.slice(-1500) };
 }
 
-test('W3-record mutation: the tagged record tests pass on the unpatched copy and each recording mutant fails a test carrying its tag', { skip: SKIP, timeout: 90 * 60 * 1000 }, async (t) => {
+test('effectiveness: W3-record mutation: the tagged record tests pass on the unpatched copy and each recording mutant fails a test carrying its tag', { skip: SKIP, timeout: 90 * 60 * 1000 }, async (t) => {
   const tags = [...new Set(RECORD_MUTANTS.map(m => m.tag))];
   assert.equal(new Set(RECORD_MUTANTS.map(m => m.id)).size, RECORD_MUTANTS.length, 'mutant ids are distinct');
   assert.equal(new Set(RECORD_MUTANTS.map(m => `${m.file}\u0000${m.from}\u0000${m.to}`)).size, RECORD_MUTANTS.length, 'mutants are distinct');

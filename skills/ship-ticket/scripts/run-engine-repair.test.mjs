@@ -643,16 +643,18 @@ test('R17 every tracked test file runs in the one verification definition (behav
   const scripts = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).scripts;
   // the globs are the definition: a test file under either root is run with no list to keep in step
   assert.equal(scripts['verify:behaviour'], 'node --test "skills/**/*.test.mjs" "scripts/*.test.mjs"', 'the behavioural definition is exactly the two globs (no name filter, no file list)');
-  // CI runs the definition as three native shards of the same files; each shard script is the definition plus its --test-shard flag, and all three run
-  const GLOBS = '"skills/**/*.test.mjs" "scripts/*.test.mjs"';
-  for (const i of [1, 2, 3]) assert.equal(scripts[`verify:behaviour:shard${i}`], `node --test --test-shard=${i}/3 ${GLOBS}`, `shard ${i} is the definition with its shard flag`);
   const yml = readFileSync(join(root, '.github', 'workflows', 'validate.yml'), 'utf8');
+  const job = yml.slice(yml.indexOf('\n  behaviour:'), yml.indexOf('\n  platform:'));
+  const shards = job.match(/shard: \[([^\]]+)\]/)[1].replace(/[' ]/g, '').split(',');
+  for (const [i, shard] of shards.entries()) {
+    assert.equal(shard, String(i + 1));
+    assert.equal(scripts[`verify:behaviour:shard${shard}`], scripts['verify:behaviour'].replace('--test ', `--test --test-shard=${shard}/${shards.length} `));
+  }
   assert.equal(scripts['verify:replay'], 'node --test "scripts/replay/*.test.mjs"');
   assert.ok(scripts.verify.split(' && ').includes('npm run verify:replay'));
   assert.match(yml, /^ +run: npm run verify:replay$/m);
-  assert.ok(yml.includes('npm run verify:behaviour:shard${{ matrix.shard }}'), 'CI runs the shard scripts');
-  assert.ok(yml.includes("shard: ['1', '2', '3']"), 'CI runs every shard');
-  assert.ok(!/^\s+(exclude|include):/m.test(yml.slice(yml.indexOf('behaviour:'), yml.indexOf('scope:'))), 'no matrix exclude/include can drop a shard');
+  assert.ok(job.includes('npm run verify:behaviour:shard${{ matrix.shard }}'), 'CI runs the shard scripts');
+  assert.ok(!/^\s+(exclude|include):/m.test(job), 'no matrix exclude/include can drop a shard');
   // a test file the globs cannot reach (another extension, another directory) would never run and never fail
   const tracked = spawnSync('git', ['ls-files', '--', '*.test.mjs', '*.test.cjs', '*.test.js'], { cwd: root, encoding: 'utf8' });
   assert.equal(tracked.status, 0, tracked.stderr);

@@ -1090,8 +1090,8 @@ const MUTANTS = [
   ['eval.mjs', 'lostSignal ticket unchecked', "if (typeof ticket !== 'string' || !SAFE_ID.test(ticket)) throw", "if (false) throw"],
 ];
 const CHILD_ENV = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT')), EVENTS_MUTANT_RUN: '1' };
-// Long (about 5-6 min): runs in the single-OS engine-properties CI job (EVENTS_MUTATION=1), or locally with that variable.
-test('mutation: every mutant is killed by a real assertion failure (never by a load error, crash or timeout), on an LF-normalised source', { skip: MUTANT_CHILD || process.env.EVENTS_MUTATION !== '1' }, async () => {
+// Run the full control. For each mutation, try the relevant tests first. A survivor still faces the full file.
+test('effectiveness: mutation: every mutant is killed by a real assertion failure (never by a load error, crash or timeout), on an LF-normalised source', { skip: MUTANT_CHILD || process.env.EVENTS_MUTATION !== '1' }, async () => {
   const testRel = join('measure', 'events.test.mjs');
   const src = Object.fromEntries([...new Set(MUTANTS.map(([f]) => f))].map((f) => [f, loadMutationSource(join(SCRIPTS, f))]));
   for (const [f, name, from] of MUTANTS) assert.equal(src[f].split(from).length - 1, 1, `${f} "${name}": anchor must occur exactly once`);
@@ -1100,11 +1100,18 @@ test('mutation: every mutant is killed by a real assertion failure (never by a l
   try { writeFileSync(join(dir, 'e.mjs'), crlf); assert.equal(loadMutationSource(join(dir, 'e.mjs')), src['measure/events.mjs'], 'a CRLF checkout anchors the same'); }
   finally { rmSync(dir, { recursive: true, force: true }); }
   assert.equal(classify(runMutant({ root: SCRIPTS, testRel, env: CHILD_ENV })).verdict, 'survived', 'the unmutated tree passes in the harness');
+  // The schema and IO checks need no CLI. Leave the full cut-at-every-byte
+  // corpus in the control and behaviour suite instead of repeating it per edit.
+  const cli = '^(W2:|event:|close:|I2/I3 via|I3/I4 via|history:|T-C2|lost signal:)';
   const bad = [], queue = [...MUTANTS];
   const worker = async () => {
     for (let m = queue.shift(); m; m = queue.shift()) {
       const [f, name, from, to] = m;
-      const c = classify(await runMutantAsync({ root: SCRIPTS, testRel, env: CHILD_ENV, timeout: 300000, overrides: { [f]: src[f].replace(from, to) } }));
+      const run = async args => classify(await runMutantAsync({ root: SCRIPTS, testRel, env: CHILD_ENV, args,
+        timeout: 300000, overrides: { [f]: src[f].replace(from, to) } }));
+      const filter = f === 'run-log.mjs' || f === 'eval.mjs' ? '--test-name-pattern=' + cli : '--test-skip-pattern=^R11 corpus|' + cli;
+      let c = await run([filter]);
+      if (c.verdict === 'survived') c = await run([]); // a load error, timeout or crash remains invalid
       console.log(`# mutant ${c.verdict}: ${f} ${name} <- ${c.failing.slice(0, 2).map((x) => x.slice(0, 50)).join(' | ')}`);
       if (c.verdict !== 'killed') bad.push(`${f} ${name}: ${c.verdict} ${c.why ?? ''}`);
     }

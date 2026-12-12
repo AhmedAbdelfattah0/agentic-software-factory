@@ -281,7 +281,7 @@ async function runMutant(t, mutant) {
   return { code, timedOut, failed, failedByAssertion, ran, tail: out.slice(-1500) };
 }
 
-test('C2 mutation: the tagged security tests pass on the unpatched copy and each guard mutant fails a test carrying its tag', { skip: SKIP, timeout: 30 * 60 * 1000 }, async (t) => {
+test('effectiveness: C2 mutation: the tagged security tests pass on the unpatched copy and each guard mutant fails a test carrying its tag', { skip: SKIP, timeout: 30 * 60 * 1000 }, async (t) => {
   const tags = SECURITY_MUTANTS.map(m => m.tag);
   assert.equal(new Set(SECURITY_MUTANTS.map(m => `${m.file}\u0000${m.from}\u0000${m.to}`)).size, SECURITY_MUTANTS.length, 'mutants are distinct');
   const src = TESTS.map(f => readFileSync(join(HERE, f), 'utf8')).join('\n');
