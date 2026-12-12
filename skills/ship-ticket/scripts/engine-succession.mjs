@@ -218,7 +218,7 @@ export function candidateReader(root, commit, exclusions = []) {
   return { read, digestOf, inCandidate, stray, baseBytes };
 }
 
-export function redOverlay(root, S, node, specs, commit, changedPaths) {
+export function redOverlay(root, S, node, specs, commit, changedPaths, subjects = []) {
   // ONE canonical spelling per path (canonPath), fixed where the path ENTERS the overlay (declared specs, redBaseline,
   // import-resolved targets, the candidate change set); ONE reader (candidateReader) of every input's bytes. Every later step
   // (membership, implementation overlap, symlink check, copy, absence record, messages) reads only those.
@@ -227,6 +227,7 @@ export function redOverlay(root, S, node, specs, commit, changedPaths) {
   const R = candidateReader(root, commit, S.pinned_exclusions ?? []);
   const n = S.nodes[node], changed = new Set(changedPaths.map(canon).filter(Boolean));
   const own = (n.writes ?? []).map(w => canonPath(w) ?? w), impl = transitiveDependents(S, node).flatMap(d => S.nodes[d].writes ?? []).map(w => canonPath(w) ?? w);
+  for (const path of subjects) impl.push(canonPath(path) ?? path);
   const harness = new Map((n.redBaseline ?? []).map(b => [canon(b.path), canon(b.harness)]));
   const overlay = new Map(), queue = [];
   const add = (path, from) => { if (path === null || from === null || overlay.has(path)) return; overlay.set(path, from); queue.push(from); };
@@ -429,11 +430,11 @@ export const environmentDigest = (S) => digest(JSON.stringify(S.config.redEnviro
  * gives the runner deps rooted at the tree (scrubbed environment). -> { ok: true, tree } | a refusal (the tree is already
  * removed). Never falls back to the work tree.
  */
-export async function prepareRedTree(E, node, specs, commit, depsFor) {
+export async function prepareRedTree(E, node, specs, commit, depsFor, subjects = []) {
   const root = E.ctx.repoRoot, S = E.S;
   const c = baseCandidate(root, S, S.pinned_exclusions);
   if (!c.candidate_id) return no('candidate_unavailable', [c.reason]);
-  const o = redOverlay(root, S, node.id, specs, commit, c.paths ?? []);
+  const o = redOverlay(root, S, node.id, specs, commit, c.paths ?? [], subjects);
   if (!o.ok) return o;
   const env = S.config.redEnvironment;
   if (env === undefined) return no('red_baseline_missing', ['no declared RED environment (config.redEnvironment { setup }): RED on the approved base cannot be prepared, '

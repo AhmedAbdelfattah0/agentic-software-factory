@@ -1286,6 +1286,13 @@ test('RC-TABLE the same file in four spellings reaches every overlay consumer wi
   symlinkSync('base.mjs', join(repo, 'spec', 'l.mjs'));
   spawnSync('rm', [join(repo, 'spec', 'gone.mjs')]);
   const S = { nodes: { r: { id: 'r', writes: ['spec'], deps: [] }, impl: { id: 'impl', writes: ['lib'], deps: ['r'] } } };
+  writeFileSync(join(repo, 'spec', 'base.mjs'), 'modified helper');
+  const files = ['spec/a.mjs', 'spec/base.mjs'];
+  const overlay = (subjects, file = files[0]) => redOverlay(repo, S, 'r', [{ file, name: 'n' }], commit, files, subjects);
+  assert.ok(overlay([]).overlay.some(x => x.from === files[1]));
+  assert.deepEqual(overlay(['./spec/base.mjs']).overlay.map(x => x.from), [files[0]]);
+  assert.equal(overlay([files[1]], files[1]).code, 'red_overlay_implementation');
+  writeFileSync(join(repo, 'spec', 'base.mjs'), 'b\n');
   const spell = (c) => [c, `./${c}`, `.//${c}`, c.replace('/', '//')];
   const changed = (extra = []) => ['spec/a.mjs', 'spec/l.mjs', 'spec/gone.mjs', 'lib/x.mjs', ...extra];
   const seen = (r) => JSON.stringify(r.ok ? { overlay: r.overlay, absent: r.absent } : { code: r.code, reasons: r.reasons });

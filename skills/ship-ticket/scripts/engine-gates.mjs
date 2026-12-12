@@ -126,9 +126,19 @@ async function redGate(E, input, candidate) {
   const baseCommit = baseCommit_(E.ctx.repoRoot, E.S);
   // PR-4b D-RED (config.succession only): RED runs in a verified export of the APPROVED BASE, prepared by the declared
   // environment, plus the approved test-input overlay; never on the candidate tree, never with the checkout's dependencies.
-  let tree = null;
+  let tree = null, approved = [], surfaces = [];
   if (successionOn(E.S)) {
-    const prep = await prepareRedTree(E, node, pin.specs, baseCommit, (dir, envPin) => baseTreeDeps(E, dir, envPin));
+    // A test helper can itself become the subject of a later addendum.
+    // In that baseline its implementation must come from the approved base.
+    if (pairs && declarationsOnRun(E.S)) {
+      const { block } = await securityContext(E, candidate);
+      if (Array.isArray(block?.surfaces)) {
+        approved = block.surfaces;
+        surfaces = declaredInputs(E.S, { approved, dropped: new Set((E.S.security?.dropped ?? []).map(x => x.key)) }).surfaces;
+      }
+    }
+    const subjects = [...approved, ...surfaces].filter(s => pairs.some(p => p.boundary === s.boundary_id)).map(s => s.path);
+    const prep = await prepareRedTree(E, node, pin.specs, baseCommit, (dir, envPin) => baseTreeDeps(E, dir, envPin), subjects);
     if (!prep.ok) return prep;
     tree = prep.tree;
   }
@@ -137,18 +147,13 @@ async function redGate(E, input, candidate) {
     // BRD 10.3–4. An additional regression check of existing behaviour can
     // find no defect. Never apply this to planned controls or changed surfaces.
     const regression = [];
-    if (pairs && tree?.verified && declarationsOnRun(E.S) && E.S.security_checks === 1 && qualityRowsOn(E.S) && adversarialOn(E.S)) {
-      const { block } = await securityContext(E, candidate);
-      if (Array.isArray(block?.surfaces)) {
-        const approved = block.surfaces;
-        const { surfaces } = declaredInputs(E.S, { approved, dropped: new Set((E.S.security?.dropped ?? []).map(x => x.key)) });
-        const reader = candidateReader(E.ctx.repoRoot, baseCommit, E.S.pinned_exclusions);
-        for (const { boundary_id, path } of surfaces) {
-          const related = pairs.filter(p => p.boundary === boundary_id);
-          if (!related.length || approved.some(s => s.path === path) || reader.digestOf(path) !== 'base' || !reader.baseBytes(path)?.length) continue;
-          for (const pair of related) for (const { file, name } of pair.specs)
-            regression.push({ file, name, path, subject_id: pairKey(pair) });
-        }
+    if (surfaces.length && tree?.verified && E.S.security_checks === 1 && qualityRowsOn(E.S) && adversarialOn(E.S)) {
+      const reader = candidateReader(E.ctx.repoRoot, baseCommit, E.S.pinned_exclusions);
+      for (const { boundary_id, path } of surfaces) {
+        const related = pairs.filter(p => p.boundary === boundary_id);
+        if (!related.length || approved.some(s => s.path === path) || reader.digestOf(path) !== 'base' || !reader.baseBytes(path)?.length) continue;
+        for (const pair of related) for (const { file, name } of pair.specs)
+          regression.push({ file, name, path, subject_id: pairKey(pair) });
       }
     }
     v = await gateRed({ state: E.S, node: node.id, regression, command: { cmd: runner.cmd, args: runner.args ?? [] }, format: runner.format,
