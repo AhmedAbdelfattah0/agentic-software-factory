@@ -27,6 +27,7 @@
     "autoupdate": "node scripts/cli.mjs autoupdate",
     "verify": "npm run verify:validate && npm run verify:replay && npm run verify:behaviour && npm run verify:exhaustive && npm run verify:mutation",
     "verify:core": "node scripts/verify-focused.mjs --core && node scripts/verify-focused.mjs --guards",
+    "verify:journeys": "node --test scripts/lifecycle-journeys.test.mjs",
     "verify:replay": "node --test \"scripts/replay/*.test.mjs\"",
     "verify:replay:failures": "node scripts/verify-focused.mjs --failures",
     "verify:validate": "node scripts/cli.mjs validate",
