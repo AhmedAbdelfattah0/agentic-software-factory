@@ -63,7 +63,7 @@ test('BRD 24.4 / 24.6 engineering replay through supervised worktree, review and
       mkdirSync(join(repo, 'src'));
       for (const [id, [before]] of Object.entries(records)) if (before !== null) writeFileSync(join(repo, fileOf(id)), before);
       git(repo, 'add', '-A');
-      git(repo, 'commit', '-qm', 'pre-change');
+      git(repo, 'commit', '--allow-empty', '-qm', 'pre-change');
       const prepared = prepareWorkspace({ repo, worktree, branch, base: 'main' });
       assert.ok(prepared.ok, JSON.stringify(prepared));
     },

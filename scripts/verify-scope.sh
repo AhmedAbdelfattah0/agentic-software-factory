@@ -19,7 +19,7 @@ if grep -Eq '^(\.gitattributes|\.nvmrc|\.node-version|package-lock.json)$' <<<"$
 s=skills/ship-ticket/scripts
 runtime=$(git diff --no-renames --name-only --relative="$s" "$range" -- "$s" ':!*.test.mjs' ':!*.test-helper.mjs' ':!*-fixture.mjs')
 if [[ ${GITHUB_EVENT_NAME:-} == push ]] || grep -Eq '^(package\.json$|\.github/workflows/validate\.yml$|skills/.*(\.test-helper|-fixture)\.mjs$|skills/vapt/|scripts/verify-(scope|focused|mutation|exhaustive)|skills/ship-ticket/scripts/(engine-.*mutation|engine-mutation)\.test\.mjs)' <<<"$files" ||
-   grep -Eq '^(engine-(authority|gates|security-.*|identity|io|prove|base-read|units|unit-review)|run-engine|github-identity|merge-ops|supervisor|brief|candidate-id|ci-classify|ci-recovery|measure/.*|run-state|wave|workspace|security-obligations|risk-floor|check-pr-scope|security-plan|gate|ship-ready-check|supervisor-journal|publish-ops|lib/(git-exec|git-env|durable-io))\.mjs$' <<<"$runtime"; then
+   grep -Eq '^(engine-(adopt|attempts|dag|quiesce|authority|gates|security-.*|identity|io|prove|base-read|units|unit-review)|run-engine|carrier|remote-identity|github-identity|merge-ops|supervisor|brief|candidate-id|ci-classify|ci-recovery|measure/.*|run-state|wave|workspace|security-obligations|risk-floor|check-pr-scope|security-plan|gate|ship-ready-check|supervisor-journal|publish-ops|lib/(git-exec|git-env|durable-io))\.mjs$' <<<"$runtime"; then
   echo 'full=true'
 else
   echo 'full=false'

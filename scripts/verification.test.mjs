@@ -18,9 +18,9 @@ test('PR scope distinguishes portable, native, authorization, release and unknow
   git('init', '-q');
   const file = name => join(cwd, 'skills/ship-ticket/scripts', name);
   mkdirSync(dirname(file('a')), { recursive: true });
-  writeFileSync(file('engine-dag.mjs'), 'a');
+  writeFileSync(file('portable.mjs'), 'a');
   commit();
-  writeFileSync(file('engine-dag.mjs'), 'b');
+  writeFileSync(file('portable.mjs'), 'b');
   commit();
   assert.equal(scope(), 'full=false\nnative=[]');
   assert.equal(scope('HEAD^', 'push'), 'full=true\nnative=[]');
@@ -30,26 +30,29 @@ test('PR scope distinguishes portable, native, authorization, release and unknow
   commit();
   assert.equal(scope(), 'full=false\nchanged=true\nnative=[]');
   const stub = title => `import test from 'node:test'; test('${title}', () => {});\n`;
-  writeFileSync(file('engine-dag.test.mjs'), stub('dag regression'));
+  writeFileSync(file('portable.test.mjs'), stub('portable regression'));
   writeFileSync(file('workspace.test.mjs'), stub('a task whose dependency is merged') + "test('native workspace check', () => {});");
   writeFileSync(file('fixture.test.mjs'), stub('a task whose dependency is merged elsewhere'));
   commit();
-  writeFileSync(file('engine-dag.mjs'), 'source edit without a test edit');
+  writeFileSync(file('portable.mjs'), 'source edit without a test edit');
   commit();
   assert.equal(scope(), 'full=false\nchanged=true\nnative=[]');
   const run = (...args) => execFileSync(process.execPath, [join(import.meta.dirname, 'verify-focused.mjs'), ...args], {
     cwd, encoding: 'utf8', env: { ...env, VERIFY_BASE: 'HEAD^', PARTITION_PR_TESTS: 'true' },
   });
-  assert.match(run('--changed'), /dag regression/);
-  const extra = run('--native', 'skills/ship-ticket/scripts/{workspace,engine-dag,fixture}.test.mjs');
+  assert.match(run('--changed'), /portable regression/);
+  const extra = run('--native', 'skills/ship-ticket/scripts/{workspace,portable,fixture}.test.mjs');
   assert.match(extra, /native workspace check/);
   assert.match(extra, /merged elsewhere/);
-  assert.doesNotMatch(extra, /dag regression|dependency is merged(?! elsewhere)/);
+  assert.doesNotMatch(extra, /portable regression|dependency is merged(?! elsewhere)/);
   for (const name of ['engine-test-fixture.mjs', 'mutation.test-helper.mjs', '../../../package.json']) {
     writeFileSync(file(name), '{}');
     commit();
     assert.equal(scope(), 'full=true\nnative=[]', name);
   }
+  writeFileSync(file('engine-adopt.mjs'), 'identity');
+  commit();
+  assert.equal(scope(), 'full=true\nnative=["recovery"]');
   writeFileSync(file('wave.mjs'), 'approval');
   commit();
   assert.equal(scope(), 'full=true\nnative=["io"]');

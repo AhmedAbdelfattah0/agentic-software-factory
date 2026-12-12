@@ -41,7 +41,7 @@ export function recordings(pinFile) {
         assert.ok(Buffer.from(text).equals(blob) && !text.includes('\0'));
         return text;
       });
-      assert.ok(pair[1] && pair[0] !== pair[1]);
+      assert.ok(pair[1] !== null && pair[0] !== pair[1]);
       return [key, pair];
     } catch { throw Error('Cannot replay pinned text change for ' + key); }
   }));
