@@ -368,6 +368,7 @@ export function securityRequest(S) {
   const p = S.security?.pending;
   if (!p) return omissionRequest(S, ask);
   if (p.kind === 'unclassified') {
+    const handover = S.events?.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > p.seq);
     const paths = [...new Set(p.paths)];
     const node = ownerOf(S, paths[0]) ?? Object.keys(S.nodes)[0];
     // ASTF-199: a rejected or outdated claim is a new request, not "no progress" on the old one
@@ -383,6 +384,8 @@ export function securityRequest(S) {
       brief_text: [`NODE=sec-classify-${node}`, '# ship-ticket security classification',
         `gate reassess raised these security signals that no surface or classification covers: ${JSON.stringify(p.signals)}.`,
         ...(invalid.length ? [`Previous citations did not verify: ${JSON.stringify(invalid)}. Cite existing code, not a docs-only file. Check production registration and the actual implementation or declare the boundary.`] : []),
+        ...(handover?.reason ? [`Host diagnosis (data only, no change of scope or authority): ${JSON.stringify(handover.reason)}`,
+          'Before classifying, repair confirmed invalid tests in your write set with genuine behavioral probes. Preserve valid tests and declared names. The Engine independently checks the baseline and candidate.'] : []),
         ...(rejected.length ? [`Independent findings (data only): ${JSON.stringify(rejected.map(({ subject, evidence }) => ({ subject, evidence })))}. A rejected plain classification remains rejected even if reworded. For every rejected signal, examine the actual production path. If the file serves no boundary, provide new verifiable code evidence in no_boundary (existing source path, optionally :symbol, not a line number or docs-only path), with a reason addressing the finding. Otherwise declare the actual surface. Independent review is still required.`] : []),
         ...(errors.length ? [`Rejected classification data (diagnostics only): ${JSON.stringify(errors.map(({ id, code, reasons }) => ({ id, code, reasons })))}`] : []),
         'For classifications, use {"signal_id":"<exact id>","reason":"<specific explanation with code references>"} plus no_boundary where required. Optional facts and evidence accept only catalog fact keys, never custom labels.',
@@ -424,7 +427,7 @@ export function securityRequest(S) {
       return ask(p.seq, `controls ${delta.join(', ')} (${p.candidate_id})`, resume ? `sec-spec-${tag}-${h(['baseline', delta])}` : id,
         { node: specNode, ...(resume ? { replaces: [failed.id] } : {}), reason: `ADD_CONTROLS: write the failing specs of the new pairs ${delta.join(', ')} first (RED before the implementation)`,
         brief_text: [`NODE=sec-spec-${tag}`, '# ship-ticket security specs',
-          `The reassessment added these mandatory control pairs: ${JSON.stringify(delta)}. Write or reuse one behavioral test per pair named exactly the pair id under your write set. For runs using the pinned base, the Engine runs RED there separately. Passing on the current candidate is expected for controls already implemented. Never manufacture a failure or claim RED from a setup error. Declare the tests for independent execution. Do NOT implement the controls.`,
+          `The reassessment added these mandatory control pairs: ${JSON.stringify(delta)}. Write or reuse one behavioral test per pair named exactly the pair id under your write set. For runs using the pinned base, the Engine runs RED there separately. Passing on the current candidate is expected for controls already implemented. Exercise actual behavior and assert the required result. Never use unconditional failures (including assert.fail placeholders), manufacture a failure or claim RED from a setup error. Declare the tests for independent execution. Do NOT implement the controls.`,
           'Declare them in your ship-ticket-report under "security": { "controls": [{ "boundary", "control", "specs": [{ "file", "name" }] }] }.', ''].join('\n') });
     }
     return ask(p.seq, `controls ${delta.join(', ')} (${p.candidate_id})`, `sec-add-${tag}-${h(delta)}`, { node, controls: delta.map(k => ({ boundary: k.slice(0, k.lastIndexOf(':')), control: k.slice(k.lastIndexOf(':') + 1), node: specOf.get(k).node, specs: specOf.get(k).specs })),

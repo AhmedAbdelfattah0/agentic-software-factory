@@ -1450,3 +1450,19 @@ test('ASTF-208 an interrupted security spec correction distinguishes baseline RE
   assert.equal(replacement.node, req.node);
   assert.equal(replacement.controls, undefined);
 });
+
+test('ASTF-208 classification receives only a later host diagnosis without changing ownership or credit', async () => {
+  const { securityRequest } = await import('./engine-security-decl.mjs');
+  const pending = { kind: 'unclassified', signals: ['migration-or-rls-change@a.test.js'], paths: ['a.test.js'], seq: 10 };
+  const S = { authority_model: 2, config: { securityPolicy: 2 }, nodes: { spec: { writes: pending.paths } },
+    security: { pending, declarations: [] }, events: [{ seq: 9, type: 'RUNTIME_HANDOVER', reason: 'obsolete' }] };
+  const first = securityRequest(S);
+  S.events.push({ seq: 11, type: 'RUNTIME_HANDOVER', reason: 'unconditional failures' });
+  const req = securityRequest(S);
+  assert.equal(req.id, first.id);
+  assert.equal(req.node, 'spec');
+  assert.doesNotMatch(req.brief_text, /obsolete/);
+  assert.match(req.brief_text, /unconditional failures/);
+  assert.match(req.brief_text, /genuine behavioral probes/);
+  assert.deepEqual(S.security, { pending, declarations: [] });
+});
