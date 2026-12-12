@@ -192,6 +192,8 @@ function baseOf(E) {
   try { return baseCommit(E.ctx.repoRoot, E.S) ?? null; } catch { return null; }
 }
 
+export const proofCommandDigest = (S, c, exe) => sha(J({ cmd: c.cmd, args: c.args ?? [], timeout_ms: entryTimeout(S, c), evidence: c.evidence ?? null, exe }));
+
 /**
  * The inputs a proof of `candidate` ran with: { candidate_id, base_commit, environment_digest, commands: { name: digest } }.
  * A command digest covers its cmd, args, deadline, evidence block and resolved executable identity.
@@ -202,7 +204,7 @@ export function proofInputs(E, candidate) {
   for (const [name, c] of Object.entries(S.config.testCommands ?? {})) {
     const exe = resolveExecutable(c.cmd, env, E.ctx.repoRoot, E.ctx.platform ?? process.platform);
     if (exe) resolved[name] = exe.path; else unresolved.push(name);
-    commands[name] = sha(J({ cmd: c.cmd, args: c.args ?? [], timeout_ms: entryTimeout(S, c), evidence: c.evidence ?? null, exe }));
+    commands[name] = proofCommandDigest(S, c, exe);
   }
   // B02: the merge base too: the candidate id is measured from merge-base(HEAD, base), so a rebase onto an unmoved base tip moves it
   return { candidate_id: candidate, base_commit: baseOf(E), merge_base: mergeBase(E), environment_digest: environmentDigest(E), commands, resolved, unresolved };

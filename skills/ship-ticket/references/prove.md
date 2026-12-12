@@ -300,8 +300,9 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   project's locked install and no tracked-file change outside the write set; the gate then runs once fresh on the same candidate
   (preparing an ignored path changes no candidate byte). A run that still cannot start is parked `proof_command_unavailable`, never
   Blocked. A bare PATH tool, an absolute path or a path outside the worktree is outside the code: the supervisor reruns the gate
-  twice, then the ticket is parked `proof_command_unavailable`, naming the command and the error, until an operator `run` (which
-  tries once more). Delivery stays blocked until it passes.
+  twice, then the ticket is parked `proof_command_unavailable`, naming the command and the error. For either park, a normal tick
+  retries the real proof when the failed executables resolve with changed fingerprints. An explicit `run` also retries.
+  Delivery stays blocked until the proof passes.
 - **After the commands.** A proof that itself re-points the repository identity, moves the local base or rewrites an
   accepted leaf RED spec is refused and bound to nothing. Ship-ready reuses the proof; when only its merge base or
   environment moved it proves again once and re-evaluates every ship-ready check.
