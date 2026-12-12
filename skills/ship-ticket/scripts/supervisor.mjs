@@ -1927,17 +1927,6 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   if (earlier.some((x) => x === null)) return { blocked: await J.block(t.key, 'review_refused', `a refused review of ${rx} found problems in a form that cannot be carried over: its input is kept on the op`, { op_id: refused.at(-1).op_id, gate_code: refused.at(-1).result.code }) };
   const opx = refused.length ? `${keyed}.f${refused.length}` : keyed;
   if (refused.length) {
-    // D3 (ASTF-215's progress rule): the same artifact refusal twice in a row (code and every reason) shows the fresh reviewers, told
-    // exactly why, could not answer it: the ticket parks naming the refusal, and the operator's entry asks once more. Not once the
-    // next legs were launched (a live or recorded fresh leg is collected as ever), and never a prove_required re-proof.
-    const prev = refused.at(-2), last = refused.at(-1), fullReasons = (o) => readJsonFile(o.files.out)?.reasons ?? null;
-    if (prev && !ctx.deps.newRun && ARTIFACT_REFUSALS.has(last.result.code) && last.result.code === prev.result.code && !J.op(opId(repo, t.key, `${prefix}.primary`, opx))
-      && sameContent(fullReasons(last), fullReasons(prev))) {
-      return { parked: 'review_refused_unchanged', gate_code: last.result.code, reasons: refusalReasons(last), op_id: last.op_id,
-        reason: `the gate refused the reviewers' artifact of ${rx} again for the same reasons (${last.result.code}: ${refusalReasons(last).join('; ')}) although the fresh reviewers were told them; asked again on the next run` };
-    }
-    const wait = refused.length > 1 && !J.op(opId(repo, t.key, `${prefix}.primary`, opx)) ? providerWait(ctx, refused.length - 1, endedAt(refused.at(-1)), 'review_refused') : null;
-    if (wait) return { ...wait, gate_code: refused.at(-1).result.code ?? null, reasons: refusalReasons(refused.at(-1)) }; // the wait names what the gate refused
     // ASTF-166 (BRD 10.4): an adversarial row the engine could not accept (unsupported, unbacked, no usable probe) names its
     // subject; it leaves everything carried so far, or no later review could differ from it. Its finding stays.
     const unverified = [];
@@ -2011,7 +2000,27 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const taken0 = J.doc.adopted?.[t.key];
   if (taken0?.kept?.length) facts = { ...facts, hand_head: taken0.head };
   const unreadable = async (R) => ({ parked: 'review_leg_unreadable', op_id: R.unread.at(-1).op_id, reason: `no eligible route gave a readable JSON artifact in ${ENVIRONMENT_RETRIES} replies (${R.unread.length} unreadable in all); asked again on the next run` }); // ASTF-215
-  const P = pickPrimary('primary', pool);
+  // D3: after identical feedback failed to correct the artifact, use the remaining eligible strong
+  // routes in router order. The refused gate inputs carry the launch-stamped identities, including
+  // fallback attempts. Never abandon an already dispatched leg or count a re-proof as a refusal.
+  let candidates = pool;
+  if (refused.length > 1 && !leg('primary')) {
+    const last = refused.at(-1), reasons = readJsonFile(last.files.out)?.reasons;
+    const sameRefusal = (o) => o.result.code === last.result.code && sameContent(readJsonFile(o.files.out)?.reasons, reasons);
+    if (ARTIFACT_REFUSALS.has(last.result.code) && sameRefusal(refused.at(-2))) {
+      const tried = new Set(earlier.filter((_, i) => sameRefusal(refused[i])).map(x => x.primary?.reviewer_identity));
+      candidates = pool.filter(p => !tried.has(routeId(p)));
+      if (!candidates.length) {
+        if (!ctx.deps.newRun) return { parked: 'review_refused_unchanged', gate_code: last.result.code, reasons: refusalReasons(last), op_id: last.op_id,
+          reason: `the gate refused the reviewers' artifact of ${rx} again for the same reasons (${last.result.code}: ${refusalReasons(last).join('; ')}), with no untried eligible primary remaining; asked again on the next run` };
+        candidates = pool;
+      }
+    } else {
+      const wait = providerWait(ctx, refused.length - 1, endedAt(last), 'review_refused');
+      if (wait) return { ...wait, gate_code: last.result.code ?? null, reasons: refusalReasons(last) };
+    }
+  }
+  const P = pickPrimary('primary', candidates);
   if (P.unread) return unreadable(P);
   const primaryRoute = P.route ? routeOf(S, P.route) : null;
   if (!P.o) {
@@ -2145,6 +2154,14 @@ const ROW_KEYS = { rule_rows: ['subject_id'], acceptance_criteria: ['criterion']
 export const refusedInput = (o) => {
   const i = readJsonFile(o.files.input);
   if (!isObj(i)) return null;
+  // The exact envelope was lifted before collection. Any remaining nested negative has
+  // ambiguous provenance and cannot safely be merged into either reviewer's flat verdict.
+  for (const leg of [i.primary, i.second_opinion]) {
+    if (!isObj(leg)) continue;
+    if (negative(leg.primary) || negative(leg.second_opinion)) return null;
+    delete leg.primary;
+    delete leg.second_opinion;
+  }
   const lists = [i, i.primary ?? {}, i.second_opinion ?? {}].flatMap((a) => [...Object.keys(ROW_KEYS), 'findings', 'failed_findings'].map((k) => [k, a[k]]));
   return lists.some(([k, v]) => (v !== undefined && !Array.isArray(v) && negative(v, k)) || (k === 'findings' && list(v).some((f) => !isObj(f)))) ? null : i;
 };

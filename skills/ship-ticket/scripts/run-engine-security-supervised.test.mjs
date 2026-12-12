@@ -434,7 +434,7 @@ test('W4 a reopened omission keeps its starting point, and only the declaration 
 
 const FAKE_REVIEWER = String.raw`'use strict';
 const fs = require('fs'), path = require('path');
-const [provider, stateFile, root] = process.argv.slice(2);
+const [provider, stateFile, root, model] = process.argv.slice(2);
 let prompt = '';
 process.stdin.on('data', (c) => { prompt += c; });
 process.stdin.on('end', () => {
@@ -457,7 +457,7 @@ process.stdin.on('end', () => {
   const carriedFail = kind === 'original' && leg === 'primary' && prompt.includes('is carried into this review') && prompt.includes('"subject":"check:sast","outcome":"FAIL"');
   const bad = omit || failNow || carriedFail;
   // ASTF-165: a primary that leaves its security rows out (once, or every time)
-  const dropFlag = path.join(root, 'drop-rows-once'), dropAlways = fs.existsSync(path.join(root, 'drop-rows-always'));
+  const dropFlag = path.join(root, 'drop-rows-once'), dropAlways = fs.existsSync(path.join(root, 'drop-rows-always')) || fs.existsSync(path.join(root, 'drop-rows-' + model));
   const dropRows = leg === 'primary' && (dropAlways || fs.existsSync(dropFlag));
   if (dropRows && !dropAlways) fs.rmSync(dropFlag);
   if (dropRows) subjects.length = 0;
@@ -501,15 +501,15 @@ process.stdin.on('end', () => {
 });
 `;
 
-async function supervise(t, fx) {
+async function supervise(t, fx, primaries = []) {
   writeFileSync(join(fx.root, 'fake-reviewer.cjs'), FAKE_REVIEWER);
   const manifest = { schema: 'ship-ticket-wave-v1', wave_id: SUP_WAVE, endpoint: 'SHIP_READY', heavy_slots: 1,
-    review_routes: [{ role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }],
+    review_routes: [...primaries, { role: 'second_opinion', provider: 'codex', model: 'codex-strong-5' }],
     tickets: [{ key: 'T-1', plan: '.specs/plans/T-1.md', run_id: 'run-1', worktree: fx.repo, deps: [], dep_mode: 'merged', resources: [] }] };
   const D = 'sha256:' + '6'.repeat(64);
   const deps = { verifyWave: () => ({ ok: true, digest: D }), readManifest: () => ({ ok: true, manifest, digest: D, problems: [] }),
     admitted: (argv) => ({ file: argv[0], args: argv.slice(1), shell: false }), env: fx.env, get newRun() { return fx.newRun === true; }, now: () => Date.now() + (fx.clockOffset ?? 0), verifySubscription: () => true,
-    agentSpec: (plan) => ({ file: process.execPath, args: [join(fx.root, 'fake-reviewer.cjs'), plan.provider, fx.stateFile(), fx.root], shell: false }) };
+    agentSpec: (plan) => ({ file: process.execPath, args: [join(fx.root, 'fake-reviewer.cjs'), plan.provider, fx.stateFile(), fx.root, plan.model], shell: false }) };
   const so = { manifestPath: join(fx.root, `${SUP_WAVE}.wave.json`), stateDir: join(fx.root, 'journal') };
   const jfile = join(so.stateDir, SUP_WAVE, 'journal.json');
   const Jd = () => { try { return JSON.parse(readFileSync(jfile, 'utf8')); } catch { return null; } };
@@ -748,6 +748,22 @@ test('C7 supervised: reviews refused again and again are paced, never a permanen
   fx.newRun = true; await tick(); fx.newRun = false;
   fx.clockOffset = 72 * 3600 * 1000;
   assert.ok(await until(() => shipped(fx)), `ships once a review is complete: ${trail()}`);
+});
+
+test('C7b supervised: repeated artifact refusal switches to an eligible independent primary before parking', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
+  const fx = secRun(t, quiet, { runners: [] });
+  writeFileSync(join(fx.root, 'drop-rows-claude-strong-x'), '');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx, [
+    { role: 'primary', provider: 'claude', model: 'claude-inherit-x' }, // builder
+    { role: 'primary', provider: 'codex', model: 'codex-strong-5' }, // only second opinion
+    { role: 'primary', provider: 'claude', model: 'claude-review-7' },
+  ]);
+  const ops = () => Object.values(Jd()?.ops ?? {});
+  assert.ok(await until(() => shipped(fx), 30), trail());
+  assert.equal(ops().filter(o => o.op === 'review' && o.result?.code === 'security_rows_missing').length, 2);
+  assert.deepEqual(ops().filter(o => o.op === 'review.primary').map(o => o.launched.model), ['claude-strong-x', 'claude-strong-x', 'claude-review-7']);
+  assert.deepEqual(Jd().blocked, {});
 });
 
 test('C17 supervised (D3): a reviewer that knows only what its brief names returns a complete artifact the real gate accepts, with no refusal', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {

@@ -628,7 +628,7 @@ function contractGaps(p) {
     if (p[f] === undefined || p[f] === null) gaps.push(`missing primary.${f}`);
     else if (ARRAYS.has(f) && !Array.isArray(p[f])) gaps.push(`primary.${f} must be an array`);
   }
-  if (gaps.length) return isObj(p.primary) || isObj(p.second_opinion) ? [WRAPPED, ...gaps] : gaps;
+  if (gaps.length) return gaps;
   if (!nonEmpty(p.reviewer_identity) || !nonEmpty(p.candidate_id)) gaps.push('primary.reviewer_identity and primary.candidate_id must be non-empty');
   if (typeof p.overflow !== 'boolean') gaps.push('primary.overflow must be boolean');
   if (!OUTCOMES.has(p.outcome)) gaps.push('primary.outcome must be PASS or FAIL');
@@ -725,6 +725,9 @@ export function gateReview(input, policy = {}) {
   const rx = input?.review_execution;
   const chain = state.review_chain ?? [];
   if (!nonEmpty(rx)) return no('incomplete_contract', ['missing review_execution']);
+  // A nested verdict must never be hidden by a complete flat PASS, on either leg.
+  if ([input.primary, input.second_opinion].some(a => isObj(a) && (Object.hasOwn(a, 'primary') || Object.hasOwn(a, 'second_opinion'))))
+    return no('incomplete_contract', [WRAPPED]);
   if (input.kind === 'confirmation') {
     if (passesOver(input.primary) || passesOver(input.second_opinion)) return no('incomplete_contract', [OMITTED]);
     return confirm(input, state, rx, chain, policy.confirmationSecondOpinion ?? 'none', { recordVerdicts: policy.recordVerdicts === true }, policy.confirmationRepairs === true ? policy.rcaFirst : null);
@@ -874,7 +877,7 @@ const confirmationOk = (c) => isObj(c) && nonEmpty(c.reviewer_identity) && nonEm
 function confirm(input, state, rx, chain, secondOpinion = 'none', recording = {}, rcaFirst = null) {
   const p = input.primary;
   if (!confirmationOk(p)) {
-    return no('incomplete_contract', [...(isObj(p?.primary) || isObj(p?.second_opinion) ? [WRAPPED] : []), 'confirmation needs reviewer_identity, candidate_id, checked_findings, outcome and evidence']);
+    return no('incomplete_contract', ['confirmation needs reviewer_identity, candidate_id, checked_findings, outcome and evidence']);
   }
   const mine = chain.filter((r) => r.review_execution === rx);
   const original = mine.find((r) => r.kind === 'original' && r.outcome === 'FAIL');

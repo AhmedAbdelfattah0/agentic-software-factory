@@ -1243,7 +1243,7 @@ under a new generation); a missing or non-independent route (`review_route_refus
 `second_opinion_not_distinct`, `reviewer_is_builder`, `planning_challenge_route_missing`) and a fallback second opinion the gate refused for
 independence (`second_opinion_unavailable` with the gate code and reasons) wake only when the owner's re-approved plan or new wave changes the
 routes (a changed manifest is `wave_plan_changed`); a gate refusal of the reviewers' artifact takes fresh legs on the paced back-off, the wait
-naming the gate code, and the same refusal twice in a row (its code and every reason, although the fresh reviewers were told them) parks
+naming the gate code, and the same refusal twice in a row (its code and every reason, although the fresh reviewers were told them) tries remaining eligible independent primary routes before parking as
 `review_refused_unchanged` naming them, woken by the operator's entry (one more ask). A dispatched reviewer is given the artifact's exact
 shape (the gate's `ARTIFACT_BRIEF`); a reply in the gate's own envelope (`{ "primary": … }`) is lifted to that flat artifact, nothing else is reshaped. A CI park (`ci_recovery_no_progress`, `ci_correction_red_spec`, `ci_correction_unsupported`) wakes on a new head, or the
 operator's entry re-reads the exact head's CI; `ci_external` re-reads itself on the paced back-off.

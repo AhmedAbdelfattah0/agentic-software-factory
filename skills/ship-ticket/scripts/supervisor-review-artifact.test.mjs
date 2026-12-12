@@ -3,9 +3,12 @@
 // a refusal must show what was carried in the reviewer's own flat shape (never the gate's { "primary": ... } envelope, which a
 // reviewer copies), and a reply in that envelope is lifted to the flat artifact; nothing else is reshaped.
 import test from 'node:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { ARTIFACT_BRIEF, CONTRACT, gateReview } from './gate.mjs';
-import { reviewPrompt, liftEnvelope, carriedFor } from './supervisor.mjs';
+import { reviewPrompt, liftEnvelope, carriedFor, refusedInput, preserve } from './supervisor.mjs';
 
 const T = { key: 'K-1', run_id: 'run-1' };
 const C = 'c'.repeat(64);
@@ -78,5 +81,40 @@ test('every review leg receives the ticket-specific authority and separates defe
       assert.match(prompt, /optional suggestions or scope expansion/);
       assert.match(prompt, leg === 'reconcile' ? /Reject unsupported demands with evidence/ : /Assess independently/);
     }
+  }
+});
+
+test('D3 mixed envelopes cannot hide a blocker in a flat PASS or lose it on a fresh review', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-envelope-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const op = { files: { input: join(dir, 'input.json') } };
+  const review_execution = 'rx-1';
+  for (const kind of ['original', 'confirmation']) {
+    const check = { candidate_id: C, checked_findings: ['F1'], outcome: 'PASS', evidence: 'checked' };
+    const state = { frozen_candidate: C, builders: [], review_chain: kind === 'original' ? [] : [
+      { kind: 'original', review_execution, outcome: 'FAIL', fix_findings: ['F1'] },
+      { kind: 'repair', review_execution, new_candidate: C }] };
+    const clean = { kind, review_execution, state, reconciliation: { dispositions: [] },
+      primary: { ...(kind === 'original' ? flatPrimary() : check), reviewer_identity: 'claude:m' },
+      second_opinion: { ...(kind === 'original' ? { candidate_id: C, findings: [], overflow: false, outcome: 'PASS' } : check),
+        route: 'codex:m', reviewer_identity: 'codex:m' } };
+    const gate = (input) => gateReview(input, { confirmationSecondOpinion: 'required' });
+    assert.equal(gate(clean).record.outcome, 'PASS');
+    const bad = kind === 'original' ? { outcome: 'FAIL', findings: [{ id: 'B', severity: 'blocker', path: 'src/a.mjs' }] }
+      : { outcome: 'FAIL', failed_findings: ['F1'] };
+    for (const leg of ['primary', 'second_opinion']) {
+      for (const outer of [{ candidate_id: C }, clean[leg]]) {
+        const mixed = { ...clean, [leg]: liftEnvelope({ ...outer, [leg]: bad }, leg) };
+        const refused = gate(mixed);
+        assert.equal(refused.code, 'incomplete_contract');
+        assert.match(refused.reasons[0], /wrapped/);
+        writeFileSync(op.files.input, JSON.stringify(mixed));
+        assert.equal(refusedInput(op), null, 'ambiguous negative stays on the refused op and blocks a clean retry');
+        assert.equal(gate(preserve(clean, mixed)).ok, false, 'even a previously carried nested negative cannot pass');
+      }
+    }
+    const harmless = { ...clean, primary: { ...clean.primary, primary: { outcome: 'PASS' } } };
+    writeFileSync(op.files.input, JSON.stringify(harmless));
+    assert.equal(gate(preserve(clean, refusedInput(op))).record.outcome, 'PASS', 'no negative evidence to lose');
   }
 });

@@ -1326,7 +1326,7 @@ export const PLAN_ROLES = Object.freeze(['planner', 'plan_challenger']);
 /**
  * ASTF-141 (BRD 4.3, 17.7): the route of a DELEGATED planner or planning challenger. The configured routes of `role` are tried in order through the
  * existing PLAN carrier probe (a real read-only relay dispatch of that provider and model); the first whose dispatch passes is the route. A
- * challenger is never the host's own model; any route but the paired provider's is a degraded carrier (the frozen acknowledgement still applies).
+ * challenger is never the host's own model; a same-provider challenger is a degraded carrier (the frozen acknowledgement still applies).
  * None -> `no_eligible_route`, each route with its reason: the debate requirement is unchanged. The HOST model's own availability is outside this:
  * an interactive session whose model is unavailable cannot run at all, and nothing here replaces it. `exclude` names routes that failed mid-debate.
  */
@@ -1346,7 +1346,7 @@ export async function planRoute({ routes, role, host, repo, outDir, relays, excl
     const d = ['dispatch', 'fresh_result'].map((k) => res.codex_route[k]).find((c) => c.result !== 'pass'); // a dispatch alone is no answer
     if (d) { tried.push({ route: id, outcome: 'unavailable', why: `${d.class ?? d.result}: ${d.detail ?? ''}`.trim() }); continue; }
     return { ok: true, role, route: { provider: r.provider, model: r.model }, kind: `${r.provider}_relay`,
-      degraded: role === 'plan_challenger' && r.provider === hostProvider, codex_route: res.codex_route, tried };
+      degraded: role === 'plan_challenger' && canonicalProvider(id) === hostProvider, codex_route: res.codex_route, tried };
   }
   return { ok: false, role, code: 'no_eligible_route', tried: list.length ? tried : [{ route: null, outcome: 'ineligible', why: `no configured ${role} route` }] };
 }
