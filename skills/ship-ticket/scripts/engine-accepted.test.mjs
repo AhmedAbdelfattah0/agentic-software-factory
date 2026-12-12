@@ -1112,4 +1112,7 @@ test('ASTF-208 refused addendum RED routes only the pinned probes and retains th
   assert.equal(work.state, 'pending');
   assert.deepEqual(S.gates, {});
   assert.equal(refusedControlSpecs(S, key, { files }).correction, fix);
+  const resumed = { ...fix, id: fix.id + '-resume-22' };
+  S.deviations.push(resumed);
+  assert.equal(refusedControlSpecs(S, key, { files }).correction, resumed);
 });

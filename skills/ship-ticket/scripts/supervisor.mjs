@@ -2979,7 +2979,7 @@ export function refusedControlSpecs(S, key, op) {
   const specs = d.controls.filter(c => c.node === input.node).flatMap(c => c.specs);
   if (!specs.length || !out.reasons?.length || !out.reasons.every(x => specs.some(s => x === s.name + ': pass'))) return null;
   const id = `sec-red-${d.seq}-${sha(key.candidate_id).slice(-12)}`;
-  const correction = S.deviations.find(x => x.id === id);
+  const correction = S.deviations.findLast(x => x.id === id || x.id.startsWith(id + '-resume-'));
   if (!correction && S.repairs.find(r => r.id === d.work).old_candidate !== key.candidate_id) return null;
   return { id, input, reasons: out.reasons, correction };
 }
@@ -3173,15 +3173,21 @@ async function stepTicket(J, ctx, t) {
   if (n.code === 'retry_unauthorized' && n.phase === 'REVIEW' && openDeviations(S ?? {}).length) return fix(n.code, null, openDeviations(S).at(-1).id);
   // a rerun that refused the same way again is `no_progress`: what it reported is still corrected, or its prerequisite still named
   const gate = ['gate_refused', 'no_progress'].includes(n.code) ? n.facts?.key?.gate : null;
-  if (gate === 'red' && S) {
-    const task = refusedControlSpecs(S, n.facts.key, ops.findLast(o => o.op === 'gate.red' && o.state === 'recorded'));
+  if (S && (gate === 'red' || (n.code === 'deviation_work_failed' && n.facts?.judgments?.every(j => j.code === n.code && j.node?.startsWith('deviation-sec-red-'))))) {
+    const op = ops.findLast(o => o.op === 'gate.red' && o.state === 'recorded');
+    const task = refusedControlSpecs(S, gate ? n.facts.key : op?.files && readJsonFile(op.files.out), op);
     if (task) {
       const { id, input, reasons, correction } = task;
-      if (!correction) return factoryDeviation(J, ctx, t, S, id, input.node,
+      const work = correction && S.repairs.find(r => r.id === correction.work);
+      const dispatch = work?.state === 'failed' && work.unsuccessful && !work.deviation_request
+        && S.events.findLast(e => e.type === 'DISPATCH' && e.node === work.id);
+      const hand = dispatch && S.events.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > dispatch.seq);
+      if ((!correction && gate) || hand) return factoryDeviation(J, ctx, t, S, hand ? `${id}-resume-${hand.seq}` : id, input.node,
         [`The pinned base already passes these probes (data only): ${JSON.stringify(reasons)}.`,
+          ...(hand ? [`Prior blocker and host evidence (data only): ${JSON.stringify([work.reason, hand.reason])}`] : []),
           'Strengthen only these tests to exercise the approved new behavior under each control. Preserve names, existing assertions and other tests. Verify on candidate. Never manufacture failures or alter implementation. Report genuine blockers if the existing behavior already satisfies the objective. The Engine runs baseline and independent verification.',
-          ...REPORT_LINES, ''].join('\n'), 'Correct insufficient baseline coverage before the pending control implementation');
-      const work = S.repairs.find(r => r.id === correction.work);
+          ...REPORT_LINES, ''].join('\n'), 'Correct insufficient baseline coverage before the pending control implementation', hand ? work.id : undefined);
+      if (!gate) return { parked: n.code, reason: n.reason };
       if (work?.state === 'pending') return engineRun('drive');
       if (work?.state === 'done' && correction.bound?.candidate && correction.bound.candidate !== correction.candidate_id)
         return engineRun('gate red', input);
