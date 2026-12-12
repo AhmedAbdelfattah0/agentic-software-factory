@@ -384,3 +384,14 @@ test('ASTF-210: a corrected builder brief wakes a parked node without another ru
   await w.run(() => w.S().nodes.a.state === 'done', 10);
   assert.match(w.prompts().at(-1), /LayoutType is defined in theme.model.ts/);
 });
+
+test('ASTF-208: resume an existing empty owned request through normal node recovery', async t => {
+  const dir = fakeWorld(t, [{ key: 'F', reason: 'host check pending' }]);
+  const S = readState(dir, 'F');
+  S.nodes.a.deviation_request = { paths: [], cause: 'needs_outside_ownership', owned: true };
+  writeState(dir, 'F', S);
+  const calls = [];
+  const r = await tick(worldOpts(dir), worldDeps(dir, { mark: async (tk, input) => { calls.push([tk.key, input.node]); return {}; } }));
+  assert.deepEqual(calls, [['F', 'a']], JSON.stringify(r.out.tickets));
+  assert.deepEqual(r.out.tickets.F, { rearmed: ['a'] });
+});

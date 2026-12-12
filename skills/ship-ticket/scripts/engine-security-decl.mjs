@@ -20,8 +20,12 @@
  *   work is no progress: the ticket parks with evidence.
  */
 import { createHash } from 'node:crypto';
+import { lstatSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { workerResult } from './engine-attempts.mjs';
 import { finalMessage, parseWorkerReport } from './worker-report.mjs';
-import { note, isObj, under, securityOn } from './engine-dag.mjs';
+import { note, isObj, under, securityOn, providerOk, workerBlockers } from './engine-dag.mjs';
 import { omits } from './gate.mjs';
 import { classedAuthority, securityEvents } from './engine-authority.mjs';
 
@@ -56,6 +60,48 @@ export function recordDeclaration(S, a, item, out) {
   (S.security.declarations ??= []).push({ id, source: item.id, kind: a.kind, node, writes: [...(item.writes ?? [])], seq: S.seq ?? 0,
     surfaces: sec.surfaces ?? [], classifications: sec.classifications ?? [], controls: sec.controls ?? [], ...(sec.checks?.length ? { checks: sec.checks } : {}) });
   note(S, 'SECURITY_DECLARED', { id, source: item.id });
+}
+
+/**
+ * ASTF-208: only at an authorized, quiescent runtime correction on the same candidate. A parser fix may recover
+ * a missed declaration from the successful attempt that stalled reassessment. It earns no verification credit.
+ */
+export function reconsiderClassification({ S, P }) {
+  const p = S.security?.pending;
+  if (p?.kind !== 'unclassified') return false;
+  const request = securityRequest(S);
+  if (!request?.blocked || !request.deviation) return false;
+  const d = S.deviations.find(x => x.id === request.deviation);
+  const item = S.repairs.find(r => r.id === d.work);
+  const a = S.attempts.at(-1);
+  if (!p.candidate_id || p.candidate_id !== d.candidate_id || item?.state !== 'done' || item.deviation !== d.id ||
+      a?.kind !== 'repair' || a.node !== item.id || a.status !== 'exited' || !a.quiesced ||
+      !S.events.some(e => e.type === 'DISPATCH' && e.seq === p.seq && e.attempt_id === a.attempt_id && e.node === a.node)) return false;
+  if (!/^att-[a-zA-Z0-9-]+$/.test(a.attempt_id) || a.out_file !== join(P.attempts, a.attempt_id + '.out') ||
+      a.envelope_file !== join(P.attempts, a.attempt_id + '.envelope.json')) return false;
+  // Legacy envelopes bind the output path, not its digest. The launcher writes stdout immediately before
+  // ended_at (millisecond precision). Reject out-of-window output and treat even the original as untrusted input.
+  let out;
+  try {
+    if (!lstatSync(P.attempts).isDirectory()) return false;
+    const { env } = workerResult(a);
+    if (!env || !isDeepStrictEqual(env, a.envelope) || env.exit_code !== 0 || env.spawn_error || env.signal) return false;
+    const st = lstatSync(a.out_file);
+    if (!st.isFile() || st.mtimeMs < Date.parse(a.started_at) || Math.floor(st.mtimeMs) > Date.parse(env.ended_at)) return false;
+    out = readFileSync(a.out_file, 'utf8');
+  } catch { return false; }
+  if (!providerOk(a.provider, out) || workerBlockers(a.provider, out).length) return false;
+  // A normal completion invalidates pending work even without a declaration. Here keep the original stall
+  // unless this attempt actually contributes a relevant declaration for the next reassessment and review.
+  const trial = { ...S, events: [], security: { ...S.security, declarations: [...decls(S)] } };
+  recordDeclaration(trial, a, item, out);
+  if (!trial.events.length) return false;
+  const added = trial.security.declarations.at(-1);
+  if (!added.classifications.some(c => p.signals.includes(c.signal_id)) && !added.surfaces.some(s => p.paths.includes(s.path))) return false;
+  S.security = trial.security;
+  S.seq = trial.seq;
+  S.events.push(...trial.events);
+  return true;
 }
 
 /**
