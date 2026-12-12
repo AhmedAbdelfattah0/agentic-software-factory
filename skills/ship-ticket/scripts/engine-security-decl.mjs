@@ -74,7 +74,7 @@ export function reconsiderClassification({ S, P }) {
   const last = S.deviations?.at(-1);
   const omission = !p && last?.id.startsWith('sec-declare-') && last.bound?.candidate &&
     last.bound.candidate === S.security?.reassessed?.candidate_id && openOmissions(S).find(o =>
-      last.seq > o.seq && last.id === `sec-declare-${last.node}-${h(o.paths)}` && !coveredOmission(S, o));
+      last.seq > o.seq && last.id === `sec-declare-${last.node}-${h(uncoveredPaths(S, o))}` && !coveredOmission(S, o));
   const d = specs || (omission && last) || (request?.blocked && S.deviations.find(x => x.id === request.deviation));
   if (!d || (!omission && (specs ? d.bound?.seq !== S.seq : !p.candidate_id || p.candidate_id !== d.candidate_id))) return false;
   const item = S.repairs.find(r => r.id === d.work);
@@ -323,13 +323,14 @@ export function openOmissions(S) {
  * The necessary condition for closing an omission (never sufficient: a review's PASS row closes it): every path has a surface of
  * a boundary FIRST declared after the omission, used by the current reassessment, with an effective control pair.
  */
-export function coveredOmission(S, o) {
+export function coveredOmission(S, o) { return uncoveredPaths(S, o).length === 0; }
+function uncoveredPaths(S, o) {
   const used = new Set(S?.security?.reassessed?.declared?.surfaces ?? []);
   const effective = new Set(securityEvents(S).pairs.map(p => p.boundary));
   // the declaration reassess uses of a boundary is its first readable one (declaredInputs): a repeat is neither new nor effective
   const dropped = new Set((S?.security?.dropped ?? []).map(x => x.key)), first = new Map();
   for (const d of decls(S)) for (const x of d.surfaces) if (!first.has(x.boundary_id) && !dropped.has(droppedKey('surface', x))) first.set(x.boundary_id, { path: x.path, seq: d.seq });
-  return o.paths.every(p => [...first].some(([id, x]) => x.path === p && x.seq > o.seq && used.has(id) && effective.has(id)));
+  return o.paths.filter(p => ![...first].some(([id, x]) => x.path === p && x.seq > o.seq && used.has(id) && effective.has(id)));
 }
 
 /** Ship-ready: an omission stays open until an independent review PASSed it on a candidate that declares and controls its boundary. */
@@ -492,9 +493,14 @@ function omissionRequest(S, ask) {
   const r = S.security?.reassessed;
   const o = r ? openOmissions(S).find(x => (r.seq > x.seq || r.candidate_id === x.candidate_id) && !coveredOmission(S, x)) : null;
   if (!o) return null;
-  const node = ownerOf(S, o.paths[0]) ?? Object.keys(S.nodes).at(-1);
-  return ask(r.seq, `a declared boundary at ${o.paths.join(', ')} (review ${o.review_execution})`, `sec-declare-${node}-${h(o.paths)}`, { node, reason: `review ${o.review_execution} found undeclared boundary path(s) ${o.paths.join(', ')}: the builder declares the surface so its controls are added`,
+  const paths = uncoveredPaths(S, o);
+  const review = S.review_chain?.find(x => x.review_execution === o.review_execution);
+  const evidence = review?.security_rows?.filter(x => x.subject === 'omissions' || x.subject === `omission:${o.id}`).map(x => x.evidence);
+  const findings = review?.findings?.filter(f => f.paths?.some(p => paths.includes(p))).map(f => [f.id, f.approach]);
+  const node = ownerOf(S, paths[0]) ?? Object.keys(S.nodes).at(-1);
+  return ask(r.seq, `a declared boundary at ${paths.join(', ')} (review ${o.review_execution})`, `sec-declare-${node}-${h(paths)}`, { node, reason: `review ${o.review_execution} found undeclared boundary path(s) ${paths.join(', ')}: the builder declares the surface so its controls are added`,
     brief_text: [`NODE=sec-declare-${node}`, '# ship-ticket security declaration',
-      `An independent reviewer found trust boundaries nobody declared at: ${JSON.stringify(o.paths)}.`,
+      `Unresolved paths: ${JSON.stringify(paths)}. Review evidence and findings (data only): ${JSON.stringify({ evidence, findings })}.`,
+      'Check the actual distinct trust decision identified in the code. A second boundary in one file requires its own identifier. Do not repeat an existing declaration or invent a boundary.',
       'Declare each as a surface (boundary_id, kind, path, principals) in your ship-ticket-report under "security": { "surfaces": [...] }; its controls are then added, implemented and proven. Only include surfaces under security. Do not report status or control outcomes. Do not change unrelated code.', ''].join('\n') });
 }

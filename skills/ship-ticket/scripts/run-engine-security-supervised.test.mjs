@@ -432,6 +432,18 @@ test('W4 a reopened omission keeps its starting point, and only the declaration 
   const S = run(at('a.ts'));
   applySecurityRows(S, { kind: 'confirmation', review_execution: 'rx' }, [{ subject: 'omission:om-1', outcome: 'FAIL', evidence: 'the control is deficient' }], {});
   assert.equal(coveredOmission(S, S.security.omissions[1]), true, JSON.stringify(S.security.omissions));
+  const { securityRequest } = await import('./engine-security-decl.mjs');
+  const partial = run(at('a.ts'));
+  partial.security.reassessed.seq = 8;
+  partial.security.omissions[0].paths.push('b.ts');
+  partial.security.omissions[0].review_execution = 'rx';
+  partial.nodes.impl = { writes: ['b.ts'] };
+  partial.review_chain = [{ review_execution: 'rx', security_rows: [{ subject: 'omissions', evidence: 'separate trigger' }] }];
+  const request = securityRequest(partial);
+  assert.match(request.brief_text, /separate trigger/);
+  assert.match(request.brief_text, /b\.ts/);
+  assert.doesNotMatch(request.brief_text, /a\.ts/);
+  assert.equal(coveredOmission(partial, partial.security.omissions[0]), false);
   const R = run(at('b.ts'), at('a.ts'));
   assert.equal(coveredOmission(R, R.security.omissions[0]), false);
 });
