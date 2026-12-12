@@ -426,6 +426,17 @@ test('ASTF-208 rejected omission and scope votes stay adverse without overwritin
     assert.equal(gateReview({ ...next, reconciliation: { dispositions: [] } }).record.outcome, 'FAIL');
     assert.equal(preserve({ ...fresh, deviation_rows: [scope] }, old).deviation_rows[0].outcome, 'FAIL');
   }
+  const scenarios = ['inputs-boundaries', 'repeat-concurrency', 'partial-failure', 'authority-integrity'].map(subject => ({ subject, outcome: 'FAIL', evidence: 'incomplete' }));
+  const unsupported = { ...original, adversarial_rows: scenarios }, claims = [];
+  assert.equal(reexamineRows(unsupported, []), unsupported, 'no runner requires no probe');
+  const prior = reexamineRows(unsupported, claims, { name: 'spec' });
+  assert.deepEqual(claims.map(r => r.subject), scenarios.map(r => r.subject));
+  const reviewed = scenarios.map(r => ({ ...r, outcome: 'PASS', evidence: 'tested' }));
+  const replacement = preserve({ ...fresh, adversarial_rows: reviewed }, mergeEvidence({}, prior));
+  assert.deepEqual(replacement.adversarial_rows, reviewed);
+  assert.equal(gateReview({ ...replacement, reconciliation: { dispositions: [] } }).record.outcome, 'FAIL');
+  const backedRows = [{ ...scenarios[0], probe: { file: 'test.mjs', name: 'input', source: 'spec' } }, { ...scenarios[1], subject: 'test-effectiveness' }];
+  assert.deepEqual(reexamineRows({ ...original, adversarial_rows: backedRows }, [], { name: 'spec' }).adversarial_rows, backedRows);
   const confirmation = { kind: 'confirmation', primary: { ...original.primary, checked_findings: ['F'] }, security_rows: [omission] };
   assert.equal(reexamineRows(confirmation, []), confirmation);
   assert.deepEqual(mergeEvidence({}, reexamineRows(confirmation, [])).security_rows, [omission]);

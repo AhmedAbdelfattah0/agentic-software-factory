@@ -1500,7 +1500,7 @@ export function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier 
     ...(leg === 'primary' && kind === 'original' && facts.quality_rows ? [QUALITY_BRIEF] : []),
     // ASTF-166 (BRD 10): the post-BUILD adversarial examination, by the independent primary reviewer on the built candidate
     ...(leg === 'primary' && kind === 'original' && facts.adversarial_subjects?.length ? [`Adversarial examination (BRD 10): try to break the BUILT behaviour of this candidate; do not repeat the existing tests. Add "adversarial_rows" to your artifact, one { "subject", "outcome": "PASS" | "FAIL" | "NOT_APPLICABLE", "evidence", "probe"? } per subject ${JSON.stringify(facts.adversarial_subjects)}: inputs-boundaries (invalid, boundary and negative inputs), repeat-concurrency (duplicate requests, races), partial-failure (a failure part way through, recovery, integration errors), authority-integrity (authorization, tenancy, data integrity, abuse), behaviour (all of these, proportionally), test-effectiveness (tests that pass despite wrong behaviour: weak assertions, excessive mocking, missing scenarios). Evidence says what you examined. Report only defects you can show; never invent one. A FAIL needs your FAIL outcome and a finding to fix; a FAIL row without a probe names that finding's id in "finding".`
-      + (facts.adversarial_runner ? ` A FAIL scenario row carries "probe": { "file": "<new test file>", "name": "<test name>", "source": "<complete file text>" } in the format of the test command ${JSON.stringify(facts.adversarial_runner)}: the engine runs it on this candidate and it must fail by assertion. It is committed as the regression test, so assert the required behaviour, using no network, production system or destructive operation. It is also re-run under another file name, so it must not depend on its own.` : '')
+      + (facts.adversarial_runner ? ` Only test-effectiveness may FAIL without a probe. Every other FAIL row requires its own "probe": { "file": "<new test file>", "name": "<test name>", "source": "<complete file text>" } in the format of the test command ${JSON.stringify(facts.adversarial_runner)}: the engine runs it on this candidate and it must fail by assertion. It is committed as the regression test, so assert the required behaviour, using no network, production system or destructive operation. It is also re-run under another file name, so it must not depend on its own.` : '')
       + (facts.adversarial_owed?.length ? ` Probes of earlier reviews are still owed (they must pass before delivery): ${JSON.stringify(facts.adversarial_owed)}. Only if one asserts something the requirements do not require, add "withdraws": ["<its file>"] to a row whose evidence says why.` : '')] : []),
     ''].join('\n\n');
 }
@@ -2007,7 +2007,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     // subject; it leaves everything carried so far, or no later review could differ from it. Its finding stays.
     const unverified = [];
     const carried = earlier.reduce((acc, x, n) => {
-      const next = mergeEvidence(acc, reexamineRows(x, unverified)), gone = readJsonFile(refused[n].files.out)?.subjects;
+      const next = mergeEvidence(acc, reexamineRows(x, unverified, facts.adversarial_runner)), gone = readJsonFile(refused[n].files.out)?.subjects;
       if (!Array.isArray(gone) || !next.adversarial_rows) return next;
       unverified.push(...next.adversarial_rows.filter((r) => gone.includes(r?.subject)));
       return { ...next, adversarial_rows: next.adversarial_rows.filter((r) => !gone.includes(r?.subject)) };
@@ -2239,16 +2239,20 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
 // A pathless omission cannot be applied to any file. Keep the rejected evidence for
 // examination and the original reviewer's negative checks for the gate. Do not stamp
 // that incomplete review's scope vote onto a new independent review.
-export function reexamineRows(input, unverified) {
+export function reexamineRows(input, unverified, runner) {
   if (input.kind !== 'original') return input;
   const unsupported = r => r?.subject === 'omissions' && r.outcome === 'FAIL' && Array.isArray(r.paths ?? []) && !r.paths?.length;
   const rejected = list(input.security_rows).filter(unsupported);
   const votes = list(input.deviation_rows).filter(r => r?.outcome === 'FAIL');
-  if (!rejected.length && !votes.length) return input;
+  // A failed scenario without its mandatory probe cannot stand in for a fresh examination.
+  const unprobed = runner ? list(input.adversarial_rows).filter(r => r?.outcome === 'FAIL' && r.subject !== 'test-effectiveness' && r.probe === undefined) : [];
+  if (!rejected.length && !votes.length && !unprobed.length) return input;
   const security_rows = list(input.security_rows).filter(r => !unsupported(r));
-  for (const row of [...rejected, ...votes]) unverified.push({ ...row, reviewer_identity: input.primary?.reviewer_identity });
+  for (const row of [...rejected, ...votes, ...unprobed]) unverified.push({ ...row, reviewer_identity: input.primary?.reviewer_identity });
   const primary = { ...input.primary, ...(rejected.length ? { security_rows: rejected } : {}), ...(votes.length ? { deviation_rows: votes } : {}) };
-  return { ...input, primary, security_rows, deviation_rows: undefined };
+  if (unprobed.length) primary.adversarial_rows = unprobed;
+  return { ...input, primary, security_rows, deviation_rows: undefined,
+    ...(unprobed.length ? { adversarial_rows: input.adversarial_rows.filter(r => !unprobed.includes(r)) } : {}) };
 }
 
 const refusedReviews = (J, repo, t, prefix, opx) => {

@@ -838,7 +838,7 @@ export function gateReview(input, policy = {}) {
   // A terminal (overflow) FAIL opens no ordinary repair: only an explicitly authorized retry continues.
   // Overflow reported earlier is binding on the review, independent of either current vote.
   const priorChecks = carriedFailures(p).some(r => failedChecks(r).length
-    || [r.security_rows, r.deviation_rows].some(rows => Array.isArray(rows) && rows.some(row => row?.outcome === 'FAIL')));
+    || [r.security_rows, r.deviation_rows, r.adversarial_rows].some(rows => Array.isArray(rows) && rows.some(row => row?.outcome === 'FAIL')));
   const priorDenial = policy.rcaVerdict === true && carriedFailures(p).some(r => r.rca_verdict?.remedy_carried_out === false || r.rca_verdict?.approach_changed === false);
   const terminal = overflow || [...carriedFailures(p), ...carriedFailures(so)].some(r => r.overflow === true || r.carried_overflow === true);
   const outcome = terminal || priorChecks || priorDenial || fixes.length ? 'FAIL' : p.outcome;
