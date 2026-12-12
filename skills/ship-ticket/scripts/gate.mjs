@@ -953,7 +953,11 @@ function confirm(input, state, rx, chain, secondOpinion = 'none', recording = {}
   if (reopened.length) { record.outcome = 'FAIL'; record.reopened_rejections = reopened.map((o) => ({ key: o.key, identity: idOf(rx, { id: o.id, source: o.source }), paths: o.paths, evidence: boundedSummary(decision(o).evidence) })); } // a rejection that no longer holds is a finding that stands: the confirmation fails
   if (hasSo) Object.assign(record, { outcome: record.outcome === 'PASS' && p.outcome === 'PASS' && so.outcome === 'PASS' ? 'PASS' : 'FAIL',
     second_opinion_route: so.route, second_opinion_identity: so.reviewer_identity, second_opinion_outcome: so.outcome });
-  const carried = [...primaryFailures, ...(hasSo ? carriedFailures(so) : [])];
+  // A primary that explicitly cleared the fixes and challenged only a rejection
+  // contributes through decision() above. An unsupported row cannot fail every fix.
+  const rejectionOnly = r => Array.isArray(r.failed_findings) && !r.failed_findings.length
+    && Array.isArray(r.revalidated_rejections) && r.revalidated_rejections.some(row => row?.holds === false);
+  const carried = [...primaryFailures.filter(r => !rejectionOnly(r)), ...(hasSo ? carriedFailures(so) : [])];
   // A refused vote can still name a failed fix. Never transfer that claim to the fresh vote.
   const failedFix = r => r.outcome === 'FAIL' || (Array.isArray(r.failed_findings) && r.failed_findings.length > 0);
   if (carried.some(failedFix)) record.outcome = 'FAIL';

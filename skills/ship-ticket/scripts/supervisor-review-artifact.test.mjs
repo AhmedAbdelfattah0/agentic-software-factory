@@ -337,9 +337,12 @@ test('confirmation fallback requires complete fresh votes and carries only the e
   const fresh = { ...clean, primary: { ...clean.primary, revalidated_rejections: [{ ...rejection, holds: true, evidence: 'rechecked' }] } };
   const blank = { ...clean, primary: { ...clean.primary, revalidated_rejections: [{ ...rejection, evidence: ' ' }] } };
   assert.equal(gate(blank).code, 'incomplete_contract');
-  const rechecked = gate(preserve(fresh, mergeEvidence({}, blank)));
-  assert.equal(rechecked.record.outcome, 'PASS');
-  assert.equal(rechecked.repair, undefined);
+  for (const outcome of ['PASS', 'FAIL']) {
+    const prior = { ...blank, primary: { ...blank.primary, outcome, failed_findings: [] } };
+    const rechecked = gate(preserve(fresh, mergeEvidence({}, prior)));
+    assert.equal(rechecked.record.outcome, 'PASS');
+    assert.equal(rechecked.repair, undefined);
+  }
   const result = gate(preserve(fresh, carried));
   assert.equal(result.record.primary_outcome, 'PASS');
   assert.equal(result.record.outcome, 'FAIL');
