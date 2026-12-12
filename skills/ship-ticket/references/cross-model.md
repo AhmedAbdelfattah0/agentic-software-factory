@@ -13,6 +13,15 @@ probe an available independent challenger through its supported read-only relay,
 provider diversity. Never infer the host from installation paths or select a reviewer by host brand.
 If the host identity is unknown, establish it before claiming independence.
 
+Before binding a new wave, use the native provider's current subscription model list,
+capabilities, available quota and known consumption to order the existing `modelMap`
+and `review_routes`. Refresh inherited preferences from older runs. For demanding work,
+prefer an eligible more capable successor when its availability and subscription use
+suit the task. Keep efficient choices for routine work and eligible alternates for
+fallback. Do not infer cost from a version number or override an explicit project pin.
+The host's own model remains ineligible to challenge its plan. A runtime correction
+preserves the current wave's bound routes and completed debate.
+
 The host drafts, challenges the counterpart's reasoning, and reconciles evidence.
 The counterpart critiques and defends or concedes its findings. These are the two
 participants; do not launch another copy of the host just to debate. The required

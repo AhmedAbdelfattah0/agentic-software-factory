@@ -491,6 +491,10 @@ process.stdin.on('end', () => {
   if (leg === 'second' && fs.existsSync(path.join(root, 'empty-' + model))) out = {};
   if (leg === 'second' && fs.existsSync(path.join(root, 'malformed-' + model))) out.findings = {};
   if (leg === 'second' && fs.existsSync(path.join(root, 'malformed-fail-' + model))) { out.findings = {}; out.outcome = 'FAIL'; }
+  if (leg === 'primary' && fs.existsSync(path.join(root, 'vary-gaps-' + model))) {
+    if (prompt.includes('refused the previous review')) delete out.rule_rows;
+    else delete out.security_rows;
+  }
   // D3: a primary that knows only the fields its brief names (the review procedure is not readable from the target work tree)
   if (kind === 'original' && leg === 'primary' && fs.existsSync(path.join(root, 'schema-from-prompt')))
     for (const k of ${JSON.stringify(['candidate_id', 'reviewed_paths', 'reasoned_exclusions', 'coverage_partitions', 'acceptance_criteria', 'rule_rows', 'parity_outcome', 'attack_review_outcome', 'security_outcome', 'findings', 'overflow', 'outcome'])}) if (!prompt.includes('"' + k + '"')) delete out[k];
@@ -777,6 +781,21 @@ test('C7 supervised: reviews refused again and again are paced, never a permanen
   fx.newRun = true; await tick(); fx.newRun = false;
   fx.clockOffset = 72 * 3600 * 1000;
   assert.ok(await until(() => shipped(fx)), `ships once a review is complete: ${trail()}`);
+});
+
+test('ASTF-208 different gaps after feedback still escalate to an eligible unused primary', { skip: WIN_SKIP }, async t => {
+  const fx = secRun(t, quiet, { runners: [] });
+  writeFileSync(join(fx.root, 'vary-gaps-claude-strong-x'), '');
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, Jd, trail } = await supervise(t, fx, [
+    { role: 'primary', provider: 'claude', model: 'claude-inherit-x' },
+    { role: 'primary', provider: 'codex', model: 'codex-strong-5' },
+    { role: 'primary', provider: 'claude', model: 'claude-review-7' },
+  ]);
+  const ops = () => Object.values(Jd()?.ops ?? {});
+  assert.ok(await until(() => shipped(fx) || ops().filter(o => o.op === 'review.primary').length > 3, 35), trail());
+  assert.deepEqual(ops().filter(o => o.op === 'review.primary').map(o => o.launched.model), ['claude-strong-x', 'claude-strong-x', 'claude-review-7']);
+  assert.ok(shipped(fx), trail());
 });
 
 test('C7b supervised: repeated artifact refusal switches to an eligible independent primary before parking', { skip: WIN_SKIP, timeout: 900000 }, async (t) => {

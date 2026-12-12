@@ -2075,14 +2075,22 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const taken0 = J.doc.adopted?.[t.key];
   if (taken0?.kept?.length) facts = { ...facts, hand_head: taken0.head };
   const unreadable = async (R) => ({ parked: 'review_leg_unreadable', op_id: R.unread.at(-1).op_id, reason: `no eligible route gave a readable JSON artifact in ${ENVIRONMENT_RETRIES} replies (${R.unread.length} unreadable in all); asked again on the next run` }); // ASTF-215
-  // D3: after identical feedback failed to correct the artifact, use the remaining eligible strong
+  // D3: after feedback failed to correct the artifact, use the remaining eligible strong
   // routes in router order. The refused gate inputs carry the launch-stamped identities, including
   // fallback attempts. Never abandon an already dispatched leg or count a re-proof as a refusal.
   let candidates = pool;
   if (refused.length > 1 && !leg('primary')) {
     const last = refused.at(-1), reasons = readJsonFile(last.files.out)?.reasons;
     const sameRefusal = (o) => o.result.code === last.result.code && sameContent(readJsonFile(o.files.out)?.reasons, reasons);
-    if (ARTIFACT_REFUSALS.has(last.result.code) && sameRefusal(refused.at(-2))) {
+    // Changing gaps still mean this primary could not complete the review after feedback.
+    // Prefer a fresh eligible route. Only an identical refusal can park an exhausted pool.
+    const primaryGap = o => ARTIFACT_REFUSALS.has(o.result.code) && o.result.code !== 'second_opinion_unusable';
+    const triedPrimary = earlier.filter((_, i) => primaryGap(refused[i])).map(x => x.primary?.reviewer_identity).filter(filled);
+    const unused = pool.filter(p => !triedPrimary.some(id => sameReviewer(id, routeId(p))));
+    const gaps = refused.filter(o => o.result.code !== "prove_required");
+    if (gaps.length > 1 && gaps.slice(-2).every(primaryGap) && unused.length) {
+      candidates = unused;
+    } else if (ARTIFACT_REFUSALS.has(last.result.code) && sameRefusal(refused.at(-2))) {
       const second = last.result.code === 'second_opinion_unusable';
       const tried = earlier.filter((_, i) => sameRefusal(refused[i])).map(x => x.primary?.reviewer_identity);
       if (second) candidates = alternatives.length ? pool : [];
