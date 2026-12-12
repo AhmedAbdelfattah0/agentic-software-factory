@@ -1540,6 +1540,7 @@ async function handoverRuntime(ctx, { from, reason, target, check }) {
     const change = { from, to, reason, previous_commit: S.skill_commit, skill_commit: commitOf(dirname(fileURLToPath(import.meta.url)), skillCommit) };
     const last = S.deviations?.at(-1);
     const pendingCandidate = S.security?.pending?.kind === 'unclassified' ? S.security.pending.candidate_id
+      : !S.security?.pending && last?.id.startsWith('sec-declare-') ? S.security?.reassessed?.candidate_id
       : !S.security?.pending && last?.id.startsWith('sec-spec-') && last.bound?.seq === S.seq && last.bound.candidate;
     if (pendingCandidate) {
       const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
