@@ -180,7 +180,7 @@ test('an unavailable delegated planner or challenger falls back to the next conf
 
 test('a Codex host automatically falls back from unavailable Claude to another Codex model', { skip: SKIP }, (t) => {
   const w = planWorld(t, [route('plan_challenger', 'claude', 'first'), route('plan_challenger', 'codex', 'host-model'),
-    route('plan_challenger', 'codex', 'second')], 'openai:Host-Model-20261212');
+    route('plan_challenger', 'codex', undefined), route('plan_challenger', 'codex', 'second')], 'openai:Host-Model-20261212');
   const { status, out } = w.run('plan_challenger', 'first');
   assert.equal(status, 0, JSON.stringify(out));
   assert.deepEqual(out.route, { provider: 'codex', model: 'second' });

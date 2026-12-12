@@ -1346,8 +1346,9 @@ export async function planRoute({ routes, role, host, repo, outDir, relays, excl
   const list = routes.filter((r) => r.role === role);
   for (const [i, r] of list.entries()) {
     const id = `${r.provider}:${r.model}`;
-    const why = exclude.includes(id) ? 'failed earlier in this planning (excluded)'
-      : role === 'plan_challenger' && !independentChallenger(host, id) ? 'the host\'s own model: not an independent challenger'
+    const why = !nonEmpty(r.model) ? 'missing explicit model'
+      : exclude.includes(id) ? 'failed earlier in this planning (excluded)'
+      : role === 'plan_challenger' && !independentChallenger(host, id) ? 'same or unresolved model: not an independent challenger'
         : !relays[r.provider] ? `no relay for provider ${r.provider}` : null;
     if (why) { tried.push({ route: id, outcome: 'ineligible', why }); continue; }
     let res; // a route whose setup fails (no launcher) is unavailable, like one that does not answer
