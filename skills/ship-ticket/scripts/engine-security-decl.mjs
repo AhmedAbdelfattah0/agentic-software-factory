@@ -374,10 +374,14 @@ export function securityRequest(S) {
     const invalid = claimsOn(S) ? [...new Set(claimSources(S).filter(([source, c]) => c.no_boundary && p.signals.includes(c.signal_id)
       && S.security.claims?.[claimKey(source, c)] && !S.security.cited?.[claimKey(source, c)]).map(([, c]) => c.no_boundary))] : [];
     const again = claimsOn(S) ? [(S.security.rejected ?? []).filter(x => p.signals.includes(x.replace(/#[0-9a-f]{12}$/, ''))), p.stale ?? [], ...invalid] : [[], []];
+    const errors = (S.security.dropped ?? []).filter(x => x.type === 'classification' && p.signals.includes(x.id));
+    again.push(...new Set(errors.map(x => x.id + ':' + x.code)));
     return ask(p.seq, `classification of ${p.signals.join(', ')} (${p.candidate_id})`, `sec-classify-${node}-${h(again.flat().length ? [p.signals, again] : p.signals)}`, { node, reason: `reassess raised signals no one classified (${p.signals.join(', ')}): the builder classifies them or declares the boundary they introduce`,
       brief_text: [`NODE=sec-classify-${node}`, '# ship-ticket security classification',
         `gate reassess raised these security signals that no surface or classification covers: ${JSON.stringify(p.signals)}.`,
         ...(invalid.length ? [`Previous citations did not verify: ${JSON.stringify(invalid)}. Cite existing code, not a docs-only file. Check production registration and the actual implementation or declare the boundary.`] : []),
+        ...(errors.length ? [`Rejected classification data (diagnostics only): ${JSON.stringify(errors.map(({ id, code, reasons }) => ({ id, code, reasons })))}`] : []),
+        'For classifications, use {"signal_id":"<exact id>","reason":"<specific explanation with code references>"} plus no_boundary where required. Optional facts and evidence accept only catalog fact keys, never custom labels.',
         `Examine every signal. For a signal on an already approved boundary, classify the signal by its exact signal_id with the reason and supporting facts. Repeating its surface does not classify it. For a new or changed trust boundary, declare it as a surface (boundary_id, kind, path, principals). A signal that is not a boundary gets a classification with its reason and cited facts. ${claimsOn(S) ? `${NOT_A_BOUNDARY} ` : ''}Declare them in your ship-ticket-report under "security": { "surfaces": [...], "classifications": [...] }. Never declare away a real boundary: an independent reviewer judges every declaration against the code.`, ''].join('\n') });
   }
   if (p.kind === 'checks') {

@@ -1372,3 +1372,22 @@ test('ASTF-208 rejected docs citation needs fresh code evidence and a valid clai
   add({ no_boundary: 'src/a.ts' });
   assert.equal(selected().no_boundary, 'src/a.ts');
 });
+
+test('ASTF-208 security classification returns matching vocabulary errors without looping over invented keys', async () => {
+  const { securityRequest } = await import('./engine-security-decl.mjs');
+  const id = 'env-or-secret-reference@tests/a.ts';
+  const pending = { kind: 'unclassified', signals: [id], paths: ['tests/a.ts'], seq: 8, candidate_id: 'c' };
+  const S = { authority_model: 2, security_applicability: 1, config: { securityPolicy: 2 }, nodes: { a: { writes: pending.paths } },
+    security: { pending, dropped: [] }, repairs: [], deviations: [] };
+  const first = securityRequest(S);
+  const err = { type: 'classification', id, code: 'fact_out_of_vocabulary', reasons: ['unknown fact environment_use'] };
+  S.security.dropped.push({ ...err, id: 'other', reasons: ['unrelated'] });
+  assert.equal(securityRequest(S).id, first.id);
+  S.security.dropped.push(err);
+  const corrected = securityRequest(S);
+  assert.notEqual(corrected.id, first.id);
+  assert.match(corrected.brief_text, /unknown fact environment_use/);
+  assert.doesNotMatch(corrected.brief_text, /unrelated/);
+  S.security.dropped.push({ ...err, reasons: ['unknown fact another_key'] });
+  assert.equal(securityRequest(S).id, corrected.id);
+});
