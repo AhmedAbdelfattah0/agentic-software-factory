@@ -31,6 +31,11 @@ export const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArra
 const strings = (v) => Array.isArray(v) && v.every(x => typeof x === 'string');
 /** Plan roots a worker may never own (carrier.mjs PLAN_ROOTS). */
 const PLAN_ROOTS = ['.specs', '.spec'];
+export const planArtifactPath = p => typeof p === 'string' && PLAN_ROOTS.some(r => {
+  const q = p.replace(/\\/g, '/').split('/').filter(x => x && x !== '.').join('/').toLowerCase();
+  const norm = posix.normalize(q);
+  return norm === r || norm.startsWith(r + '/');
+});
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const RUNNER_FORMATS = ['tap', 'vitest-json', 'jest-json'];
 
@@ -464,11 +469,7 @@ export function validateEngineDag(doc, { ticket } = {}) {
   }
   // The carrier refuses any worker that owns a plan root (no forged START); refuse it here, at init, not as a node_failed mid-run.
   for (const n of nodes) {
-    const hit = [...(Array.isArray(n.writes) ? n.writes : []), ...(Array.isArray(n.othersOwned) ? n.othersOwned : [])].find(p => typeof p === 'string' && PLAN_ROOTS.some(r => {
-      const q = p.replace(/\\/g, '/').split('/').filter(x => x && x !== '.').join('/').toLowerCase();
-      const norm = posix.normalize(q);
-      return norm === r || norm.startsWith(r + '/');
-    }));
+    const hit = [...(Array.isArray(n.writes) ? n.writes : []), ...(Array.isArray(n.othersOwned) ? n.othersOwned : [])].find(planArtifactPath);
     if (hit !== undefined) bad(`node ${n.id}: ${hit} is under a plan artifact root (.specs/.spec); workers may not own it, so write it from the orchestrator, not a node`);
   }
   try {

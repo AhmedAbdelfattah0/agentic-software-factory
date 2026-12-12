@@ -348,3 +348,20 @@ test('ASTF-208 a focused Vitest probe retains the project config and drops the o
     assert.deepEqual(commandFor({ ctx: { repoRoot: fx.repo } }, runner, 'probe.spec.ts'), { cmd: 'npx', args: [...args, 'probe.spec.ts'] });
   }
 });
+
+test('ASTF-208 review repair keeps protected citations as findings and fixes only worker-owned paths', { skip: SKIP }, t => {
+  const fx = built(t);
+  const review = examine(fx, [row(PROBE)]);
+  const citations = ['.specs/plans/T-1.md', '.SPEC/design.md'];
+  review.primary.findings[0].paths = ['src/ledger.mjs', ...citations];
+  const plan = readFileSync(fx.planFile, 'utf8');
+  ok(fx.gate('review', review));
+  const before = fx.readState();
+  assert.deepEqual(before.review_chain.at(-1).findings[0].paths, review.primary.findings[0].paths);
+  assert.deepEqual(before.repairs.at(-1).writes.sort(), ['src/ledger.mjs', PROBE.file]);
+  ok(fx.cli('drive'));
+  assert.equal(fx.readState().repairs.at(-1).state, 'done');
+  assert.equal(readFileSync(fx.repo + '/src/ledger.mjs', 'utf8'), FIXED);
+  assert.equal(readFileSync(fx.planFile, 'utf8').split('<!-- RUN-STATE')[0], plan.split('<!-- RUN-STATE')[0]);
+  ok(fx.gate('review', confirmReview('rx-1', fx.candidate())));
+});

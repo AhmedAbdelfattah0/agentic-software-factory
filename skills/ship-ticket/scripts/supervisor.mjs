@@ -2454,7 +2454,7 @@ export function originalRepairBrief(t, rx, input) {
 function repairBrief(t, rx, findings, probes = [], node = `repair-${rx}`) {
   return [`NODE=${node}`, `# ship-ticket repair brief: ${t.key} ${t.run_id}, review_execution ${rx}`,
     `Check each defect against the approved objective, acceptance criteria, owner decisions and project constraints in ${t.plan ?? `.specs/plans/${t.key}.md`} before editing. Choose a sufficient remedy independently of the suggested fix. Flag unsupported scope changes with evidence for independent confirmation. Never silently discard a finding or bypass a mandatory check.`,
-    'Fix exactly these review findings, inside the paths they name; change nothing else.',
+    'Fix exactly these review findings inside the authorized paths. Plan artifacts under .specs/ and .spec/ are read-only citations. Report any necessary evidence update there to the orchestrator.',
     ...findings.map((f) => `- ${f.source} ${f.id}: ${JSON.stringify(f)}`),
     // ASTF-166: the probes that showed a defect on the reviewed candidate; the repair commits them and makes them pass
     ...probes.map((p) => `\nCommit this test unchanged as ${p.file} and fix the root cause until it passes (it fails on the reviewed code; never weaken it):\n\n\`\`\`\n${p.source}\n\`\`\``), ''].join('\n');

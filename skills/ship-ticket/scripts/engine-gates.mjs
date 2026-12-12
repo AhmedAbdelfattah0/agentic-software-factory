@@ -21,7 +21,7 @@ import { armAttempt } from './lib/deadline.mjs';
 import { retryEvent, securityEvents, classedAuthority, actorClass } from './engine-authority.mjs';
 import { deviationReview, applyDeviationRows, standingObjectiveFail, openDeviations } from './engine-deviation.mjs'; // ASTF-133
 import { claimsOn, surfaceClaims, declaredInputs, droppedKey, recordPending, securityRowsRefusal as declRowsRefusal, applySecurityRows, omissionRefusal, unjudgedRefusal, checkMissingRefusal, checkUnprovenRefusal, checkSpecs, checkResults, unverifiedChecks } from './engine-security-decl.mjs'; // ASTF-134
-import { note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
+import { planArtifactPath, note, judgment, pinnedSpecs, redRunner, boundRiskEvidence, estimateMs, overlap, securityOn, pairKey, auditOn, flatEntry, baseRef } from './engine-dag.mjs';
 import { pinnedBaseRefusal, baseCandidate, baseCommit as baseCommit_, onBase } from './engine-base-read.mjs';
 import { redChanges, invalidateRed, invalidCause } from './engine-attempts.mjs';
 import { checkedIdentity, identityStage } from './engine-identity.mjs';
@@ -363,7 +363,8 @@ async function reviewGate(E, given, candidate) {
   if (v.repair) {
     const repairId = nextRepairId(S, v.repair.review_execution);
     S.repairs.push({ id: repairId, kind: 'review', review_execution: v.repair.review_execution,
-      writes: [...v.repair.write_set], promptFile: brief, state: 'pending', old_candidate: candidate });
+      // Reviewer citations stay on the record. Only the orchestrator owns plan artifacts.
+      writes: v.repair.write_set.filter(p => !planArtifactPath(p)), promptFile: brief, state: 'pending', old_candidate: candidate });
     note(S, 'REPAIR_ENQUEUED', { review_execution: v.repair.review_execution, ...(input.kind === 'confirmation' ? { repair: repairId } : {}) });
   }
   if (rowFail) return rowFail; // recorded as a FAILed original above; the gate answers with the deviation judgment

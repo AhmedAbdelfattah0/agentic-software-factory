@@ -49,7 +49,7 @@ import { ENGINE_POLICY_VERSION, POLICY_SEMANTICS, TEST_KINDS_POLICY_VERSION, rec
 import { pinBaseRecord, baseStatus, baseCandidate, onBase, wellFormedBase } from './engine-base-read.mjs';
 import { archiveRoot, readArchive, windowRefusal, sourceRefusal, adoptable, applyAdoption, retireRefusal, retireLive, retireObserve as observeForRetire, archiveFinality, sourceState, legacyQuiescence, groupGoneProbe } from './engine-adopt.mjs';
 import { redChanges, invalidateRed } from './engine-attempts.mjs';
-import { repoIdentityOn, earlyChecksOn, hostClaimRequiredOn, widthAdvisory } from './engine-dag.mjs';
+import { planArtifactPath, repoIdentityOn, earlyChecksOn, hostClaimRequiredOn, widthAdvisory } from './engine-dag.mjs';
 import { repoIdentityVersion, earlyChecksVersion, stageVersion, hostClaimVersion, successionVersion } from './engine-policy.mjs';
 import { successionOn, isObj, REDENV_ADVICE, redEnvironmentMissing, recoveryDefaultsLegacy, namedBase, durableHatchLegacy } from './engine-dag.mjs';
 import { defaultRecovery, suppliedPin, sameFileAt, hasFileAt } from './engine-base-read.mjs';
@@ -1515,6 +1515,18 @@ async function handoverRuntime(ctx, { from, reason, target, check }) {
       if (!c.candidate_id) throw coded('candidate_unavailable', 'cannot verify the pending classification candidate, original pin preserved');
       if (c.candidate_id === S.security.pending.candidate_id)
         change.reconsidered = reconsiderClassification(E);
+    }
+    // Older gates included protected citations in the repair. Narrow a pending or refused,
+    // never-dispatched repair, behind any outstanding declaration for this frozen candidate.
+    const repair = S.repairs?.find(r => r.kind === 'review' && !r.attempts
+      && (r.state === 'pending' || (r.state === 'failed' && r.reason === 'dispatch refused: workers may not own the plan artifact roots (.specs/.spec)'))
+      && r.old_candidate && r.old_candidate === S.freeze?.candidate && r.writes.some(planArtifactPath) && r.writes.some(p => !planArtifactPath(p)));
+    if (repair && baseCandidate(ctx.repoRoot, S, S.pinned_exclusions).candidate_id === repair.old_candidate) {
+      change.requeued = { id: repair.id, reason: repair.reason, excluded: repair.writes.filter(planArtifactPath) };
+      repair.writes = repair.writes.filter(p => !planArtifactPath(p));
+      repair.state = 'pending';
+      repair.reason = null;
+      S.repairs.push(...S.repairs.splice(S.repairs.indexOf(repair), 1));
     }
     S.runtime = { digest: to };
     S.skill_commit = change.skill_commit;
