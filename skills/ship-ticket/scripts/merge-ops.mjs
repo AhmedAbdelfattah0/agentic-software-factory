@@ -848,7 +848,15 @@ export function readCoupling(gh, repo, rules, trees, authorizedEnvironment) {
   const c = deployCoupling({ ...inp, rules: rules ?? [] });
   if (c.determined && authorizedEnvironment !== undefined) {
     // A later merge-only decision grants no implicit deployment permission.
-    const { required } = requiredEnvironments({ candidates: c.obligations, workflowTexts: inp.workflowTexts, history: () => true });
+    let unreadable;
+    const { required } = requiredEnvironments({ candidates: c.obligations, workflowTexts: inp.workflowTexts,
+      declared: authorizedEnvironment ? [authorizedEnvironment] : [],
+      history: env => {
+        const past = readEnvironmentHistory(gh, repo, env);
+        if (past === null) unreadable = 'deployment history for ' + env;
+        return past;
+      } });
+    if (unreadable) return { unreadable };
     const outside = required.filter(env => env !== authorizedEnvironment);
     if (outside.length) return { ...c, determined: false, unknown: outside.map(env => 'outside_authorized_environment:' + env) };
   }

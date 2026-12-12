@@ -14,7 +14,7 @@ import { spawnSync, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { coverage, publicationOf, engineFailures, prFailures, ciFailures, migrationFailures, workflowCoupling, deployCoupling, mergeArgv, reconcileMerge,
+import { coverage, publicationOf, engineFailures, prFailures, ciFailures, migrationFailures, workflowCoupling, deployCoupling, readCoupling, mergeArgv, reconcileMerge,
   runMerge, runProbe, ghRunner, verifyDeployments, deploymentOwed, nodeStateOf, INPUT_SCHEMA, RISK_LABEL_CLASSES, workflowEvents, manualOnly, requiredEnvironments, mergeStep } from './merge-ops.mjs';
 import { tick, sweep, run, main as supervisorMain, deliveryOf, ENVIRONMENT_RETRIES } from './supervisor.mjs';
 import { withJournal, journalPaths, opId } from './supervisor-journal.mjs';
@@ -2697,4 +2697,17 @@ test('independent workflows with matrix jobs do not deploy on merge, ambiguous o
   assert.deepEqual(req({}).required, []);
   assert.deepEqual(req({}, ['staging']).required, ['staging']);
   assert.deepEqual(req({ other: 'on: push\njobs:\n  j:\n    environment: backup\n' }).required, ['backup']);
+});
+
+test('owner environment coupling distinguishes unused, unreadable and deployed environments before merge', t => {
+  const file = join(tmp(t, 'env-history-'), 'world.json');
+  const gh = fakeGh(file);
+  const read = (runner = gh) => readCoupling(runner, REPO, [], [BASE, HEAD], 'staging');
+  writeFileSync(file, JSON.stringify(greenWorld({ environments: ['staging', 'preview'] })));
+  assert.equal(read().determined, true);
+  assert.match(read(args => args.some(a => a.includes('/deployments?')) ? { status: 1 } : gh(args)).unreadable, /preview/);
+  writeFileSync(file, JSON.stringify(greenWorld({ environments: ['production'] })));
+  assert.equal(read().determined, false);
+  writeFileSync(file, JSON.stringify(greenWorld({ deployments: [], blobs: { w1: 'on: push\njobs:\n  ship:\n    environment: production\n' } })));
+  assert.deepEqual(read().unknown, ['outside_authorized_environment:production']);
 });
