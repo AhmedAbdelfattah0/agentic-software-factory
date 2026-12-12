@@ -722,6 +722,33 @@ test('supervisor, Automatic Merge: only the all-green ticket merges; each other 
   assert.deepEqual(perTicketMerges(dir), { T1: 1 }, 'idempotent: later ticks never merge again');
 });
 
+test('explicit mid-run Automatic Merge stays ticket-bound and keeps proof, publication and CI gates', { skip: SKIP }, async t => {
+  const { dir } = await wave(t, [{ key: 'T1' }, { key: 'T2' }, { key: 'T3' },
+    { key: 'T4', state: { local_proof: { candidate_id: X, commands: [{ name: 'db', result: 'fail', exit_code: 1 }] } } },
+    { key: 'T5', world: { rules: [{ type: 'workflows' }] } }], { strategy: 'owner' });
+  const m = deps(dir).readManifest();
+  const choose = (ticket, decision = 'automatic-merge') => supervisorMain(['owner-decision', '--wave', opts(dir).manifestPath,
+    '--state-dir', opts(dir).stateDir, '--ticket', ticket, '--decision', decision], deps(dir));
+  assert.equal((await choose('T1')).out.code, 'owner_delivery_unavailable', 'legacy wave');
+  m.manifest.schema = 'ship-ticket-wave-v2';
+  writeFileSync(opts(dir).manifestPath, JSON.stringify(m.manifest));
+  assert.equal((await choose('T1')).out.code, 'owner_decision_unbound');
+  await withJournal(journalPaths(opts(dir).stateDir, WAVE_ID), WAVE_ID, async J => {
+    J.doc.binding = { manifest_digest: deps(dir).readManifest().digest, merge_strategy: 'owner', publication: 'pull_request', review_routes: m.manifest.review_routes };
+    await J.commit();
+  });
+  for (const k of ['T1', 'T1', 'T3', 'T4', 'T5']) { const r = await choose(k); assert.equal(r.code, 0, JSON.stringify(r.out)); }
+  assert.equal((await choose('T3', 'owner-merge')).code, 0);
+  const J = await runWith(dir);
+  assert.equal(J.binding.merge_strategy, 'owner');
+  assert.equal(J.ship_ready.T1?.merge, 'merged');
+  for (const k of ['T2', 'T3']) assert.equal(J.ship_ready[k]?.merge, 'awaiting_owner_merge');
+  assert.equal(J.ship_ready.T4, undefined);
+  assert.equal(J.ship_ready.T5?.merge, 'needs-owner-authority');
+  assert.deepEqual(perTicketMerges(dir), { T1: 1 });
+  assert.equal((await choose('T1', 'owner-merge')).out.code, 'delivery_already_started');
+});
+
 test('supervisor, Owner Merge: the PR is validated and recorded awaiting_owner_merge; the Factory never merges', { skip: SKIP }, async (t) => {
   const { dir } = await wave(t, [{ key: 'T1' }], { strategy: 'owner' });
   const J = await runWith(dir);

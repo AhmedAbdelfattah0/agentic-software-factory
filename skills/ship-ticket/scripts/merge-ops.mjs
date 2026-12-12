@@ -24,7 +24,7 @@
  *                Block); a Blocked ticket is never probed. A CLI exit or error alone never decides applied/not-applied.
  *
  * Mandatory conditions (§7.2), each evaluated in the child, at act time, for the exact final head:
- *   AC1 choice      the manifest recorded `merge_strategy: automatic` (ASTF-154). No per-class matrix: a sensitive class is
+ *   AC1 choice      the owner selected Automatic at start or explicitly for this bound ticket (ASTF-154). No per-class matrix: a sensitive class is
  *                   governed by native policy (required checks, reviews, environments) and the conditions below.
  *   publication     PR-6a's publication record of the reviewed candidate (its recorded commit, push and pr ops: the
  *                   pushed OID is the adopted commit and the PR's head OID; see publicationOf).
@@ -185,7 +185,7 @@ export function ticketClasses(t, S) {
 }
 
 /**
- * AC1 (ASTF-154, B31): ONE delivery choice. A ticket is covered exactly when the run-start manifest recorded the explicit
+ * AC1 (ASTF-154, B31): ONE delivery choice. A ticket is covered exactly when its effective delivery configuration records the explicit
  * `merge_strategy: automatic`; absent or `owner` is Manual (Automatic is never inferred). There is no per-class scope or
  * re-approval matrix: a sensitive change (migrations, payments, RLS) is governed by the repository's native policy (its required
  * checks and reviews, enforced by GitHub at the merge) and by every §7.2 condition below. The classes are still derived, for
