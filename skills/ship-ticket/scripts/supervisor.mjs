@@ -2752,6 +2752,11 @@ async function baseSyncStep(J, ctx, t, S, why) {
     const tip = deps.baseTip(t.worktree, S.base.remote, S.base.ref);
     // drift = the remote tip is not the pinned merge base (an advance the engine would accept as-is still moves the run onto it)
     if (!tip.ok || tip.tip === S.base.merge_base) return null;
+    // The verified merge itself advances the base. Let publication consume its receipt
+    // through mergeStep instead of rebasing the shipped work onto itself.
+    if (why === 'publication' && ctx.publication === 'pull_request' && opsOf(J, t.key).some(o =>
+      o.op === MERGE_OP && o.state === 'recorded' && ['merged', 'merged_externally'].includes(o.result?.outcome)
+      && o.result.merge_commit_sha === tip.tip)) return null;
     // one op per (old base, new tip); a move put off (deferred: nothing was written) is tried again under `.r<k>` at a later check point
     const base = `${S.base.merge_base.slice(0, 12)}-${tip.tip.slice(0, 12)}`;
     let k = 0;
