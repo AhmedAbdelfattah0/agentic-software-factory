@@ -58,7 +58,7 @@ import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:pa
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { validate } from './lib/shape.mjs';
-import { isEntrypoint } from './harness.mjs';
+import { isEntrypoint, RISK_EVIDENCE } from './harness.mjs';
 import { BEGIN, END, parseRunState } from './run-state.mjs';
 import { planDigest, startCheckInRepo } from './brief.mjs';
 import { checkShipReady } from './ship-ready-check.mjs';
@@ -120,6 +120,7 @@ const WAVE_LINE = /^wave: (\S+) (sha256:[0-9a-f]{64})$/;
 const TICKET_SCHEMA = { object: {
   key: 'string', plan: 'string', run_id: 'string', worktree: 'string', branch: 'string', deps: { arrayOf: 'string' },
   dep_mode: { enum: [...DEP_MODES, ...RETIRED_DEP_MODES] }, resources: { arrayOf: 'string' },
+  risk_evidence: { arrayOf: { object: { kind: 'string', path: 'string' } }, optional: true },
   priority: '?uint', owns: { arrayOf: 'string', optional: true }, owner_required: '?boolean', merge_class: MERGE_CLASS_SCHEMA, wave: '?string', dag: '?string', tracker_sync: '?boolean' } };
 /** ASTF-161: only these ids (understand.md "Task sources": a Markdown document, a direct request) have no external item to close. */
 export const NO_ITEM_KEY = /^(md|req)-/;
@@ -255,6 +256,13 @@ export function validateManifest(m) {
     if (!safeRelPath(t.plan) || !t.plan.endsWith('.md')) add('wave_path_unsafe', `plan ${JSON.stringify(t.plan)} must be a safe repo-relative .md path`, tk);
     if (!safeWorktree(t.worktree)) add('wave_path_unsafe', `worktree ${JSON.stringify(t.worktree)} must be an absolute POSIX or drive path with no empty, . or .. segment`, tk);
     if (!safeBranch(t.branch)) add('wave_branch_invalid', `branch ${JSON.stringify(t.branch)} is not a safe branch name`, tk);
+    const kinds = new Set();
+    for (const e of t.risk_evidence ?? []) {
+      if (!safeRelPath(e.path)) add('wave_path_unsafe', 'risk evidence must name a repo-relative path', tk);
+      if (kinds.has(e.kind) || e.kind.endsWith('-spec') || !Object.values(RISK_EVIDENCE).flat().includes(e.kind))
+        add('wave_schema_invalid', 'name each non-spec risk evidence kind once (specs come from the DAG)', tk);
+      kinds.add(e.kind);
+    }
     for (const o of t.owns ?? []) if (!safeRelPath(o)) add('wave_path_unsafe', `owns ${JSON.stringify(o)} must be a safe repo-relative path`, tk);
     if (t.merge_class !== undefined && (!MERGE_PROFILES.includes(t.merge_class.profile) || !t.merge_class.sensitive.every((c) => SENSITIVE_CLASSES.includes(c))
       || new Set(t.merge_class.sensitive).size !== t.merge_class.sensitive.length)) add('wave_merge_class_invalid', `merge_class needs profile ${MERGE_PROFILES.join('|')} and distinct sensitive classes of ${SENSITIVE_CLASSES.join(', ')}`, tk);

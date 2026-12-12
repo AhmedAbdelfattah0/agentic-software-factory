@@ -52,8 +52,9 @@ Put these in every brief's Notes, or point the worker here. They are first-pass 
 
 - **Watch the size.** Advisory signals, never triggers (`references/plan.md`, Decomposition): about 6
   production files or 500 lines, 6 acceptance criteria, 1 new semantic mechanism, a contract and its
-  calculation kept apart, output that stands alone. If your node is well past them, say so in the report
-  (`blockers`); the DAG file is plan-bound; the engine's recorded deviations change what a run writes, never a worker.
+  calculation kept apart, output that stands alone. If your node is well past them, mention the size advisory
+  in prose outside the fenced report. Reserve `blockers` for unresolved obstacles to completion.
+  The DAG stays plan-bound. Only recorded engine deviations change write ownership.
 - **Prefer reuse before implementation.** Before building generic infrastructure, evaluate the native API, an
   in-repo module and a mature library, in that order. Custom code needs a one-line justification in the
   report and the Reuse inventory.

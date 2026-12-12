@@ -741,6 +741,12 @@ export function gateReview(input, policy = {}) {
   // A nested verdict must never be hidden by a complete flat PASS, on either leg.
   if ([input.primary, input.second_opinion].some(a => isObj(a) && (Object.hasOwn(a, 'primary') || Object.hasOwn(a, 'second_opinion'))))
     return no('incomplete_contract', [WRAPPED]);
+  if (input.artifacts?.parity && input.primary?.outcome === 'PASS' && input.primary.parity_outcome !== 'PASS')
+    return no('incomplete_contract', ['parity_outcome: a passing UI review or confirmation requires a passing parity assessment']);
+  for (const key of Object.keys(input.artifacts ?? {})) {
+    if (input.primary?.outcome === 'PASS' && !/^sha256:[0-9a-f]{64}$/.test(input.graded_artifacts?.[key] ?? ''))
+      return no('incomplete_contract', [`graded_artifacts.${key}: provide the sha256:<hex> digest of the evidence you reviewed`]);
+  }
   if (input.kind === 'confirmation') {
     for (const [leg, artifact] of [['primary', input.primary], ['second_opinion', input.second_opinion]]) {
       const failed = artifact?.failed_findings;
@@ -756,7 +762,7 @@ export function gateReview(input, policy = {}) {
   const gaps = contractGaps(p);
   if (gaps.length) return no('incomplete_contract', gaps);
   if (passesOver(p) || passesOver(input.second_opinion)) return no('incomplete_contract', [OMITTED]);
-  if (p.parity_outcome !== 'NOT_TRIGGERED' && !nonEmpty(input.graded_artifacts?.parity)) {
+  if (p.parity_outcome !== 'NOT_TRIGGERED' && !(input.artifacts?.parity && p.outcome === 'FAIL' && p.parity_outcome === 'FAIL') && !nonEmpty(input.graded_artifacts?.parity)) {
     return no('incomplete_contract', ['graded_artifacts.parity: the digest of the graded parity artifact is required when parity is triggered']);
   }
   if (chain.some((r) => r.review_execution === rx)) return no('chain_broken', [`review_execution ${rx} already has records; start a new execution`]);
@@ -947,6 +953,11 @@ function confirm(input, state, rx, chain, secondOpinion = 'none', recording = {}
   }
   const record = { review_execution: rx, kind: 'confirmation', outcome: p.outcome, candidate_id: p.candidate_id,
     reviewer_identity: p.reviewer_identity, checked_findings: [...p.checked_findings] };
+  if (input.artifacts && record.outcome === 'PASS') {
+    // Confirmation binds the repaired evidence. Keep grades outside the scope of this repair.
+    record.graded_artifacts = { ...original.graded_artifacts };
+    for (const key of Object.keys(input.artifacts)) record.graded_artifacts[key] = input.graded_artifacts[key];
+  }
   const round = mine.filter((r) => r.kind === 'repair').length; // ASTF-215: the confirmation of the n-th repair is its own occurrence record
   if (round > 1) record.round = round;
   if (owed.length) record.revalidated_rejections = owed.map((o) => ({ key: o.key, holds: decision(o).holds }));
