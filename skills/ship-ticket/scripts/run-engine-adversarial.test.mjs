@@ -3,8 +3,9 @@
 // the cause, and ship-ready runs it again.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, writeFileSync, symlinkSync, rmSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
-import { owedProbes } from './engine-adversarial.mjs';
+import { tmpdir } from 'node:os';
+import { mkdtempSync, readFileSync, existsSync, writeFileSync, symlinkSync, rmSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
+import { commandFor, owedProbes } from './engine-adversarial.mjs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, passReview, failReview, confirmReview, examRows, runStateEvents, waitUntil } from './engine-test-fixture.mjs';
@@ -229,8 +230,8 @@ async function supervise(t, fx) {
   const sup = await fx.runModule('supervisor.mjs');
   const outs = [];
   const shipped = () => runStateEvents(fx.planFile).some((e) => e.event === 'SHIP_READY');
-  const until = async () => {
-    for (let i = 0; i < 80 && !shipped() && !Object.keys(Jd()?.blocked ?? {}).length; i++) {
+  const until = async (stop = () => false) => {
+    for (let i = 0; i < 80 && !stop() && !shipped() && !Object.keys(Jd()?.blocked ?? {}).length; i++) {
       outs.push((await sup.tick(so, deps)).out);
       for (const o of Object.values(Jd()?.ops ?? {})) if (o.pgid) assert.ok(await waitUntil(() => gone(o.pgid), 120000), `op ${o.op_id} ended`);
     }
@@ -239,6 +240,32 @@ async function supervise(t, fx) {
   const trail = () => JSON.stringify({ last: outs.slice(-4), blocked: Jd()?.blocked, ops: Object.values(Jd()?.ops ?? {}).map((o) => [o.op, o.gen, o.state, o.result?.outcome, o.result?.code]).slice(-25) });
   return { until, trail, Jd };
 }
+
+test('ASTF-208 corrected runner collects the same review after handover and proves the repair', { skip: SKIP }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'probe-runner-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const wrapper = join(dir, 'runner.cjs');
+  writeFileSync(wrapper, `#!/usr/bin/env node
+    const f = process.argv.at(-1);
+    if (f.includes('duplicate') && !require('fs').existsSync('../restored')) { console.log('invalid runner output'); process.exit(1); }
+    process.exit(require('child_process').spawnSync(process.execPath, ['--test', '--test-reporter=tap', f], { stdio: 'inherit' }).status);`, { mode: 0o700 });
+  const fx = fixture(t, { commit: true, config: { testCommands: { unit: { cmd: wrapper, args: ['--test', '--test-reporter=tap', 'test/ledger.test.mjs'], format: 'tap' } },
+    modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } }, nodes: [{ id: 'impl', writes: ['src', 'test'] }],
+    behaviour: { impl: { write: { 'src/ledger.mjs': DEFECT, 'test/ledger.test.mjs': ORDINARY } }, 'repair-rx-1': { write: { 'src/ledger.mjs': FIXED, [PROBE.file]: PROBE.source } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, trail, Jd } = await supervise(t, fx);
+  const ops = name => Object.values(Jd()?.ops ?? {}).filter(o => o.op === name);
+  await until(() => ops('review').some(o => o.result?.code === 'unsupported_output'));
+  assert.equal(ops('review')[0]?.result?.code, 'unsupported_output', trail());
+  assert.equal(fx.readState().review_chain.length, 0);
+  writeFileSync(join(fx.repo, '..', 'restored'), '');
+  fx.editState(S => { S.events.push({ type: 'RUNTIME_HANDOVER', seq: ++S.seq, reason: 'restore runner config' }); });
+  assert.ok(await until(), trail());
+  assert.equal(ops('review.primary').length, 1);
+  assert.equal(ops('review.second').length, 1);
+  assert.equal(ops('review').length, 2);
+  assert.equal(readFileSync(join(fx.repo, PROBE.file), 'utf8'), PROBE.source);
+});
 
 for (const variant of ['plain', 'unsupported', 'quality']) {
   const unsupported = variant === 'unsupported';
@@ -310,4 +337,14 @@ test('A9 a probe path holds one probe: two in one review are refused, and a FAIL
   assert.equal(two?.code, 'adversarial_rows_unbacked', JSON.stringify(two));
   assert.equal(examRefusal(S({}), process.cwd(), input, rows({ 'test-effectiveness': fail({ probe: null }) }))?.code, 'adversarial_rows_unbacked');
   assert.equal(examRefusal(S({}), process.cwd(), input, rows({ 'test-effectiveness': fail({ finding: 'F1' }) })), null);
+});
+
+test('ASTF-208 a focused Vitest probe retains the project config and drops the original test files', t => {
+  const fx = fixture(t, { commit: true });
+  for (const path of ['vitest.config.mts', 'one.spec.ts', 'two.spec.ts']) writeFileSync(join(fx.repo, path), '');
+  for (const option of ['--config', '-c']) {
+    const args = ['vitest', 'run', option, 'vitest.config.mts', '--reporter=json'];
+    const runner = { cmd: 'npx', format: 'vitest-json', args: [...args, 'one.spec.ts', 'two.spec.ts'] };
+    assert.deepEqual(commandFor({ ctx: { repoRoot: fx.repo } }, runner, 'probe.spec.ts'), { cmd: 'npx', args: [...args, 'probe.spec.ts'] });
+  }
 });

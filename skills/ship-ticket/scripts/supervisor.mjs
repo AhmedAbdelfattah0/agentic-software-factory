@@ -980,7 +980,7 @@ const legacyHold = (o) => o?.result?.outcome === 'held' && o.result.cause === un
  * The generation to use for op `op` at `base`: the base, or `<base>.r<k>` after k recorded nothing-ran outcomes (persisted,
  * deterministic). `nothing` counts the nothing-ran outcomes (telemetry) and `last` is the last retried op.
  */
-function launchGen(J, repo, key, op, base) {
+function launchGen(J, repo, key, op, base, handoverSeq = 0) {
   let nothing = 0, held = 0, firstHeld = null, last = null, prev = null;
   for (let k = 0; ; k++) {
     const gen = k ? `${base}.r${k}` : base;
@@ -988,6 +988,8 @@ function launchGen(J, repo, key, op, base) {
     const out = o?.result?.outcome;
     // D9: a drive whose output ended ONLY in an older engine's token judgment did nothing: take the next generation
     if (out === 'ran' && op === 'drive' && (tokenOnly(o.result.out) || waitOf(o.result.out) !== null)) { prev = last; last = o; continue; } // (ASTF-141: a route wait did nothing; its pacing is checked before)
+    // Re-run only collection after a runtime correction. The stamped legs and reconciliation stay bound.
+    if (op === 'review' && out === 'refused' && o.result.code === 'unsupported_output' && o.result.seq < handoverSeq) continue;
     if (!RETRYABLE.has(out)) return { gen, last, prev, held, firstHeld, nothing };
     if (out === 'held' && legacyHold(o)) { held = 0; firstHeld = null; } // ASTF-185: a pre-upgrade hold does not lengthen the pacing of later holds
     else if (out === 'held') { held += 1; firstHeld ??= o; } else { nothing += 1; held = 0; firstHeld = null; }
@@ -2467,7 +2469,8 @@ function repairBrief(t, rx, findings, probes = [], node = `repair-${rx}`) {
 async function collect(J, ctx, t, { prefix, kind, rx, opx = rx, input, provenance, unit }) {
   const repo = ctx.repo(t);
   if (inChain(ctx.deps.readState(t), { rx, kind, unit })) return { collected: 'in_chain' };
-  const g = launchGen(J, repo, t.key, prefix, opx);
+  const hand = ctx.deps.readState(t)?.events?.findLast(e => e.type === 'RUNTIME_HANDOVER');
+  const g = launchGen(J, repo, t.key, prefix, opx, hand?.seq);
   const prior = J.op(opId(repo, t.key, prefix, g.gen));
   if (prior?.state === 'recorded') {
     if (prior.result?.outcome === 'collected') return { collected: prior.op_id };

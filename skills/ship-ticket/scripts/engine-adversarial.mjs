@@ -162,9 +162,12 @@ async function withProbe(E, probe, blocked, fn) {
 const beside = (file) => `${dirname(file) === '.' ? '' : `${dirname(file)}/`}ship-probe-${randomUUID().slice(0, 8)}-${basename(file)}`;
 
 /** The runner restricted to one file: its other file arguments are dropped, so a pass is that file's (gate.mjs soleFile). */
-function commandFor(E, runner, file) {
+export function commandFor(E, runner, file) {
   const isFile = (a) => { try { return !a.startsWith('-') && statSync(join(E.ctx.repoRoot, a)).isFile(); } catch { return false; } };
-  return { cmd: runner.cmd, args: [...(runner.args ?? []).filter((a) => !isFile(a)), file] };
+  // Vitest's explicit project configuration is an option value, not a test selection.
+  const args = (runner.args ?? []).filter((a, i, all) => !isFile(a)
+    || (runner.format === 'vitest-json' && ['--config', '-c'].includes(all[i - 1])));
+  return { cmd: runner.cmd, args: [...args, file] };
 }
 
 /** The status of the named test of `file` as the tree stands: pass | fail | missing | skip... | unrun. */
