@@ -1125,6 +1125,34 @@ test('U9 a missing worktree-relative tool is worktree-owned when the worktree is
   assert.equal(owned('astf211-scan'), false, 'bare PATH tool');
 });
 
+test('ASTF-208 supervised: a runtime correction reopens only the failed proof work and still requires actual proof', { skip: WIN_SKIP, timeout: 900000 }, async t => {
+  const runner = 'node_modules/project-runner.cjs';
+  const scan = { cmd: process.execPath, args: ['-e', `require('./${runner}')`] };
+  const fx = secRun(t, quiet, { runners: [], checks: scanned, commands: { scan } });
+  writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'node_modules/\n', { flag: 'a' });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  const { until, parked, trail } = await supervise(t, fx);
+  assert.ok(await until(() => fx.readState().deviations?.length), trail());
+  fx.behave({ unknown: { report: { blockers: ['runner unavailable'] } } });
+  assert.ok(await until(() => parked() === 'deviation_work_failed', 10), trail());
+  const before = fx.readState(), failure = before.proof_failures.at(-1);
+  assert.equal(before.repairs.at(-1).state, 'failed');
+  fx.editState(S => { S.events.push({ type: 'RUNTIME_HANDOVER', seq: ++S.seq, reason: 'restored runner access' }); });
+  assert.ok(await until(() => fx.readState().deviations.length === 2, 5), trail());
+  const pending = fx.readState(), next = pending.deviations.at(-1);
+  assert.deepEqual(next.replaces, [before.repairs.at(-1).id]);
+  assert.deepEqual(pending.repairs.at(-1).writes, before.repairs.at(-1).writes);
+  assert.match(readFileSync(next.brief, 'utf8'), /runner unavailable.*restored runner access/);
+  assert.deepEqual(pending.proof_failures, before.proof_failures);
+  assert.deepEqual(pending.nodes, before.nodes);
+  const tests = [{ cmd: 'check runner', result: 'pass', proof_diagnosis: { failure: failure.id, classification: 'transient_infrastructure',
+    diagnosis: 'missing runner', remediation: 'installed runner and verified availability' } }];
+  fx.behave({ unknown: { write: { [runner]: "require('fs').writeFileSync('node_modules/scan-ran', 'ok')" }, report: { tests } } });
+  assert.ok(await until(() => shipped(fx)), trail());
+  assert.ok(existsSync(join(fx.repo, 'node_modules/scan-ran')));
+  assert.equal(fx.readState().local_proof.candidate_id, failure.candidate_id);
+});
+
 // ASTF-210/211: the project command starts, but its dependency is unavailable inside the process.
 for (const restored of [true, false]) test(`U11 supervised: project runner installed into ignored paths, restoration evidence ${restored ? 'permits one re-proof' : 'missing holds the failure'}`, { skip: WIN_SKIP, timeout: 900000 }, async (t) => {
   const runner = 'node_modules/project-runner.cjs';
