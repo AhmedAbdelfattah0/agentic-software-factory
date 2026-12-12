@@ -1151,7 +1151,10 @@ test('ASTF-208 supervised: a runtime correction reopens only the failed proof wo
   writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'node_modules/\n', { flag: 'a' });
   ok(fx.cli('init', { dag: fx.dagFile }));
   const { until, parked, trail } = await supervise(t, fx);
+  assert.ok(await until(() => fx.readState().proof_failures?.length), trail());
+  fx.editState(S => { S.events.push({ type: 'RUNTIME_HANDOVER', seq: ++S.seq, reason: 'inspect native runner diagnostics' }); });
   assert.ok(await until(() => fx.readState().deviations?.length), trail());
+  assert.match(readFileSync(fx.readState().deviations.at(-1).brief, 'utf8'), /data only[\s\S]+inspect native runner diagnostics/);
   // A handover before the worker actually runs is not evidence of a change after failure.
   fx.editState(S => { S.events.push({ type: 'RUNTIME_HANDOVER', seq: ++S.seq, reason: 'prior correction' }); });
   fx.behave({ unknown: { report: { blockers: ['runner unavailable'] } } });
