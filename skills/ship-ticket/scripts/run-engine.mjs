@@ -372,13 +372,24 @@ function unapplied(input, v, applied) {
     reasons: [v.code, ...(v.reasons ?? []).filter(r => r !== v.code), 'proof_diagnosis not applied: the gate refused before any proof could run'] };
 }
 
+// Replacement work carries the prior repair's edits across successive deviations.
+// Walk earlier records only, including the original pre-repair snapshot.
+function replacedRepairs(S, work) {
+  const ids = new Set();
+  for (let i = S.repairs.indexOf(work); i >= 0; i--) {
+    const r = S.repairs[i];
+    if (r === work || ids.has(r.id)) for (const c of r.carries ?? []) ids.add(c.repair);
+  }
+  return [...ids];
+}
+
 // A failed repair can have edited individual files under a directory fingerprint.
 // Verify the old directory hash with only those exact files substituted. No prefix
 // grant, no sibling changes, and only on the candidate recorded for replacement.
 function replacementDirectory({ S, ctx }, path, expected) {
   if (!S.freeze || !expected.startsWith('d:')) return false;
   return S.repairs.some(r => r.kind === 'deviation' && r.state === 'pending' && r.old_candidate
-    && r.carries?.some(({ repair }) => {
+    && replacedRepairs(S, r).some(repair => {
       const a = S.attempts.findLast(x => x.kind === 'repair' && x.node === repair);
       if (!a?.pre_snapshot || io.sha(JSON.stringify(a.pre_snapshot)) !== a.pre_snapshot_digest) return false;
       const prior = new Map(r.writes.filter(p => p.startsWith(path + '/') && a.pre_snapshot[p]?.startsWith('f:')

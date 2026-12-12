@@ -1948,6 +1948,13 @@ test('ASTF-208 protected citations must be restored exactly before a replacement
   assert.ok(status().includes('post_freeze_drift'));
   rmSync(join(fx.repo, 'src/sibling.txt'));
   assert.deepEqual(status(), []);
+  // A second replacement still carries the first repair's edits.
+  fx.editState(s => {
+    const previous = s.repairs.at(-1);
+    previous.state = 'replaced';
+    s.repairs.push({ ...previous, id: 'next', state: 'pending', carries: [{ repair: previous.id }] });
+  });
+  assert.deepEqual(status(), []);
   writeFileSync(join(fx.repo, 'src/a.txt'), 'later drift');
   assert.ok(status().includes('post_freeze_drift'));
 });
