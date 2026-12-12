@@ -466,8 +466,8 @@ export function acceptedView(input) {
   // An accepted RED rerun ends that drive deliberately. Keep its outcome unsettled
   // so the next step drives again, never credits BUILD from a judgment.
   const renewed = j => j.code === 'red_invalidated' && S.gates?.red?.[j.node]?.attempt_id
-    && !S.gates.red_invalid?.[j.node] && S.events.some(e => e.type === 'RED_RERUN'
-      && e.node === j.node && e.ok && e.attempt_id === S.gates.red[j.node].attempt_id);
+    && !S.gates.red_invalid?.[j.node] && S.events.some(e => ((e.type === 'RED_RERUN' && e.ok) || e.type === 'RED_ACCEPTED')
+      && e.node === j.node && e.attempt_id === S.gates.red[j.node].attempt_id);
   const driveJ = L.usable && L.outcome === 'judgment' ? L.judgments.filter(j => !renewed(j) && !(j.code === 'unit_review_terminal' && (!stillTerminal(j.node) || (uNext?.release && j.node === uNext.unit)))) : [];
   if (driveJ.length && !L.judgments.some(j => BINDING.has(j.code))) block('drive_judgment', 'judgment', 'the drive output ended in a judgment', [{ source: 'last', file: L.file, pointer: '/outcome', value: 'judgment' }], { judgments: driveJ });
   if ((statusOut.unit_reviews_pending ?? []).length && !uNext) block('unit_review_owed', 'off_happy_path', 'unit review(s) are owed', [], { units: statusOut.unit_reviews_pending });

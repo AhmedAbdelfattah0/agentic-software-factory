@@ -2949,6 +2949,21 @@ async function recordCorrection(J, ctx, t, S) {
 
 // ---------------------------------------------------------------------------------------------------- one ticket
 
+// A corrected runtime or restored baseline can rerun a refused RED check.
+// The original runner and specs stay bound. A fresh refusal still stops work.
+export function refusedRedAfterHandover(S, n) {
+  if (n.code !== 'red_invalidated' || !n.facts?.judgments?.every(j => j.code === 'red_invalidated')) return null;
+  const hand = S.events.findLast(e => e.type === 'RUNTIME_HANDOVER');
+  if (!hand || S.events.some(e => e.seq > hand.seq && e.type === 'GATE' && e.gate === 'red' && !e.ok)) return null;
+  for (const { node } of n.facts.judgments) {
+    const inv = S.gates.red_invalid?.[node];
+    const last = S.events.findLast(e => e.type === 'RED_RERUN' && e.node === node);
+    if (inv?.rerun?.ok === false && last?.seq < hand.seq && last.attempt_id === inv.rerun.attempt_id
+      && inv.command && inv.command === inv.evidence.command) return { node, command: inv.command };
+  }
+  return null;
+}
+
 async function stepTicket(J, ctx, t) {
   const ops = opsOf(J, t.key);
   // PR-6a: a publication op that is WAITING (re-armed at intent, no pid) is not live work: its decision is publishStep's
@@ -3105,6 +3120,8 @@ async function stepTicket(J, ctx, t) {
   // group that may still live keeps the stop; a refused pass (a held or foreign lock) changes nothing and is reported as that stop.
   const dead = n.code === 'attempts_live' ? (S?.attempts ?? []).filter((a) => LIVE.includes(a.status)) : [];
   if (dead.length && S.durable && dead.every((a) => a.pgid && deps.isAlive(a.pgid) === false) && deps.reconcile(t).status === 0) return { reconciled: dead.map((a) => a.attempt_id) };
+  const red = S && refusedRedAfterHandover(S, n);
+  if (red) return engineRun('gate red', red);
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);
   // ---- PR-6a publication, then PR-6b merge (begin): replaces the PR-5 record "prevented: merge executor not implemented" ----
   if (n.code === 'owner_publish') {

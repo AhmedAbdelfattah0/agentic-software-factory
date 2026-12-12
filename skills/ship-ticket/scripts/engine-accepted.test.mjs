@@ -1052,3 +1052,25 @@ test('ASTF-208 only a deviation that cleared security reapproval permits fresh r
   i.S.deviations[0].retained.push({ reapproval });
   assert.equal(next().command?.cmd, 'gate reassess');
 });
+
+test('ASTF-208 restored RED prerequisite uses the bound gate and cannot replay a fresh refusal', async () => {
+  const { refusedRedAfterHandover } = await import('./supervisor.mjs');
+  const input = crafted(i => {
+    i.S.events.push({ seq: 1, type: 'RED_RERUN', ok: false, node: 'a', attempt_id: 'old' });
+    i.S.gates.red_invalid = { a: { rerun: { ok: false, attempt_id: 'old' }, command: 'db', evidence: { command: 'db' } } };
+    i.last.value.outcome = 'judgment';
+    i.statusOut.judgments = i.last.value.judgments = [{ code: 'red_invalidated', node: 'a' }];
+  });
+  const S = input.S;
+  const step = () => refusedRedAfterHandover(S, nextStep(acceptedView(input)));
+  assert.equal(step(), null);
+  S.events.push({ seq: 2, type: 'RUNTIME_HANDOVER' });
+  assert.deepEqual(step(), { node: 'a', command: 'db' });
+  S.events.push({ seq: 3, type: 'GATE', gate: 'red', ok: false });
+  assert.equal(step(), null);
+  S.events.push({ seq: 4, type: 'RED_ACCEPTED', node: 'a', attempt_id: 'new' });
+  S.gates.red.a = { attempt_id: 'new' };
+  delete S.gates.red_invalid.a;
+  input.statusOut.judgments = [];
+  assert.equal(nextStep(acceptedView(input)).facts?.settle_with?.cmd, 'drive');
+});
