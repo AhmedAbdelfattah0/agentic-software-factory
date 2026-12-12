@@ -259,7 +259,10 @@ async function runMutant(t, mutant) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = join(root, 'skills', 'ship-ticket', 'scripts');
   mkdirSync(dir, { recursive: true });
-  cpSync(HERE, dir, { recursive: true });
+  // Only start files containing this guard's tag. The unmodified control still runs them all.
+  const tests = mutant ? TESTS.filter(f => readFileSync(join(HERE, f), 'utf8').includes(`[${mutant.tag}]`)) : TESTS;
+  assert.ok(tests.length, 'a mutation needs a tagged witness');
+  cpSync(HERE, dir, { recursive: true, filter: path => !path.endsWith('.test.mjs') || tests.some(f => path === join(HERE, f)) });
   cpSync(VAPT, join(root, 'skills', 'vapt'), { recursive: true });
   if (mutant) {
     const file = join(dir, mutant.file), text = readFileSync(file, 'utf8');
@@ -268,7 +271,7 @@ async function runMutant(t, mutant) {
   }
   const pattern = mutant ? `\\[${mutant.tag}\\]` : '\\[S\\d+\\]';
   const { NODE_TEST_CONTEXT: _nested, ...env } = process.env;
-  const child = spawn(process.execPath, ['--test', `--test-name-pattern=${pattern}`, ...TESTS], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['--test', `--test-name-pattern=${pattern}`, ...tests], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '', timedOut = false;
   child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { out += d; });
@@ -281,7 +284,7 @@ async function runMutant(t, mutant) {
   return { code, timedOut, failed, failedByAssertion, ran, tail: out.slice(-1500) };
 }
 
-test('C2 mutation: the tagged security tests pass on the unpatched copy and each guard mutant fails a test carrying its tag', { skip: SKIP, timeout: 30 * 60 * 1000 }, async (t) => {
+test('effectiveness: C2 mutation: the tagged security tests pass on the unpatched copy and each guard mutant fails a test carrying its tag', { skip: SKIP, timeout: 30 * 60 * 1000 }, async (t) => {
   const tags = SECURITY_MUTANTS.map(m => m.tag);
   assert.equal(new Set(SECURITY_MUTANTS.map(m => `${m.file}\u0000${m.from}\u0000${m.to}`)).size, SECURITY_MUTANTS.length, 'mutants are distinct');
   const src = TESTS.map(f => readFileSync(join(HERE, f), 'utf8')).join('\n');

@@ -113,9 +113,10 @@ export function runMutantAsync({ root, testRel, overrides = {}, env, args = [], 
  * at load time, so a gated test can never be skipped in BOTH runs.
  */
 export const MUTATION_RUN = process.env.VERIFY_MUTATION === '1';
-export const MUTATION_NAME = /mutation|mutant|seeded/; // case-sensitive, like node's --test-name-pattern in verify:mutation
+export const MUTATION_NAME = /^effectiveness: /; // case-sensitive, like node's --test-name-pattern in verify:mutation
 export function mutationTest(title, opts, fn) {
   if (typeof opts === 'function') { fn = opts; opts = {}; }
+  title = "effectiveness: " + title;
   if (!MUTATION_NAME.test(title)) throw new Error(`mutationTest title must match ${MUTATION_NAME} so verify:mutation selects it: ${title}`);
   return nodeTest(title, { ...opts, skip: opts.skip || (MUTATION_RUN ? false : 'test-effectiveness check: runs in npm run verify:mutation') }, fn);
 }

@@ -240,7 +240,7 @@ async function actBoundarySweep(t, maxHit, also = {}) {
         if (!killed && journal(dir) && (() => { const J = journal(dir); return J.ship_ready.T2 && J.blocked.T1 && !Object.values(J.ops).some(live); })()) break;
       }
       assert.ok(killed || n !== extra, `${b}:${n} (${op}) is never reached`);
-      if (!killed) { assert.ok(n > 1, `${b} is never reached`); landed[b] = n - 1; rmSync(dir, { recursive: true, force: true }); break; }
+      if (!killed) { assert.ok(n > (extra ?? 1), `${b} missed a required hit`); landed[b] = n - 1; rmSync(dir, { recursive: true, force: true }); break; }
       if (n === extra) assert.ok(Object.values(journal(dir).ops).some((o) => o.op === op && live(o)), `${b}:${n} must kill while ${op} is live`);
       const J = await settleAll(dir);
       const got = tally(dir);
@@ -265,10 +265,11 @@ async function actBoundarySweep(t, maxHit, also = {}) {
   for (const b of BOUNDARIES) assert.ok(landed[b] >= 1, `${b}: ${landed[b]}`);
   t.diagnostic(`kills landed per boundary: ${JSON.stringify(landed)}; ambiguous ends: ${JSON.stringify(ambiguous)}`);
 }
+const reviewHits = { 'after-release': [3, 'review.primary'], 'after-acted': [3, 'review.primary'] };
 // Representative (every OS): the first two hits of every act boundary (both drives), plus a running and an acted review.
-test('kill -9 at the first two hits of every act boundary and a live review across a full wave: 0 duplicate effects, or the op is preserved ambiguous (never replayed)', { skip: SKIP, timeout: 1800000 }, (t) => actBoundarySweep(t, 2, { 'after-release': [3, 'review.primary'], 'after-acted': [3, 'review.primary'] }));
+test('kill -9 at the first two hits of every act boundary and a live review across a full wave: 0 duplicate effects, or the op is preserved ambiguous (never replayed)', { skip: SKIP || (process.env.CI_FULL_SWEEPS === '1' && 'included in exhaustive supervisor sweep'), timeout: 1800000 }, (t) => actBoundarySweep(t, 2, reviewHits));
 // Exhaustive (Linux, when the supervisor code changes): every hit of every act boundary.
-exhaustiveTest('exhaustive: kill -9 at every hit of every act boundary across a full wave: 0 duplicate effects, or the op is preserved ambiguous (never replayed)', { skip: SKIP, timeout: 1800000 }, (t) => actBoundarySweep(t, Infinity));
+exhaustiveTest('exhaustive: kill -9 at every hit of every act boundary across a full wave: 0 duplicate effects, or the op is preserved ambiguous (never replayed)', { skip: SKIP, timeout: 1800000 }, (t) => actBoundarySweep(t, Infinity, reviewHits));
 
 test('ASTF-156 (BRD 11.7): unpinned run: a merge base that moved while the reviewers were out gets fresh legs before the review is collected, never a freeze on a base nobody reviewed', { skip: SKIP }, async (t) => {
   const dir = world(t, [{ key: 'T1', phase: 'review_owed', behaviour: { slow: { primary: 500, second: 500 } } }]);

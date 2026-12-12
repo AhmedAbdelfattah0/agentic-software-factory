@@ -7,9 +7,8 @@
  * (a non-zero exit from an engine-string assertion alone is not a catch), and must PASS against the
  * unpatched copy (the control), or the result would say nothing.
  *
- * Slow (one harness run per mutant), so it runs only with ENGINE_MUTATION=1: the POSIX
- * engine-properties CI job sets it. ENGINE_MUTATION_BUDGET sets the exploration budget per ceiling
- * inside each run (default 50, the exploration's own default, so the control also asserts its coverage signals).
+ * Exhaustive exploration runs once in verify:exhaustive. Each mutant must still
+ * violate its own property in the directed traces, with an unmutated control.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,7 +22,6 @@ import { POSIX } from './engine-test-fixture.mjs';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SKIP = !POSIX ? 'POSIX process groups (known limit D4)'
   : process.env.ENGINE_MUTATION !== '1' ? 'slow: runs in the engine-properties CI job (ENGINE_MUTATION=1)' : false;
-const BUDGET = process.env.ENGINE_MUTATION_BUDGET ?? '50';
 const CONCURRENCY = 4;
 /** One harness run (control or mutant) is killed after this long (a hang is reported, never caught). */
 const RUN_TIMEOUT_MS = 10 * 60 * 1000;
@@ -59,19 +57,21 @@ export const MUTANTS = [
  * Copy the scripts dir, apply `mutant` (null: the control), run the target test files (default: the
  * property harness); resolve its exit code and failing test names.
  */
-// ASTF-194: the harness needs the FULL exploration (its exhaustive test, VERIFY_EXHAUSTIVE=1), not the short representative that stays in verify:behaviour.
-export async function runHarness(t, mutant, { tests = ['engine-explore.test.mjs'] } = {}) {
+// P11's repeated MARK trace is named gap A. Other traces start with their property.
+async function runHarness(t, mutant) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'engine-mutant-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = join(root, 'scripts');
-  cpSync(HERE, dir, { recursive: true });
+  cpSync(HERE, dir, { recursive: true, filter: path => !path.endsWith('.test.mjs') || path === join(HERE, 'engine-explore.test.mjs') });
   if (mutant) {
     const file = join(dir, mutant.file), text = readFileSync(file, 'utf8');
     assert.equal(text.split(mutant.from).length, 2, `mutant "${mutant.name}": its target text occurs exactly once in ${mutant.file}`);
     writeFileSync(file, text.replace(mutant.from, mutant.to));
   }
   const { NODE_TEST_CONTEXT: _nested, ...env } = process.env;
-  const child = spawn(process.execPath, ['--test', '--test-skip-pattern=exploration \\(short\\)', ...tests], { cwd: dir, env: { ...env, ENGINE_EXPLORE_BUDGET: BUDGET, VERIFY_EXHAUSTIVE: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const pattern = !mutant ? '^(P[0-9]+|gap A:)' : mutant.property === 'P11' ? '^gap A:' : '^' + mutant.property + '[^0-9]';
+  const child = spawn(process.execPath, ['--test', '--test-reporter=tap', '--test-name-pattern=' + pattern, 'engine-explore.test.mjs'],
+    { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '', timedOut = false;
   child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { out += d; });
@@ -84,7 +84,7 @@ export async function runHarness(t, mutant, { tests = ['engine-explore.test.mjs'
   return { code, timedOut, failed, violations, tail: out.slice(-1500) };
 }
 
-test('mutation: the property harness passes on the unpatched copy and fails on every guard mutant', { skip: SKIP, timeout: 30 * 60 * 1000 }, async (t) => {
+test('effectiveness: mutation: the property harness passes on the unpatched copy and fails on every guard mutant', { skip: SKIP, timeout: 30 * 60 * 1000 }, async (t) => {
   const jobs = [null, ...MUTANTS];
   const results = [];
   for (let i = 0; i < jobs.length; i += CONCURRENCY) {
@@ -93,7 +93,7 @@ test('mutation: the property harness passes on the unpatched copy and fails on e
   const [control, ...mutants] = results;
   assert.equal(control.code, 0, `the control (unpatched copy) passes, or the mutation results mean nothing:\n${control.tail}`);
   // Caught = the harness failed AND the oracle reported a violation of the property the mutant's guard protects.
-  const caught = (r) => !r.timedOut && r.code !== 0 && r.violations.includes(r.m.property);
+  const caught = (r) => !r.timedOut && r.code === 1 && r.failed.length > 0 && r.violations.includes(r.m.property);
   for (const r of mutants) {
     t.diagnostic(JSON.stringify({ mutant: r.m.name, guards: r.m.property, caught: caught(r), exit: r.code, timed_out: r.timedOut, properties_violated: r.violations,
       failing_tests: r.failed.filter(f => !/^ceiling \d/.test(f)) }));

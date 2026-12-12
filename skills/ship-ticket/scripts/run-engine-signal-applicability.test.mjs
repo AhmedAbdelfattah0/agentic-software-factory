@@ -85,6 +85,7 @@ test('A1 a dependency update with ordinary tests under apps/api/ reaches SHIP_RE
   const re = fx.gate('reassess', {});
   ok(re);
   assert.equal(re.out.outcome, 'UNCHANGED');
+  assert.equal(fx.readState().security.reassessed.declared.claims.find(c => c.signal_id === CLAIMS[0].signal_id)?.reason, CLAIMS[0].reason, 'reassessment preserves the entire rationale');
   const used = [depClaim.signal_id, ...SIGNALS];
   // the claims are not conclusive: the review must judge each one, as claimed (a verdict naming another claim is refused)
   refused(fx.gate('review', review(fx, { security_rows: secRows(fx, [depClaim.signal_id]).concat(SIGNALS.map(id => ({ subject: `classification:${id}#000000000000`, outcome: 'PASS', evidence: 'x' }))) })), 'security_rows_missing');
@@ -92,6 +93,9 @@ test('A1 a dependency update with ordinary tests under apps/api/ reaches SHIP_RE
   ok(fx.gate('review', review(fx, { security_rows: secRows(fx, used) })));
   ok(fx.gate('ship-ready', {}));
   const S = fx.readState();
+  const { signal_id, reason, no_boundary } = CLAIMS[0];
+  const digest = createHash('sha256').update(J([signal_id, reason, no_boundary])).digest('hex').slice(0, 12);
+  assert.ok(S.review_chain.at(-1).security_rows.some(row => row.subject === `classification:${signal_id}#${digest}`), 'accepted verdict binds the original full claim');
   assert.deepEqual(S.local_proof.spec_results.filter(r => r.status === 'pass').map(r => r.name).sort(), [...fx.ids].sort(), 'exactly the approved parsing-boundary controls');
   assert.deepEqual(S.security.reassessed.declared.surfaces, []);
   writeFileSync(join(fx.repo, DEP), parser(false));

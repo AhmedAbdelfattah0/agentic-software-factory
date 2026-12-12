@@ -243,6 +243,8 @@ See [docs/legacy-identifiers.md](docs/legacy-identifiers.md).
 
 ## Contributing
 
+For Factory changes, see [engineering replay and live acceptance](docs/engineering-replay.md).
+
 Add `skills/<name>/SKILL.md`, keep the folder name equal to the frontmatter `name:`, then run
 `node scripts/cli.mjs validate`. CI runs the same validator. The rules it enforces and why are in
 [AGENTS.md](AGENTS.md).

@@ -1163,7 +1163,7 @@ async function crashMatrix(t, every) {
   const landed = {}, ends = {};
   for (const b of SUP_BOUNDARIES) {
     for (let i = 0; every || i < REPRESENTATIVE[b].length; i++) {
-      const [n, op] = every ? [i + 1] : REPRESENTATIVE[b][i];
+      const n = every ? i + 1 : REPRESENTATIVE[b][i][0];
       // a transient outage on the first push probe: the wave passes through a wait (after-wait-record) and recovers
       const w = pubWorld(t, { pub: { fail_first: { 'ls-remote': 1 } } });
       let killed = false;
@@ -1175,13 +1175,17 @@ async function crashMatrix(t, every) {
         const J = journal(w.dir);
         if (!killed && J && (J.ship_ready.T1 || J.blocked.T1) && !Object.values(J.ops).some(live)) break;
       }
-      if (!every) assert.ok(killed && newestOp(w.dir) === op, `${b}:${n} must kill at the ${op} operation, got ${killed ? newestOp(w.dir) : 'no kill'}`);
+      // The broad sweep must also hit the exact representative operations.
+      const representative = REPRESENTATIVE[b].find(([hit]) => hit === n);
+      if (representative) assert.ok(killed && newestOp(w.dir) === representative[1], `${b}:${n} must kill at the ${representative[1]} operation, got ${killed ? newestOp(w.dir) : 'no kill'}`);
       if (!killed) { assert.ok(n > 1, `${b} is never reached`); break; }
       landed[b] = (landed[b] ?? 0) + 1;
       const v = verdict(w, await settleAll(w.dir), `${b}:${n}`);
       ends[v] = (ends[v] ?? 0) + 1;
     }
   }
+  if (every) for (const b of SUP_BOUNDARIES)
+    assert.ok(landed[b] >= REPRESENTATIVE[b].at(-1)[0], b + ' missed a representative hit');
   for (const pub of CHILD_KILLS) {
     const w = pubWorld(t, { pub });
     const J = await settleAll(w.dir);
@@ -1193,7 +1197,7 @@ async function crashMatrix(t, every) {
   t.diagnostic(`supervisor kills per boundary: ${JSON.stringify(landed)}; ends: ${JSON.stringify(ends)}`);
 }
 // Representative (every OS): the first two hits, the acting push and PR create, and every child kill point.
-test('kill -9 at the first two hits and the acting push and PR hits of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP, timeout: 900000 }, (t) => crashMatrix(t, false));
+test('kill -9 at the first two hits and the acting push and PR hits of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP || (process.env.CI_FULL_SWEEPS === '1' && 'included in exhaustive publication sweep'), timeout: 900000 }, (t) => crashMatrix(t, false));
 // Exhaustive (Linux, when the publication code changes): every hit of every boundary.
 exhaustiveTest('exhaustive: kill -9 at every hit of every boundary (supervisor and inside the publication child): <= 1 push and PR attempt, or preserved ambiguous', { skip: SKIP, timeout: 900000 }, (t) => crashMatrix(t, true));
 

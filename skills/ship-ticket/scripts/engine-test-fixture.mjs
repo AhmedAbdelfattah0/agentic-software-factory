@@ -79,7 +79,25 @@ const model = process.argv[process.argv.indexOf('--model') + 1];
 appendFileSync(join(ROOT, 'launches.log'), node + ' ' + (process.argv.includes('--model') ? model : 'default') + '\\n');
 let down = [];
 try { down = JSON.parse(readFileSync(join(ROOT, 'down.json'), 'utf8')); } catch {}
+// A finite outage prevents a routing regression from spinning on the same provider forever.
+if (b.unavailableOnce === model && !existsSync(join(ROOT, 'outage-' + node))) {
+  writeFileSync(join(ROOT, 'outage-' + node), model);
+  down.push(model);
+}
 if (down.includes(model)) { process.stdout.write(JSON.stringify({ type: 'result', is_error: true, result: 'API Error: 429 usage limit reached' })); process.exit(1); }
+if (b.migration) {
+  // Only the disposable project fixture uses this. Hold the transaction until
+  // the peer is also inside its transaction, so serialization cannot pass.
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(b.migration.file);
+  try {
+    db.exec('BEGIN IMMEDIATE; CREATE TABLE ledger(id TEXT PRIMARY KEY);');
+    db.prepare('INSERT INTO ledger VALUES (?)').run(node);
+    writeFileSync(b.migration.ready, node);
+    while (!existsSync(b.migration.peer)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    db.exec('COMMIT');
+  } finally { db.close(); }
+}
 if (b.startDelayMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, b.startDelayMs);
 for (const p of b.remove ?? []) rmSync(p, { recursive: true, force: true });
 for (const [p, c] of Object.entries(b.write ?? {})) { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, c); }
@@ -162,13 +180,14 @@ let fixtureLegacy = false;
 export function legacyPlacement(on = true) { const was = fixtureLegacy; fixtureLegacy = on; return was; }
 
 export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], config = {}, bind = 'plan', extraEvents = () => [],
-  behaviour = { a: { write: { 'src/a.txt': 'a1' } } }, digestForm = 'colon', commit = false, startAt = '2026-11-05T00:00:00Z', narrativeExtra = '' } = {}) {
+  behaviour = { a: { write: { 'src/a.txt': 'a1' } } }, digestForm = 'colon', commit = false, startAt = '2026-11-05T00:00:00Z', narrativeExtra = '', prepareRepo } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'run-engine-test-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
+  if (prepareRepo) prepareRepo(root, repo); // a real linked worktree instead of a fresh git init
   for (const d of ['src', 'docs', join('.specs', 'plans')]) mkdirSync(join(repo, d), { recursive: true });
   writeFileSync(join(repo, 'docs', 'in.txt'), 'input v1');
-  spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: repo, env: scrubbedGitEnv() }); // the same branch on every host, whatever init.defaultBranch says
+  if (!prepareRepo) spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: repo, env: scrubbedGitEnv() }); // the same branch on every host, whatever init.defaultBranch says
 
   const bin = join(root, 'bin');
   mkdirSync(bin);
@@ -205,6 +224,7 @@ export function fixture(t, { nodes = [{ id: 'a', writes: ['src/a.txt'] }], confi
   const dagDigest = sha(dagText);
   const dash = (d) => (digestForm === 'dash' ? d.replace(/^sha256:/, 'sha256-') : d);
 
+  if (typeof narrativeExtra === 'function') narrativeExtra = narrativeExtra(repo);
   const narrative = `# Plan T-1\n\nApproved narrative.\n\n${bind === 'plan' ? `Execution DAG digest: ${dash(dagDigest)}\n\n` : ''}${narrativeExtra}`;
   const skeleton = `${narrative}${BEGIN}\n${END}\n`;
   const events = [{ run_id: 'run-1', event: 'START', timestamp: startAt, approved_plan_digest: dash(narrativeDigest(skeleton)) }];
