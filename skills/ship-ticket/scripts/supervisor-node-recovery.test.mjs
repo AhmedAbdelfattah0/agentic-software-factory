@@ -374,6 +374,9 @@ test('ASTF-210: a corrected builder brief wakes a parked node without another ru
   writeFileSync(prompt, original);
   await w.run(() => true, 1);
   assert.equal(w.marks().length, 2, 'rewriting identical instructions is not progress');
+  rmSync(prompt);
+  await w.run(() => true, 1);
+  assert.equal(w.marks().length, 2, 'a missing brief is not a correction');
   writeFileSync(prompt, original + '\nLayoutType is defined in theme.model.ts.\n');
   w.fx.behave(DONE);
   await w.run(() => true, 1);
