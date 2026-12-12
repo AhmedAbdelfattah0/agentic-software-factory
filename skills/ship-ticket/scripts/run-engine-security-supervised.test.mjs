@@ -1204,3 +1204,22 @@ test('F4 new boundary specs follow the implementation dependency and spec it rea
     security: { pending: { kind: 'add_controls', delta_pairs: ['checkout:VAPT-API-01'], boundary_paths: { checkout: 'checkout.ts' }, candidate_id: 'c1', seq: 5 } } };
   assert.equal(securityRequest(S).node, 'ui');
 });
+
+test('F5 namespaced security reports retain classifications and controls without redefining approved surfaces', async () => {
+  const { declaredInputs, recordDeclaration, securityRequest } = await import('./engine-security-decl.mjs');
+  const boundary = 'api:maintenance-gate', control = 'VAPT-API-01';
+  const surface = { ...ADMIN, boundary_id: boundary };
+  const pair = boundary + ':' + control;
+  const classification = { signal_id: 'payment-or-stock-or-wallet-call@docs/platform.md', reason: 'Documentation only.' };
+  const security = { surfaces: [surface], classifications: [classification],
+    controls: [{ boundary, control, specs: [{ file: 'spec/new.test.mjs', name: pair }] }] };
+  const wrap = security => ['```ship-ticket-report', J({ tests: [], blockers: [], needs_outside_ownership: [], red_seen: [], security }), '```'].join('\n');
+  const S = { authority_model: 2, config: { securityPolicy: 2 }, nodes: { spec: { writes: ['spec'] }, impl: { writes: [ROUTE] } },
+    events: [], deviations: [], repairs: [] };
+  recordDeclaration(S, { kind: 'node', node: 'spec', provider: 'claude', attempt_id: 'a' }, { id: 'spec', writes: ['spec'] }, J({ result: wrap(security) }));
+  assert.deepEqual(declaredInputs(S, { approved: [surface] }), { surfaces: [], classifications: [classification] });
+  S.security.pending = { kind: 'add_controls', seq: 3, delta_pairs: [pair], boundary_paths: { [boundary]: ROUTE }, candidate_id: 'c' };
+  assert.deepEqual(securityRequest(S).controls, [{ ...security.controls[0], node: 'spec' }]);
+  for (const boundary_id of ['../bad', 'bad\nname', ['array']])
+    assert.equal(parseWorkerReport(wrap({ surfaces: [{ ...surface, boundary_id }] })).status, 'unstructured');
+});
