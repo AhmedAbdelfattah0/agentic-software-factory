@@ -1068,6 +1068,14 @@ test('ASTF-208 restored RED prerequisite uses the bound gate and cannot replay a
   assert.equal(step(), null);
   S.events.push({ seq: 2, type: 'RUNTIME_HANDOVER' });
   assert.deepEqual(step(), { node: 'a', command: 'db' });
+  S.gates.red_invalid.a.rerun.code = 'red_helper_dependency';
+  S.repairs = [{ id: 'work', state: 'pending', deviation: 'sec-restore-x' }];
+  S.deviations = [{ id: 'sec-restore-x', node: 'other', work: 'work' }];
+  assert.deepEqual(step(), { node: 'a', command: 'db' });
+  S.deviations[0].node = 'a';
+  assert.deepEqual(step(), { drive: true });
+  S.repairs[0].state = 'done';
+  assert.deepEqual(step(), { node: 'a', command: 'db' });
   S.events.push({ seq: 3, type: 'GATE', gate: 'red', ok: false });
   assert.equal(step(), null);
   S.events.push({ seq: 4, type: 'RED_ACCEPTED', node: 'a', attempt_id: 'new' });

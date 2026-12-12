@@ -2953,6 +2953,10 @@ async function recordCorrection(J, ctx, t, S) {
 // The original runner and specs stay bound. A fresh refusal still stops work.
 export function refusedRedAfterHandover(S, n) {
   if (n.code !== 'red_invalidated' || !n.facts?.judgments?.every(j => j.code === 'red_invalidated')) return null;
+  // Let the existing repair run before asking RED to read those same broken inputs.
+  if (S.repairs?.some(r => r.state === 'pending' && r.deviation?.startsWith('sec-restore-')
+    && S.deviations?.some(d => d.work === r.id && d.id === r.deviation && n.facts.judgments.some(j => j.node === d.node)
+      && S.gates.red_invalid?.[d.node]?.rerun?.code === 'red_helper_dependency'))) return { drive: true };
   const hand = S.events.findLast(e => e.type === 'RUNTIME_HANDOVER');
   if (!hand || S.events.some(e => e.seq > hand.seq && e.type === 'GATE' && e.gate === 'red' && !e.ok)) return null;
   for (const { node } of n.facts.judgments) {
@@ -3121,7 +3125,7 @@ async function stepTicket(J, ctx, t) {
   const dead = n.code === 'attempts_live' ? (S?.attempts ?? []).filter((a) => LIVE.includes(a.status)) : [];
   if (dead.length && S.durable && dead.every((a) => a.pgid && deps.isAlive(a.pgid) === false) && deps.reconcile(t).status === 0) return { reconciled: dead.map((a) => a.attempt_id) };
   const red = S && refusedRedAfterHandover(S, n);
-  if (red) return engineRun('gate red', red);
+  if (red) return red.drive ? engineRun('drive') : engineRun('gate red', red);
   if (n.code === 'acceptance_unknown' && n.facts?.settle_with?.cmd) return engineRun(n.facts.settle_with.cmd, n.facts.settle_with.input);
   // ---- PR-6a publication, then PR-6b merge (begin): replaces the PR-5 record "prevented: merge executor not implemented" ----
   if (n.code === 'owner_publish') {
