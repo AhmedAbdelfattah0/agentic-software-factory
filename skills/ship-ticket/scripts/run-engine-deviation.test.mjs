@@ -1916,3 +1916,30 @@ test('ASTF-208: a different blocker after a granted deviation is not a repeated 
   assert.match(a.reason, /host check pending/);
   assert.equal(a.deviation_request, undefined);
 });
+
+test('ASTF-208 protected citations must be restored exactly before a replacement repair without new ownership', { skip: WIN_SKIP }, async t => {
+  const { restoredRepair } = await import('./supervisor.mjs');
+  const { deviationRequest } = await import('./engine-deviation.mjs');
+  const parity = '.specs/parity.md';
+  const fx = fixture(t, { commit: true, nodes: [{ id: 'a', writes: ['src/a.txt'] }],
+    behaviour: { a: { write: { 'src/a.txt': 'first' } }, fix: { write: { 'src/a.txt': 'fixed', [parity]: 'unauthorized' } } } });
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('review', failReview('rx-1', fx.candidate(), 'src/a.txt', fx.prompt('fix'))));
+  assert.equal(fx.cli('drive').status, 2);
+  const S = fx.readState(), ask = deviationRequest(S);
+  assert.equal(restoredRepair(S, fx.repo, ask), false);
+  rmSync(join(fx.repo, parity));
+  writeFileSync(join(fx.repo, 'unrelated'), 'drift');
+  assert.equal(restoredRepair(S, fx.repo, ask), false);
+  rmSync(join(fx.repo, 'unrelated'));
+  assert.equal(restoredRepair(S, fx.repo, ask), true);
+  const { J: journal } = await supervised(t, fx, () => fx.readState().repairs.length > 1);
+  const after = fx.readState();
+  assert.deepEqual(journal.blocked, {});
+  assert.equal(after.repairs[0].state, 'replaced');
+  assert.deepEqual(after.repairs[1].writes, ['src/a.txt']);
+  assert.equal(after.repairs[1].state, 'pending');
+  assert.equal(after.deviations.at(-1).retained.some(r => r.judgment?.code === 'repair_outside_findings'), true);
+  assert.equal(after.review_chain.at(-1).outcome, 'FAIL');
+});

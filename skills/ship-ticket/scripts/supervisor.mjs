@@ -121,7 +121,7 @@ import { REPORT_LINES } from './brief.mjs';
 import { readRun, nextStep, ARTIFACT_REFUSALS, PROOF_RED } from './engine-accepted.mjs';
 import { securityEvents } from './engine-authority.mjs';
 import { pendingNa, securityPlan } from './engine-gates.mjs';
-import { securityOn, pairKey, GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
+import { planArtifactPath, securityOn, pairKey, GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
 import { challengeOwed, openChallengeFindings, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
 import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDispositions, rejectionsToRevalidate, sameContent } from './gate.mjs';
@@ -132,7 +132,7 @@ import { extractUsage, reportedModelNames, withoutObsoleteTokenJudgments } from 
 import { LOG_SUBDIR } from './lib/run-log-paths.mjs';
 import { supervisorEvents } from './measure/derive.mjs';
 import { recordMetrics, recordedIds } from './run-log.mjs';
-import { startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './engine-io.mjs';
+import { snapshot, diffSnapshots, sha, startLauncher, RELEASE, groupAlive, commonGitDir, boundary } from './engine-io.mjs';
 import { finalMessage } from './worker-report.mjs';
 import { groupIdentity, leaderStart, processInfo, groupCpu, observeProgress, STALL_QUIET_MS, LIVE } from './engine-quiesce.mjs';
 import { armRecord, observe, resolveSweepClock } from './lib/deadline.mjs';
@@ -453,12 +453,28 @@ async function rearmStep(J, ctx, t, S) {
   return parked.length ? { parked: 'node_failed_no_progress', reason: `two consecutive retries reported a failure already seen, so no further retry is made: ${parked.join('; ')}. Resolve that blocker, then run again.` } : null;
 }
 
+export function restoredRepair(S, root, ask) {
+  if (!ask.replaces || ask.cause !== 'repair_outside_findings' || !ask.paths.length || !ask.paths.every(planArtifactPath)) return false;
+  const a = S.attempts.findLast(x => x.kind === 'repair' && x.node === ask.replaces);
+  if (a?.status !== 'exited' || !a.pre_snapshot || sha(JSON.stringify(a.pre_snapshot)) !== a.pre_snapshot_digest) return false;
+  const now = snapshot(root);
+  return !!now && diffSnapshots(a.pre_snapshot, now).every(p => !planArtifactPath(p) && a.allowed.includes(p));
+}
+
 /**
  * ASTF-133 (BRD 7.1, 7.2): a builder that stopped for want of exact paths outside its write set (the engine's structured
  * deviation_request) gets a factory deviation within the approved objective: no failed review, no owner stop. The call is
  * idempotent by its id, so an interrupted one is simply made again; a refusal Blocks this ticket alone.
  */
 async function deviateStep(J, ctx, t, S, ask) {
+  // A restored plan citation never becomes worker-owned. Replace the failed attempt
+  // under its original scope, retaining its judgment and requiring fresh review.
+  if (restoredRepair(S, t.worktree, ask)) {
+    const previous = inputBytes(t, ask.brief);
+    if (!previous) return { parked: 'repair_brief_unreadable' };
+    const text = `${previous}\nThe protected artifacts have been restored. Keep valid changes and verify the repair in place. Never edit .specs/ or .spec/ (including the DAG), even when cited. Report required host evidence separately.\n${REPORT_LINES.join('\n')}\n`;
+    return factoryDeviation(J, ctx, t, S, 'restore-' + ask.replaces, ask.node, text, 'Verify the in-scope repair after restoration of protected artifacts', ask.replaces);
+  }
   // Codex 4: the builder asks again for paths it already owns (a recorded deviation did not help): no deviation can, so this ticket parks
   // (ASTF-215: recomputed every tick from the engine's request, so a changed request resumes it)
   if (ask.owned) return { parked: 'deviation_no_progress', reason: `node ${ask.node} again needs ${ask.paths.join(', ')}, which it already owns: a deviation cannot resolve it` };
@@ -4373,6 +4389,14 @@ async function handoverWave(manifestPath, stateDir, from, reason) {
         '--from', from, '--reason', reason, '--target', to, '--check', String(check)], { encoding: 'utf8', env: { ...process.env, [SUPERVISOR_ENV]: wave } });
       if (r.status !== 0) return refuse('handover_failed', t.key + ': ' + (r.stderr || r.stdout || r.error?.message || r.signal));
       if (!check) changes.push(JSON.parse(r.stdout));
+    }
+    // Engine handover has checked the original DAG digest again. Leave other blocks intact.
+    for (const t of tickets) {
+      const b = J.doc.blocked[t.key];
+      if (b?.code !== 'dag_mismatch' || J.op(b.op_id)?.op !== 'deviate') continue;
+      await J.unblocked(t.key, { code: b.code, op_id: b.op_id, reevaluated: true });
+      delete J.doc.blocked[t.key];
+      await J.commit();
     }
     return { code: 0, out: { schema: SUPERVISOR_SCHEMA, outcome: 'handed_over', wave_id: wave, wave_stop: J.doc.wave_stop, changes } };
   });
