@@ -1509,3 +1509,20 @@ test('ASTF-208 route misplaced controls through indirect implementation dependen
   S.security.declarations.push({ node: 'api', controls: [{ boundary: 'edge:a', control: 'VAPT-WEB-01', specs: [{ file: 'api.test', name: 'x' }] }] });
   assert.equal(securityRequest(S).controls[0].node, 'api');
 });
+
+test('ASTF-208 failed classification can resume with worker role clarified, independent review still owed', async () => {
+  const { securityRequest } = await import('./engine-security-decl.mjs');
+  const S = { authority_model: 2, config: { securityPolicy: 2 }, nodes: { spec: { writes: ['a'] } },
+    security: { pending: { kind: 'unclassified', signals: ['new-route@a'], paths: ['a'], seq: 1 } }, events: [], deviations: [], repairs: [] };
+  const req = securityRequest(S);
+  S.deviations.push({ id: req.id, node: 'spec', work: 'prior', seq: 2 });
+  S.repairs.push({ id: 'prior', state: 'failed', unsuccessful: true, reason: 'review needed' });
+  S.events.push({ type: 'DISPATCH', seq: 3, node: 'prior' });
+  assert.equal(securityRequest(S), null);
+  S.events.push({ type: 'RUNTIME_HANDOVER', seq: 4, reason: 'clarified roles' });
+  const next = securityRequest(S);
+  assert.deepEqual(next.replaces, ['prior']);
+  assert.match(next.brief_text, /Factory obtains independent review/);
+  assert.match(next.brief_text, /review needed/);
+  assert.equal(S.security.pending.kind, 'unclassified');
+});
