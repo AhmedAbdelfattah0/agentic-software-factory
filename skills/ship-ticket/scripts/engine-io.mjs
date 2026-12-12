@@ -39,7 +39,8 @@ export function groupAlive(pgid, platform = process.platform) {
 
 
 /** Content fingerprint of a repo-relative path: existence, type, mode and content hash (never mtime). */
-export function fingerprint(root, rel) {
+export function fingerprint(root, rel, prior = null) {
+  if (prior?.has(rel)) return prior.get(rel);
   const abs = join(root, rel);
   let st;
   try { st = lstatSync(abs); } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return 'missing'; throw e; }
@@ -52,7 +53,7 @@ export function fingerprint(root, rel) {
     return `l:${readlinkSync(abs)}:${to}`;
   }
   if (st.isDirectory()) {
-    const kids = readdirSync(abs).sort().map(k => `${k}=${fingerprint(root, rel + '/' + k)}`);
+    const kids = readdirSync(abs).sort().map(k => `${k}=${fingerprint(root, rel + '/' + k, prior)}`);
     return `d:${mode}:${sha(kids.join('\n'))}`;
   }
   return `f:${mode}:${sha(readFileSync(abs))}`;

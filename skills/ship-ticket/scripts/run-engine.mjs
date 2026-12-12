@@ -372,12 +372,29 @@ function unapplied(input, v, applied) {
     reasons: [v.code, ...(v.reasons ?? []).filter(r => r !== v.code), 'proof_diagnosis not applied: the gate refused before any proof could run'] };
 }
 
+// A failed repair can have edited individual files under a directory fingerprint.
+// Verify the old directory hash with only those exact files substituted. No prefix
+// grant, no sibling changes, and only on the candidate recorded for replacement.
+function replacementDirectory({ S, ctx }, path, expected) {
+  if (!S.freeze || !expected.startsWith('d:')) return false;
+  return S.repairs.some(r => r.kind === 'deviation' && r.state === 'pending' && r.old_candidate
+    && r.carries?.some(({ repair }) => {
+      const a = S.attempts.findLast(x => x.kind === 'repair' && x.node === repair);
+      if (!a?.pre_snapshot || io.sha(JSON.stringify(a.pre_snapshot)) !== a.pre_snapshot_digest) return false;
+      const prior = new Map(r.writes.filter(p => p.startsWith(path + '/') && a.pre_snapshot[p]?.startsWith('f:')
+        && io.fingerprint(ctx.repoRoot, p).startsWith('f:'))
+        .map(p => [p, a.pre_snapshot[p]]));
+      return prior.size && io.fingerprint(ctx.repoRoot, path, prior) === expected
+        && baseCandidate(ctx.repoRoot, S, S.pinned_exclusions).candidate_id === r.old_candidate;
+    }));
+}
+
 /** Done nodes whose read/write fingerprints changed: stale with their closure, or post_freeze_drift judgments. */
 function drift(E, { mutate = true } = {}) {
   const { S, ctx } = E;
   const inFlight = inFlightShared(S); // ASTF-196
   const drifted = Object.entries(S.nodes).filter(([, n]) => n.state === 'done' && n.fps
-    && Object.entries(io.fingerprints(ctx.repoRoot, Object.keys(n.fps))).some(([p, f]) => n.fps[p] !== f && !inFlight.some(q => overlap(p, q)))).map(([id]) => id);
+    && Object.entries(io.fingerprints(ctx.repoRoot, Object.keys(n.fps))).some(([p, f]) => n.fps[p] !== f && !inFlight.some(q => overlap(p, q)) && !replacementDirectory(E, p, n.fps[p]))).map(([id]) => id);
   if (S.freeze) return drifted.map(id => judgment('post_freeze_drift', id, 'input or output changed after the REVIEW freeze'));
   if (mutate) for (const id of closure(S, drifted)) if (S.nodes[id].state === 'done') S.nodes[id].state = 'stale';
   return [];

@@ -1921,7 +1921,7 @@ test('ASTF-208 protected citations must be restored exactly before a replacement
   const { restoredRepair } = await import('./supervisor.mjs');
   const { deviationRequest } = await import('./engine-deviation.mjs');
   const parity = '.specs/parity.md';
-  const fx = fixture(t, { commit: true, nodes: [{ id: 'a', writes: ['src/a.txt'] }],
+  const fx = fixture(t, { commit: true, nodes: [{ id: 'a', writes: ['src'] }],
     behaviour: { a: { write: { 'src/a.txt': 'first' } }, fix: { write: { 'src/a.txt': 'fixed', [parity]: 'unauthorized' } } } });
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
@@ -1942,4 +1942,12 @@ test('ASTF-208 protected citations must be restored exactly before a replacement
   assert.equal(after.repairs[1].state, 'pending');
   assert.equal(after.deviations.at(-1).retained.some(r => r.judgment?.code === 'repair_outside_findings'), true);
   assert.equal(after.review_chain.at(-1).outcome, 'FAIL');
+  // The reviewed node fingerprints the directory, the replacement owns only a.txt.
+  const status = () => fx.cli('status').out.judgments.map(j => j.code);
+  writeFileSync(join(fx.repo, 'src/sibling.txt'), 'unrelated');
+  assert.ok(status().includes('post_freeze_drift'));
+  rmSync(join(fx.repo, 'src/sibling.txt'));
+  assert.deepEqual(status(), []);
+  writeFileSync(join(fx.repo, 'src/a.txt'), 'later drift');
+  assert.ok(status().includes('post_freeze_drift'));
 });
