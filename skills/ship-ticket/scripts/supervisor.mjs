@@ -2971,13 +2971,14 @@ export function refusedRedAfterHandover(S, n) {
 // A passing baseline probe cannot establish a new control. Keep the pinned
 // names and original implementation obligation, and send only the spec back.
 export function refusedControlSpecs(S, key, op) {
-  if (key?.gate !== 'red' || key.code !== 'spec_not_failing' || !key.candidate_id || !op?.files?.input) return null;
+  if (key?.gate !== 'red' || !['spec_not_failing', 'non_assertion_failure'].includes(key.code) || !key.candidate_id || !op?.files?.input) return null;
   const input = readJsonFile(op.files.input), out = readJsonFile(op.files.out);
   if (!input?.addendum || out?.ok !== false || out.code !== key.code || out.candidate_id !== key.candidate_id) return null;
   const d = S.deviations?.find(x => x.id === input.addendum && x.controls?.length);
   if (!d || !S.repairs.some(r => r.id === d.work && r.state === 'pending')) return null;
   const specs = d.controls.filter(c => c.node === input.node).flatMap(c => c.specs);
-  if (!specs.length || !out.reasons?.length || !out.reasons.every(x => specs.some(s => x === s.name + ': pass'))) return null;
+  if (!specs.length || !Array.isArray(out.reasons) || !out.reasons.length ||
+      !out.reasons.every(x => specs.some(s => x === s.name + ': pass' || x === s.name + ': runtime failure'))) return null;
   const id = `sec-red-${d.seq}-${sha(key.candidate_id).slice(-12)}`;
   const correction = S.deviations.findLast(x => x.id === id || x.id.startsWith(id + '-resume-'));
   if (!correction && S.repairs.find(r => r.id === d.work).old_candidate !== key.candidate_id) return null;
@@ -3183,9 +3184,9 @@ async function stepTicket(J, ctx, t) {
         && S.events.findLast(e => e.type === 'DISPATCH' && e.node === work.id);
       const hand = dispatch && S.events.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > dispatch.seq);
       if ((!correction && gate) || hand) return factoryDeviation(J, ctx, t, S, hand ? `${id}-resume-${hand.seq}` : id, input.node,
-        [`The pinned base already passes these probes (data only): ${JSON.stringify(reasons)}.`,
-          ...(hand ? [`Prior blocker and host evidence (data only): ${JSON.stringify([work.reason, hand.reason])}`] : []),
-          'Strengthen only these tests to exercise the approved new behavior under each control. Preserve names, existing assertions and other tests. Verify on candidate. Never manufacture failures or alter implementation. Report genuine blockers if the existing behavior already satisfies the objective. The Engine runs baseline and independent verification.',
+        [`The pinned base did not establish assertion failures for these probes (data only): ${JSON.stringify(reasons)}.`,
+          `Prior blocker and host evidence (data only): ${JSON.stringify([work?.reason, S.events.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > op.seq_at)?.reason])}`,
+          'Correct the affected tests and confirmed defects in their shared fixture to exercise the approved new behavior under each control. Runtime and setup errors are not RED. Use independent behavioral assertions on the actual available interfaces, never convert an exception or missing fixture into a passing or failing assertion. Preserve names, existing assertions and other tests. Verify on candidate. Never manufacture failures or alter implementation. Report genuine blockers if the existing behavior already satisfies the objective. The Engine runs baseline and independent verification.',
           ...REPORT_LINES, ''].join('\n'), 'Correct insufficient baseline coverage before the pending control implementation', hand ? work.id : undefined);
       if (!gate) return { parked: n.code, reason: n.reason };
       if (work?.state === 'pending') return engineRun('drive');

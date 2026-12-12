@@ -1115,4 +1115,9 @@ test('ASTF-208 refused addendum RED routes only the pinned probes and retains th
   const resumed = { ...fix, id: fix.id + '-resume-22' };
   S.deviations.push(resumed);
   assert.equal(refusedControlSpecs(S, key, { files }).correction, resumed);
+  key.code = 'non_assertion_failure';
+  writeFileSync(files.out, JSON.stringify({ ...key, ok: false, reasons: ['other: runtime failure'] }));
+  assert.equal(refusedControlSpecs(S, key, { files }), null);
+  writeFileSync(files.out, JSON.stringify({ ...key, ok: false, reasons: ['pair: runtime failure'] }));
+  assert.deepEqual(refusedControlSpecs(S, key, { files }).input, input);
 });
