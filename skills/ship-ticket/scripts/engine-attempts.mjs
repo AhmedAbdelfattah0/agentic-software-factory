@@ -113,9 +113,10 @@ export function redChanges(E, ev, readers) {
   // baseline harnesses) bind it too; frozen evidence carries no base_tree, so every other run reads spec digests only, as before
   // read through the ONE reader that recorded them (engine-succession.mjs candidateReader): an absence holds only while Git
   // lists nothing at the path; a symlink there, or anything outside the Git-defined candidate, differs from the record
-  if (ev.base_tree?.overlay?.length) {
+  if (ev.base_tree?.overlay?.length || ev.baseline_passes?.length) {
     const key = ev.base_tree.commit, R = readers?.get(key) ?? candidateReader(ctx.repoRoot, key, S.pinned_exclusions ?? []);
     readers?.set(key, R); // `readers` (optional): one candidate listing shared by one freshness pass
+    for (const path of new Set(ev.baseline_passes?.map(x => x.path))) if (R.digestOf(path) !== 'base') changed.push(path);
     for (const x of ev.base_tree.overlay) if (!changed.includes(x.from) && R.digestOf(x.from) !== x.digest) changed.push(x.from);
   }
   const moved = ev.base_commit !== undefined && ev.base_commit !== E.baseCommit;

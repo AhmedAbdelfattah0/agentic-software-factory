@@ -402,6 +402,8 @@ test('ASTF-208 first primary brief supplies the gate control IDs, citations and 
   assert.deepEqual(controls.spec_results, S.local_proof.spec_results);
   assert.deepEqual(controls.commands, [['api', 'pass']]);
   assert.doesNotMatch(brief('primary', 'confirmation') + brief('second', 'original'), /persistent_writeFree/);
+  controls.baseline_passes = [{ path: 'src/k.ts', subject_id: 'K:VAPT-API-04' }];
+  for (const leg of ['primary', 'second']) assert.match(brief(leg, 'original'), /negative control/);
   const stale = await reviewControls(ticket, S, 'another');
   assert.equal(stale.spec_results, undefined);
   assert.equal(stale.commands, undefined);

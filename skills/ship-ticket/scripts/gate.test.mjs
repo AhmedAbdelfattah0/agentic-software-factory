@@ -489,6 +489,24 @@ test('D10 (ASTF-215, G03): RED has no elapsed-time verdict: a result is judged b
   assert.equal(spawns(log).length, 1);
 });
 
+test('only eligible addendum checks can record a distinct baseline pass, never a runtime error', async () => {
+  const slot = { map: 'red_addendum', key: 'extra/red-gate' };
+  const spec = { file: 'a.test.mjs', name: 'outer > inner passes' };
+  const regression = [{ ...spec, path: 'existing.js', subject_id: 'existing:control' }];
+  const run = over => gateRed(redInput({ specs: [spec], regression, slot, ...over }), fakeDeps().deps);
+  assert.deepEqual((await run({})).evidence.baseline_passes, regression);
+  assert.equal((await run({ slot: undefined })).code, 'spec_not_failing');
+  assert.equal((await run({ regression: [] })).code, 'spec_not_failing');
+  const flat = { ...spec, name: 'passes' };
+  for (const files of [['a.test.mjs'], ['b.test.mjs'], ['a.test.mjs', 'b.test.mjs']]) {
+    const r = await gateRed(redInput({ specs: [flat], regression: [flat], slot, command: { cmd: 'node', args: ['--test', ...files] } }),
+      fakeDeps({ stdout: 'TAP version 13\n# Subtest: passes\nok 1 - passes\n1..1\n', exitCode: 0 }).deps);
+    assert.equal(r.code, files.join() === flat.file ? 'red_accepted' : 'spec_not_failing');
+  }
+  const thrown = { ...spec, name: 'outer > inner throws' };
+  assert.equal((await run({ specs: [thrown], regression: [thrown] })).code, 'non_assertion_failure');
+});
+
 test('RED refuses a named spec that passes, throws a runtime error, fails to load, or is absent', async () => {
   const cases = [
     [{ file: 'a.test.mjs', name: 'outer > inner passes' }, 'spec_not_failing'],

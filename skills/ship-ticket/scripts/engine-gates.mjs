@@ -34,7 +34,7 @@ import { nextRepairId, unitReviewGate, reviewsMissing, unitExecution, unitReview
 import { shipStage, retainedStagePolicy, requiredArtifacts, availabilityRefusal } from './stage-obligations.mjs';
 import { earlyChecksOn } from './engine-dag.mjs';
 import { mergeBase, proveGate, proveRefusal, staleProofRefusal, unbindStaleProof, proveMoved, earlyExe, proofInputs, sameBinding, proofExtras, entryTimeout, proofEnv, proofHoldRefusal, recordProofFailure, recordResult, consumeRerun } from './engine-prove.mjs'; // S5, B02, B59
-import { successionOn, parserOf, prepareRedTree, removeRedTree, forgetRedTree, redRunEnv, generationReview, successionShipRefusal, recordReviewed, recordRenewal } from './engine-succession.mjs'; // PR-4b
+import { candidateReader, successionOn, parserOf, prepareRedTree, removeRedTree, forgetRedTree, redRunEnv, generationReview, successionShipRefusal, recordReviewed, recordRenewal } from './engine-succession.mjs'; // PR-4b
 import { spawnSpec } from './carrier.mjs';
 import { reclassify, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
 
@@ -113,11 +113,12 @@ async function redGate(E, input, candidate) {
   if (runner.evidence) return gateNo('runner_unsupported', [`${runner.name} is an evidence runner (its report goes to the report channel, which RED does not open): name a testCommands entry without evidence that prints its report`]);
   // Policy 2: `addendum` names a trusted, effective SECURITY_ADDENDUM; its specs for this node are the pin
   // and the evidence lands in S.gates.red_addendum['<addendum_id>/<node>'] (node RED is untouched).
-  let addendumSpecs, slot;
+  let addendumSpecs, slot, pairs;
   if (input.addendum !== undefined) {
     const a = securityEvents(E.S).addenda.find(x => x.addendum_id === input.addendum);
     if (!a) return gateNo('spec_unpinned', [`no trusted, effective SECURITY_ADDENDUM ${input.addendum} of this run`]);
-    addendumSpecs = a.pairs.filter(p => p.node === node.id).flatMap(p => p.specs);
+    pairs = a.pairs.filter(p => p.node === node.id);
+    addendumSpecs = pairs.flatMap(p => p.specs);
     slot = { map: 'red_addendum', key: `${a.addendum_id}/${node.id}` };
   }
   const pin = pinnedSpecs(node, input.specs, addendumSpecs);
@@ -133,7 +134,24 @@ async function redGate(E, input, candidate) {
   }
   let v;
   try {
-    v = await gateRed({ state: E.S, node: node.id, command: { cmd: runner.cmd, args: runner.args ?? [] }, format: runner.format,
+    // BRD 10.3–4. An additional regression check of existing behaviour can
+    // find no defect. Never apply this to planned controls or changed surfaces.
+    const regression = [];
+    if (pairs && tree?.verified && declarationsOnRun(E.S) && E.S.security_checks === 1 && qualityRowsOn(E.S) && adversarialOn(E.S)) {
+      const { block } = await securityContext(E, candidate);
+      if (Array.isArray(block?.surfaces)) {
+        const approved = block.surfaces;
+        const { surfaces } = declaredInputs(E.S, { approved, dropped: new Set((E.S.security?.dropped ?? []).map(x => x.key)) });
+        const reader = candidateReader(E.ctx.repoRoot, baseCommit, E.S.pinned_exclusions);
+        for (const { boundary_id, path } of surfaces) {
+          const related = pairs.filter(p => p.boundary === boundary_id);
+          if (!related.length || approved.some(s => s.path === path) || reader.digestOf(path) !== 'base' || !reader.baseBytes(path)?.length) continue;
+          for (const pair of related) for (const { file, name } of pair.specs)
+            regression.push({ file, name, path, subject_id: pairKey(pair) });
+        }
+      }
+    }
+    v = await gateRed({ state: E.S, node: node.id, regression, command: { cmd: runner.cmd, args: runner.args ?? [] }, format: runner.format,
       specs: pin.specs, baselineCandidate: candidate, timeoutMs: estimateMs(E.S.config.timeoutMs), resources: [...node.resources], ...(slot ? { slot } : {}),
       ...(tree ? { parser: parserOf(E.S) } : {}) }, tree ? baseTreeDeps(E, tree.dir, tree.pin) : runnerDeps(E));
   } finally { if (tree) removeRedTree(tree.top); }

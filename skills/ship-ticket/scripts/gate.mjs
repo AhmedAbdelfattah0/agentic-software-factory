@@ -374,7 +374,7 @@ export async function gateRed(input, deps) {
   }
 
   let verdict;
-  const rewritten = [];
+  const rewritten = [], baselinePasses = [];
   for (const f of Object.keys(spec_digests)) if ((await deps.digestFile(f)) !== spec_digests[f]) rewritten.push(f);
   // D10 (ASTF-215, G03): no runner is ended by elapsed time, so there is no timeout verdict: the output is read like any other
   const parsed = parseRunnerOutput(format, run.stdout ?? '', { parser: input.parser ?? 1 });
@@ -382,13 +382,22 @@ export async function gateRed(input, deps) {
   else if (run.truncated === true && (input.parser ?? 1) !== 1) verdict = refuse(state, 'output_truncated', ['the RED runner output was truncated: parser v2 does not read a cut-off stream (a missing tail could hide a failure)'], { judgment_point: true });
   else if (!parsed.supported) verdict = refuse(state, 'unsupported_output', [parsed.reason, 'RED cannot be established from this output: bind a native runner whose output format the engine reads in the approved DAG (config.testCommands); until then this node and its dependents stay blocked'], { judgment_point: true });
   else {
-    const failures = specs.map((s) => specVerdict(s, parsed.results)).filter(Boolean);
+    const failures = specs.map(s => {
+      const failure = specVerdict(s, parsed.results);
+      if (slot.map !== 'red_addendum' || failure?.[0] !== 'spec_not_failing') return failure;
+      const check = input.regression?.find(x => x.name === s.name && x.file === s.file);
+      const { load } = findSpec(s, parsed.results);
+      if (!check || load || specStatus(s, parsed, command) !== 'pass' || parsed.results.filter(r => r.name === s.name).length !== 1) return failure;
+      baselinePasses.push(check);
+      return null;
+    }).filter(Boolean);
     if (failures.length) verdict = refuse(state, failures[0][0], failures.map((f) => f[1]));
   }
   state.seq = Math.max(state.seq ?? 0, ...state.events.map((e) => e.seq ?? 0)) + 1;
   state.events.push({ seq: state.seq, type: verdict ? 'RED_REFUSED' : 'RED_ACCEPTED', node, attempt_id: attempt.attempt_id });
   if (!verdict) {
     const evidence = { node, attempt_id: attempt.attempt_id, seq: state.seq, format, baseline_candidate: baselineCandidate, spec_digests, specs: structuredClone(specs) };
+    if (baselinePasses.length) evidence.baseline_passes = baselinePasses;
     state.gates[slot.map][slot.key] = evidence;
     verdict = { ok: true, code: 'red_accepted', judgment_point: false, degraded: false, reasons: [], evidence, state };
   }
