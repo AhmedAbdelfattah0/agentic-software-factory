@@ -3,14 +3,16 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { strictGitEnv } from '../skills/ship-ticket/scripts/lib/git-env.mjs';
 import { tmpDir } from '../skills/ship-ticket/scripts/lib/test-tmp.test-helper.mjs';
 
 test('PR scope distinguishes portable, native, authorization, release and unknown ranges', { skip: process.platform === 'win32' }, t => {
   const cwd = tmpDir('ci-scope-', t);
-  const git = (...args) => execFileSync('git', ['-c', 'user.name=CI', '-c', 'user.email=ci@example.org', '-c', 'commit.gpgsign=false', ...args], { cwd });
+  const env = strictGitEnv({ HOME: cwd, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' });
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=CI', '-c', 'user.email=ci@example.org', '-c', 'commit.gpgsign=false', ...args], { cwd, env });
   const commit = () => { git('add', '-A'); git('commit', '-qm', 'fixture'); };
   const scope = (base = 'HEAD^', event = 'pull_request') => execFileSync('bash', [join(import.meta.dirname, 'verify-scope.sh')], {
-    cwd, encoding: 'utf8', env: { ...process.env, VERIFY_BASE: base, GITHUB_EVENT_NAME: event },
+    cwd, encoding: 'utf8', env: { ...env, VERIFY_BASE: base, GITHUB_EVENT_NAME: event },
   }).trim();
   git('init', '-q');
   const file = name => join(cwd, 'skills/ship-ticket/scripts', name);

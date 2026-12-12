@@ -12,7 +12,7 @@ Use a disposable checkout on Node 22 or newer with Git. The supervised replay us
 | `npm run verify:core` | START, authority, state, DAG, candidate identity, security, durable writes, CI recovery and verification wiring | Ordinary PR or included in full discovery |
 | `npm run verify:replay` | Mixed engineering batch through SHIP_READY with authorization refusal and provider fallback | Linux after validation |
 | `npm run verify:replay:failures` | Planning, recovery, review, project proof, contention and delivery cases | Ordinary PR or included in full discovery. Inspect named results when cases change. |
-| `npm run verify:changed` | Added or edited test files, including any new regression outside the selections | Ordinary PR. The complete replay directory and scope tests run separately. |
+| `npm run verify:changed` | Added or edited test files, including any new regression outside the selections | Ordinary PR. The replay directory runs separately. In CI, core and failure jobs leave edited files to the changed job. Standalone focused commands always run their full selection. |
 | `npm run verify` | Full regression discovery, replay, exhaustive and mutation | Main, manual dispatch and elevated changes. The full suite replaces the focused subsets. |
 | `npm run verify:platform` | Native install, io, process and recovery groups | Only affected groups. Use suffixes such as `npm run verify:platform:io`. |
 

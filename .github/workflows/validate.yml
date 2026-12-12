@@ -49,6 +49,7 @@ jobs:
           node-version: '22'
       - run: npm run verify:${{ matrix.suite }}
         env:
+          PARTITION_PR_TESTS: true
           VERIFY_BASE: ${{ github.event.pull_request.base.sha }}
 
   # Full discovery on main, explicit release runs and trust-boundary changes.
