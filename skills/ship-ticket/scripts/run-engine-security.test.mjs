@@ -29,6 +29,7 @@
  * ======================================================================================
  */
 import { checkMissingRefusal, checkUnprovenRefusal } from './engine-security-decl.mjs';
+import { sameBinding, sameInputs } from './engine-prove.mjs';
 import { correctionState } from './engine-challenge.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -318,6 +319,18 @@ test('[S21] a formatted proof whose output was truncated proves no pair spec (un
   assert.ok(S.attempts.some(a => a.kind === 'proof' && a.node === 'loud' && a.envelope?.truncated === true), 'the loud proof was truncated');
   assert.ok(S.local_proof.commands.every(c => c.result === 'pass'), 'every proof command exits 0');
   assert.ok(S.local_proof.spec_results.every(x => x.status === 'unparsed'), J(S.local_proof.spec_results));
+});
+
+test('[S28] proof binding and reuse each require the base, merge base and scanned ticket HEAD independently', () => {
+  // The end-to-end fixtures below use HEAD as config.base, so moving it changes multiple inputs together.
+  const proof = { candidate_id: 'candidate', base_commit: 'base', merge_base: 'fork', head: 'ticket',
+    environment_digest: 'env', commands: { scan: 'digest' }, unresolved: [] };
+  for (const accepts of [sameBinding, sameInputs]) {
+    assert.equal(accepts(proof, { ...proof }), true);
+    for (const field of ['base_commit', 'merge_base', 'head']) {
+      assert.equal(accepts(proof, { ...proof, [field]: 'moved' }), false, accepts.name + ' must bind ' + field);
+    }
+  }
 });
 
 test('[S28] a proof command that moves config.base (an empty commit, candidate unchanged) binds nothing: proof_inputs_changed (ASTF-125)', { skip: WIN_SKIP }, (t) => {
