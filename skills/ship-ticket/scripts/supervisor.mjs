@@ -106,7 +106,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSyn
 import { spawn, spawnSync } from 'node:child_process';
 import { scrubbedGitEnv, strictGitEnv } from './lib/git-env.mjs';
 import { createHash } from 'node:crypto';
-import { sameReviewer, builtBy, canonicalProvider, reviewPair, ARTIFACT_BRIEF, CONTRACT } from './gate.mjs';
+import { sameReviewer, builtBy, canonicalProvider, reviewPair, completeOriginal, ARTIFACT_BRIEF, CONTRACT } from './gate.mjs';
 import { recompute, obligations } from './engine-classification.mjs'; // ASTF-139: the review count follows the recorded classification
 import { basename, dirname, join, resolve, isAbsolute, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1943,7 +1943,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     // subject; it leaves everything carried so far, or no later review could differ from it. Its finding stays.
     const unverified = [];
     const carried = earlier.reduce((acc, x, n) => {
-      const next = preserve(acc, x), gone = readJsonFile(refused[n].files.out)?.subjects;
+      const next = mergeEvidence(acc, x), gone = readJsonFile(refused[n].files.out)?.subjects;
       if (!Array.isArray(gone) || !next.adversarial_rows) return next;
       unverified.push(...next.adversarial_rows.filter((r) => gone.includes(r?.subject)));
       return { ...next, adversarial_rows: next.adversarial_rows.filter((r) => !gone.includes(r?.subject)) };
@@ -2104,9 +2104,12 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     ...(!unit && S && kind === 'original' && examSubjects(S) && advRows !== undefined ? { adversarial_rows: advRows } : {}) }; // ASTF-166 // ASTF-134: likewise its security rows (a final review's or confirmation's, never a unit's)
   const artifacts = { primary: { ...pArt, reviewer_identity: pst.identity }, ...(light ? {} : { second_opinion: so.artifact }) }; // identity from the launch, never the reviewer's text
   // Only a previously stamped gate input supplies provenance for a carried finding.
-  for (const leg of Object.values(artifacts)) for (const finding of list(leg.findings)) if (isObj(finding)) delete finding.carried_from;
+  for (const leg of Object.values(artifacts)) {
+    delete leg.carried_overflow;
+    for (const finding of list(leg.findings)) if (isObj(finding)) delete finding.carried_from;
+  }
   if (facts.refused) { // ASTF-165: what the refused review(s) found goes with the fresh one (rows only for subjects still owed)
-    const was = facts.refused.carried, kept = preserve({ ...artifacts, ...rows }, { ...was, security_rows: list(was.security_rows).filter((r) => (securitySubjects(S, kind) ?? []).includes(r.subject)),
+    const was = facts.refused.carried, kept = preserve({ kind, ...artifacts, ...rows }, { ...was, security_rows: list(was.security_rows).filter((r) => (securitySubjects(S, kind) ?? []).includes(r.subject)),
       adversarial_rows: list(was.adversarial_rows).filter((r) => (kind === 'original' ? examSubjects(S) ?? [] : []).includes(r.subject)) });
     artifacts.primary = kept.primary;
     if (!light) artifacts.second_opinion = kept.second_opinion;
@@ -2123,7 +2126,8 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   // ASTF-140 (BRD 12.4, 20.4): the agreement of the two reviewers is assembled deterministically from their immutable artifacts. A model is
   // launched ONLY for a finding the reviewers do not agree on (one targeted, evidence-based exchange), never to echo records or to
   // reconcile a clean review. A single reviewer's findings keep the existing disposition leg (nothing to debate between reviewers).
-  const asm = assembleDispositions(artifacts.primary, light ? null : artifacts.second_opinion, earlierFixFindings(reviewRecordsOf(S)));
+  const asm = facts.refused && !completeOriginal(artifacts.primary, artifacts.second_opinion) ? null
+    : assembleDispositions(artifacts.primary, light ? null : artifacts.second_opinion, earlierFixFindings(reviewRecordsOf(S)));
   // the gate-level fields only the primary reviewer can know ride on its own artifact; the reconciler can no longer supply (or invent) them
   const gen = { ...lift, ...ub, ...uc, ...(generation ? { generation } : {}), ...(mb ? { reviewed_merge_base: mb } : {}) }; // the unit binding and consumed evidence are the engine's, over anything lifted
   if (!asm) return collect(J, ctx, t, { prefix, kind, rx, input: { kind, review_execution: rx, ...artifacts, ...gen, ...rows }, provenance, unit, opx });
@@ -2168,7 +2172,7 @@ const endedAt = (o) => { try { return statSync(o.files.out).mtimeMs; } catch { r
 // D3: every reason of a contract refusal reaches the retry (a whole missing contract is 13 fields, plus the wrapper note); the bound only keeps a prompt finite
 const refusalReasons = (o) => { const r = readJsonFile(o.files.out)?.reasons; return Array.isArray(r) ? r.slice(0, 40) : []; };
 /** Anything negative in a review value: a FAIL, a finding, overflow, a negative verdict flag. */
-const NEGATIVE_WHEN = { holds: false, remedy_carried_out: false, approach_changed: false, overflow: true };
+const NEGATIVE_WHEN = { holds: false, remedy_carried_out: false, approach_changed: false, overflow: true, carried_overflow: true };
 const negative = (v, k) => (v === 'FAIL' || (Object.hasOwn(NEGATIVE_WHEN, k ?? '') && v === NEGATIVE_WHEN[k]) || ((k === 'findings' || k === 'failed_findings') && v !== undefined && (!Array.isArray(v) || v.length > 0))
   || (v !== null && typeof v === 'object' && Object.entries(v).some(([key, x]) => negative(x, key))));
 const ROW_KEYS = { rule_rows: ['subject_id'], acceptance_criteria: ['criterion'], coverage_partitions: ['identity'], revalidated_rejections: ['finding_id', 'source'], security_rows: ['subject'], deviation_rows: ['id'], adversarial_rows: ['subject'] };
@@ -2258,15 +2262,30 @@ const notLess = (fresh, old, k) => {
 };
 /** `next` ({ primary, second_opinion, security_rows, deviation_rows }) with everything negative `old` held. */
 export const preserve = (next, old) => {
+  // Validate stamped originals before merging anything. Return the incomplete input unchanged
+  // for the gate to refuse. Earlier claims remain on their original refused ops.
+  const original = next.kind === 'original' || (!next.kind && (next.primary?.reviewer_identity || next.second_opinion?.reviewer_identity) && !next.primary?.checked_findings);
+  if (original && !completeOriginal(next.primary, next.second_opinion)) return next;
+  return mergeEvidence(next, old, original);
+};
+
+// Accumulating refused inputs is distinct from collecting a fresh review. A refusal may
+// be incomplete, but every reported defect and negative check still travels forward.
+const mergeEvidence = (next, old, original = false) => {
   const out = { ...next };
   for (const k of ['primary', 'second_opinion', 'security_rows', 'deviation_rows', 'adversarial_rows']) {
     const prior = old[k], fresh = next[k];
     if (prior === undefined || !negative(prior, k)) continue;
-    if (fresh?.reviewer_identity && prior?.reviewer_identity && !sameReviewer(fresh.reviewer_identity, prior.reviewer_identity) && list(prior.findings).length) {
-      const findings = prior.findings.map(({ carried_from = prior.reviewer_identity, ...f }) =>
+    if (original && k === 'second_opinion' && fresh == null) continue; // never resurrect an absent leg
+    if (fresh?.reviewer_identity && prior?.reviewer_identity && (original || !sameReviewer(fresh.reviewer_identity, prior.reviewer_identity))) {
+      const { outcome, overflow, findings, ...evidence } = prior;
+      if (list(findings).length) evidence.findings = findings.map(({ carried_from = prior.reviewer_identity, ...f }) =>
         sameReviewer(carried_from, fresh.reviewer_identity) ? f : { ...f, carried_from });
-      // Retain the claims for adjudication without assigning a prior reviewer's verdict to the new reviewer.
-      out[k] = notLess(fresh, { ...prior, findings, ...(!prior.overflow ? { outcome: fresh.outcome } : {}) }, k);
+      if (overflow === true) evidence.carried_overflow = true;
+      // An unusable second FAIL without a finding contains no claim to transfer.
+      // Keep same-reviewer failures for adjudication on a corrected submission.
+      if (!original || (!overflow && sameReviewer(prior.reviewer_identity, fresh.reviewer_identity) && (k === 'primary' || evidence.findings))) evidence.outcome = outcome;
+      out[k] = notLess(fresh, evidence, k);
     } else out[k] = notLess(fresh, prior, k);
   }
   return out;

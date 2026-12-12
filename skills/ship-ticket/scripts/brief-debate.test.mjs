@@ -361,6 +361,21 @@ test('a configured cross-provider relay can challenge another host without degra
   assert.deepEqual(pre(x).errors, []);
 });
 
+test('a second Codex model can challenge a Codex host without changing approval or weakening evidence', (t) => {
+  const host = { agent: 'codex', identity: 'openai:gpt-alternate' };
+  const x = converged(t, { over: { host } });
+  const r = pre(x);
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.debate_qualified, true);
+  assert.equal(r.diversity, 'same_provider');
+  assert.equal(r.carrier.degraded, false);
+  assert.deepEqual(sc(planText(x.narr, [x.line, startLine(x)]), retain(t, x)).errors, []);
+  for (const identity of ['openai:GPT-5.5-20261212', 'codex:provider-default']) {
+    assert.ok(codes(pre(converged(t, { over: { host: { ...host, identity } } }))).includes('debate_carrier_invalid'));
+  }
+  assert.ok(codes(pre(converged(t, { over: { host }, r2: { resultOver: { sandbox: 'workspace-write' } } }))).includes('debate_carrier_invalid'));
+});
+
 test('Codex-host pairing: a Claude relay counterpart with subscription auth converges; api-key auth or a writable session is refused', (t) => {
   const claude = { agent: 'claude', kind: 'claude_relay', identity: 'claude:opus-5-5', degraded: false };
   const host = { agent: 'codex', identity: 'codex:gpt-5.5' };
@@ -370,7 +385,7 @@ test('Codex-host pairing: a Claude relay counterpart with subscription auth conv
   assert.equal(r.diversity, 'cross_provider');
   assert.ok(codes(pre(converged(t, { over: { host, carrier: claude }, r1: { kind: 'claude_relay', session: 's' }, r2: { kind: 'claude_relay', session: 's', auth_method: 'api_key' } }))).includes('debate_carrier_invalid'));
   assert.ok(codes(pre(converged(t, { over: { host, carrier: claude }, r1: { kind: 'claude_relay', session: 's' }, r2: { kind: 'claude_relay', session: 's', readOnly: false } }))).includes('debate_carrier_invalid'));
-  assert.ok(codes(pre(converged(t, { over: { host: { agent: 'claude', identity: 'claude:opus-5-5' }, carrier: claude }, r1: { kind: 'claude_relay', session: 's' }, r2: { kind: 'claude_relay', session: 's' } }))).includes('debate_carrier_invalid'), 'a Claude host cannot use a non-degraded Claude counterpart');
+  assert.ok(codes(pre(converged(t, { over: { host: { agent: 'claude', identity: 'claude:opus-5-5' }, carrier: claude }, r1: { kind: 'claude_relay', session: 's' }, r2: { kind: 'claude_relay', session: 's' } }))).includes('debate_carrier_invalid'), 'the host cannot debate itself');
 });
 
 test('plan-level refusals: no debate_policy, no attestation line, section 7 does not predeclare the attestation id', (t) => {
@@ -814,8 +829,8 @@ const MUTANTS = [
     (t) => ({ x: converged(t, { narr: narrative({ carrier: { degraded: true } }), over: { carrier: { agent: 'codex', kind: 'codex_relay', identity: 'codex:gpt-5.5', degraded: true } } }), code: 'debate_degradation_unacknowledged' })],
   ['replayed request_id', "if (seen.has(r.request_id)) add('debate_request_mismatch'", "if (false) add('debate_request_mismatch'",
     (t) => ({ x: converged(t, { r1: { request_id: 'req-final' } }), code: 'debate_request_mismatch' })],
-  ['carrier pairing', "if (!carrier.degraded && (carrier.agent !== canonicalProvider(carrier.identity) || base.diversity === 'same_provider')) {", 'if (false) {',
-    (t) => ({ x: converged(t, { over: { carrier: { agent: 'claude', kind: 'claude_relay', identity: 'claude:sonnet-5-5', degraded: false } }, r1: { kind: 'claude_relay', session: 's' }, r2: { kind: 'claude_relay', session: 's' } }), code: 'debate_carrier_invalid' })],
+  ['carrier pairing', "if (!carrier.degraded && (carrier.agent !== canonicalProvider(carrier.identity) || (base.diversity === 'same_provider' && carrier.kind === 'native_session'))) {", 'if (false) {',
+    (t) => ({ x: converged(t, { over: { carrier: { agent: 'claude', kind: 'claude_relay', identity: 'codex:other', degraded: false } }, r1: { kind: 'claude_relay', session: 's' }, r2: { kind: 'claude_relay', session: 's' } }), code: 'debate_carrier_invalid' })],
   ['Claude subscription auth', "if (r.auth_method !== 'claude.ai') add('debate_carrier_invalid'", "if (false) add('debate_carrier_invalid'",
     (t) => ({ x: converged(t, { over: { host: { agent: 'codex', identity: 'codex:gpt-5.5' }, carrier: { agent: 'claude', kind: 'claude_relay', identity: 'claude:opus-5-5', degraded: false } }, r1: { kind: 'claude_relay', session: 's' }, r2: { kind: 'claude_relay', session: 's', auth_method: 'api_key' } }), code: 'debate_carrier_invalid' })],
   ['incomplete_review is derived from the retained results', "if ((att.incomplete_review === true) !== derivedIncomplete) add('debate_attestation_invalid'", "if (false) add('debate_attestation_invalid'",

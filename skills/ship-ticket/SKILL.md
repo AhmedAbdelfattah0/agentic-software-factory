@@ -502,7 +502,7 @@ critical.
 | vapt | run the family-appropriate reduced attacks from [references/prove.md](references/prove.md), commit them as tests, and name omitted families |
 | test-quality | inspect behavior assertions and mocks directly and declare degraded coverage |
 | docs-accuracy | run the repository-wide old-name/behavior search and declare the smaller coverage |
-| selected counterpart or its PLAN carrier | record the probe failure class (`codex_route`) and use the next eligible route per [references/cross-model.md](references/cross-model.md), including the frozen acknowledgement for a degraded carrier |
+| selected counterpart or its PLAN carrier | record the probe failure class (`codex_route`) and automatically use the next eligible independent model per [references/cross-model.md](references/cross-model.md). A different model from the same provider on a verified relay needs no owner acknowledgement |
 | unavailable REVIEW route | use the next eligible independent route on the same candidate. Required reviews remain pending until available. CodeRabbit is optional extra coverage, never a required route |
 | independent primary reviewer | **WAIT_FOR_USER** before REVIEW starts; never let the builder self-approve |
 | review concurrency | run the primary review and the second opinion one after the other; both are still required |

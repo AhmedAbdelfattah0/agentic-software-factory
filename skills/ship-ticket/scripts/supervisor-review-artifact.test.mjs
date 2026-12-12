@@ -225,3 +225,54 @@ test('D3 malformed findings go to the gate before assembly and cannot hide adver
     assert.deepEqual(input[leg].findings, finding);
   }
 });
+
+test('refused overflow binds the review without attributing it to a replacement', () => {
+  const clean = { kind: 'original', review_execution: 'rx-1', state: { frozen_candidate: C },
+    primary: { ...flatPrimary(), reviewer_identity: 'claude:m' },
+    second_opinion: { candidate_id: C, route: 'codex:m', reviewer_identity: 'codex:m', findings: [], overflow: false, outcome: 'PASS' } };
+  for (const leg of ['primary', 'second_opinion']) {
+    for (const findings of [[], [{ id: 'F', severity: 'major', path: 'src/a.mjs' }]]) {
+      const old = { [leg]: { ...clean[leg], reviewer_identity: 'codex:old', findings, outcome: 'FAIL', overflow: true } };
+      const input = preserve(clean, preserve({}, old));
+      assert.equal(input[leg].outcome, 'PASS');
+      assert.equal(input[leg].overflow, false);
+      const { disputed } = assembleDispositions(input.primary, input.second_opinion);
+      const dispositions = disputed.map(({ source, finding }) => ({ source, finding_id: finding.id, disposition: 'fix', approach: 'validate' }));
+      const result = gateReview({ ...input, reconciliation: { dispositions } }, { recordVerdicts: true });
+      assert.equal(result.code, 'review_terminal');
+      assert.equal(result.record.primary_outcome, 'PASS');
+      assert.equal(result.record.second_opinion_outcome, 'PASS');
+      assert.equal(result.record.outcome, 'FAIL');
+      assert.equal(result.record.overflow, true);
+      assert.equal(result.repair, undefined);
+    }
+  }
+});
+
+test('an invalid vote supplies neither a verdict nor missing contract fields to a replacement', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-fallback-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const op = { files: { input: join(dir, 'input.json') } };
+  const clean = { kind: 'original', review_execution: 'rx-1', state: { frozen_candidate: C }, reconciliation: { dispositions: [] },
+    primary: { ...flatPrimary(), reviewer_identity: 'claude:m' },
+    second_opinion: { candidate_id: C, route: 'codex:m', reviewer_identity: 'codex:m', findings: [], overflow: false, outcome: 'PASS' } };
+  const unusable = { ...clean, second_opinion: { ...clean.second_opinion, reviewer_identity: 'codex:old', findings: {}, outcome: 'FAIL' } };
+  assert.equal(gateReview(unusable).code, 'second_opinion_unusable');
+  writeFileSync(op.files.input, JSON.stringify(unusable));
+  const retry = preserve(clean, preserve({}, refusedInput(op)));
+  assert.deepEqual(retry.second_opinion, clean.second_opinion);
+  assert.equal(gateReview(retry).record.outcome, 'PASS');
+  for (const leg of ['primary', 'second_opinion']) {
+    const old = { [leg]: { ...clean[leg], reviewer_identity: 'codex:old', findings: [{ id: 'F', path: 'src/a.mjs' }], outcome: 'FAIL' } };
+    const absent = { ...clean };
+    delete absent[leg];
+    assert.equal(gateReview(preserve(absent, old)).code, leg === 'primary' ? 'incomplete_contract' : 'missing_second_opinion');
+    for (const field of Object.keys(clean[leg])) {
+      const bad = { ...clean, [leg]: { ...clean[leg] } };
+      delete bad[leg][field];
+      const input = preserve(bad, old);
+      assert.deepEqual(input, bad, field);
+      assert.equal(gateReview(input).code, leg === 'primary' ? 'incomplete_contract' : 'second_opinion_unusable', field);
+    }
+  }
+});

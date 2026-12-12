@@ -130,7 +130,7 @@ prompt for the relay is the owner's normal approval; never request a broad allow
 rule or a Plan Mode bypass. The only permission you may suggest, as the owner's
 choice, is one exact-command rule for the relay invocation. A failed capability
 is reported with its class. Follow the configured planning routes in
-[cross-model.md](cross-model.md), including acknowledgement for a degraded carrier.
+[cross-model.md](cross-model.md). A different eligible Codex model may challenge a Codex host without an owner acknowledgement.
 
 ## REVIEW carrier
 

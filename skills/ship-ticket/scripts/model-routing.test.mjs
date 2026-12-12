@@ -142,7 +142,7 @@ writeFileSync(join(out, 'result.json'), JSON.stringify(down ? { status: 'failed'
 process.exit(down ? 1 : 0);
 `;
 const CLI = fileURLToPath(new URL('./brief.mjs', import.meta.url));
-function planWorld(t, routes) {
+function planWorld(t, routes, host = 'claude:host-model') {
   const d = realpathSync(mkdtempSync(join(tmpdir(), 'plan-route-')));
   t.after(() => rmSync(d, { recursive: true, force: true }));
   const repo = join(d, 'repo'); mkdirSync(repo);
@@ -155,7 +155,7 @@ function planWorld(t, routes) {
   const manifest = join(d, 'wave.json'); writeFileSync(manifest, JSON.stringify({ review_routes: routes }));
   const log = join(d, 'relay.log'); writeFileSync(log, '');
   const run = (role, down = '', extra = []) => {
-    const r = spawnSync(process.execPath, [CLI, 'plan-route', '--manifest', manifest, '--role', role, '--host', 'claude:host-model', '--repo', repo, '--out-dir', join(d, 'out', `${role}${down.length}${extra.length}`),
+    const r = spawnSync(process.execPath, [CLI, 'plan-route', '--manifest', manifest, '--role', role, '--host', host, '--repo', repo, '--out-dir', join(d, 'out', `${role}${down.length}${extra.length}`),
       '--codex-relay', relay, '--claude-relay', relay, '--codex-cli', join(d, 'codex'), '--claude-cli', join(d, 'claude'), '--busy-timeout', '1s', ...extra], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, RELAY_LOG: log, RELAY_DOWN: down } });
     return { status: r.status, out: JSON.parse(r.stdout || 'null'), stderr: r.stderr };
   };
@@ -171,11 +171,21 @@ test('an unavailable delegated planner or challenger falls back to the next conf
   assert.deepEqual([planner.out.route.model, planner.out.degraded], ['p-two', false]);
   const challenger = w.run('plan_challenger', 'c-one');
   assert.equal(challenger.status, 0, JSON.stringify(challenger.out) + challenger.stderr);
-  assert.deepEqual([challenger.out.route, challenger.out.degraded], [{ provider: 'claude', model: 'c-two' }, true], 'a same-provider substitute is declared degraded');
+  assert.deepEqual([challenger.out.route, challenger.out.degraded], [{ provider: 'claude', model: 'c-two' }, false], 'a verified model alternative needs no acknowledgement');
   assert.match(challenger.out.tried[0].why, /not an independent challenger/);
   assert.deepEqual(w.launched(), ['p-one', 'p-two', 'c-one', 'c-two'], 'the host model was never launched as its own challenger');
   const back = w.run('plan_challenger', '', ['--exclude', 'claude:c-two']);
   assert.deepEqual([back.out.route, back.out.degraded], [{ provider: 'codex', model: 'c-one' }, false], 'the preferred route once it is available again');
+});
+
+test('a Codex host automatically falls back from unavailable Claude to another Codex model', { skip: SKIP }, (t) => {
+  const w = planWorld(t, [route('plan_challenger', 'claude', 'first'), route('plan_challenger', 'codex', 'host-model'),
+    route('plan_challenger', 'codex', 'second')], 'openai:Host-Model-20261212');
+  const { status, out } = w.run('plan_challenger', 'first');
+  assert.equal(status, 0, JSON.stringify(out));
+  assert.deepEqual(out.route, { provider: 'codex', model: 'second' });
+  assert.equal(out.degraded, false);
+  assert.deepEqual(w.launched(), ['first', 'second']);
 });
 
 test('exhausted planning routes are reported with each reason, never skipped', { skip: SKIP }, (t) => {
@@ -196,10 +206,11 @@ test('a route whose isolation cannot be set up is unavailable and the next one i
 });
 
 test('planning routes use provider diversity independently of the orchestrator brand', async () => {
-  for (const [host, degraded, provider = 'codex'] of [['other:host', false], ['openai:host', true], ['codex:host', true, 'openai']]) {
+  for (const [host, diversity, provider = 'codex'] of [['other:host', 'cross_provider'], ['openai:host', 'same_provider'], ['codex:host', 'same_provider', 'openai']]) {
     const r = await planRoute({ routes: [route('plan_challenger', provider, 'challenger')], role: 'plan_challenger',
       host, repo: '.', outDir: tmpdir(), relays: { [provider]: 'r' },
       probe: async () => ({ codex_route: { dispatch: { result: 'pass' }, fresh_result: { result: 'pass' } } }) });
-    assert.equal(r.degraded, degraded);
+    assert.equal(r.diversity, diversity);
+    assert.equal(r.degraded, false);
   }
 });

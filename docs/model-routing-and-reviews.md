@@ -18,8 +18,11 @@ implementation. Elapsed time alone never escalates a model.
 ## Planning debate
 
 Use the [configured planning routes](../skills/ship-ticket/references/cross-model.md).
-The challenger must differ from the host model. A same-provider substitute requires
-the frozen degradation acknowledgement. Convergence requires agreement on the exact
+The challenger must differ from the host model. If the preferred route is unavailable,
+the router tries the next eligible model automatically. A verified read-only relay
+can carry a different model from the same provider without owner acknowledgement.
+The attestation records provider diversity. Historical acknowledgements remain
+bound to their original plans. Convergence requires agreement on the exact
 final plan digest. A failed dispatch cannot establish agreement.
 
 ## Independent review

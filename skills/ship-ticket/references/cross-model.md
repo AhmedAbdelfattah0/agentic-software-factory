@@ -23,8 +23,14 @@ Record `host_agent`, `counterpart_agent`, CLI version, carrier and exact session
 ID. The PLAN debate is the default for every plan except a recorded explicit low complexity with STANDARD severity and no sensitivity fact (risk label, high-complexity node, security pair) (BRD 4.4, 5.7; ASTF-139); any other classification keeps it. `SKIPPED` is valid only with an explicit owner-approved exception frozen in
 the plan (the `debate-dispositions-v1:` line, below), and the
 exception covers this ticket only. The debate requires actual counterpart
-participation. A same-provider challenger must use a different model and be
-declared with `carrier.degraded: true` and the frozen acknowledgement. The same convergence checks apply, and the degraded carrier does not by itself resolve or waive any finding.
+participation. If a route is unavailable, automatically use the next eligible model.
+A different model from the same provider is eligible through a verified read-only relay.
+Use explicit model identities, including the host's. An alias, a new session on the same
+model, or an unresolved provider default cannot establish independence. Record the
+actual provider diversity. Routine fallback needs no owner acknowledgement and
+uses `carrier.degraded: false`, `carrier_degraded: false` and `degradation_ack: null`.
+Keep historical acknowledgements intact. The same convergence checks apply, and
+the degraded carrier does not by itself resolve or waive any finding.
 Exhausted routes leave the debate pending until access is restored or the owner
 explicitly grants the ticket-specific exception.
 
@@ -39,7 +45,7 @@ node <skill>/scripts/brief.mjs plan-route --manifest <wave.json> --role plan_cha
   --repo <dir> --out-dir <scratch> --codex-relay <relay.mjs> --claude-relay <relay.mjs>
 ```
 
-It probes each eligible route through its relay and prints the first that dispatches, whether it is `degraded`, and why the
+It probes each eligible route through its relay and prints the first that dispatches, its provider diversity, and why the
 others were passed over. A route that fails mid-debate is named in `--exclude <provider:model>` and the command run again.
 Use it at PLAN start for each configured role, in place of the single-carrier `debate-probe` below; it accepts a route only
 with a fresh answer to its own request. After a mid-debate failure, write a new attestation for the replacement carrier (one
@@ -174,8 +180,8 @@ allow rule or a Plan Mode bypass; the only permission you may suggest, as the
 owner's choice, is one exact-command rule for the relay invocation. A failed probe
 is reported with its class, then the authorized policy follows: with configured
 planning routes, `plan-route` ("Configured planning routes") picks the next one; otherwise try the next independent challenger
-through its read-only relay. A same-provider substitute requires `carrier.degraded: true` and the
-frozen acknowledgement. Without an eligible route, `WAIT_FOR_USER` or an explicit
+through its read-only relay. A different eligible model from the same provider
+requires no owner acknowledgement. Without an eligible route, `WAIT_FOR_USER` or an explicit
 owner exception, without exiting Plan Mode early to run anything. The REVIEW probe
 is unchanged; this governs only the PLAN probe.
 
@@ -315,7 +321,8 @@ Outcomes, independent of the carrier:
   `LIMIT` is a reserved id: a counterpart finding named `LIMIT` is refused (`debate_response_invalid`), so one owner row never settles both a finding and the incomplete review.
 - `SKIPPED`: only with the owner exception frozen in the plan.
 
-`DEGRADED` is not an outcome: a substitute carrier is `carrier.degraded: true`.
+Historical `carrier.degraded: true` records retain their frozen acknowledgement.
+A change of model through a verified relay does not degrade the carrier.
 "Same-provider" is stated only where the identities really share a provider,
 computed from `provider:model`, not from the host name.
 

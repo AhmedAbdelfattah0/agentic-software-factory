@@ -23,7 +23,7 @@ test('F-1: direct Vitest applies only with a vitest config; the Angular unit-tes
 test('F-2/F-13 positive: PLAN uses the selected relay model and native_session is unsupported for PLAN', () => {
   const t = doc('cross-model.md');
   assert.ok(t.includes('Pass the selected model through the relay with `--model`.'));
-  assert.ok(t.includes('A same-provider substitute requires `carrier.degraded: true` and the frozen acknowledgement.'));
+  assert.ok(t.includes('A different eligible model from the same provider requires no owner acknowledgement.'));
   assert.ok(t.includes('The `native_session` carrier kind is unsupported for PLAN'));
 });
 

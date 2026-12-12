@@ -38,7 +38,7 @@ import { readFileSync, writeFileSync, lstatSync, statSync, realpathSync, copyFil
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RISK_EVIDENCE, isEntrypoint } from './harness.mjs';
-import { sameReviewer, canonicalProvider } from './gate.mjs';
+import { sameReviewer, canonicalProvider, canonicalIdentity } from './gate.mjs';
 import { validateDeclaration } from './fast-checks.mjs';
 import { KINDS, ITEM_ID } from './test-kinds.mjs';
 import { parseRecordedLine, parseRecordedComplexity, profileElevated, recordedSeverity } from './risk-floor.mjs';
@@ -194,6 +194,16 @@ const ATTEST_HEAD = '<!-- debate-attestation-v1 ';
 const ATTEST_TAIL = ' -->';
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const DEBATE_ID_FORMAT = /^debate-[A-Za-z0-9][A-Za-z0-9._-]{0,100}-\d{8}T\d{4}Z$/;
+// Use the same identity check for selection and retained evidence. An unresolved default
+// cannot establish that two models of one provider differ.
+function independentChallenger(host, id) {
+  if (sameReviewer(host, id)) return false;
+  if (canonicalProvider(host) !== canonicalProvider(id)) return true;
+  return [host, id].every(x => {
+    const model = canonicalIdentity(x)?.split(':')[1];
+    return model && model !== 'provider-default';
+  });
+}
 const CARRIER_KINDS = { codex: ['codex_relay'], claude: ['claude_relay', 'native_session'], fable: ['native_session', 'claude_relay'] };
 /**
  * The actual status of an attempted round. `rejected` (STAB-410 F-7): the relay completed with exit code 0, but the answer is
@@ -736,9 +746,9 @@ function verifyDebate(planText, { bundleDir, repo = null }) {
   if (tooBig) { add('debate_evidence_mismatch', tooBig); return done(); }
   // ---- carrier: a transport label, never an outcome; Fable or any substitute only as the declared degraded carrier
   if (!asList(CARRIER_KINDS[carrier.agent]).includes(carrier.kind)) add('debate_carrier_invalid', `carrier ${carrier.agent} cannot use kind ${carrier.kind}`);
-  if (sameReviewer(host.identity, carrier.identity)) add('debate_carrier_invalid', `the counterpart ${carrier.identity} is the host's own model: not an independent challenger`);
-  if (!carrier.degraded && (carrier.agent !== canonicalProvider(carrier.identity) || base.diversity === 'same_provider')) {
-    add('debate_carrier_invalid', `a same-provider challenger or substitute carrier requires carrier.degraded: true`);
+  if (!independentChallenger(host.identity, carrier.identity)) add('debate_carrier_invalid', `the counterpart ${carrier.identity} must be a distinct model from ${host.identity}`);
+  if (!carrier.degraded && (carrier.agent !== canonicalProvider(carrier.identity) || (base.diversity === 'same_provider' && carrier.kind === 'native_session'))) {
+    add('debate_carrier_invalid', `a substitute carrier requires carrier.degraded: true`);
   }
   if (D && D.carrier_degraded !== carrier.degraded) add('debate_carrier_invalid', `the ${DISPO_TOKEN} line disagrees with the attestation carrier.degraded`);
   if (att.carrier.degraded && !(D?.carrier_degraded === true && D.degradation_ack === DEGRADED_ACK)) add('debate_degradation_unacknowledged', `a degraded carrier needs the frozen acknowledgement in the ${DISPO_TOKEN} line`);
@@ -1326,7 +1336,7 @@ export const PLAN_ROLES = Object.freeze(['planner', 'plan_challenger']);
 /**
  * ASTF-141 (BRD 4.3, 17.7): the route of a DELEGATED planner or planning challenger. The configured routes of `role` are tried in order through the
  * existing PLAN carrier probe (a real read-only relay dispatch of that provider and model); the first whose dispatch passes is the route. A
- * challenger is never the host's own model; a same-provider challenger is a degraded carrier (the frozen acknowledgement still applies).
+ * challenger is never the host's own model; a different model on the same provider is eligible on the same terms.
  * None -> `no_eligible_route`, each route with its reason: the debate requirement is unchanged. The HOST model's own availability is outside this:
  * an interactive session whose model is unavailable cannot run at all, and nothing here replaces it. `exclude` names routes that failed mid-debate.
  */
@@ -1337,7 +1347,7 @@ export async function planRoute({ routes, role, host, repo, outDir, relays, excl
   for (const [i, r] of list.entries()) {
     const id = `${r.provider}:${r.model}`;
     const why = exclude.includes(id) ? 'failed earlier in this planning (excluded)'
-      : role === 'plan_challenger' && sameReviewer(id, host) ? 'the host\'s own model: not an independent challenger'
+      : role === 'plan_challenger' && !independentChallenger(host, id) ? 'the host\'s own model: not an independent challenger'
         : !relays[r.provider] ? `no relay for provider ${r.provider}` : null;
     if (why) { tried.push({ route: id, outcome: 'ineligible', why }); continue; }
     let res; // a route whose setup fails (no launcher) is unavailable, like one that does not answer
@@ -1346,7 +1356,7 @@ export async function planRoute({ routes, role, host, repo, outDir, relays, excl
     const d = ['dispatch', 'fresh_result'].map((k) => res.codex_route[k]).find((c) => c.result !== 'pass'); // a dispatch alone is no answer
     if (d) { tried.push({ route: id, outcome: 'unavailable', why: `${d.class ?? d.result}: ${d.detail ?? ''}`.trim() }); continue; }
     return { ok: true, role, route: { provider: r.provider, model: r.model }, kind: `${r.provider}_relay`,
-      degraded: role === 'plan_challenger' && canonicalProvider(id) === hostProvider, codex_route: res.codex_route, tried };
+      degraded: false, diversity: canonicalProvider(id) === hostProvider ? 'same_provider' : 'cross_provider', codex_route: res.codex_route, tried };
   }
   return { ok: false, role, code: 'no_eligible_route', tried: list.length ? tried : [{ route: null, outcome: 'ineligible', why: `no configured ${role} route` }] };
 }

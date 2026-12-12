@@ -625,6 +625,13 @@ export const reportedSeparately = (...artifacts) => {
     .filter((x) => { const k = `${x.path}\n${x.reason}`; return !seen.has(k) && seen.add(k); }).slice(0, REPORTED_MAX);
 };
 
+const secondOpinionOk = (so) => isObj(so) && nonEmpty(so.route) && nonEmpty(so.reviewer_identity) && nonEmpty(so.candidate_id) && findingsOk(so.findings)
+  && typeof so.overflow === 'boolean' && OUTCOMES.has(so.outcome)
+  && !(so.outcome === 'FAIL' && !so.findings.length) && !(so.outcome === 'PASS' && so.overflow);
+
+/** A refused artifact cannot supply the missing parts of a replacement review. */
+export const completeOriginal = (primary, second) => !contractGaps(primary).length && (second == null || secondOpinionOk(second));
+
 /** Contract gaps of an original primary review (the review.md output contract, nested rows and enums included). */
 function contractGaps(p) {
   if (!isObj(p)) return ['missing primary review artifact (counts or a route name are not a review)'];
@@ -771,10 +778,7 @@ export function gateReview(input, policy = {}) {
   const hasSo = so !== undefined && so !== null;
   if (!hasSo && policy.secondOpinion !== 'optional') return no('missing_second_opinion', ['no second-opinion artifact']);
   if (hasSo) {
-    const soOk = isObj(so) && nonEmpty(so.route) && nonEmpty(so.reviewer_identity) && nonEmpty(so.candidate_id) && findingsOk(so.findings)
-      && typeof so.overflow === 'boolean' && OUTCOMES.has(so.outcome)
-      && !(so.outcome === 'FAIL' && !so.findings.length) && !(so.outcome === 'PASS' && so.overflow);
-    if (!soOk) return no('second_opinion_unusable', ['second opinion must carry route, reviewer_identity, candidate_id, findings, overflow and a consistent outcome']);
+    if (!secondOpinionOk(so)) return no('second_opinion_unusable', ['second opinion must carry route, reviewer_identity, candidate_id, findings, overflow and a consistent outcome']);
     const sb = builderOf(state, so.reviewer_identity);
     if (sb) return no('reviewer_is_builder', [`second opinion ${so.reviewer_identity} built ${sb.node}`]);
     if (sameReviewer(p.reviewer_identity, so.reviewer_identity)) {
@@ -820,8 +824,10 @@ export function gateReview(input, policy = {}) {
 
   // Canonical review-chain record: the engine's finding-bound REPAIR authorization and eval read exactly this.
   // A terminal (overflow) FAIL opens no ordinary repair: only an explicitly authorized retry continues.
-  const outcome = fixes.length ? 'FAIL' : p.outcome;
-  const repairable = fixes.length > 0 && !overflow;
+  // Overflow reported earlier is binding on the review, independent of either current vote.
+  const terminal = overflow || p.carried_overflow === true || so?.carried_overflow === true;
+  const outcome = terminal || fixes.length ? 'FAIL' : p.outcome;
+  const repairable = fixes.length > 0 && !terminal;
   const findings = all.map(([f, pr]) => { const d = dispOf(f.id, pr); return { id: f.id, source: pr ? 'primary' : so.route, severity: nonEmpty(f.severity) ? f.severity : 'unknown',
     ...(nonEmpty(f.carried_from) ? { carried_from: f.carried_from } : {}),
     paths: [...pathsOf(f)], disposition: d.disposition, ...(d.disposition === 'fix' && typeof d.repeats === 'string' ? { identity: rootOf(d.repeats) } : {}),
@@ -848,7 +854,7 @@ export function gateReview(input, policy = {}) {
   const repairs = repairable && !rcaFirst.length;
   const write_set = repairs ? [...new Set([...fixes.flatMap(pathsOf), ...(input.repair_ownership ?? [])])].sort() : [];
   const record = { review_execution: rx, kind: 'original', outcome, candidate_id: p.candidate_id, reviewer_identity: p.reviewer_identity,
-    second_opinion_route: hasSo ? so.route : null, graded_artifacts: { ...(input.graded_artifacts ?? {}) }, fix_findings: fixes.map((f) => f.id), findings, write_set, overflow,
+    second_opinion_route: hasSo ? so.route : null, graded_artifacts: { ...(input.graded_artifacts ?? {}) }, fix_findings: fixes.map((f) => f.id), findings, write_set, overflow: terminal,
     ...(rcaFirst.length ? { rca_required: rcaFirst.map((k) => k.key) } : {}),
     // ASTF-180 (BRD 13.12, 14.5, 14.6): unrelated pre-existing problems either reviewer reported separately (reasoned_exclusions with
     // pre_existing: true), kept on the record for the PR body; they decide nothing here and are not findings against the candidate
@@ -858,7 +864,7 @@ export function gateReview(input, policy = {}) {
       second_opinion_identity: hasSo ? so.reviewer_identity : null, reconciliation: boundedSummary(input.reconciliation.summary) }
       // ASTF-156: the second opinion's verdict is part of every original record (the merge reads it: merge-ops engineFailures); it decides nothing here
       : { second_opinion_outcome: hasSo ? so.outcome : null }) };
-  if (overflow) {
+  if (terminal) {
     return { ok: true, code: 'review_terminal', judgment_point: true, terminal: true, record,
       reasons: ['overflow FAIL is terminal: no repair opens; continuing needs an explicitly authorized retry (RUN-STATE RETRY linked to this execution)'] };
   }

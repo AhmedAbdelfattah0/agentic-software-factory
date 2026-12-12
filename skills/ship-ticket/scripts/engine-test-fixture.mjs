@@ -107,7 +107,7 @@ if (b.holdStdout) {
 function finish() {
   if (b.appendLate) writeFileSync(PLAN, readFileSync(PLAN, 'utf8').replace('${END}', JSON.stringify(b.appendLate) + '\\n${END}'));
   if (b.killGroup) process.kill(0, 'SIGKILL');
-  if (b.exit) { process.stdout.write(JSON.stringify({ type: 'result', is_error: true, result: 'provider error' })); process.exit(b.exit); }
+  if (b.exit || b.providerError) { process.stdout.write(JSON.stringify({ type: 'result', is_error: true, result: 'provider error' })); process.exit(b.exit); }
   const out = JSON.parse(${JSON.stringify(CLAUDE_OUT)});
   if (b.report !== undefined) out.result = 'done\\n\\n\\u0060\\u0060\\u0060ship-ticket-report\\n' + JSON.stringify({ tests: [], red_seen: [], blockers: [], needs_outside_ownership: [], ...b.report }) + '\\n\\u0060\\u0060\\u0060';
   process.stdout.write(JSON.stringify(b.apiMs === undefined ? out : { ...out, duration_api_ms: b.apiMs, num_turns: 3 }));
