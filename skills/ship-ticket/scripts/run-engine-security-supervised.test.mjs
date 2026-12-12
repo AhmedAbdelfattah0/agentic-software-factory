@@ -1391,3 +1391,20 @@ test('ASTF-208 security classification returns matching vocabulary errors withou
   S.security.dropped.push({ ...err, reasons: ['unknown fact another_key'] });
   assert.equal(securityRequest(S).id, corrected.id);
 });
+
+test('ASTF-208 plain rejection feedback directs the worker to cited evidence, never rewording', async () => {
+  const { securityRequest, declaredInputs } = await import('./engine-security-decl.mjs');
+  const signal_id = 'payment-or-stock-or-wallet-call@docs/a.md';
+  const pending = { kind: 'unclassified', signals: [signal_id], paths: ['docs/a.md'], seq: 8, candidate_id: 'c' };
+  const S = { authority_model: 2, security_applicability: 1, config: { securityPolicy: 2 }, nodes: { a: { writes: pending.paths } },
+    security: { pending, rejected: [signal_id], declarations: [{ id: 'd', surfaces: [], classifications: [{ signal_id, reason: 'prose' }] }] },
+    review_chain: [{ security_rows: [{ subject: 'classification:' + signal_id, outcome: 'FAIL', evidence: 'registration not verified' }] }],
+    repairs: [], deviations: [] };
+  assert.deepEqual(declaredInputs(S).classifications, []);
+  const req = securityRequest(S);
+  assert.match(req.brief_text, /registration not verified/);
+  assert.match(req.brief_text, /plain classification remains rejected/);
+  S.security.declarations[0].classifications[0].reason = 'changed prose';
+  assert.equal(securityRequest(S).id, req.id);
+  assert.deepEqual(declaredInputs(S).classifications, []);
+});
