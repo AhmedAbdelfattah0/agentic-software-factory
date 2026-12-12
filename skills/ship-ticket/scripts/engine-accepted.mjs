@@ -60,7 +60,7 @@ import { earlyChecksOn, securityOn, sha, planNarrativeDigest, proofShipBlock, re
 import { successionOn } from './engine-succession.mjs';
 import { openRemedy } from './engine-rca.mjs'; // ASTF-137
 import { unitRemedy, unitWrites, confirmationHeld } from './engine-unit-review.mjs'; // ASTF-137
-import { securityPlan, catalogOptions } from './engine-gates.mjs';
+import { securityPlan, catalogOptions, coverageRefusal } from './engine-gates.mjs';
 import { securityEvents, classedAuthority } from './engine-authority.mjs';
 import { LIVE } from './engine-quiesce.mjs';
 import { withoutObsoleteTokenJudgments } from './usage.mjs';
@@ -261,7 +261,7 @@ function reassess({ S, X, at, sec }) {
 }
 
 /** REVIEW from the review chain only (never by joining GATE notes to chain records). */
-function review({ S, X, at }) {
+function review({ S, X, at, sec }) {
   const chain = S.review_chain ?? [], i = chain.length - 1, last = chain[i];
   // ASTF-137 (BRD 12.9, 12.12): a recorded RCA's remedy is carried out first (drive), then recorded by a generation; the generation then owes
   // its ONE fresh review, whatever the failed chain before it says (that chain is history, never deleted)
@@ -273,7 +273,9 @@ function review({ S, X, at }) {
   // first, before a generation's fresh review too (D4: the generation keeps its precedence over the deviation route)
   const stale = firstStaleProof(S);
   const unanswered = stale && !(S.events ?? []).some(e => e.type === 'GATE' && e.gate === 'prove' && e.ok === true && e.seq > stale.seq);
-  const proveFirst = earlyChecksOn(S) && (!earlyChecksPassed(S, X) || unanswered) ? P('REVIEW', 'not_accepted', `a review of ${X} needs a passing gate prove of it first`, [], { code: 'prove_owed' }) : null;
+  // A proof predating an addendum's RED cannot verify the new pair, even when the candidate bytes did not change.
+  const addedAfterProof = Object.values(S.gates?.red_addendum ?? {}).some(red => red.seq > S.local_proof?.seq);
+  const proveFirst = earlyChecksOn(S) && (!earlyChecksPassed(S, X) || unanswered || addedAfterProof) ? P('REVIEW', 'not_accepted', `a review of ${X} needs a passing gate prove of it first`, [], { code: 'prove_owed' }) : null;
   if (gen?.review_required && !gen.renewed?.review) return proveFirst ?? P('REVIEW', 'not_accepted', `generation ${gen.g} owes its fresh review (the failed reviews before it are history)`, [], { code: 'review_owed', generation: gen.g });
   if (!last) return proveFirst ?? P('REVIEW', 'not_accepted', 'no review recorded', [], { code: 'review_owed' });
   // ASTF-133 (BRD 12.7): a deviation recorded after the last original opens ONE fresh original of the combined candidate, named for it;
@@ -289,7 +291,12 @@ function review({ S, X, at }) {
     ...(last.candidate_id !== undefined ? [at(['review_chain', i, 'candidate_id'], last.candidate_id)] : [])];
   if (['original', 'confirmation'].includes(last.kind) && last.outcome === 'PASS') {
     if (dev) return P('REVIEW', 'not_accepted', dev.reason, ev, { code: dev.code }); // ASTF-133: never accepted past an unreviewed deviation
-    if (last.candidate_id === X && S.freeze?.candidate === X) return P('REVIEW', 'accepted', `${last.kind} PASS on the current candidate`, [...ev, at(['freeze', 'candidate'], S.freeze.candidate)]);
+    // A late addendum can invalidate coverage without changing a single candidate byte. Use the ship gate's own test.
+    if (last.candidate_id === X && S.freeze?.candidate === X) {
+      const staleCoverage = securityOn(S) && classedAuthority(S) && sec && !sec.error && coverageRefusal(S, { tuple: sec });
+      if (staleCoverage) return P('REVIEW', 'not_accepted', staleCoverage.reasons.join('; '), ev, { code: staleCoverage.code });
+      return P('REVIEW', 'accepted', `${last.kind} PASS on the current candidate`, [...ev, at(['freeze', 'candidate'], S.freeze.candidate)]);
+    }
     return P('REVIEW', 'not_accepted', `the accepted review is of ${last.candidate_id}, the current candidate is ${X}: a new original review needs a RETRY (owner or factory, by the judgment-code table)${classedAuthority(S) ? ', or a deviation that records the change' : ''}`, ev, { code: 'candidate_moved' });
   }
   if (last.kind === 'original' && last.outcome === 'FAIL') {
@@ -345,6 +352,9 @@ function refusalOf(S, gate, ix, X = null) {
     || (gate === 'reassess' && classedAuthority(S) && securityOn(S) && ['reassess_unclassified', 'addendum_required', 'surface_inventory_incomplete', 'security_check_missing'].includes(e.code)
       && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && ['DEVIATION_RECORDED', 'SECURITY_DECLARED'].includes(x.type)))
     || ((gate === 'ship-ready' || gate === 'prove') && e.code === 'security_check_unproven' && events.some(x => (x.seq ?? 0) > (e.seq ?? 0) && x.type === 'DEVIATION_RECORDED')) // ASTF-165
+    // A stale ship refusal can be retried only after the corresponding gate has accepted fresh evidence.
+    || (gate === 'ship-ready' && ['security_review_stale', 'reassess_stale'].includes(e.code)
+      && events.some(x => x.seq > e.seq && x.type === 'GATE' && x.ok && x.code === (e.code === 'security_review_stale' ? 'review_accepted' : 'reassessed')))
     // ASTF-164: a disputed dropped pair is answered by the deviation that adds its control (add-only), judged by a fresh original
     || (gate === 'review' && e.code === 'security_na_disputed' && (S.deviations ?? []).some(d => d.controls?.length && d.seq > (e.seq ?? 0)))
     || (gate === 'ship-ready' && e.code === 'security_na_disputed' && (S.deviations ?? []).some(d => d.controls?.length && d.seq > (e.seq ?? 0))));
@@ -540,7 +550,7 @@ export function nextStep(v) {
           { owed: 'confirmation_owed', candidate_id: v.candidate.id, excluded_reviewers: v.facts.excluded_reviewers, ...(v.facts.units_consumed ? { units_consumed: v.facts.units_consumed } : {}) }));
         if (p.code === 'prove_owed') return gated('REVIEW', 'prove', go('REVIEW', 'run', cmd('gate prove', {}), null, p.reason, p.evidence));
         // Codex-4: the deviation route's technical stops are the Factory's (the judgment-code table), never an owner stop by category
-        return stop('REVIEW', p.code, p.code === 'chain_unrecognized' ? 'unknown' : ['deviation_candidate_mismatch', 'rca_required'].includes(p.code) ? 'off_happy_path' : 'owner', p.reason, p.evidence);
+        return stop('REVIEW', p.code, p.code === 'chain_unrecognized' ? 'unknown' : ['deviation_candidate_mismatch', 'rca_required', 'security_review_stale'].includes(p.code) ? 'off_happy_path' : 'owner', p.reason, p.evidence);
       }
       case 'SHIP_READY': return gated('SHIP_READY', 'ship-ready', go('SHIP_READY', 'run', cmd('gate ship-ready', {}), null, p.reason, p.evidence));
       default: return stop(p.phase, 'unlisted_phase', 'unknown', p.reason, p.evidence);

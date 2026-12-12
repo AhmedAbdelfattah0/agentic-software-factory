@@ -572,8 +572,10 @@ Recovery differs by code:
 
 - `reassess_stale` is cleared by running `gate reassess` again on the current
   candidate. No `RETRY` is needed.
-- `security_review_stale` needs an owner `RETRY` and a new independent review,
-  never a free refresh.
+- `security_review_stale` requires a fresh independent review of the current
+  controls. The supervisor records a Factory deviation to check the work and
+  open that review. Keep all required RED, reassessment and proof obligations.
+  A previous PASS cannot cover a later addendum.
 - A recorded `REAPPROVAL` is permanent for the run, with one exception: a technical deviation
   (`deviate`) whose paths cover its WHOLE basis of out-of-plan paths clears it and keeps it in the
   deviation record (ASTF-133). Any other latch (a catalog digest change, a path the deviation does

@@ -25,7 +25,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, mkdtempSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { POSIX, fixture, passReview, primaryReview, runStateEvents, waitUntil, asLegacyRun } from './engine-test-fixture.mjs';
+import { POSIX, fixture, withOrigin, passReview, primaryReview, runStateEvents, waitUntil, asLegacyRun } from './engine-test-fixture.mjs';
 import { examRows, qualityRows } from './engine-test-fixture.mjs';
 import * as SP from './security-plan.mjs';
 import { parseWorkerReport } from './worker-report.mjs';
@@ -54,7 +54,7 @@ const split = (id) => ({ boundary: id.slice(0, id.lastIndexOf(':')), control: id
 const report = (security) => ({ report: { security } });
 
 /** A classed policy-2 run (node api: the approved pair specs; node impl: the implementation and a new admin route). */
-function secRun(t, behaviour = {}, { runners = ['added'], checks, commands = {} } = {}) {
+function secRun(t, behaviour = {}, { runners = ['added'], checks, commands = {}, pinned = false } = {}) {
   const sel = SP.selectControls(CATALOG, { security_policy: 2,
     surfaces: [{ boundary_id: 'orders-api', kind: 'server-input', path: 'src/orders.ts', principals: ['service'] }],
     facts: Object.fromEntries(BOOLS.map(k => [k, false])), evidence: Object.fromEntries(BOOLS.map(k => [k, 'src/orders.ts:handler'])) });
@@ -63,7 +63,7 @@ function secRun(t, behaviour = {}, { runners = ['added'], checks, commands = {} 
   const ids = cov.map(c => `${c.boundary}:${c.control}`);
   const extra = Object.fromEntries(runners.map(r => [r, tap(`spec/${r}.test.mjs`)]));
   const fx = fixture(t, { commit: true, narrativeExtra: SP.renderSection3a(sel) + '\n\n',
-    config: { width: 1, testCommands: { unit: tap(SEC_SPEC), ...extra, ...commands }, securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov, ...(checks ? { securityChecks: checks } : {}),
+    config: { width: 1, ...(pinned ? { base: 'main', pinnedBase: { remote: 'origin' }, succession: { version: 1 }, redEnvironment: { setup: [] } } : {}), testCommands: { unit: tap(SEC_SPEC), ...extra, ...commands }, securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov, ...(checks ? { securityChecks: checks } : {}),
       modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } },
     nodes: [{ id: 'api', writes: ['spec'], redSpecs: cov.flatMap(c => c.specs) }, { id: 'impl', deps: ['api'], writes: ['src'] }],
     behaviour: { api: { write: { [SEC_SPEC]: specFor(ids, 'src/impl.txt') } },
@@ -445,7 +445,8 @@ process.stdin.on('end', () => {
   const devs = JSON.parse(/one row each\): (\[[^\n]*\])/.exec(prompt)?.[1] ?? '[]');
   const subjects = JSON.parse(/security_rows subjects: (\[[^\n]*\])/.exec(prompt)?.[1] ?? '[]');
   const S = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-  const pairs = [...S.config.controlCoverage, ...(S.deviations || []).flatMap((d) => d.controls || [])].map((p) => p.boundary + ':' + p.control);
+  const added = (S.authority?.trusted || []).map(line => JSON.parse(line)).filter(e => e.event === 'SECURITY_ADDENDUM' && e.run_id === S.run_id);
+  const pairs = [...S.config.controlCoverage, ...added.flatMap(e => e.pairs), ...(S.deviations || []).flatMap((d) => d.controls || [])].map((p) => p.boundary + ':' + p.control);
   const omitFlag = path.join(root, 'omit-once');
   const omit = kind === 'original' && leg === 'primary' && fs.existsSync(omitFlag);
   if (omit) fs.rmSync(omitFlag);
@@ -530,6 +531,31 @@ async function supervise(t, fx, primaries = [], seconds = []) {
   return { tick, until, Jd, trail, parked };
 }
 const shipped = (fx) => runStateEvents(fx.planFile).some(e => e.event === 'SHIP_READY');
+
+test('ASTF-216: a late security addendum requires a fresh supervised independent review without owner RETRY', { skip: WIN_SKIP }, async (t) => {
+  const fx = secRun(t, {}, { pinned: true });
+  withOrigin(fx).feature();
+  const pair = 'payments:VAPT-ABUSE-04', file = 'spec/added.test.mjs';
+  fx.behave({ api: { write: { [SEC_SPEC]: specFor(fx.ids, 'src/impl.txt'), [file]: specFor([pair], 'src/impl.txt') } },
+    impl: { write: { 'src/impl.txt': 'done' } } });
+  toBuilt(fx);
+  ok(fx.gate('reassess', {}));
+  ok(fx.gate('review', review(fx, 'rx-1', fx.ids)));
+  fx.appendRunState({ event: 'SECURITY_ADDENDUM', run_id: 'run-1', addendum_id: 'late', authorized_by: 'factory:security-remediation',
+    reason: 'additional abuse control for payments', pairs: [{ ...split(pair), node: 'api', specs: [{ file, name: pair }] }] });
+  refused(fx.gate('ship-ready', {}), 'reassess_stale');
+  ok(fx.gate('red', { node: 'api', command: 'added', addendum: 'late' }));
+  ok(fx.gate('reassess', {}));
+  refused(fx.gate('ship-ready', {}), 'security_review_stale');
+  assert.equal(shipped(fx), false);
+  const { until, trail, Jd } = await supervise(t, fx);
+  assert.ok(await until(() => shipped(fx)), trail());
+  const S = fx.readState();
+  assert.equal(Object.values(Jd().ops).filter(o => o.op === 'review.primary').length, 1, 'the added control is proven before dispatching the fresh review');
+  assert.deepEqual(S.review_chain.filter(r => r.kind === 'original').map(r => r.security_coverage.addendum_set), [[], ['late']]);
+  assert.ok(S.local_proof.spec_results.some(r => r.name === pair && r.status === 'pass'));
+  assert.ok(!runStateEvents(fx.planFile).some(e => e.event === 'RETRY'));
+});
 
 test('S1 supervised end to end: a security signal after BUILD -> correction -> declared surface -> specs -> factory addendum -> RED -> implementation -> proof -> review -> SHIP_READY, restart-safe', { skip: WIN_SKIP, timeout: 1800000 }, async (t) => {
   const fx = secRun(t);
