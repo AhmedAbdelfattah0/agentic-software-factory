@@ -1655,6 +1655,10 @@ test('delta 4 (2): object-valued deviation_rows on a FAIL primary reach the gate
   assert.equal(Jn.blocked['T-1'], undefined, J(Jn.blocked));
   const op = Object.values(Jn.ops).find((o) => o.op === 'review');
   assert.deepEqual([op?.result?.outcome, op?.result?.code], ['refused', 'deviation_review_missing'], J(op?.result));
+  assert.equal(chainOriginal(fx), undefined);
+  const { J: retry, outs: trail } = await supervised(t, fx, j => Object.values(j.ops).some(o => o.op === 'review.primary' && o.gen === `${op.gen}.f1`));
+  assert.ok(Object.values(retry.ops).some(o => o.op === 'review.primary' && o.gen === `${op.gen}.f1`), J([Object.keys(retry.ops),retry.blocked,trail.at(-1)?.reasons,trail.at(-1)?.tickets]));
+  assert.equal(chainOriginal(fx), undefined, 'the refused artifact did not receive gate credit');
 });
 
 test('delta 4 (declined boundary pinned): a refused review records nothing; the same artifacts resubmitted give the same refusal, and once the prerequisite holds they record the FAIL, never a PASS', { skip: WIN_SKIP }, (t) => {
