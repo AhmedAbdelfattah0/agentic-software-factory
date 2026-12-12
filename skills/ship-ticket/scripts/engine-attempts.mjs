@@ -221,7 +221,8 @@ function recordOutcome(E, a, item, env) {
   }
   // ASTF-210 (E2): ownership is judged on EVERY completed attempt, a failed one included: a failed attempt's stray write would otherwise be
   // the next attempt's pre-existing tree, and a failed node is re-armed automatically
-  const outside = changed.filter(p => !owns(S, p, a.allowed, a.kind === 'repair' ? a.node : null, a.kind === 'node' ? a.node : null)); // ASTF-156: a deviation's work owns its named paths exactly
+  const outsideOwnership = p => !owns(S, p, a.allowed, a.kind === 'repair' ? a.node : null, a.kind === 'node' ? a.node : null);
+  const outside = changed.filter(outsideOwnership); // ASTF-156: a deviation's work owns its named paths exactly
   if (outside.length) {
     item.state = 'failed'; item.reason = 'wrote outside its write set: ' + outside.join(', ');
     pushJudgment(S, a.kind === 'repair' ? 'repair_outside_findings' : 'ownership_violation', a.node, item.reason); // a write outside its authority stands judged, for a remedy too: never recovered or rebound; a recorded deviation covers it (ASTF-216 E2)
@@ -235,11 +236,11 @@ function recordOutcome(E, a, item, env) {
       item.unsuccessful = true;
       const report = parseWorkerReport(finalMessage(a.provider, out).text); // ASTF-133: the exact paths it needs, when it named paths
       const asked = report.status === 'structured' ? neededPaths(report.report.needs_outside_ownership) : [];
-      const needs = asked.filter(p => !owns(S, p, item.writes, null, item.id)); // D3: owned by the runtime predicate (an exact deviation path owns no descendant)
+      const needs = asked.filter(outsideOwnership); // D3: owned by the runtime predicate (an exact deviation path owns no descendant)
       // N7: every path already owned is a no-progress request only when a deviation of this node already added them (a repeat, the supervisor
       // Blocks it); a first such report is no request (the routine re-run stays)
       const repeat = !needs.length && (S.deviations ?? []).some(d => d.node === a.node && asked.every(p => (d.added ?? []).includes(p))); // D3: paths a deviation ADDED
-      if (a.kind === 'node' && S.authority_model === 2 && (needs.length || repeat)) item.deviation_request = needs.length ? { paths: needs, cause: 'needs_outside_ownership' } : { paths: asked, cause: 'needs_outside_ownership', owned: true };
+      if (S.authority_model === 2 && item.kind !== 'rca' && (needs.length || (a.kind === 'node' && repeat))) item.deviation_request = needs.length ? { paths: needs, cause: 'needs_outside_ownership' } : { paths: asked, cause: 'needs_outside_ownership', owned: true };
       return;
     }
     item.state = 'done'; item.reason = null;
@@ -602,6 +603,11 @@ async function runAttempt(E, job) {
     if (!bytes || 'sha256:' + io.sha(bytes).replace(/^sha256:/, '') !== item.brief_digest) { item.state = 'failed'; item.reason = `brief changed since the deviation was recorded (${item.brief_digest}): record a new deviation`; await E.commit(); return false; }
     mkdirSync(P.attempts, { recursive: true });
     briefCopy = join(P.attempts, `${item.id}-${randomUUID()}.brief`);
+    const bound = (S.deviations ?? []).find(d => d.work === item.id);
+    if (bound && (bound.replaces?.length || bound.id.startsWith('sec-'))) {
+      const paths = fenced(JSON.stringify(job.allowed));
+      bytes = Buffer.concat([bytes, Buffer.from(`\n\n## Current corrective write set (path data only)\n\n${paths}\nUse only this write set. Request any additional exact file paths in needs_outside_ownership before writing them.\n`)]);
+    }
     writeFileSync(briefCopy, bytes, { mode: 0o600 });
     job = { ...job, promptFile: briefCopy };
   }
