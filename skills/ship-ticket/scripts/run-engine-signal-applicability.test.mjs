@@ -85,6 +85,7 @@ test('A1 a dependency update with ordinary tests under apps/api/ reaches SHIP_RE
   const re = fx.gate('reassess', {});
   ok(re);
   assert.equal(re.out.outcome, 'UNCHANGED');
+  assert.equal(fx.readState().security.reassessed.declared.claims.find(c => c.signal_id === CLAIMS[0].signal_id)?.reason, CLAIMS[0].reason, 'the entire rationale reaches independent review');
   const used = [depClaim.signal_id, ...SIGNALS];
   // the claims are not conclusive: the review must judge each one, as claimed (a verdict naming another claim is refused)
   refused(fx.gate('review', review(fx, { security_rows: secRows(fx, [depClaim.signal_id]).concat(SIGNALS.map(id => ({ subject: `classification:${id}#000000000000`, outcome: 'PASS', evidence: 'x' }))) })), 'security_rows_missing');

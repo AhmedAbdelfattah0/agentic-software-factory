@@ -8,11 +8,11 @@ Use a disposable checkout on Node 22 or newer with Git. The supervised replay us
 
 | Command | Use | Where CI runs it |
 | --- | --- | --- |
-| `npm run verify:pr` | Ordinary PR checks in sequence on a committed branch with origin/main available | Linux selects scope, validates and runs replay on one runner. Core and failure replay share a second runner. Edited tests run alongside them only when present. |
+| `npm run verify:pr` | Ordinary PR checks in sequence on a committed branch with origin/main available | Linux selects scope, validates and runs replay on one runner. Core and failure replay share a second runner. Edited tests and same-name source companions run alongside them only when present. |
 | `npm run verify:core` | START, authority, state, DAG, candidate identity, security, durable writes, CI recovery and verification wiring | Ordinary PR or included in full discovery |
 | `npm run verify:replay` | Mixed engineering batch through SHIP_READY with authorization refusal and provider fallback | Linux after validation |
-| `npm run verify:replay:failures` | Planning, recovery, review, project proof, contention and delivery cases | Ordinary PR or included in full discovery. Inspect named results when cases change. |
-| `npm run verify:changed` | Added or edited test files, including any new regression outside the selections | Ordinary PR. The replay directory runs separately. In CI, failure replay runs matching cases in every edited file and the changed job runs the remaining cases. The core selection leaves edited files to that pair. Standalone focused commands always run their full selection. |
+| `npm run verify:replay:failures` | Planning, recovery, review, complete security rationale, RED and UI proof, project proof, contention and delivery cases | Ordinary PR or included in full discovery. Inspect named results when cases change. |
+| `npm run verify:changed` | Added or edited test files and existing same-name tests for changed modules, including any new regression outside the selections | Ordinary PR. The replay directory runs separately. In CI, failure replay runs matching cases in every edited file and the changed job runs the remaining cases. The core selection leaves edited files to that pair. Standalone focused commands always run their full selection. |
 | `npm run verify` | Full regression discovery, replay, exhaustive and mutation | Main, manual dispatch and elevated changes. The full suite replaces the focused subsets. |
 | `npm run verify:platform` | Native install, io, process and recovery groups | Only affected groups. Use suffixes such as `npm run verify:platform:io`. |
 
@@ -24,7 +24,7 @@ The normal path needs two Linux runners in sequence, with one additional concurr
 
 Broad compatibility combines install, io and process in one host job per OS and runs recovery alongside it. The aggregate-count oracle and injected exception sweeps run on Linux. Native path aliases, link identity, real process kills, journal recovery and macOS pressure cases stay on the affected hosts. Shared platform command or runner definition changes trigger the broad matrix.
 
-The native groups exercise installation and update, filesystem and Git identity, child processes and shells, and recovery respectively. A CLI installer change selects install. A launcher change selects process and recovery. Shared runtime changes can select all runtime groups. Linux joins the native groups on ordinary PRs and already covers them during full discovery. Portable classification and DAG rules alone need no extra OS. Windows skips POSIX process groups and cannot establish Unix quiescence.
+The native groups exercise installation and update, filesystem and Git identity, child processes and shells, and recovery respectively. A CLI installer change selects install. A launcher change selects process and recovery. Shared runtime changes can select all runtime groups. On ordinary PRs Linux runs only the native cases left after core, changed files and focused replay. Full Linux discovery covers all groups. Portable classification and DAG rules alone need no extra OS. Windows skips POSIX process groups and cannot establish Unix quiescence.
 
 Retain passing results for unchanged implementation, dependencies, platform and inputs. Review the selected scope alongside the diff. Run any affected suite the paths do not capture, including a changed native fixture, a new platform boundary or a runner image change. Use Actions → validate-skills → Run workflow for a broad release check or environment change. For a new OS or cross-cutting port, run full `npm run verify:behaviour` on the affected host too. No evidence is inferred from a skipped job.
 
