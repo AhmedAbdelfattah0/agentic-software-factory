@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { assembleDispositions, ARTIFACT_BRIEF, CONTRACT, gateReview } from './gate.mjs';
-import { reviewControls, reviewPrompt, liftEnvelope, carriedFor, refusedInput, preserve, mergeEvidence, originalRepairBrief } from './supervisor.mjs';
+import { reexamineRows, reviewControls, reviewPrompt, liftEnvelope, carriedFor, refusedInput, preserve, mergeEvidence, originalRepairBrief } from './supervisor.mjs';
 
 const T = { key: 'K-1', run_id: 'run-1' };
 const C = 'c'.repeat(64);
@@ -405,4 +405,34 @@ test('ASTF-208 first primary brief supplies the gate control IDs, citations and 
   const stale = await reviewControls(ticket, S, 'another');
   assert.equal(stale.spec_results, undefined);
   assert.equal(stale.commands, undefined);
+});
+
+test('ASTF-208 rejected omission and scope votes stay adverse without overwriting independent judgments', () => {
+  const original = { kind: 'original', review_execution: 'rx-1', state: { frozen_candidate: C },
+    primary: { ...flatPrimary(), reviewer_identity: 'codex:first' },
+    second_opinion: { candidate_id: C, route: 'codex:second', reviewer_identity: 'codex:second', findings: [], overflow: false, outcome: 'PASS' } };
+  const omission = { subject: 'omissions', outcome: 'FAIL', paths: [], evidence: 'incomplete' };
+  const scope = { id: 'technical', outcome: 'FAIL', evidence: 'purpose unavailable' };
+  const fresh = { ...original, primary: { ...original.primary, reviewer_identity: 'codex:replacement' },
+    security_rows: [{ subject: 'omissions', outcome: 'PASS', evidence: 'reviewed all changed routes' }],
+    deviation_rows: [{ id: scope.id, outcome: 'PASS', evidence: 'adds the approved database verification' }] };
+  for (const rows of [{ security_rows: [omission] }, { deviation_rows: [scope] }]) {
+    const claims = [];
+    const old = reexamineRows({ ...original, ...rows }, claims);
+    const next = preserve(fresh, mergeEvidence({}, old));
+    assert.equal(claims[0].reviewer_identity, original.primary.reviewer_identity);
+    assert.deepEqual(next.security_rows, fresh.security_rows);
+    assert.deepEqual(next.deviation_rows, fresh.deviation_rows);
+    assert.equal(gateReview({ ...next, reconciliation: { dispositions: [] } }).record.outcome, 'FAIL');
+    assert.equal(preserve({ ...fresh, deviation_rows: [scope] }, old).deviation_rows[0].outcome, 'FAIL');
+  }
+  const confirmation = { kind: 'confirmation', primary: { ...original.primary, checked_findings: ['F'] }, security_rows: [omission] };
+  assert.equal(reexamineRows(confirmation, []), confirmation);
+  assert.deepEqual(mergeEvidence({}, reexamineRows(confirmation, [])).security_rows, [omission]);
+  const backed = { ...omission, paths: ['src/a.mjs'] };
+  const kept = preserve(fresh, reexamineRows({ ...original, security_rows: [backed] }, []));
+  assert.equal(kept.security_rows[0].outcome, 'FAIL');
+  assert.deepEqual(kept.security_rows[0].paths, backed.paths);
+  const prompt = reviewPrompt(T, 'primary', 'original', 'rx-1', { candidate_id: C, deviations: [{ id: scope.id, reason: 'verify tenant grants', paths: ['db.sql'] }] });
+  assert.match(prompt, /verify tenant grants.*db.sql/);
 });
