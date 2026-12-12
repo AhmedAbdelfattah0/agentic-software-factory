@@ -31,8 +31,8 @@ import { recordDeclaration } from './engine-security-decl.mjs'; // ASTF-134
 // A failed provider attempt that wrote files is also evidence. A later mark can
 // reproduce that failure without a diff when the same bytes are written again.
 function repeatedInfra(S, a, cause) {
-  a.infra_cause = cause;
-  return S.attempts.some(b => b !== a && b.node === a.node && b.infra_cause === cause);
+  return S.events.some(e => e.type === 'INFRA_RETRY' && e.node === a.node && e.cause === cause)
+    || S.attempts.some(b => b !== a && b.node === a.node && b.infra_cause === cause);
 }
 const UNSETTLED = ['intent', 'launched'];
 /** The schema of the completion envelope the engine's own launcher writes (launcher.mjs). */
@@ -284,7 +284,8 @@ function recordOutcome(E, a, item, env) {
   }
   if (!env.spawn_error) item.unsuccessful = true; // ASTF-141 (BRD 17.6): the model's attempt failed: any further attempt is routed up
   const cause = env.spawn_error ?? 'provider_error';
-  if (!repeatedInfra(S, a, cause) && !changed.length) {
+  if (changed.length) a.infra_cause = cause; // No retry event is emitted for a failure with writes.
+  else if (!repeatedInfra(S, a, cause)) {
     item.retries = (item.retries ?? 0) + 1; item.state = 'pending'; a.status = 'retried';
     item.reason = `automatic retry after ${env.spawn_error ?? 'provider error'}`;
     note(S, 'INFRA_RETRY', { node: a.node, attempt_id: a.attempt_id, cause });
