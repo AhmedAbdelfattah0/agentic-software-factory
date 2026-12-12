@@ -1084,3 +1084,32 @@ test('ASTF-208 restored RED prerequisite uses the bound gate and cannot replay a
   input.statusOut.judgments = [];
   assert.equal(nextStep(acceptedView(input)).facts?.settle_with?.cmd, 'drive');
 });
+
+test('ASTF-208 refused addendum RED routes only the pinned probes and retains the implementation obligation', async t => {
+  const { refusedControlSpecs } = await import('./supervisor.mjs');
+  const { rebindControlRepair, runRepairs } = await import('./engine-attempts.mjs');
+  const { mkdtempSync } = await import('node:fs');
+  const dir = mkdtempSync(join((await import('node:os')).tmpdir(), 'red-correction-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const files = { input: join(dir, 'input'), out: join(dir, 'out') };
+  const key = { candidate_id: 'before', code: 'spec_not_failing', gate: 'red' };
+  const input = { node: 'api', addendum: 'add', command: 'test' };
+  writeFileSync(files.input, JSON.stringify(input));
+  writeFileSync(files.out, JSON.stringify({ ...key, ok: false, reasons: ['pair: pass'] }));
+  const work = { id: 'work', state: 'pending', kind: 'deviation', old_candidate: 'before' };
+  const S = { repairs: [work], judgments: [], gates: {}, deviations: [{ id: 'add', seq: 12, work: 'work',
+    controls: [{ node: 'api', specs: [{ name: 'pair', file: 'api.test' }] }] }] };
+  assert.equal(refusedControlSpecs(S, { ...key, candidate_id: 'elsewhere' }, { files }), null);
+  const req = refusedControlSpecs(S, key, { files });
+  assert.deepEqual(req.input, input);
+  const fix = { id: req.id, node: 'api', candidate_id: 'before', bound: { candidate: 'after' } };
+  S.deviations.push(fix);
+  await runRepairs({ S }, []);
+  rebindControlRepair(S, fix, ['api.test', 'impl']);
+  assert.equal(work.old_candidate, 'before');
+  rebindControlRepair(S, fix, ['api.test']);
+  assert.equal(work.old_candidate, 'after');
+  assert.equal(work.state, 'pending');
+  assert.deepEqual(S.gates, {});
+  assert.equal(refusedControlSpecs(S, key, { files }).correction, fix);
+});

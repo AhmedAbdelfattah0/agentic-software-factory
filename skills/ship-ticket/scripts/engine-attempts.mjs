@@ -395,7 +395,11 @@ function completeRepair(E, repair, a, paths) {
   // output for the open deviations already bound, so a review repair finishing after a paths-only deviation never dead-ends
   const rebind = openDeviations(S).filter(d => d.bound || (repair.kind === 'deviation' && d.id === repair.deviation));
   if (rebind.length) { const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions); if (c.candidate_id) for (const d of rebind) d.bound = { candidate: c.candidate_id, seq: S.seq }; }
-  if (repair.kind === 'deviation') return;
+  if (repair.kind === 'deviation') {
+    const fix = rebind.find(d => d.id === repair.deviation);
+    if (fix?.bound && fix.id.startsWith('sec-red-')) rebindControlRepair(S, fix, paths);
+    return;
+  }
   if (repair.kind !== 'review') return;
   S.confirmation = { review_execution: repair.review_execution, closure: ids };
   const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
@@ -827,11 +831,23 @@ function startsFrom(E, r, transient) {
   return false;
 }
 
+// Only the authorized spec edit between the two frozen candidates can
+// advance the pending implementation. Its original deviation retains the old pin.
+export function rebindControlRepair(S, fix, paths) {
+  const d = S.deviations.find(x => x.controls?.length && fix.id.startsWith(`sec-red-${x.seq}-`));
+  if (!d || !paths.length || !paths.every(p => d.controls.some(c => c.node === fix.node && c.specs.some(s => s.file === p)))) return;
+  const r = S.repairs.find(x => x.id === d.work && x.state === 'pending');
+  if (r?.old_candidate && r.old_candidate === fix.candidate_id) r.old_candidate = fix.bound.candidate;
+}
+
 /** Authorized repairs, each through the RED barrier; counters move only on a real dispatch. */
 export async function runRepairs(E, transient) {
   const { S } = E;
   for (const r of S.repairs) {
     if (r.state !== 'pending' || S.judgments.length) continue;
+    const control = r.kind === 'deviation' && S.deviations?.find(d => d.work === r.id && d.controls?.length);
+    if (control && S.deviations.some(d => d.id.startsWith(`sec-red-${control.seq}-`))
+      && control.controls.some(c => !S.gates.red_addendum?.[`${control.id}/${c.node}`])) continue;
     const auth = authorize(S, r);
     if (auth.code) { transient.push(judgment(auth.code, r.id, auth.reason)); continue; }
     if (!repairRedReady(E, r, transient)) continue;

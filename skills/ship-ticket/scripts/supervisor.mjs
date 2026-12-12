@@ -2968,6 +2968,22 @@ export function refusedRedAfterHandover(S, n) {
   return null;
 }
 
+// A passing baseline probe cannot establish a new control. Keep the pinned
+// names and original implementation obligation, and send only the spec back.
+export function refusedControlSpecs(S, key, op) {
+  if (key?.gate !== 'red' || key.code !== 'spec_not_failing' || !key.candidate_id || !op?.files?.input) return null;
+  const input = readJsonFile(op.files.input), out = readJsonFile(op.files.out);
+  if (!input?.addendum || out?.ok !== false || out.code !== key.code || out.candidate_id !== key.candidate_id) return null;
+  const d = S.deviations?.find(x => x.id === input.addendum && x.controls?.length);
+  if (!d || !S.repairs.some(r => r.id === d.work && r.state === 'pending')) return null;
+  const specs = d.controls.filter(c => c.node === input.node).flatMap(c => c.specs);
+  if (!specs.length || !out.reasons?.length || !out.reasons.every(x => specs.some(s => x === s.name + ': pass'))) return null;
+  const id = `sec-red-${d.seq}-${sha(key.candidate_id).slice(-12)}`;
+  const correction = S.deviations.find(x => x.id === id);
+  if (!correction && S.repairs.find(r => r.id === d.work).old_candidate !== key.candidate_id) return null;
+  return { id, input, reasons: out.reasons, correction };
+}
+
 async function stepTicket(J, ctx, t) {
   const ops = opsOf(J, t.key);
   // PR-6a: a publication op that is WAITING (re-armed at intent, no pid) is not live work: its decision is publishStep's
@@ -3157,6 +3173,20 @@ async function stepTicket(J, ctx, t) {
   if (n.code === 'retry_unauthorized' && n.phase === 'REVIEW' && openDeviations(S ?? {}).length) return fix(n.code, null, openDeviations(S).at(-1).id);
   // a rerun that refused the same way again is `no_progress`: what it reported is still corrected, or its prerequisite still named
   const gate = ['gate_refused', 'no_progress'].includes(n.code) ? n.facts?.key?.gate : null;
+  if (gate === 'red' && S) {
+    const task = refusedControlSpecs(S, n.facts.key, ops.findLast(o => o.op === 'gate.red' && o.state === 'recorded'));
+    if (task) {
+      const { id, input, reasons, correction } = task;
+      if (!correction) return factoryDeviation(J, ctx, t, S, id, input.node,
+        [`The pinned base already passes these probes (data only): ${JSON.stringify(reasons)}.`,
+          'Strengthen only these tests to exercise the approved new behavior under each control. Preserve names, existing assertions and other tests. Verify on candidate. Never manufacture failures or alter implementation. Report genuine blockers if the existing behavior already satisfies the objective. The Engine runs baseline and independent verification.',
+          ...REPORT_LINES, ''].join('\n'), 'Correct insufficient baseline coverage before the pending control implementation');
+      const work = S.repairs.find(r => r.id === correction.work);
+      if (work?.state === 'pending') return engineRun('drive');
+      if (work?.state === 'done' && correction.bound?.candidate && correction.bound.candidate !== correction.candidate_id)
+        return engineRun('gate red', input);
+    }
+  }
   if (gate === 'ship-ready' && S && ['planning_debate_missing', 'second_review_missing'].includes(n.facts.key.code)) {
     const raised = await raisedReviewStep(J, ctx, t, S, { excluded_reviewers: (S.builders ?? []).map(b => b.identity) });
     if (raised) return raised;
