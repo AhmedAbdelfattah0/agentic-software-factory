@@ -29,17 +29,27 @@ export function challengeOwed(E) {
 export const correctionState = (S, d, last) => (d.work && d.seq > last.seq ? (S.repairs ?? []).find((r) => r.id === d.work)?.state ?? null : null);
 export const challengeRequestId = (round) => `post-start-${round}`;
 
+// The worker, challenger and settlement check must agree on what remains open.
+// A terse maintained reply can omit the original note or leave other findings unmentioned.
+export function openChallengeFindings(rounds) {
+  const open = new Map();
+  for (const c of rounds) for (const f of c.findings) {
+    if (f.status === 'conceded' || f.status === 'confirmed') open.delete(f.id);
+    else if ((f.status === 'new' && f.severity !== 'minor') || f.status === 'maintained') {
+      const prior = open.get(f.id);
+      open.set(f.id, f.note?.trim() || !prior ? { ...prior, ...f } : { ...prior, ...f, note: prior.note });
+    }
+  }
+  return open;
+}
+
 /** The next round's answer, verified: the debate's own response verifier, bound to this run's objective and round; an AGREE settles every earlier blocker or major. */
 export function readAnswer(S, response) {
   const round = (S.challenges?.length ?? 0) + 1;
   const parsed = parseResponse(response, { request_id: challengeRequestId(round), plan_version: `v${round}`, plan_digest: S.plan_digest });
   if (!parsed.ok || parsed.obj.verdict !== 'AGREE') return parsed;
-  const open = new Set();
-  for (const c of S.challenges ?? []) for (const f of c.findings) {
-    if ((f.status === 'new' && f.severity !== 'minor') || f.status === 'maintained') open.add(f.id);
-    if (f.status === 'conceded' || f.status === 'confirmed') open.delete(f.id);
-  }
-  const unsettled = [...open].filter((id) => !parsed.obj.findings.some((f) => f.id === id && (f.status === 'conceded' || f.status === 'confirmed'))); // never relabelled away
+  const open = openChallengeFindings(S.challenges ?? []);
+  const unsettled = [...open.keys()].filter((id) => !parsed.obj.findings.some((f) => f.id === id && (f.status === 'conceded' || f.status === 'confirmed'))); // never relabelled away
   return unsettled.length ? { ok: false, code: 'debate_open_finding', why: `AGREE leaves earlier finding(s) ${unsettled.join(', ')} neither conceded nor confirmed` } : parsed;
 }
 

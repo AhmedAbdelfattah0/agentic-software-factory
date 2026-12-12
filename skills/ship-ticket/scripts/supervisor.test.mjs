@@ -14,6 +14,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { openChallengeFindings } from './engine-challenge.mjs';
 import { findingRecurrence } from './gate.mjs';
 import { tick, sweep, installPlan, engineArgv, failedRounds, plistXml, DRIVE_BOUND_MS, TICK_BOUND_MS, ENGINE_COMMANDS, operatorView, syncBase as realSyncBase, opFiles } from './supervisor.mjs';
 import { stackedDeps as realStackedDeps } from './wave.mjs';
@@ -3043,14 +3044,25 @@ test('ASTF-216: a recorded ship refusal for a missing second reviewer recovers t
   await w.run(() => true, 1);
 });
 
+test('ASTF-216: a new challenge finding does not replace an earlier unresolved one', () => {
+  const first = { id: 'C1', status: 'new', severity: 'major', note: 'original' };
+  const rounds = [{ findings: [first] }, { findings: [{ id: 'C1', status: 'maintained', note: 'updated' }] },
+    { findings: [{ ...first, id: 'C2' }] }];
+  assert.equal(openChallengeFindings(rounds).get('C1').note, 'updated');
+  rounds.push({ findings: [{ id: 'C1', status: 'confirmed' }] });
+  assert.deepEqual([...openChallengeFindings(rounds).keys()], ['C2']);
+});
+
 test('ASTF-216: a recurring major takes a changed approach and an eligible alternate challenger before parking', { skip: SKIP }, async (t) => {
   const w = raisedWave(t);
   for (const i of [1, 2, 3, 4]) {
     w.art('rca-rca', { v: 1, request_id: `post-start-${i}`, plan_version: `v${i}`, plan_digest: w.S().plan_digest, verdict: 'CHANGES_REQUESTED',
-      findings: [{ id: 'C1', status: i === 1 ? 'new' : 'maintained', severity: 'major', note: 'src/ledger/entry.txt needs a guard' }] });
+      findings: [i === 1 ? { id: 'C1', status: 'new', severity: 'major', note: 'src/ledger/entry.txt needs a guard' } : { id: 'C1', status: 'maintained' }] });
     await w.run(() => w.S().challenges?.length === i, 16);
   }
   const c = w.S().challenges;
+  const alternate = Object.values(w.J().ops).filter(o => o.op === 'challenge').at(-1);
+  assert.match(readFileSync(alternate.files.prompt, 'utf8'), /src\/ledger\/entry.txt needs a guard/, 'the alternate receives the finding even after terse replies');
   assert.notEqual(c[3].challenger, c[2].challenger);
   assert.equal(c[3].findings[0].status, 'maintained');
   await w.run((_, r) => JSON.stringify(r.out.tickets).includes('planning_challenge_unresolved'), 3);

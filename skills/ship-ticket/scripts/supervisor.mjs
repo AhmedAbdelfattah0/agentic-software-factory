@@ -119,7 +119,7 @@ import { parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedD
 import { readRun, nextStep, ARTIFACT_REFUSALS, PROOF_RED } from './engine-accepted.mjs';
 import { GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
-import { challengeOwed, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
+import { challengeOwed, openChallengeFindings, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
 import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDispositions, rejectionsToRevalidate, sameContent } from './gate.mjs';
 import { openRemedy, rcaRepairs } from './engine-rca.mjs';
 import { unitRemedy, fixId } from './engine-unit-review.mjs'; // ASTF-137
@@ -1689,12 +1689,14 @@ async function challengeStep(J, ctx, t, S, facts) {
   const rounds = S.challenges ?? [], round = rounds.length + 1, last = rounds.at(-1);
   const builders = facts.excluded_reviewers ?? [];
   const eligible = distinctRoutes([...reviewRoutesOf(ctx.manifest, 'plan_challenger'), ...(ctx.secondRoutes ?? []), ...strongOf(S)]).filter((c) => !builtBy(builders, routeId(c)));
+  const open = openChallengeFindings(rounds);
+  const findings = [...open.values(), ...(last?.findings ?? []).filter(f => f.status === 'new' && !open.has(f.id))];
   const stalled = challengeStalled(rounds);
   const fresh = stalled ? eligible.filter(c => !rounds.some(r => sameReviewer(routeId(c), r.challenger))) : [];
   const pool = fresh.length ? fresh : eligible;
   if (last) {
     // one correction per node the findings name (a deviation's work writes its node's files); the first node when they name none
-    const standing = new Set(last.findings.map((f) => f.id)), notes = rounds.flatMap((c) => c.findings).filter((f) => standing.has(f.id)).map((f) => f.note ?? ''); // a maintained finding keeps the files it named
+    const standing = new Set(findings.map((f) => f.id)), notes = rounds.flatMap((c) => c.findings).filter((f) => standing.has(f.id)).map((f) => f.note ?? ''); // a maintained finding keeps the files it named
     const mentions = (text, w) => text.split(/[^A-Za-z0-9._\/-]+/).some((x) => x.replace(/[.]+$/, '') === w || x.startsWith(`${w}/`));
     const named = Object.keys(S.nodes).filter((id) => (S.nodes[id].writes ?? []).some((w) => notes.some((n) => mentions(n, w.replace(/\/$/, '')))));
     for (const [i, node] of (named.length ? named : Object.keys(S.nodes).slice(0, 1)).entries()) {
@@ -1704,9 +1706,9 @@ async function challengeStep(J, ctx, t, S, facts) {
       for (let n = 2; (taken = (S.deviations ?? []).find((d) => d.id === id)) && !['pending', 'running', 'failed', 'done'].includes(correctionState(S, taken, last)); n++) id = `${base}-r${n}`;
       if (taken) continue;
       // A stalled correction can change approach while an independent challenger remains untried.
-      if (stalled && !fresh.length && !ctx.deps.newRun) return { parked: 'planning_challenge_unresolved', reason: `independent challengers request the same changes after ${rounds.length - 1} corrections: ${last.findings.map((f) => f.id).join(', ')}` };
+      if (stalled && !fresh.length && !ctx.deps.newRun) return { parked: 'planning_challenge_unresolved', reason: `independent challengers request the same changes after ${rounds.length - 1} corrections: ${findings.map((f) => f.id).join(', ')}` };
       const change = stalled ? 'The same findings still stand. Diagnose why the earlier corrections failed and take a different approach.\n' : '';
-      return factoryDeviation(J, ctx, t, S, id, node, `${change}Correct these findings of the independent planning challenge, inside the approved objective and plan (${t.plan}). Do not edit the plan.\n${JSON.stringify(last.findings, null, 1)}\n`, `planning challenge round ${last.round} requested changes within the approved objective`);
+      return factoryDeviation(J, ctx, t, S, id, node, `${change}Correct these findings of the independent planning challenge, inside the approved objective and plan (${t.plan}). Do not edit the plan.\n${JSON.stringify(findings, null, 1)}\n`, `planning challenge round ${last.round} requested changes within the approved objective`);
     }
   }
   // the challenger that raised the findings defends or concedes them; another configured model only after a failure, or after two corrections did not settle them
@@ -1752,7 +1754,7 @@ async function challengeStep(J, ctx, t, S, facts) {
     return { dispatched: [await launch(J, ctx, t, { op: 'challenge', gen: `v${round}.r${k}`, bound: AGENT_BOUND_MS, route: routeOf(S, c), requested: { provider: c.provider, model: c.model }, nodeId: 'planning-challenge', record: { asked },
       prompt: `You are the independent planning challenger (BRD 5.7). The run's risk rose after it started. Challenge the approved plan ${t.plan} against the requirements and the changes now in the worktree: correctness, security, completeness. Do not edit anything.\n`
         + `Reply with ONLY one compact JSON object, keys in this order: ${JSON.stringify({ ...request, verdict: 'AGREE | CHANGES_REQUESTED', findings: [{ id: 'C1', status: 'new | maintained | conceded | confirmed', severity: 'blocker | major | minor', note: '...' }] })}\n`
-        + `AGREE only when no blocker or major stands. Name the affected files in each note. Earlier findings (concede or confirm each once corrected, else maintain): ${JSON.stringify(last?.findings ?? [])}`
+        + `AGREE only when no blocker or major stands. Name the affected files in each note. Earlier findings (concede or confirm each once corrected, else maintain): ${JSON.stringify(findings)}`
         + (unread.length ? `\n${answerOf(unread.at(-1)) ? `Your previous reply did not answer the contract: ${((r) => r.why ?? r.code)(readAnswer(S, answerOf(unread.at(-1))))}.` : FORMAT_NOTE}` : '') })] };
   }
   if (live(o)) return { waiting: 'planning challenge live' };
