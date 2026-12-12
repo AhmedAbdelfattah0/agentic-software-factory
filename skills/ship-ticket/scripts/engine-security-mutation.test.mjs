@@ -90,6 +90,8 @@ export const SECURITY_MUTANTS = [
     to: 'const dismissed = (s) => byId.has(s.id) && !(Object.keys(byId.get(s.id).facts).length === 0 && SURFACE_SIGNALS.includes(s.kind) && !approvedPaths.has(s.path));' },
   { tag: 'S28', name: 'ship-ready (ASTF-125): proof reuse is not bound to the base, so a base moved during or after the proof keeps it bound', file: 'engine-prove.mjs',
     from: '  && a.base_commit === b.base_commit && a.merge_base === b.merge_base && a.environment_digest === b.environment_digest;', to: '  && a.environment_digest === b.environment_digest;' },
+  { tag: 'S28', name: 'proof ignores the scanned ticket HEAD while the base stays fixed', file: 'engine-prove.mjs',
+    from: '  && a.head === b.head && a.head !== null', to: '' },
   { tag: 'S29', name: "reassess: the inventory surfaces are taken as given (no union with the approved surfaces, no redefinition refusal)", file: 'security-plan.mjs',
     from: "    const surfaces = withApprovedSurfaces(block.surfaces, validateSurfaces(inv.surfaces, vocab));\n", to: "    const surfaces = validateSurfaces(inv.surfaces, vocab);\n" },
   { tag: 'S30', name: "reassess: an approved surface whose path is a prefix of the signal path counts as an approved path", file: 'security-plan.mjs',

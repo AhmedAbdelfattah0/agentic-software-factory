@@ -14,6 +14,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { openChallengeFindings } from './engine-challenge.mjs';
 import { findingRecurrence } from './gate.mjs';
 import { tick, sweep, installPlan, engineArgv, failedRounds, plistXml, DRIVE_BOUND_MS, TICK_BOUND_MS, ENGINE_COMMANDS, operatorView, syncBase as realSyncBase, opFiles } from './supervisor.mjs';
 import { stackedDeps as realStackedDeps } from './wave.mjs';
@@ -28,7 +29,8 @@ import { prepareAgentTask } from './carrier.mjs';
 import { startLauncher as realStartLauncher } from './engine-io.mjs';
 import { zombieOnly } from './engine-quiesce.mjs';
 import { waitFor } from './test-wait.test-helper.mjs';
-import { fixture, primaryReview, secondOpinion, withOrigin, passReview, failReview, confirmReview } from './engine-test-fixture.mjs';
+import * as SP from './security-plan.mjs';
+import { fixture, BEGIN, END, narrativeDigest, primaryReview, secondOpinion, withOrigin, passReview, failReview, confirmReview } from './engine-test-fixture.mjs';
 import { acquireLock } from './lib/durable-io.mjs';
 import { importMutant } from './lib/mutation.test-helper.mjs';
 import { mutationTest } from './lib/mutation.test-helper.mjs';
@@ -1881,9 +1883,22 @@ test('install --write says the written plists activate at the next login', { ski
 });
 
 // real engine: the run lock and the real review gate (the fake engine models neither)
-function realWave(t, config = {}, behaviour = undefined, nodes = undefined, { origin = false, routes = [CODEX_ROUTE] } = {}) {
+function realWave(t, config = {}, behaviour = undefined, nodes = undefined, { origin = false, routes = [CODEX_ROUTE], light = false } = {}) {
   const fx = fixture(t, { commit: true, config: { modelMap: { strong: 'claude-strong-x', inherit: 'claude-build-5', economy: 'claude-econ-5' }, testCommands: { proof: { cmd: process.execPath, args: ['-e', ''] } }, ...config },
     ...(behaviour ? { behaviour } : {}), ...(nodes ? { nodes } : {}) });
+  if (light) {
+    mkdirSync(join(fx.repo, '.ship-ticket'), { recursive: true });
+    writeFileSync(join(fx.repo, '.ship-ticket/risk-paths.json'), JSON.stringify({ version: 1, classes: [{ name: 'ledger', floor: 'ELEVATED', globs: ['src/ledger/**', 'session-log.md'] }] }));
+    gitIn(fx.repo, 'add', '-A'); gitIn(fx.repo, 'commit', '-q', '-m', 'base');
+    const base = gitIn(fx.repo, 'rev-parse', 'HEAD').stdout.trim().slice(0, 12);
+    const line = `risk-floor: floor=STANDARD; classes=none; claimed=STANDARD; ai=STANDARD; final=STANDARD; paths=1; matched=0; base=${base}; head=planned; declaration=none`;
+    const cat = SP.loadCatalog();
+    const facts = Object.keys(cat.catalog.fact_vocabulary).filter(k => cat.catalog.fact_vocabulary[k].type === 'bool');
+    const selection = SP.selectControls(cat, { security_policy: 2, surfaces: [], facts: Object.fromEntries(facts.map(k => [k, false])), evidence: Object.fromEntries(facts.map(k => [k, 'src/a.txt'])) });
+    const head = readFileSync(fx.planFile, 'utf8').split(BEGIN)[0] + (config.securityPolicy === 2 ? SP.renderSection3a(selection) : '') + '\n' + line + '\nclassification: complexity=low\n';
+    const start = { run_id: 'run-1', event: 'START', timestamp: config.securityPolicy === 2 ? '2026-12-05T00:00:00Z' : '2026-11-05T00:00:00Z', approved_plan_digest: narrativeDigest(`${head}${BEGIN}\n${END}\n`) };
+    writeFileSync(fx.planFile, `${head}${BEGIN}\n${JSON.stringify(start)}\n${END}\n`);
+  }
   if (origin) withOrigin(fx).feature();
   const init = fx.cli('init', { dag: fx.dagFile });
   assert.equal(init.status, 0, init.stdout + init.stderr);
@@ -2993,6 +3008,77 @@ test('ASTF-140: a rejection decided in the exchange reaches the confirmation wit
 });
 
 // ------------------------------------------------------------------------------------------------- ASTF-140: the ASTF-139 residuals, through the real engine
+const raisedWave = (t) => realWave(t, { securityPolicy: 2, catalogDigest: SP.loadCatalog().digest, controlCoverage: [], modelMap: { strong: ['claude-strong-x', 'claude-strong-y'], inherit: 'claude-build-5' } },
+  { a: { write: { 'src/ledger/entry.txt': 'a1' } } }, [{ id: 'a', writes: ['src/ledger/entry.txt'] }], { routes: [], light: true });
+
+test('ASTF-216: a recorded ship refusal for missing debate recovers by challenging the raised run', { skip: SKIP }, async (t) => {
+  const w = raisedWave(t);
+  assert.equal(w.fx.cli('drive').status, 0);
+  const reassess = w.fx.gate('reassess', {});
+  assert.equal(reassess.status, 0, reassess.stdout);
+  const review = w.fx.gate('review', passReview('rx-1', w.fx.candidate()));
+  assert.equal(review.status, 0, review.stdout);
+  assert.equal(w.fx.gate('ship-ready', {}).out.code, 'planning_debate_missing');
+  assert.equal(w.S().events.filter(e => e.gate === 'ship-ready').at(-1).code, 'planning_debate_missing');
+  w.art('rca-rca', { v: 1, request_id: 'post-start-1', plan_version: 'v1', plan_digest: w.S().plan_digest, verdict: 'AGREE', findings: [] });
+  await w.run(() => w.S().events.some(e => e.gate === 'ship-ready' && e.ok), 12);
+  assert.equal(w.S().challenges.at(-1).verdict, 'AGREE');
+  await w.run(() => true, 1);
+});
+
+test('ASTF-216: a recorded ship refusal for a missing second reviewer recovers through raise-review', { skip: SKIP }, async (t) => {
+  const w = realWave(t, { modelMap: { strong: ['claude-strong-x', 'claude-strong-y'], inherit: 'claude-build-5' } }, undefined, undefined, { routes: [], light: true });
+  assert.equal(w.fx.cli('drive').status, 0);
+  const cand = w.fx.candidate();
+  const review = w.fx.gate('review', passReview('rx-1', cand, { second_opinion: undefined }));
+  assert.equal(review.status, 0, review.stdout);
+  // The risk floor covers all changed paths, including the session log excluded from the candidate.
+  writeFileSync(join(w.fx.repo, 'session-log.md'), 'ledger');
+  assert.equal(w.fx.candidate(), cand);
+  assert.equal(w.fx.gate('ship-ready', {}).out.code, 'second_review_missing');
+  assert.equal(w.S().events.filter(e => e.gate === 'ship-ready').at(-1).code, 'second_review_missing');
+  w.art('primary-original', { ...primaryReview(cand), deviation_rows: [{ id: 'raise-review', outcome: 'PASS', evidence: 'nothing to correct' }] });
+  w.art('second-original', secondOpinion(cand));
+  await w.run(() => w.S().events.some(e => e.gate === 'ship-ready' && e.ok), 24);
+  assert.ok(w.S().review_chain.at(-1).second_opinion_route);
+  await w.run(() => true, 1);
+});
+
+test('ASTF-216: a new challenge finding does not replace an earlier unresolved one', () => {
+  const first = { id: 'C1', status: 'new', severity: 'major', note: 'original' };
+  const rounds = [{ findings: [first] }, { findings: [{ id: 'C1', status: 'maintained', note: 'updated' }] },
+    { findings: [{ ...first, id: 'C2' }] }];
+  assert.equal(openChallengeFindings(rounds).get('C1').note, 'updated');
+  rounds.push({ findings: [{ id: 'C1', status: 'confirmed' }] });
+  assert.deepEqual([...openChallengeFindings(rounds).keys()], ['C2']);
+});
+
+test('ASTF-216: a minor note carries forward only if the finding becomes standing', () => {
+  const rounds = [{ findings: [{ id: 'C1', status: 'new', severity: 'minor', note: 'explain the boundary' }] }];
+  assert.equal(openChallengeFindings(rounds).size, 0);
+  rounds.push({ findings: [{ id: 'C1', status: 'maintained' }] });
+  assert.equal(openChallengeFindings(rounds).get('C1').note, 'explain the boundary');
+  rounds.push({ findings: [{ id: 'C1', status: 'conceded' }] });
+  assert.equal(openChallengeFindings(rounds).size, 0);
+});
+
+test('ASTF-216: a recurring major takes a changed approach and an eligible alternate challenger before parking', { skip: SKIP }, async (t) => {
+  const w = raisedWave(t);
+  for (const i of [1, 2, 3, 4]) {
+    w.art('rca-rca', { v: 1, request_id: `post-start-${i}`, plan_version: `v${i}`, plan_digest: w.S().plan_digest, verdict: 'CHANGES_REQUESTED',
+      findings: [i === 1 ? { id: 'C1', status: 'new', severity: 'major', note: 'src/ledger/entry.txt needs a guard' } : { id: 'C1', status: 'maintained' }] });
+    await w.run(() => w.S().challenges?.length === i, 16);
+  }
+  const c = w.S().challenges;
+  const alternate = Object.values(w.J().ops).filter(o => o.op === 'challenge').at(-1);
+  assert.match(readFileSync(alternate.files.prompt, 'utf8'), /src\/ledger\/entry.txt needs a guard/, 'the alternate receives the finding even after terse replies');
+  assert.notEqual(c[3].challenger, c[2].challenger);
+  assert.equal(c[3].findings[0].status, 'maintained');
+  await w.run((_, r) => JSON.stringify(r.out.tickets).includes('planning_challenge_unresolved'), 3);
+  assert.equal(w.S().challenges.length, 4);
+  assert.ok(!w.S().ship_ready);
+});
+
 test('ASTF-140 e2e (real engine): a run that comes to owe a planning challenge AFTER start, in a wave naming no second-opinion route, recovers by itself: challenge, recorded correction, second challenge AGREE, two-model review, no Block', { skip: SKIP, timeout: 900000 }, async (t) => {
   const w = realWave(t, { modelMap: { strong: ['claude-strong-x', 'claude-strong-y'], inherit: 'claude-build-5' } }, { a: { write: { 'src/a.txt': 'a1' } }, 'deviation-challenge-fix-1': { write: { 'src/a.txt': 'corrected' } } }, undefined, { routes: [] });
   await w.run(() => w.S().nodes.a.state === 'done', 12);

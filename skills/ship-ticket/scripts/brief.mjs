@@ -398,10 +398,10 @@ function hiddenMarkup(narr) {
   return null;
 }
 
-/** Whether the dispositions line carries the owner exception of `kind` (SKIPPED or WAIVED): reason, scope this ticket and the exact acknowledgement. */
-function exceptionOk(D, kind) {
+/** Historical SKIPPED record integrity only. No exception can supply challenge evidence. */
+function skipRecordOk(D) {
   const e = D?.exception;
-  return isObject(e) && e.kind === kind && !placeholder(e.reason) && e.scope === 'this ticket' && e.ack === (kind === 'SKIPPED' ? SKIP_ACK : WAIVE_ACK);
+  return isObject(e) && e.kind === 'SKIPPED' && !placeholder(e.reason) && e.scope === 'this ticket' && e.ack === SKIP_ACK;
 }
 
 // ---- the counterpart response v1 (approved amendment 2026-11-23) ------------------------------------------------------
@@ -645,13 +645,13 @@ function reconfirmed(rounds, digest) {
 
 /**
  * `[code, message]` when a disposition does not authorize START, else null: a row with a concrete resolution text,
- * `waived` only with the frozen exception, and `design_change: true` only after a new plan_version and the
+ * `waived` never authorizes new execution (BRD 7.4), and `design_change: true` needs a new plan_version and the
  * counterpart's AGREE for the current digest. A pending finding simply has no row.
  */
-function dispositionProblem(id, row, D, rounds, digest) {
-  if (!row) return ['debate_disposition_pending', `outstanding ${id} has no disposition in the ${DISPO_TOKEN} line (accept_risk, decided or waived with its text)`];
+function dispositionProblem(id, row, rounds, digest) {
+  if (!row) return ['debate_disposition_pending', `outstanding ${id} has no disposition in the ${DISPO_TOKEN} line (accept_risk or decided with its text)`];
   if (placeholder(row.resolution)) return ['debate_disposition_pending', `${id}: ${row.kind} without a concrete resolution blocks START`];
-  if (row.kind === 'waived' && !exceptionOk(D, 'WAIVED') && !exceptionOk(D, 'SKIPPED')) return ['debate_disposition_pending', `${id}: waived needs the owner exception in the ${DISPO_TOKEN} line`];
+  if (row.kind === 'waived') return ['debate_disposition_pending', `${id}: a waiver cannot resolve an outstanding finding for START`];
   if (row.design_change && !reconfirmed(rounds, digest)) return ['debate_reconfirm_required', `${id}: a design-changing disposition needs a new plan_version, the counterpart's AGREE for the new digest, then native approval again`];
   return null;
 }
@@ -820,13 +820,13 @@ function verifyDebate(planText, { bundleDir, repo = null }) {
       if (final !== null && final !== undefined) add('debate_outcome_invalid', 'UNRESOLVED carries no final confirmation');
     } else if (outcome === 'SKIPPED') {
       if (rounds.length || findings.length || (final !== null && final !== undefined)) add('debate_outcome_invalid', 'SKIPPED records no round, finding or confirmation');
-      if (!exceptionOk(D, 'SKIPPED')) add('debate_exception_missing', `SKIPPED needs the owner exception in the ${DISPO_TOKEN} line: {kind: SKIPPED, a reason, scope: this ticket and the exact acknowledgement}`);
+      if (!skipRecordOk(D)) add('debate_exception_missing', `SKIPPED needs the owner exception in the ${DISPO_TOKEN} line: {kind: SKIPPED, a reason, scope: this ticket and the exact acknowledgement}`);
     }
   }
   const byId = new Map(asList(D?.dispositions).map((row) => [row.id, row]));
   const needsLimit = outcome === 'UNRESOLVED' && att.incomplete_review === true;
   const need = [...base.outstanding, ...(needsLimit ? [LIMIT_ID] : [])];
-  base.pending = outcome === 'CONVERGED' || outcome === 'SKIPPED' ? [] : need.filter((id) => dispositionProblem(id, byId.get(id), D, rounds, digest));
+  base.pending = outcome === 'CONVERGED' || outcome === 'SKIPPED' ? [] : need.filter((id) => dispositionProblem(id, byId.get(id), rounds, digest));
   base.debate_qualified = outcome === 'CONVERGED' && errors.length === 0;
   const m = (k, v) => (v === null || v === undefined ? [] : [`${k}=${v}`]);
   base.run_log_metrics = [...m('debate_outcome', outcome.toLowerCase()), ...m('debate_carrier', carrier.agent), ...m('debate_carrier_degraded', carrier.degraded),
@@ -835,7 +835,7 @@ function verifyDebate(planText, { bundleDir, repo = null }) {
   // BRD 4.4, 5.7, 7.4: an acknowledgement, a failed call or a rejected answer
   // cannot stand in for independent challenge. Agreement is a separate question.
   const challenged = [...perRound.values()].some(r => r.response);
-  return done({ attestation: att, line: got.line, byId, D, rounds, needsLimit, challenged });
+  return done({ attestation: att, line: got.line, byId, rounds, needsLimit, challenged });
 }
 
 /**
@@ -1016,7 +1016,7 @@ function debateStartCheck(planText, start, { bundleDir, repo, digest, add }) {
   if (v.outcome === 'CONVERGED' || v.outcome === 'SKIPPED') return v.challenged;
   const need = [...v.outstanding, ...(v.needsLimit ? [LIMIT_ID] : [])];
   for (const id of need) {
-    const p = dispositionProblem(id, v.byId.get(id), v.D, v.rounds, digest);
+    const p = dispositionProblem(id, v.byId.get(id), v.rounds, digest);
     if (p) add(p[0], p[1]);
   }
   return v.challenged;

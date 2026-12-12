@@ -55,8 +55,7 @@
  *    and, when the run has any DAG_BOUND, exactly one DAG_BOUND equal to it (`dag_unbound`); validateEngineDag passes
  *    (`dag_invalid`); planned equals the DAG write set (`contract_dag_mismatch`);
  *  - manual: no --dag (`contract_mode_mismatch`); no DAG_BOUND of the run, no <T>.state.json, no <T>.engine.jsonl
- *    (`manual_with_engine_evidence`). Falling back from engine to manual is a new plan version re-approved through
- *    ExitPlanMode (the digest changes). The script cannot prove a ticket is ELEVATED or that the owner understood the
+ *    (`manual_with_engine_evidence`). An engine run cannot fall back to manual. The script cannot prove a ticket is ELEVATED or that the owner understood the
  *    mode; that is the S3c human step. The engine archive directory is not a manual tripwire (an archived earlier
  *    run is not evidence about this one).
  * Steps (any refusal exits 2 and writes no record): approval (the narrative digest equals the last START of the run,
@@ -283,7 +282,7 @@ export function validatePlanText(text) {
   const openers = lines.flatMap((l, i) => (l === OPENER ? [i] : []));
   if (!openers.length) {
     const legacy = lines.some(l => l.startsWith('scope-contract: '));
-    refuse('scope_contract_missing', `the plan has no \`${OPENER}\` block${legacy ? ' (a legacy bare `scope-contract:` line is never converted: write the fenced block and re-approve through ExitPlanMode)' : ''}`);
+    refuse('scope_contract_missing', `the plan has no \`${OPENER}\` block${legacy ? ' (a legacy bare `scope-contract:` line is never converted: check the approved inputs or correct the draft before approval)' : ''}`);
   }
   if (openers.length > 1) refuse('scope_contract_ambiguous', `the plan holds ${openers.length} scope-contract blocks; exactly one is allowed`);
   const o = openers[0], body = lines[o + 1], c3 = o + 2;
@@ -575,7 +574,7 @@ function bindMode(c, { repo, ticket, runId, events, dag }) {
     const placed = (() => { try { return enginePaths(repo, ticket); } catch { return { state: 'ambiguous' }; } })();
     const evidence = bound.length ? 'a DAG_BOUND of this run' : placed?.state === 'ambiguous' ? 'engine state in two placements'
       : placed ? placed.state : existsSync(gitPath(repo, `${base}.engine.jsonl`)) ? `${base}.engine.jsonl` : null;
-    if (evidence) refuse('manual_with_engine_evidence', `the contract is manual mode but ${evidence} exists; an engine run needs an engine-mode contract (re-approve through ExitPlanMode)`);
+    if (evidence) refuse('manual_with_engine_evidence', `the contract is manual mode but ${evidence} exists; an engine run needs its bound engine-mode contract`);
     return [];
   }
   if (dag === undefined) refuse('dag_required', 'the approved contract is engine mode: pass the bound DAG with --dag (a failed engine init does not make a run manual)');

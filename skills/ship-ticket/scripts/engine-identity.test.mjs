@@ -47,6 +47,16 @@ test('identityStateHolds: the pin names a repository; a freeze and a SHIP_READY 
   })) assert.equal(identityStateHolds(s), false, name);
 });
 
+test('policy-2 SHIP_READY can carry its own security outcomes without weakening the exact identity binding', () => {
+  const S = { base: PIN, freeze: { candidate: 'x', seq: 3, base: FB }, config: { securityPolicy: 2 } };
+  const ship = { candidate_id: 'x', seq: 5, base: FB, security_outcomes: [{ subject: 'check secrets', candidate_id: 'x', outcome: 'PASSED' }] };
+  assert.equal(identityStateHolds({ ...S, ship_ready: ship }), true);
+  for (const change of [{ base: { ...FB, identity: 'github.com/another/repo' } }, { extra: true }, { security_outcomes: null },
+    { security_outcomes: [{ ...ship.security_outcomes[0], candidate_id: 'other' }] }]) {
+    assert.equal(identityStateHolds({ ...S, ship_ready: { ...ship, ...change } }), false);
+  }
+});
+
 test('DAG: config.repoIdentity is exactly true, needs config.pinnedBase, and is never defaulted', () => {
   const dag = (config) => ({ schema: 'ship-ticket-engine-dag-v1', config: { provider: 'claude', timeoutMs: 120000, ...config }, nodes: [{ id: 'a', promptFile: 'p.txt' }] });
   const pinned = { pinnedBase: { remote: 'origin' } };

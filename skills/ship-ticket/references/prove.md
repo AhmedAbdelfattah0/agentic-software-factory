@@ -22,6 +22,8 @@ project-agnostic: it never encodes a stack, and the project names its own comman
 - **Mandatory security checks (policy 2) are PROVE's, never CI's:** composition (SCA), secret
   scanning and static analysis each have a source the proof runs, or a reviewed not-applicable
   reason ([security-risk.md](security-risk.md) 7b). A CI job's name or a green run proves none.
+  Include existing ticket commits in the mandatory secrets check as well as current changes. Run the project's
+  range scan over the recorded base through HEAD so secrets added and later removed are covered.
 - **In the project's CI, run once:** whole-project lint, typecheck, build, regression and
   database suites. The Factory enumerates
   these commands in UNDERSTAND and requires them green on the committed candidate before
@@ -216,7 +218,7 @@ node scripts/fast-checks.mjs run --repo <repo> --base <base sha> [--ticket <key>
   under its new path (paths are passed relative to `--repo`). Nothing narrows the set to committed files, and
   `--allow-dirty` does not apply: a dirty secret is scanned. Git-ignored files are out of scope, and the index is not
   scanned separately (a staged secret whose working copy was cleaned is not seen).
-- A repository gate script that diffs `merge-base...HEAD` (for example a `local-gates.sh`) proves nothing before the one commit exists: run the underlying commands on the working tree instead. A rehearsal with `--allow-dirty` is never evidence.
+- A repository gate script that diffs `merge-base...HEAD` (for example a `local-gates.sh`) misses uncommitted work: run the underlying commands on the working tree instead. A rehearsal with `--allow-dirty` is never evidence.
 - A changed submodule, nested repository, symlink, unresolvable path, or a tracked file with an assume-unchanged or
   skip-worktree bit is a **failure**, never a silent drop.
 - Anything but a clean exit 0 fails: a non-zero exit, a signal, a missing binary, an invalid or empty
@@ -300,8 +302,9 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   project's locked install and no tracked-file change outside the write set; the gate then runs once fresh on the same candidate
   (preparing an ignored path changes no candidate byte). A run that still cannot start is parked `proof_command_unavailable`, never
   Blocked. A bare PATH tool, an absolute path or a path outside the worktree is outside the code: the supervisor reruns the gate
-  twice, then the ticket is parked `proof_command_unavailable`, naming the command and the error, until an operator `run` (which
-  tries once more). Delivery stays blocked until it passes.
+  twice, then the ticket is parked `proof_command_unavailable`, naming the command and the error. For either park, a normal tick
+  retries the real proof when the failed executables resolve with changed fingerprints. An explicit `run` also retries.
+  Delivery stays blocked until the proof passes.
 - **After the commands.** A proof that itself re-points the repository identity, moves the local base or rewrites an
   accepted leaf RED spec is refused and bound to nothing. Ship-ready reuses the proof; when only its merge base or
   environment moved it proves again once and re-evaluates every ship-ready check.
@@ -332,8 +335,8 @@ node scripts/run-engine.mjs gate prove --repo <repo> --ticket <key> --run-id <id
   and the proof of the current candidate passed and their inputs still hold. Ship-ready refuses the same way without
   passing early checks, and it re-runs a proof whose inputs changed.
 - **The final committed/range run is kept.** Early checks scan the working tree only (`scope: 'working-tree'`). A
-  history or commit-range check, such as `gitleaks git <base>..HEAD`, sees nothing before the single SHIP commit, so
-  a secret added and then removed is caught only by the final run. SHIP_READY of such a run reports
+  history or commit-range check, such as `gitleaks git <base>..HEAD`, misses uncommitted work, so
+  verify the complete published range, including secrets added and then removed. SHIP_READY of such a run reports
   `final_gates: 'required'`; nothing here satisfies the final run.
 
 **Setup/consumer/teardown contract (D8).** The run order is the declaration order, and the engine never reorders a
