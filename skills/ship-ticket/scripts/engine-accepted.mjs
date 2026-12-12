@@ -379,7 +379,10 @@ function refusalOf(S, gate, ix, X = null) {
     const row = ix.get(`gate-${S.run_id}-${e.seq}`);
     return { key: { candidate_id: row?.candidate_id ?? null, gate, code: e.code, subject }, seq: e.seq, at: row?.at ?? null };
   };
-  const unjoined = refusals.map(keyOf).find(k => !k.key.candidate_id);
+  // Computation failed before the gate ran. A fresh identity permits running the gate, never credit.
+  // Keep these attempts in the progress window: the gate subprocess may still be unable to compute it.
+  const outstanding = refusals.filter(e => !(X && e.code === 'candidate_unavailable' && ix.get(`gate-${S.run_id}-${e.seq}`)?.candidate_id === null));
+  const unjoined = outstanding.map(keyOf).find(k => !k.key.candidate_id);
   if (unjoined) return { kind: 'identity_unavailable', ...unjoined };
   for (let i = 1; i < window.length; i++) {
     const a = window[i - 1], b = window[i];
@@ -389,7 +392,8 @@ function refusalOf(S, gate, ix, X = null) {
     const progress = events.some(e => e.seq > a.seq && e.seq < b.seq && (PROGRESS.has(e.type) || (e.type === 'GATE' && e.ok === true)));
     if (same && !progress) return { kind: 'no_progress', key: kb.key, seqs: [a.seq, b.seq], at: [ka.at, kb.at] };
   }
-  const last = keyOf(refusals.at(-1));
+  if (!outstanding.length) return null;
+  const last = keyOf(outstanding.at(-1));
   return { kind: 'refused', key: last.key, seqs: [last.seq], at: [last.at] };
 }
 

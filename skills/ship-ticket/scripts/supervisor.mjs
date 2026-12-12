@@ -3840,7 +3840,6 @@ export function plistXml({ waveId, job, manifestPath, stateDir, home, workdir, e
   <key>RunAtLoad</key><true/>
   <!-- AbandonProcessGroup: launched work lives in its own process groups; this keeps launchd from killing them at job exit. It enforces nothing. -->
   <key>AbandonProcessGroup</key><true/>
-  <key>ProcessType</key><string>Background</string>
 </dict>
 </plist>
 `;

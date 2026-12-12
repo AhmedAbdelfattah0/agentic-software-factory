@@ -280,6 +280,7 @@ test('ASTF-218: resumeJobs writes and bootstraps the wave\'s two jobs (idempoten
   assert.equal(a.auto_resume, 'registered', JSON.stringify(a));
   const labels = ['tick', 'sweep'].map((j) => SUP.label('W-S', j));
   assert.deepEqual(listAgents(home), labels.map((l) => `${l}.plist`).sort());
+  assert.doesNotMatch(readFileSync(join(agentsDir(home), `${labels[0]}.plist`), 'utf8'), /<string>Background<\/string>/, 'resumed engineering commands inherit normal scheduling');
   assert.match(readFileSync(join(agentsDir(home), `${labels[0]}.plist`), 'utf8'), /<string>tick<\/string>/, 'the job runs `tick`, never `run`');
   assert.doesNotMatch(readFileSync(join(agentsDir(home), `${labels[0]}.plist`), 'utf8'), /<string>run<\/string>/);
   assert.match(readFileSync(join(agentsDir(home), `${labels[0]}.plist`), 'utf8'), new RegExp(`<key>PATH</key><string>${dirname(process.execPath)}:/the-run/bin:`), 'the PATH of the run that registered it, before the fixed list');
