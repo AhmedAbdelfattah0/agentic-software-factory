@@ -891,6 +891,21 @@ test('T8 pure core: an addendum RED slot is valid, stale (moved or unread freshn
   assert.equal(red((i) => { on(null)(i); i.sec = { error: 'catalog unavailable', addenda: [AD] }; }).code, 'red_addendum_owed');
 });
 
+test('F5 RED resumes when candidate computation recovers without crediting a failed or unbound check', () => {
+  const interrupted = i => {
+    i.S.nodes.a.redSpecs = [{ file: 's', name: 'n' }];
+    i.statusOut.red_pending = ['a'];
+    i.S.config.testCommands = { unit: { cmd: 'x', format: 'tap' } };
+    refusal(1, 'red', 'candidate_unavailable', null)(i);
+  };
+  assert.equal(pureNext(i => { interrupted(i); i.candidate = null; }).code, 'candidate_unavailable');
+  const recovered = pureNext(interrupted);
+  assert.deepEqual([recovered.action, recovered.command?.cmd, recovered.command?.input], ['run', 'gate red', { node: 'a', command: 'unit' }]);
+  assert.equal(pureNext(i => { interrupted(i); i.S.outbox = []; }).code, 'identity_unavailable');
+  assert.equal(pureNext(i => { interrupted(i); refusal(2, 'red', 'spec_not_failing')(i); }).code, 'gate_refused');
+  assert.equal(pureNext(i => { interrupted(i); refusal(2, 'red', 'spec_not_failing', null)(i); }).code, 'identity_unavailable');
+});
+
 test('T8 pure core: the refusal key\'s identity: an unjoinable or null candidate STOPs as identity_unavailable; a known one as gate_refused', () => {
   const n = pureNext((i) => { i.S.events = [{ seq: 1, type: 'GATE', gate: 'review', ok: false, code: 'missing_second_opinion' }]; });
   assert.equal(n.code, 'identity_unavailable');
