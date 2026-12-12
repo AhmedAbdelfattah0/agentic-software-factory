@@ -1168,6 +1168,11 @@ test('ASTF-208 supervised: a runtime correction reopens only the failed proof wo
   assert.deepEqual(next.replaces, [before.repairs.at(-1).id]);
   assert.deepEqual(pending.repairs.at(-1).writes, before.repairs.at(-1).writes);
   assert.match(readFileSync(next.brief, 'utf8'), /runner unavailable.*restored runner access/);
+  for (const d of pending.deviations) {
+    const prompt = readFileSync(d.brief, 'utf8');
+    assert.equal(parseWorkerReport(prompt).status, 'structured');
+    assert.equal(prompt.match(/```ship-ticket-report/g).length, 1);
+  }
   assert.deepEqual(pending.proof_failures, before.proof_failures);
   assert.deepEqual(pending.nodes, before.nodes);
   const tests = [{ cmd: 'check runner', result: 'pass', proof_diagnosis: { failure: failure.id, classification: 'transient_infrastructure',

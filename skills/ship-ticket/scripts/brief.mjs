@@ -1444,6 +1444,14 @@ const REPORT_EXAMPLE = [
   '```',
 ];
 
+export const REPORT_LINES = [
+  'End your final message with one fenced block like this, with exactly these four keys.',
+  'List only unresolved obstacles that prevent completion in `blockers`. Put advisories and resolved issues outside the block.',
+  'Each test is a command and `pass` or `fail`. List the failing specs you saw in `red_seen`.',
+  '',
+  ...REPORT_EXAMPLE,
+];
+
 // Only when the repository declares T0 (`--t0`): the Report block then asks for a fifth key. Absent T0 leaves the brief byte-identical.
 const T0_REPORT_LINES = [
   '',
@@ -1580,11 +1588,7 @@ export function buildBrief({ dag, nodeId, planText, planPath = 'plan.md', recon 
   section('Notes', notes && String(notes).trim() ? quote(normalise(notes).trim()) : ['none']);
   section('Worker rules', bullets(dag?.config?.securityPolicy === 2 ? [...WORKER_RULES, SECURITY_DECLARATION_RULE] : WORKER_RULES, ''));
   section('Report block', [
-    'End your final message with one fenced block like this, with exactly these four keys.',
-    'List only unresolved obstacles that prevent completion in `blockers`. Put advisories and resolved issues outside the block.',
-    'Each test is a command and `pass` or `fail`. List the failing specs you saw in `red_seen`.',
-    '',
-    ...REPORT_EXAMPLE,
+    ...REPORT_LINES,
     ...(t0 ? T0_REPORT_LINES : []),
     ...(kindLines ? kindLines.report : []),
   ]);
