@@ -1473,8 +1473,12 @@ provider facts, not token budgets.
   removes a gate): concurrency → `interleaving-spec`; auth, security →
   `authorization-spec`, `negative-spec`; tenancy → `cross-tenant-spec`; payments →
   `failure-path-spec`, `idempotency-spec`; migration, schema → `replay-check`,
-  `rollback-compat-check`; ui → `parity-measurements`. Each needs a path, and
-  kinds ending in `-spec` also need an accepted RED of a named `redSpecs` entry that declares that
+  `rollback-compat-check`; ui → `parity-measurements`. Each needs a path.
+  For a supervised ticket put non-spec evidence paths in the wave ticket's `risk_evidence` list
+  (for example `[{"kind":"parity-measurements","path":"tmp/ui/measurements.json"}]`).
+  Produce the files before review. The reviewers check adequacy against the candidate. The supervisor
+  supplies the named spec paths from the DAG and the UI parity artifact from the Design Contract.
+  Kinds ending in `-spec` also need an accepted RED of a named `redSpecs` entry that declares that
   kind (`{ file, name, kind }`) in that file; a RED of another spec or kind in the same file does not count (ASTF-184).
   The credit holds only while that RED's spec bytes are unchanged (`missing_risk_evidence` otherwise; restoring the
   bytes restores it). A strengthened spec needs a new accepted RED (outside succession RED runs on the work tree, so

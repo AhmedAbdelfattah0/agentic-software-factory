@@ -33,6 +33,9 @@ const parser = (limit) => `export function parse(body) {\n${limit ? '  if (body.
 const TEST_CODE = "import { handler } from '../src/server.js';\nexport const parses = () => handler;\n";
 const claim = (path) => ({ signal_id: `new-route@${path}`, reason: 'a test: nothing imports or registers it; the server file is the only parsing entry', no_boundary: `${SERVER}:handler` });
 const CLAIMS = CLAIMED.map(claim);
+// SCRUM-156: the builder cited registration and deployment checks in a reason longer than 512 characters.
+// A1 requires the independent reviewer to judge the digest of that entire claim.
+CLAIMS[0].reason += ' Checked import sites and production registration for the test launcher.'.repeat(10);
 const depClaim = { signal_id: 'new-dependency@apps/api/package.json', reason: 'body-parser patch release; the parsing boundary is the approved surface' };
 const tap = (file) => ({ cmd: process.execPath, args: ['--test', '--test-reporter=tap', file], format: 'tap' });
 // each control drives the real parsing boundary (oversized and malformed bodies) on the updated dependency
