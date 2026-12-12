@@ -367,7 +367,7 @@ Not applicable: <check>: <one-line reason>, ...
 |---|---|---|---|
 | <P1 / major> | <changed design or evidence-backed challenge> | <conceded / confirmed / maintained, with the note> | <resolved / unresolved> |
 
-<The owner-approved machine content is ONE line at column 1, printed by `brief.mjs debate-serialize --dispositions <json>`: debate_id; outcome (SKIPPED is historical and never satisfies mandatory challenge); carrier_degraded false and degradation_ack null for eligible relay routes, including a different model from the same provider. Preserve historical carrier_degraded true records with degradation_ack exactly "The owner accepts this degraded debate carrier for this ticket: it is a transport label, not cross-model agreement; it does not by itself resolve or waive any finding, and the same convergence checks apply."; exception null or {kind: WAIVED with ack "The owner waives the listed debate findings for this ticket only.", reason, scope "this ticket"}; dispositions [{id (a canonical finding id, or LIMIT), kind accept_risk | decided | waived, resolution (the accepted-risk text, the actual decision, or the waiver), design_change true | false}]. A pending finding has no row. This is inspectable frozen content: approving the exact plan digest in `ExitPlanMode` is the owner's approval of it, and the line is part of the plan text the owner approves, and no hash is restated beside it. Only single-line HTML comments may appear in the narrative.>
+<The owner-approved machine content is ONE line at column 1, printed by `brief.mjs debate-serialize --dispositions <json>`: debate_id; outcome (SKIPPED is historical and never satisfies mandatory challenge); carrier_degraded false and degradation_ack null for eligible relay routes, including a different model from the same provider. Preserve historical carrier_degraded true records with degradation_ack exactly "The owner accepts this degraded debate carrier for this ticket: it is a transport label, not cross-model agreement; it does not by itself resolve or waive any finding, and the same convergence checks apply."; exception null; dispositions [{id (a canonical finding id, or LIMIT), kind accept_risk | decided, resolution (the accepted tradeoff or actual decision), design_change true | false}]. Neither disposition can waive mandatory assurance. A pending finding has no row. This is inspectable frozen content: approving the exact plan digest in `ExitPlanMode` is the owner's approval of it, and the line is part of the plan text the owner approves, and no hash is restated beside it. Only single-line HTML comments may appear in the narrative.>
 debate-dispositions-v1: <canonical JSON printed by debate-serialize --dispositions>
 
 **Outstanding decisions:** <remaining positions, recommendation and human choice
@@ -475,7 +475,7 @@ gate reads 3b yet.
 ## Contract convergence before debate
 
 For a full-stack boundary, draft one Integration Contract and dispatch two
-read-only checks concurrently while native Plan Mode is active:
+read-only checks concurrently under the active host restrictions described above:
 
 - the **frontend consumer check** traces the screens/services that consume the
   shape and returns `ACCEPTED` or `CHANGE_REQUESTED` with path-backed evidence;
@@ -483,10 +483,9 @@ read-only checks concurrently while native Plan Mode is active:
   produce the shape and returns the same bounded result.
 
 They inspect the same draft; neither authors a competing contract and neither is
-a human approver. Reconcile evidence-backed requests once and recheck only a side
-whose contract surface changed. If the two sides still cannot accept one shape,
-record the disagreement in Risks and use `WAIT_FOR_USER` for the missing product
-decision. That answer is clarification, not approval of an unfinished plan.
+a human approver. Reconcile technical differences using the project requirements and recheck
+only a side whose contract surface changed. Use `WAIT_FOR_USER` only for
+a genuine missing product decision, recorded in Risks. That answer is clarification, not approval of an unfinished plan.
 After resolving it, send the
 semantically complete plan to the selected counterpart for the broader debate.
 If that debate changes the contract, refresh affected compatibility checks before

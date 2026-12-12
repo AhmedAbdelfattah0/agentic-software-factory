@@ -73,6 +73,7 @@ test('ASTF-216/217: planning proceeds read-only without a client switch, impleme
   const codex = plan.slice(plan.indexOf('### Codex'), plan.indexOf('### Claude'));
   assert.match(codex, /Default mode.*continue read-only research.*required debate/);
   assert.match(codex, /qualified native approval/);
+  assert.match(plan, /Integration Contract and dispatch two read-only checks concurrently under the active host restrictions/);
   assert.ok(codex.includes('begin BUILD only after the host leaves Plan Mode'));
   assert.doesNotMatch(skill + plan, /stop before PLAN research|must request the client's `\/plan`|unless the owner approved an exception/);
 });

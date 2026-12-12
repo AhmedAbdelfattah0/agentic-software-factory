@@ -332,8 +332,8 @@ human-readable ledger, never authoritative) and the ONE visible line
 `debate-dispositions-v1: <canonical JSON>` at column 1, printed by
 `node scripts/brief.mjs debate-serialize --dispositions <json>`. That line is the
 owner-approved machine content: `{v: 1, debate_id, outcome, carrier_degraded,
-degradation_ack, exception: null | {kind: WAIVED, reason, scope, ack},
-dispositions: [{id, kind: accept_risk | decided | waived, resolution,
+degradation_ack, exception: null,
+dispositions: [{id, kind: accept_risk | decided, resolution,
 design_change}]}`. It is digest-bound (outside the RUN-STATE body), exactly one
 occurrence of its token is allowed in the narrative, and Markdown context (fences,
 indentation, tables) is never read for authority. It is written before the
@@ -397,8 +397,9 @@ it the attestation hash and resolvable evidence are mandatory. A plan without
 An `UNRESOLVED` plan may START only when every outstanding
 canonical finding (and, for an incomplete review, the stop itself as id `LIMIT`) has a
 concrete disposition in the frozen dispositions line of the approved digest:
-`accept_risk` with the accepted-risk text, `decided` with the actual decision, or
-`waived` with the frozen exception. A pending finding has no row and blocks START
+`accept_risk` with the accepted tradeoff or `decided` with the actual decision. Neither
+can waive mandatory assurance. Historical `waived` rows remain readable but leave
+the finding pending, just like a missing row. A pending finding blocks START
 (`debate_disposition_pending`). A design-changing disposition (`design_change: true`) needs a new
 `plan_version`, the counterpart's AGREE for the new digest, then native approval
 again (`debate_reconfirm_required`). The attestation never closes a finding on its

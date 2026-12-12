@@ -502,7 +502,16 @@ test('start-check: UNRESOLVED blocks START while a disposition is pending; concr
   assert.deepEqual(go([['P3', 'accept_risk', 'The owner accepts that B is not adopted for this ticket.', 'no']]), []);
   assert.deepEqual(go([['P3', 'decided', 'Keep A: the importer depends on it.', 'no']]), []);
   assert.deepEqual(go([['P3', 'decided', 'Adopt B.', 'yes']]), ['debate_reconfirm_required']);
-  assert.deepEqual(go([['P3', 'waived', 'Out of scope by exception.', 'no']]), ['debate_disposition_pending'], 'waived needs the frozen exception');
+  assert.deepEqual(go([['P3', 'waived', 'Out of scope by exception.', 'no']]), ['debate_disposition_pending'], 'a waiver does not authorize START');
+});
+
+test('ASTF-217: even a frozen waiver leaves an outstanding major pending at START', (t) => {
+  const x = unresolved(t, { narr: narrative({ carrier: { exception: 'WAIVED', exceptionAck: B.WAIVE_ACK, reason: 'Owner waiver.' },
+    rows: [['P3', 'waived', 'Omit this control.', 'no']] }) });
+  const before = pre(x);
+  assert.equal(before.ok, true, 'the historical record is readable');
+  assert.deepEqual(codes(sc(planText(x.narr, [x.line, startLine(x)]), retain(t, x))), ['debate_disposition_pending']);
+  assert.deepEqual(before.pending, ['P3']);
 });
 
 test('recovery in a new session: the original scratch bundle is DELETED, verification uses only the retained bundle (CLI)', (t) => {
@@ -824,7 +833,7 @@ const MUTANTS = [
     (t) => ({ x: converged(t, { r2: { workdir: resolve(tmpdir(), 'elsewhere') } }), code: 'debate_carrier_invalid' })],
   ['open blocker in the derived ledger', "if (open.some(([, d]) => d.rank >= RANK.major)) add('debate_open_finding'", "if (false) add('debate_open_finding'",
     (t) => ({ x: converged(t, { r1: { findings: [{ id: 'P1', status: 'new', severity: 'major' }, { id: 'P9', status: 'new', severity: 'blocker' }] }, over: { findings: [FIND(), FIND({ id: 'P9', severity: 'blocker', status: 'open', closed_by: undefined, closed_round: undefined, evidence: undefined, host_position: 'h', counterpart_position: 'c' })] } }), code: 'debate_open_finding' })],
-  ['skip exception', "if (!exceptionOk(D, 'SKIPPED')) add('debate_exception_missing'", "if (false) add('debate_exception_missing'",
+  ['skip exception', "if (!skipRecordOk(D)) add('debate_exception_missing'", "if (false) add('debate_exception_missing'",
     (t) => ({ x: skipped(t, { carrier: {} }), code: 'debate_exception_missing' })],
   ['degradation acknowledgement', "if (att.carrier.degraded && !(D?.carrier_degraded === true && D.degradation_ack === DEGRADED_ACK)) add('debate_degradation_unacknowledged'", "if (false) add('debate_degradation_unacknowledged'",
     (t) => ({ x: converged(t, { narr: narrative({ carrier: { degraded: true } }), over: { carrier: { agent: 'codex', kind: 'codex_relay', identity: 'codex:gpt-5.5', degraded: true } } }), code: 'debate_degradation_unacknowledged' })],
@@ -1027,7 +1036,7 @@ const START_MUTANTS = [
     (t) => ({ x: skipped(t), code: 'debate_evidence_missing' })],
   ['an incomplete review needs the LIMIT disposition', "const needsLimit = outcome === 'UNRESOLVED' && att.incomplete_review === true;", 'const needsLimit = false;',
     (t) => ({ x: incomplete(t), code: 'debate_disposition_pending', rest: ['debate_evidence_missing'] })],
-  ['waived needs the frozen exception', "if (row.kind === 'waived' && !exceptionOk(D, 'WAIVED') && !exceptionOk(D, 'SKIPPED')) return ['debate_disposition_pending'", "if (false) return ['debate_disposition_pending'",
+  ['a waiver does not authorize START', "if (row.kind === 'waived') return ['debate_disposition_pending'", "if (false) return ['debate_disposition_pending'",
     (t) => ({ x: unresolved(t, { narr: narrative({ rows: [['P3', 'waived', 'Out of scope.', 'no']] }) }), code: 'debate_disposition_pending' })],
   ['pending disposition', "if (placeholder(row.resolution)) return ['debate_disposition_pending'", "if (false) return ['debate_disposition_pending'",
     (t) => { const x = unresolved(t, { narr: narrative({ rows: [['P3', 'accept_risk', '', 'no']] }) }); return { x, code: 'debate_disposition_pending' }; }],
