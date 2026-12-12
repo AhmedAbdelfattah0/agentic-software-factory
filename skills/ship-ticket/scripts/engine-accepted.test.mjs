@@ -1121,3 +1121,23 @@ test('ASTF-208 refused addendum RED routes only the pinned probes and retains th
   writeFileSync(files.out, JSON.stringify({ ...key, ok: false, reasons: ['pair: runtime failure'] }));
   assert.deepEqual(refusedControlSpecs(S, key, { files }).input, input);
 });
+
+test('ASTF-208 stopped control correction inherits only authorized edits from the failed attempt', async t => {
+  const { failedControlEdits } = await import('./supervisor.mjs');
+  const { snapshot, sha } = await import('./engine-io.mjs');
+  const { mkdtempSync } = await import('node:fs');
+  const dir = mkdtempSync(join((await import('node:os')).tmpdir(), 'control-edits-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  (await import('node:child_process')).execFileSync('git', ['init', '-q'], { cwd: dir });
+  const pre = snapshot(dir);
+  const work = { id: 'fix', writes: ['test.js'] };
+  const a = { node: work.id, quiesced: true, status: 'exited', pre_snapshot: pre, pre_snapshot_digest: sha(JSON.stringify(pre)), allowed: work.writes };
+  const js = [{ code: 'post_freeze_drift' }, { code: 'deviation_work_failed', node: work.id }];
+  const allowed = (rows = js) => failedControlEdits({ attempts: [a] }, work, rows, dir);
+  writeFileSync(join(dir, 'test.js'), 'test');
+  assert.equal(allowed(), true);
+  assert.equal(allowed([...js, { code: 'ownership_violation' }]), false);
+  assert.equal(allowed([js[0]]), false);
+  writeFileSync(join(dir, 'unrelated.js'), 'other');
+  assert.equal(allowed(), false);
+});

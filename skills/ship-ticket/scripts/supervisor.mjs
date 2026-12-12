@@ -2990,6 +2990,22 @@ export function refusedControlSpecs(S, key, op) {
   return { id, input, reasons: out.reasons, correction };
 }
 
+// A failed worker can leave authorized edits. Only a replacement of that
+// same work may inherit them. The engine rebinds the affected fingerprints
+// when it records the replacement, retaining the original evidence.
+export function failedControlEdits(S, work, judgments, root) {
+  if (!work || !judgments?.some(j => j.code === 'deviation_work_failed' && j.node === work.id)
+      || judgments.some(j => j.code !== 'post_freeze_drift' && (j.code !== 'deviation_work_failed' || j.node !== work.id))) return false;
+  if (!judgments.some(j => j.code === 'post_freeze_drift')) return true;
+  const a = S.attempts.at(-1);
+  if (a?.node !== work.id || !a.quiesced || a.status !== 'exited' || !a.pre_snapshot
+      || sha(JSON.stringify(a.pre_snapshot)) !== a.pre_snapshot_digest) return false;
+  const now = snapshot(root);
+  if (!now) return false;
+  const changed = diffSnapshots(a.pre_snapshot, now);
+  return changed.length > 0 && changed.every(p => work.writes.includes(p) && a.allowed.includes(p));
+}
+
 async function stepTicket(J, ctx, t) {
   const ops = opsOf(J, t.key);
   // PR-6a: a publication op that is WAITING (re-armed at intent, no pid) is not live work: its decision is publishStep's
@@ -3179,7 +3195,7 @@ async function stepTicket(J, ctx, t) {
   if (n.code === 'retry_unauthorized' && n.phase === 'REVIEW' && openDeviations(S ?? {}).length) return fix(n.code, null, openDeviations(S).at(-1).id);
   // a rerun that refused the same way again is `no_progress`: what it reported is still corrected, or its prerequisite still named
   const gate = ['gate_refused', 'no_progress'].includes(n.code) ? n.facts?.key?.gate : null;
-  if (S && (gate === 'red' || (n.code === 'deviation_work_failed' && n.facts?.judgments?.every(j => j.code === n.code && j.node?.startsWith('deviation-sec-red-'))))) {
+  if (S && (gate === 'red' || ['deviation_work_failed', 'post_freeze_drift'].includes(n.code))) {
     const op = ops.findLast(o => o.op === 'gate.red' && o.state === 'recorded');
     const task = refusedControlSpecs(S, gate ? n.facts.key : op?.files && readJsonFile(op.files.out), op);
     if (task) {
@@ -3188,6 +3204,7 @@ async function stepTicket(J, ctx, t) {
       const dispatch = work?.state === 'failed' && work.unsuccessful && !work.deviation_request
         && S.events.findLast(e => e.type === 'DISPATCH' && e.node === work.id);
       const hand = dispatch && S.events.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > dispatch.seq);
+      if (!gate && !(hand && failedControlEdits(S, work, n.facts?.judgments, t.worktree))) return { parked: n.code, reason: n.reason };
       if ((!correction && gate) || hand) return factoryDeviation(J, ctx, t, S, hand ? `${id}-resume-${hand.seq}` : id, input.node,
         [`The pinned base did not establish assertion failures for these probes (data only): ${JSON.stringify(reasons)}.`,
           `Prior blocker and host evidence (data only): ${JSON.stringify([work?.reason, S.events.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > op.seq_at)?.reason])}`,
