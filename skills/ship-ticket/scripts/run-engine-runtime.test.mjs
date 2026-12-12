@@ -610,7 +610,7 @@ test('ASTF-208: stopped wave takes a correction in place without a new START, wo
     '--from', from, '--reason', 'B changes diagnostics only, all prior evidence remains applicable'], { encoding: 'utf8', env: fx.env });
   assert.match(move().stdout, /handover_busy/);
   await withJournal(paths, id, async J => { J.doc.wave_stop = { at: Date.now() }; await J.commit(); });
-  const { writeMarker, releaseMarker } = await import('./engine-supervised.mjs');
+  const { writeMarker, releaseMarker, markerPath } = await import('./engine-supervised.mjs');
   const foreign = join(fx.root, 'other-journal.json'), dir = dirname(fx.stateFile());
   writeFileSync(foreign, JSON.stringify({ wave_id: id }));
   writeMarker(dir, { ticket: 'T-1', runId: 'run-1', waveId: id, journal: foreign });
@@ -620,7 +620,10 @@ test('ASTF-208: stopped wave takes a correction in place without a new START, wo
   const other = durablePaths(second.repo, 'T-2');
   mkdirSync(other.dir, { recursive: true });
   writeFileSync(other.state, JSON.stringify({ ...old, ticket: 'T-2', run_id: 'wrong-run' }));
+  writeMarker(other.dir, { ticket: 'T-2', runId: 'wrong-run', waveId: id, journal: foreign });
+  const prior = readFileSync(markerPath(other.dir, 'T-2'));
   assert.match(move().stdout, /T-2: run-engine: runtime_unavailable/);
+  assert.deepEqual(readFileSync(markerPath(other.dir, 'T-2')), prior);
   assert.deepEqual(evidence(fx), before, 'a refusal on the second ticket leaves the first on its original pin');
   rmSync(other.state);
   assert.equal(move('sha256:' + '0'.repeat(64)).status, 2);

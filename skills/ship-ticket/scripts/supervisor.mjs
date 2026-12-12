@@ -148,7 +148,7 @@ import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mj
 import { observeWait, causeOf, digest } from './wait-report.mjs'; // ASTF-198
 import { factsOf, reportOf, renderOutcome, renderStatus, renderSummary, eventsOf } from './status-report.mjs'; // ASTF-169
 import { deliverReports, reportingAuthorized } from './defect-report.mjs'; // ASTF-172
-import { SUPERVISOR_ENV, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
+import { SUPERVISOR_ENV, supervisedRefusal, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
 import { deviationRequest, openDeviations } from './engine-deviation.mjs'; // ASTF-133
 import { securityRequest, securitySubjects, checkResults, exactRel } from './engine-security-decl.mjs'; // ASTF-134
 // ---- PR-6b merge (begin) ----
@@ -4273,8 +4273,8 @@ async function handoverWave(manifestPath, stateDir, from, reason) {
     // can finish it after interruption, even while ordinary execution correctly refuses mixed pins.
     const tickets = p.manifest.tickets.filter(t => existsSync(t.worktree) && enginePaths(t.worktree, t.key));
     for (const t of tickets) {
-      const marker = writeMarker(enginePaths(t.worktree, t.key).dir, { ticket: t.key, runId: t.run_id, waveId: wave, journal: paths.file });
-      if (marker?.conflict) return refuse('supervised_run', t.key + ' belongs to ' + marker.conflict.journal);
+      const held = supervisedRefusal({ repoRoot: t.worktree, ticket: t.key, runId: t.run_id, cmd: 'handover', env: {} });
+      if (held && (held.holder?.journal !== paths.file || held.holder?.wave_id !== wave)) return refuse(held.code, held.reason);
     }
     for (const check of tickets.length > 1 ? [true, false] : [false]) for (const t of tickets) {
       const r = spawnSync(process.execPath, [RUN_ENGINE, 'handover', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id,
