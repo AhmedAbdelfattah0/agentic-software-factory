@@ -411,13 +411,16 @@ async function rearmStep(J, ctx, t, S) {
     const gen = `${createHash('sha256').update(node).digest('hex').slice(0, 16)}.${retries}`; // bounded: a node id may be long; the record keeps it
     const sid = opId(repo, t.key, REARM_OP, gen), o = J.op(sid);
     const seen = opsOf(J, t.key).filter((x) => x.kind === 'call' && x.op === REARM_OP && x.node === node && x.op_id !== sid).sort((a, b) => a.retries - b.retries).map((x) => x.sig);
-    const reasons = [...seen, sig(reason)];
+    // A corrected builder brief is new input even when the last worker repeated its blocker.
+    const brief = n.brief_digest ? null : readText(n.promptFile);
+    const signature = brief === null ? sig(reason) : createHash('sha256').update(JSON.stringify([sig(reason), brief])).digest('hex');
+    const reasons = [...seen, signature];
     let stalled = 0;
     reasons.forEach((r, i) => { stalled = reasons.slice(0, i).includes(r) ? stalled + 1 : 0; });
     if (!o && stalled >= 2 && !allow) { parked.push(`${node}: ${boundedDiagnosis(reason, t.worktree, 300)}`); continue; }
     if (o?.state === 'recorded') { if (o.result?.outcome === 'refused') return { parked: 'rearm_refused', code: o.result.code, reason: `the engine refused the re-arm of ${node}: ${o.result.code}` }; continue; }
     if (!o) {
-      await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: REARM_OP, gen, node, retries, sig: sig(reason), reason: boundedDiagnosis(reason, t.worktree, 300) });
+      await J.intent({ op_id: sid, ticket: t.key, kind: 'call', op: REARM_OP, gen, node, retries, sig: signature, reason: boundedDiagnosis(reason, t.worktree, 300) });
     }
     try {
       await ctx.deps.mark(t, { node, reason: `supervisor re-arm (ASTF-210) of failed node ${node}: ${boundedDiagnosis(reason, t.worktree, 200)}` }, { wave: ctx.manifest?.wave_id });

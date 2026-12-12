@@ -365,3 +365,19 @@ test('ASTF-210: the injected diagnosis cannot close its untrusted-data fence ear
   assert.ok(out.endsWith('\n' + fence));
   assert.equal(out.split('\n').filter((l) => l.startsWith(fence)).length, 2, 'only the opening and closing lines carry the fence');
 });
+
+test('ASTF-210: a corrected builder brief wakes a parked node without another run', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const w = recoveryWave(t, { behaviour: blocked('required read layout.model.ts is missing') });
+  await w.run(o => o.tickets['T-1']?.parked === 'node_failed_no_progress', 60);
+  const prompt = w.S().nodes.a.promptFile;
+  const original = readFileSync(prompt, 'utf8');
+  writeFileSync(prompt, original);
+  await w.run(() => true, 1);
+  assert.equal(w.marks().length, 2, 'rewriting identical instructions is not progress');
+  writeFileSync(prompt, original + '\nLayoutType is defined in theme.model.ts.\n');
+  w.fx.behave(DONE);
+  await w.run(() => true, 1);
+  assert.equal(w.marks().length, 3, 'new technical guidance resumes through MARK');
+  await w.run(() => w.S().nodes.a.state === 'done', 10);
+  assert.match(w.prompts().at(-1), /LayoutType is defined in theme.model.ts/);
+});

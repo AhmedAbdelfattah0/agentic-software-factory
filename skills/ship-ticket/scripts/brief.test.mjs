@@ -335,6 +335,7 @@ test('ASTF-216: builders can correct technical assumptions within the objective 
   assert.doesNotMatch(plan, /stop and report|do not improvise/i);
   assert.match(plan, /RUN-STATE markers kept and all bytes between them removed/);
   assert.match(sectionBody(text, 'Report block'), /only unresolved obstacles that prevent completion/);
+  assert.match(sectionBody(text, 'Required tests'), /only task is to write RED tests.*mandatory Engine RED gate.*without verified RED/);
   assert.match(plan, /approved business objective/);
   assert.match(plan, /adapt the implementation within your ownership/);
   assert.match(plan, /Document and verify material technical deviations/);

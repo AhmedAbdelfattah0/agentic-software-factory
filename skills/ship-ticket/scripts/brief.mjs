@@ -1568,6 +1568,7 @@ export function buildBrief({ dag, nodeId, planText, planPath = 'plan.md', recon 
     for (const s of f.redSpecs) tests.push(`- ${code(displayPath(s.file))}${s.name ? ` "${oneLine(s.name)}"` : ''}${s.kind ? ` (proves ${code(s.kind)})` : ''}`);
     tests.push('', 'Each test\'s result name (the TAP name) must equal the quoted name above exactly: no `describe` wrapper, no prefix.', '');
   }
+  if (f.redSpecs.length) tests.push('If your only task is to write RED tests and the sandbox denies a required local service, report the failed command and access limitation honestly. Leave red_seen empty for unobserved failures. Hand completed tests to the mandatory Engine RED gate. A pending host run alone is not a blocker. Never bypass isolation or start implementation without verified RED.', '');
   if (f.checks.length) tests.push(`Checks (named test commands): ${f.checks.map(code).join(', ')}`, '');
   if (risk.length) tests.push(`Risk labels: ${risk.join(', ')}. Evidence kinds these labels require: ${evidenceKinds.length ? evidenceKinds.map(code).join(', ') : 'none'}.`, '');
   if (f.evidence.length) tests.push(`Declared evidence: ${f.evidence.map(code).join(', ')}`, '');
