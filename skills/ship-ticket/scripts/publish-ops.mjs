@@ -55,6 +55,7 @@
  *
  * CLI (the child; exit 0 with one JSON line on stdout, whatever the outcome): publish-ops.mjs run|probe --spec <file>
  */
+import { headOid } from './engine-succession.mjs';
 import { checkResults } from './engine-security-decl.mjs';
 import { outcomeLines } from './engine-security-outcomes.mjs'; // ASTF-164
 import { readFileSync, existsSync, openSync, writeSync, fsyncSync, closeSync, mkdirSync, writeFileSync, statSync, mkdtempSync, rmSync } from 'node:fs';
@@ -586,6 +587,11 @@ export async function publishStep(J, ctx, t, S, n, sup) {
 
   // 2. push the exact OID (non-force); the child re-binds the content to X immediately before the act
   ({ g, prior } = cur('push'));
+  if (isWaiting(prior) && prior.wait?.cause === 'publish_history_unverified' && verifiedScanHead(S) !== commit) {
+    // Reprove the recorded range once it exists. A branch that moved again goes through the push child's normal OID refusal.
+    if (S.security_checks !== 1 || S.local_proof?.inputs?.head === commit) return { parked: prior.wait.cause, reason: prior.wait.reason };
+    if (headOid(t.worktree) === commit) return { reprove: true };
+  }
   if (!prior || isWaiting(prior)) return step('push', g, prior, { op: 'push', ...bind, remote: target.remote, identity: target.identity, oid: commit, ship_ready_seq: pre.ship_ready_seq });
   if (prior.result?.outcome !== 'published') return { parked: 'push_not_recorded', op_id: prior.op_id };
   const pushed = prior.result.oid;
@@ -1230,6 +1236,11 @@ export function actRefusal(state, candidate) {
   return pre.candidate === candidate ? null : `SHIP_READY now names ${pre.candidate}, not ${candidate}`;
 }
 
+function verifiedScanHead(state) {
+  const head = state.local_proof?.inputs?.head;
+  return OID.test(head ?? '') && checkResults(state, state.local_proof).some(c => c.category === 'secrets' && c.status === 'verified') ? head : null;
+}
+
 /**
  * B59: the run state read right before a push or a PR is created, and its proof refusal as a wait (or null); an unreadable or
  * vanished state is not_applied. LIMIT (stated): publication is not
@@ -1249,13 +1260,12 @@ function actProofRefusal(s, tree) {
   if (s.op !== 'push' || s.oid === s.adopted_head) return null;
   // ASTF-217: an intermediate commit can add and then remove a secret invisible in the final tree. Only accept
   // blobs reachable from the recorded parent, the reviewed tree, or the range covered by the verified secrets check.
-  const head = state.local_proof?.inputs?.head;
-  const proven = OID.test(head ?? '') && checkResults(state, state.local_proof).some(c => c.category === 'secrets' && c.status === 'verified');
+  const head = verifiedScanHead(state);
   const blobs = git(s.worktree, ['rev-list', '--objects', '--no-object-names', '--filter-provided-objects', '--filter=object:type=blob',
-    `${shipParent(s)}..${s.oid}`, `^${tree}`, ...(proven ? [`^${head}`] : [])]);
+    `${shipParent(s)}..${s.oid}`, `^${tree}`, ...(head ? [`^${head}`] : [])]);
   if (blobs.status !== 0) return { outcome: 'not_applied', code: 'ancestry_unreadable', reason: 'could not check intermediate blobs' };
-  if (blobs.stdout) return { outcome: 'refused', code: 'publish_candidate_mismatch',
-    reason: 'ticket history includes transient content outside the reviewed tree and verified range. Re-run the secrets check over that history before publication.' };
+  if (blobs.stdout) return { outcome: 'waiting', code: 'publish_history_unverified',
+    reason: 'ticket history includes transient content outside the reviewed tree and verified range. Publication awaits a verified range scan.' };
   return null;
 }
 

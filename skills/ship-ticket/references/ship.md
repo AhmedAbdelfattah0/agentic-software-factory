@@ -163,8 +163,8 @@ The supervisor's `publishStep` adopts the reviewed head on the ticket branch or 
 reviewed work, including the pinned plan and session-log exclusions. Existing ticket commits must descend from the
 recorded base or authorized branch head. Each new message is checked for closing references and Smart Commit commands.
 The complete candidate must match the review, both in the work tree and in the stored tree. Keep mandatory range
-checks on the entire ticket history. The push refuses transient file contents outside the reviewed tree and verified
-history, even if a later commit removes them. The repository's own commit hooks run as
+checks on the entire ticket history. If the new history contains file contents outside the reviewed tree and verified
+range, the push waits. The supervisor renews the mandatory proof on that head and resumes the same push only after it passes. The repository's own commit hooks run as
 `git commit` would run them (`pre-commit` on the staged tree, `prepare-commit-msg` and `commit-msg` on the message, `post-commit`
 after), through native `git hook run`, so a mandatory hook is never bypassed: a failing hook parks `commit_hook_failed` with its
 output. The tree written must itself be the reviewed candidate, measured as a checkout of it would write it (smudge filters
