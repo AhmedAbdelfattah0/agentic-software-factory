@@ -1538,7 +1538,8 @@ export function buildBrief({ dag, nodeId, planText, planPath = 'plan.md', recon 
     '',
     `plan-digest ${planDigest(planText)}`,
     '',
-    'Work only inside the approved plan. If the plan and the code disagree, stop and report; do not improvise.',
+    'Keep the approved business objective and mandatory checks intact. If technical assumptions conflict with the code, adapt the implementation within your ownership. Document and verify material technical deviations.',
+    'Report needed integration contract changes to the orchestrator for coordination. Continue independent work. Only the owner can change the business objective.',
   ]);
   section('Ownership', [
     'You may write only these paths:',

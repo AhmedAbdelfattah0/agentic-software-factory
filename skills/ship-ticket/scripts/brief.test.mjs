@@ -328,3 +328,14 @@ test('ASTF-134: the security-declaration worker rule appears only in a security-
   assert.doesNotMatch(buildBrief({ dag: dag(null), nodeId: 'api', planText: PLAN }), rule);
   assert.doesNotMatch(buildBrief({ dag: dag({ securityPolicy: 1 }), nodeId: 'api', planText: PLAN }), rule);
 });
+
+test('ASTF-216: builders can correct technical assumptions within the objective and their ownership', () => {
+  const text = build();
+  const plan = sectionBody(text, 'Approved plan and digest');
+  assert.doesNotMatch(plan, /stop and report|do not improvise/i);
+  assert.match(plan, /approved business objective/);
+  assert.match(plan, /adapt the implementation within your ownership/);
+  assert.match(plan, /Document and verify material technical deviations/);
+  assert.match(plan, /integration contract changes to the orchestrator/);
+  assert.match(sectionBody(text, 'Forbidden paths'), /needs_outside_ownership/);
+});
