@@ -1412,7 +1412,7 @@ test('ASTF-208 plain rejection feedback directs the worker to cited evidence, ne
 test('ASTF-208 an interrupted security spec correction distinguishes baseline RED from candidate tests', async () => {
   const { securityRequest } = await import('./engine-security-decl.mjs');
   const S = { authority_model: 2, config: { securityPolicy: 2 }, nodes: { ui: { writes: ['src/a'] } },
-    security: { pending: { kind: 'add_controls', delta_pairs: ['ui:VAPT-WEB-01'], boundary_paths: { ui: 'src/a' }, seq: 3 } },
+    security: { pending: { kind: 'add_controls', delta_pairs: ['storefront:review-modal-product-name:VAPT-WEB-01'], boundary_paths: { ui: 'src/a' }, seq: 3 } },
     repairs: [], deviations: [], events: [] };
   const req = securityRequest(S);
   assert.match(req.brief_text, /pinned base/);
@@ -1424,6 +1424,7 @@ test('ASTF-208 an interrupted security spec correction distinguishes baseline RE
   const replacement = securityRequest(S);
   assert.deepEqual(replacement.replaces, ['prior']);
   assert.notEqual(replacement.id, req.id);
+  assert.ok(replacement.id.length <= 64);
   assert.equal(replacement.node, req.node);
   assert.equal(replacement.controls, undefined);
 });

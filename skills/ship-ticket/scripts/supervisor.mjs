@@ -4425,9 +4425,12 @@ async function handoverWave(manifestPath, stateDir, from, reason) {
       const b = J.doc.blocked[t.key];
       if (!b || J.op(b.op_id)?.op !== 'deviate') continue;
       if (b.code !== 'dag_mismatch') {
-        if (b.code !== 'deviation_path_protected') continue;
         const state = defaultDeps().readState(t);
-        if (!state || !protectedRequest(deviationRequest(state))) continue;
+        if (!state) continue;
+        if (b.code === 'deviation_invalid') {
+          const req = securityRequest(state);
+          if (!req?.replaces || !b.op_id.endsWith(':deviate:' + req.replaces[0].slice('deviation-'.length) + '-baseline')) continue;
+        } else if (b.code !== 'deviation_path_protected' || !protectedRequest(deviationRequest(state))) continue;
       }
       await J.unblocked(t.key, { code: b.code, op_id: b.op_id, reevaluated: true });
       delete J.doc.blocked[t.key];

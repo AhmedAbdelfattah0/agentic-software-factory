@@ -421,7 +421,7 @@ export function securityRequest(S) {
       const failed = prior && S.repairs.find(r => r.id === prior.work && r.state === 'failed' && r.unsuccessful && !r.deviation_request);
       const dispatch = failed && S.events.findLast(e => e.type === 'DISPATCH' && e.node === failed.id);
       const resume = dispatch && S.events.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > dispatch.seq);
-      return ask(p.seq, `controls ${delta.join(', ')} (${p.candidate_id})`, resume ? id + '-baseline' : id,
+      return ask(p.seq, `controls ${delta.join(', ')} (${p.candidate_id})`, resume ? `sec-spec-${tag}-${h(['baseline', delta])}` : id,
         { node: specNode, ...(resume ? { replaces: [failed.id] } : {}), reason: `ADD_CONTROLS: write the failing specs of the new pairs ${delta.join(', ')} first (RED before the implementation)`,
         brief_text: [`NODE=sec-spec-${tag}`, '# ship-ticket security specs',
           `The reassessment added these mandatory control pairs: ${JSON.stringify(delta)}. Write or reuse one behavioral test per pair named exactly the pair id under your write set. For runs using the pinned base, the Engine runs RED there separately. Passing on the current candidate is expected for controls already implemented. Never manufacture a failure or claim RED from a setup error. Declare the tests for independent execution. Do NOT implement the controls.`,
