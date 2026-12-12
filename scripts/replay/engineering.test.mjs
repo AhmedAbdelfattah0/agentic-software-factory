@@ -30,7 +30,7 @@ test('BRD 24.4 / 24.6 engineering replay through supervised worktree, review and
   t.after(() => { process.env = beforeEnv; });
   const records = recordings(process.env.FACTORY_REPLAY_PINS);
   const depsOf = { refund: ['schema'], admin: ['refund'], customer: ['refund'], ui: ['api'] };
-  const outage = process.env.FACTORY_PARALLEL_OUTAGE ? ['css', 'html'] : ['css'];
+  const outage = ['css', 'html']; // ASTF-215 concurrent 429 regression
   const ids = Object.keys(records);
   const fileOf = id => 'src/' + id + '.txt';
   const paths = ids.map(fileOf);
@@ -83,7 +83,6 @@ test('BRD 24.4 / 24.6 engineering replay through supervised worktree, review and
     behaviour: Object.fromEntries(ids.map(id => [id, response(id)])),
   });
   const { root, repo, env } = fx;
-  env.HOME = root;
   env.AI_SKILLS_HOST_RESOURCES_DIR = join(root, 'claims');
   writeFileSync(join(repo, dag), read(fx.dagFile));
   // External scanner processes are controlled stand-ins. Only the engine collects and binds their results.
@@ -165,12 +164,15 @@ test('BRD 24.4 / 24.6 engineering replay through supervised worktree, review and
   assert.ok(subjects.some(subject => subject.startsWith('classification:new-route@src/api.txt')));
   assert.ok(!Object.values(journal().ops).some(o => o.op.startsWith('publish')));
   const launches = read(join(root, 'launches.log')).trim().split('\n');
-  assert.ok(state.attempts.some(a => a.model === 'offline' && a.status === 'unavailable'));
+
   for (const id of outage) {
     const routes = launches.filter(l => l.startsWith(id + ' '));
-    assert.deepEqual(routes.filter(l => l.endsWith(' offline')).slice(1), [], 'select the available alternate after a 429: ' + JSON.stringify(launches));
+    // A peer admitted after the first refusal may go straight to the alternate.
+    assert.ok(routes.filter(l => l.endsWith(' offline')).length <= 1, 'route retried after a 429: ' + JSON.stringify(launches));
     assert.equal(state.nodes[id].retries ?? 0, 0);
   }
+  const refused = state.attempts.filter(a => a.status === 'unavailable');
+  assert.ok(refused.length > 0 && refused.every(a => a.model === 'offline' && outage.includes(a.node)));
   const attempts = state.attempts.filter(a => a.kind === 'node' && a.envelope?.exit_code === 0);
   for (const id of ids) {
     assert.equal(launches.filter(l => l === id + ' worker-y').length, 1);
