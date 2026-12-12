@@ -3712,7 +3712,7 @@ async function runTicks({ manifestPath, stateDir, jobs }, depsIn) {
     const moving = open.some((k) => dl(k)?.moving); // a deployment or trigger in flight: the self-ending wait, never a stall
     same = !liveOps && !keys.some(waits) && !moving && sig === last ? same + 1 : 0;
     last = sig;
-    if (same >= (open.some((k) => dl(k)?.wait) ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return finish(2, { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, ...notes, reason: 'nothing is running and nothing moved: each ticket above names its blocker (a delivery stall names the deployment or cleanup it waits for; the tick keeps observing it); fix its cause and run again (state and evidence are kept)' }, per);
+    if (same >= (open.some((k) => dl(k)?.wait) ? RUN_DELIVERY_PATIENCE_TICKS : RUN_STALLED_TICKS)) return finish(2, { schema: SUPERVISOR_SCHEMA, outcome: 'stalled', wave_id: r.out.wave_id ?? null, tickets: per, reasons, ticks, ...notes, reason: 'This run stopped with no further progress. See each ticket for its blocker and recovery action. State and evidence are preserved.' }, per);
     await sleep(Number.isFinite(depsIn.runPaceMs) ? pace : delivering ? RUN_DELIVERY_PACE_MS : pace);
   }
 }
