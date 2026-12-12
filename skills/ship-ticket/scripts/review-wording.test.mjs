@@ -269,13 +269,13 @@ test('S4: the superseded-phrase scan bites on wrapped and capitalised text (posi
     assert.ok(S4_SUPERSEDED.some((re) => re.test(flat)), sample);
   }
 });
-test('S4: SKIPPED appears only beside the owner-exception rule', () => {
+test('S4: SKIPPED is historical and cannot replace mandatory challenge', () => {
   const bad = [];
   for (const [name, text] of Object.entries(S4_FILES())) {
     const flat = text.replace(/\s+/g, ' ');
     for (const m of flat.matchAll(/SKIPPED/g)) {
       const around = flat.slice(Math.max(0, m.index - 220), m.index + 220);
-      if (!/exception/i.test(around)) bad.push(`${name}: ...${flat.slice(Math.max(0, m.index - 60), m.index + 60)}...`);
+      if (!/historical/i.test(around) || !/never (count|satisf)/i.test(around)) bad.push(`${name}: ...${flat.slice(Math.max(0, m.index - 60), m.index + 60)}...`);
     }
   }
   assert.deepEqual(bad, []);
@@ -287,7 +287,7 @@ test('S4: the restored default, the stopping policy, the checker and the restora
   const obs = flat(f['references/observability.md']), codex = flat(f['references/codex-cli.md']);
   assert.ok(skill.includes('The reciprocal Planning Debate is the default for every plan except a recorded explicit low complexity with STANDARD severity and no sensitivity fact (risk label, high-complexity node, security pair) (BRD 4.4, 5.7; ASTF-139); any other risk classification keeps it.'));
   assert.ok(x.includes('The PLAN debate is the default for every plan except a recorded explicit low complexity with STANDARD severity and no sensitivity fact (risk label, high-complexity node, security pair) (BRD 4.4, 5.7; ASTF-139); any other classification keeps it.'));
-  assert.ok(x.includes('`SKIPPED` is valid only with an explicit owner-approved exception frozen in the plan'));
+  assert.ok(x.includes('A required debate needs a verified independent response before implementation.'));
   assert.ok(x.includes('There is no default call or minute cap.'));
   assert.ok(x.includes('Two consecutive non-productive rounds on the same canonical finding are a diagnostic trigger, never a stop'));
   assert.ok(x.includes('The 5-round / 45-minute checkpoint is a progress message and telemetry only: it never stops the debate and never asks for approval.'));
@@ -303,7 +303,7 @@ test('S4: the restored default, the stopping policy, the checker and the restora
   assert.ok(x.includes('`LIMIT` is a reserved id: a counterpart finding named `LIMIT` is refused (`debate_response_invalid`), so one owner row never settles both a finding and the incomplete review.'));
   assert.ok(x.includes('Host-trust residual (F-105-1): the host chooses which attempts it records, so a dropped failed attempt, or a failed attempt recorded before a completed one, is not detected'));
   assert.ok(x.includes('`incomplete_review` is derived from the retained results'));
-  assert.ok(x.includes('A dispatch failure that left no `result.json` at all has no valid outcome except `SKIPPED` with the owner exception'));
+  assert.ok(x.includes('A dispatch failure without a result supplies no challenge. Use the next eligible route.'));
   assert.ok(x.includes('Restoration: the default scope (every plan owed a debate) and the read-only relay carrier inside native Plan Mode restore the debate as introduced in b2e015b.'));
   assert.ok(x.includes('Evolution (owner-requested, 2026-11-22): evidence-driven stopping instead of the old call/minute cap, the checkpoint, the plan-resident attestation and digest cycle, the `debate-check` checker and the separate carrier field.'));
   assert.ok(x.includes('`node scripts/brief.mjs debate-check --plan <frozen plan> --bundle <bundle root> --repo <repo>`'));

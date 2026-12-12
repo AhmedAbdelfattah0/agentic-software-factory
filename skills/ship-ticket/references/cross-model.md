@@ -332,7 +332,7 @@ human-readable ledger, never authoritative) and the ONE visible line
 `debate-dispositions-v1: <canonical JSON>` at column 1, printed by
 `node scripts/brief.mjs debate-serialize --dispositions <json>`. That line is the
 owner-approved machine content: `{v: 1, debate_id, outcome, carrier_degraded,
-degradation_ack, exception: null | {kind: SKIPPED | WAIVED, reason, scope, ack},
+degradation_ack, exception: null | {kind: WAIVED, reason, scope, ack},
 dispositions: [{id, kind: accept_risk | decided | waived, resolution,
 design_change}]}`. It is digest-bound (outside the RUN-STATE body), exactly one
 occurrence of its token is allowed in the narrative, and Markdown context (fences,
@@ -412,9 +412,7 @@ heuristic separates diagnostic evidence from metadata and benign warnings in an
 unstructured provider payload). Host-trust residual, the same property as
 `SECURITY_POLICY_CUTOFF` in engine-dag.mjs: a new plan without `debate_policy`
 whose START `approved_at` is backdated before `DEBATE_POLICY_CUTOFF` passes as
-legacy, because the host writes `approved_at`; no new mechanism closes that. Engine
-`init` does not enforce debate qualification yet (a recorded follow-up);
-`start-check` is the workflow gate.
+legacy, because the host writes `approved_at`; no new mechanism closes that. For policy 2, `start-check` and Engine `init` use the same retained evidence. Engine `init` also checks the DAG for sensitivity even if the narrative says low risk.
 
 Remain in native Plan Mode throughout. Per-round measurements live in the
 attestation, never in logger writes during Plan Mode
