@@ -53,6 +53,11 @@ test('PR scope distinguishes portable, native, authorization, release and unknow
   writeFileSync(file('engine-adopt.mjs'), 'identity');
   commit();
   assert.equal(scope(), 'full=true\nnative=["recovery"]');
+  for (const name of ['test-kinds.mjs', 'test-kinds-mutation.test.mjs', 'supervisor-adopt.test.mjs']) {
+    writeFileSync(file(name), 'fixture');
+    commit();
+    assert.equal(scope(), 'full=true\nnative=[]', name);
+  }
   writeFileSync(file('wave.mjs'), 'approval');
   commit();
   assert.equal(scope(), 'full=true\nnative=["io"]');
