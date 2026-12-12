@@ -103,6 +103,9 @@ jobs:
         with:
           node-version: '22'
       - run: npm run verify:platform:${{ matrix.suite }}
+        env:
+          PARTITION_PR_TESTS: ${{ matrix.os == 'ubuntu-latest' }}
+          VERIFY_BASE: ${{ github.event.pull_request.base.sha }}
 
   # Keep the seeded corpus, controls and guard mutations together.
   mutation:

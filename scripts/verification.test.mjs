@@ -9,6 +9,7 @@ import { tmpDir } from '../skills/ship-ticket/scripts/lib/test-tmp.test-helper.m
 test('PR scope distinguishes portable, native, authorization, release and unknown ranges', { skip: process.platform === 'win32' }, t => {
   const cwd = tmpDir('ci-scope-', t);
   const env = strictGitEnv({ HOME: cwd, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' });
+  delete env.NODE_TEST_CONTEXT; // exercise the CLI as a top-level test run
   const git = (...args) => execFileSync('git', ['-c', 'user.name=CI', '-c', 'user.email=ci@example.org', '-c', 'commit.gpgsign=false', ...args], { cwd, env });
   const commit = () => { git('add', '-A'); git('commit', '-qm', 'fixture'); };
   const scope = (base = 'HEAD^', event = 'pull_request') => execFileSync('bash', [join(import.meta.dirname, 'verify-scope.sh')], {
@@ -28,6 +29,25 @@ test('PR scope distinguishes portable, native, authorization, release and unknow
   writeFileSync(file('تجربة.test.mjs'), 'test');
   commit();
   assert.equal(scope(), 'full=false\nchanged=true\nnative=[]');
+  const stub = title => `import test from 'node:test'; test('${title}', () => {});\n`;
+  writeFileSync(file('engine-dag.test.mjs'), stub('dag regression'));
+  writeFileSync(file('workspace.test.mjs'), stub('a task whose dependency is merged') + "test('native workspace check', () => {});");
+  writeFileSync(file('fixture.test.mjs'), stub('a task whose dependency is merged elsewhere'));
+  commit();
+  writeFileSync(file('engine-dag.mjs'), 'source edit without a test edit');
+  commit();
+  assert.equal(scope(), 'full=false\nchanged=true\nnative=[]');
+  const run = (...args) => execFileSync(process.execPath, [join(import.meta.dirname, 'verify-focused.mjs'), ...args], {
+    cwd, encoding: 'utf8', env: { ...env, VERIFY_BASE: 'HEAD^', PARTITION_PR_TESTS: 'true' },
+  });
+  assert.match(run('--changed'), /dag regression/);
+  const extra = run('--native', 'skills/ship-ticket/scripts/{workspace,engine-dag,fixture}.test.mjs');
+  assert.match(extra, /native workspace check/);
+  assert.match(extra, /merged elsewhere/);
+  assert.doesNotMatch(extra, /dag regression|dependency is merged(?! elsewhere)/);
+  writeFileSync(file('supervisor.mjs'), 'supervisor');
+  commit();
+  assert.equal(scope(), 'full=true\nnative=["io","process","recovery"]');
   writeFileSync(file('merge-ops.mjs'), 'c');
   commit();
   assert.equal(scope(), 'full=true\nnative=["recovery"]');

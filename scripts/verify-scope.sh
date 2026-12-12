@@ -18,13 +18,13 @@ if grep -Eq '^(\.gitattributes|\.nvmrc|\.node-version|package-lock.json)$' <<<"$
 # Keep the full set on main and before integrating changes to trust boundaries.
 s=skills/ship-ticket/scripts
 runtime=$(git diff --no-renames --name-only --relative="$s" "$range" -- "$s" ':!*.test.mjs' ':!*.test-helper.mjs' ':!*-fixture.mjs')
-if [[ ${GITHUB_EVENT_NAME:-} == push ]] || grep -Eq '^(skills/vapt/|scripts/verify-(scope|mutation|exhaustive)|skills/ship-ticket/scripts/(engine-.*mutation|engine-mutation)\.test\.mjs)' <<<"$files" ||
-   grep -Eq '^(engine-(authority|gates|security-.*|identity|io|prove|base-read|units|unit-review)|run-engine|github-identity|merge-ops|run-state|security-plan|gate|ship-ready-check|supervisor-journal|publish-ops|lib/(git-exec|git-env|durable-io))\.mjs$' <<<"$runtime"; then
+if [[ ${GITHUB_EVENT_NAME:-} == push ]] || grep -Eq '^(skills/vapt/|scripts/verify-(scope|focused|mutation|exhaustive)|skills/ship-ticket/scripts/(engine-.*mutation|engine-mutation)\.test\.mjs)' <<<"$files" ||
+   grep -Eq '^(engine-(authority|gates|security-.*|identity|io|prove|base-read|units|unit-review)|run-engine|github-identity|merge-ops|supervisor|brief|candidate-id|ci-classify|ci-recovery|measure/.*|run-state|security-plan|gate|ship-ready-check|supervisor-journal|publish-ops|lib/(git-exec|git-env|durable-io))\.mjs$' <<<"$runtime"; then
   echo 'full=true'
 else
   echo 'full=false'
-  tests=$(git diff --no-renames --diff-filter=AMT --name-only "$range" -- 'skills/**/*.test.mjs' ':(glob)scripts/*.test.mjs')
-  if [[ -n $tests ]]; then echo 'changed=true'; fi
+  # Ask the same selector that will run the tests, including source companions.
+  node "$(dirname "$0")/verify-focused.mjs" --list-changed
 fi
 
 native=()
