@@ -1016,3 +1016,22 @@ test('ASTF-134 (F9) a reassess refusal answered by a recorded deviation or decla
   assert.notEqual(at(false), null, 'an unclassed run keeps its latch (it can record neither)');
   assert.equal(at(true), null);
 });
+
+test('ASTF-208 accepted RED rerun requires another drive, refused or unrelated judgments remain blocked', () => {
+  const input = crafted(i => {
+    i.S.events.push({ type: 'RED_RERUN', node: 'a', ok: true, attempt_id: 'fresh' });
+    i.S.gates.red.a = { attempt_id: 'fresh' };
+    i.last.value.outcome = 'judgment';
+    i.last.value.judgments = [{ code: 'red_invalidated', node: 'a' }];
+  });
+  const next = () => nextStep(acceptedView(input));
+  assert.equal(next().facts?.settle_with?.cmd, 'drive', JSON.stringify(next()));
+  input.S.events[0].ok = false;
+  assert.equal(next().code, 'drive_judgment');
+  input.S.events[0].ok = true;
+  input.S.gates.red.a.attempt_id = 'different';
+  assert.equal(next().code, 'drive_judgment');
+  input.S.gates.red.a.attempt_id = 'fresh';
+  input.last.value.judgments.push({ code: 'ownership_violation', node: 'a' });
+  assert.equal(next().code, 'drive_judgment');
+});
