@@ -1466,3 +1466,22 @@ test('ASTF-208 classification receives only a later host diagnosis without chang
   assert.match(req.brief_text, /genuine behavioral probes/);
   assert.deepEqual(S.security, { pending, declarations: [] });
 });
+
+test('ASTF-208 failed security check authoring resumes after handover without crediting host-only execution', async () => {
+  const { securityRequest } = await import('./engine-security-decl.mjs');
+  const S = { authority_model: 2, config: { securityPolicy: 2, testCommands: { test: { format: 'tap' } } }, nodes: { spec: {} },
+    security: { pending: { kind: 'checks', categories: ['sca', 'sast'], seq: 3 } }, repairs: [], deviations: [], events: [] };
+  const req = securityRequest(S);
+  S.deviations.push({ id: req.id, node: 'spec', work: 'prior', seq: 4 });
+  S.repairs.push({ id: 'prior', state: 'failed', unsuccessful: true, reason: 'Docker denied' });
+  S.events.push({ type: 'DISPATCH', seq: 5, node: 'prior' });
+  assert.equal(securityRequest(S), null);
+  S.events.push({ type: 'RUNTIME_HANDOVER', seq: 6, reason: 'host available' });
+  const next = securityRequest(S);
+  assert.deepEqual(next.replaces, ['prior']);
+  assert.match(next.brief_text, /Docker denied.*host available/);
+  assert.notEqual(next.id, req.id);
+  assert.deepEqual(S.security.pending.categories, ['sca', 'sast']);
+  S.repairs[0].deviation_request = { paths: ['outside'] };
+  assert.equal(securityRequest(S), null);
+});

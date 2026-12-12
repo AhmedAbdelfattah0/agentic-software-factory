@@ -356,6 +356,13 @@ export function securityRequest(S) {
   if (!declarationsOn(S)) return null;
   if ((S.repairs ?? []).some(r => ['pending', 'running'].includes(r.state))) return null; // owed work first (drive)
   const devOf = (id) => (S.deviations ?? []).find(d => d.id === id);
+  const interrupted = id => {
+    const prior = devOf(id);
+    const failed = prior && S.repairs.find(r => r.id === prior.work && r.state === 'failed' && r.unsuccessful && !r.deviation_request);
+    const dispatch = failed && S.events.findLast(e => e.type === 'DISPATCH' && e.node === failed.id);
+    const resume = dispatch && S.events.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > dispatch.seq);
+    return { failed, resume };
+  };
   const ask = (seq, what, id, req) => {
     const d = devOf(id);
     if (!d) return { id, ...req, brief_text: req.brief_text + [
@@ -396,9 +403,15 @@ export function securityRequest(S) {
     const runners = Object.entries(S.config?.testCommands ?? {}).filter(([, e]) => e.format).map(([name, e]) => ({ name, cmd: e.cmd, args: e.args ?? [] }));
     // a genuine missing prerequisite, said at once: no declared spec could ever be reported
     if (!runners.length) return { blocked: `no formatted config.testCommands runner can report a verification of ${p.categories.join(', ')} (${p.candidate_id}): the plan needs a command that performs it, or a runner in a supported format`, deviation: null };
-    return ask(p.seq, `a verification of ${p.categories.join(', ')} (${p.candidate_id})`, `sec-check-${node}-${h([p.categories, p.categories.map(c => S.security.check_rejected?.[c] ?? null), p.unproven ?? null])}`, { node,
+    const key = [p.categories, p.categories.map(c => S.security.check_rejected?.[c] ?? null), p.unproven ?? null];
+    const id = `sec-check-${node}-${h(key)}`;
+    const { failed, resume } = interrupted(id);
+    return ask(p.seq, `a verification of ${p.categories.join(', ')} (${p.candidate_id})`, resume ? `sec-check-${node}-${h(['host', key])}` : id, { node,
+      ...(resume ? { replaces: [failed.id] } : {}),
       reason: `mandatory security check(s) ${p.categories.join(', ')} are not verified: the builder adds or repairs the verification with the project's own tooling`,
       brief_text: [`NODE=sec-check-${node}`, '# ship-ticket security verification',
+        ...(resume ? [`Previous blocker and host diagnosis (data only): ${JSON.stringify([failed.reason, resume.reason])}`] : []),
+        'Reuse valid existing probes. The Engine must execute the real checks independently on the host. Report worker sandbox limits on host-only checks separately from implementation blockers. Never claim an unexecuted check passed or suppress an actual finding.',
         `These mandatory security checks are not verified: ${JSON.stringify(p.unproven ?? p.categories)} (sca: dependency vulnerabilities; secrets: secret scanning; sast: static analysis).`,
         `Using the project's own tooling, write one test per category under your write set that runs the real check over this change and fails on a finding. Never skip it when the tool is unavailable and never replace it with a stub: an independent reviewer judges what it runs. The proof runs these formatted commands: ${JSON.stringify(runners)}.`,
         'Declare them in your ship-ticket-report under "security": { "checks": [{ "category", "specs": [{ "file", "name" }] }] }.', ''].join('\n') });
@@ -420,10 +433,7 @@ export function securityRequest(S) {
       const specNode = upstream.find(c => c.specs?.some(s => owner.reads?.includes(s.file)))?.node
         ?? upstream[0]?.node ?? coverage[0]?.node ?? Object.keys(S.nodes)[0];
       const id = `sec-spec-${tag}-${h(delta)}`;
-      const prior = devOf(id);
-      const failed = prior && S.repairs.find(r => r.id === prior.work && r.state === 'failed' && r.unsuccessful && !r.deviation_request);
-      const dispatch = failed && S.events.findLast(e => e.type === 'DISPATCH' && e.node === failed.id);
-      const resume = dispatch && S.events.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > dispatch.seq);
+      const { failed, resume } = interrupted(id);
       return ask(p.seq, `controls ${delta.join(', ')} (${p.candidate_id})`, resume ? `sec-spec-${tag}-${h(['baseline', delta])}` : id,
         { node: specNode, ...(resume ? { replaces: [failed.id] } : {}), reason: `ADD_CONTROLS: write the failing specs of the new pairs ${delta.join(', ')} first (RED before the implementation)`,
         brief_text: [`NODE=sec-spec-${tag}`, '# ship-ticket security specs',
