@@ -601,3 +601,15 @@ test('ASTF-133 (a): a legacy waiver line, trusted or untrusted, derives nothing:
   for (const o of [{ trusted: [WAIVE()] }, { untrusted: [WAIVE()] }]) assert.deepEqual(A.securityEvents(authS(o)), none, J(o));
   assert.deepEqual(Object.keys(A).filter(k => /waiver/i.test(k)), [], 'no waiver reader is exported');
 });
+
+test('ASTF-208 single-file Node TAP attribution survives an isolated database container selector', () => {
+  const args = ['DB_CONTAINER=db_slot_2', 'node', '--test', '--test-reporter=tap', XSPEC.file];
+  const status = (cmd, argv) => G.specResults([XSPEC], [{ cmd, args: argv, format: 'tap', stdout: 'TAP version 13\nok 1 - X-1\n1..1\n' }])[0].status;
+  assert.equal(status('env', args), 'pass');
+  assert.equal(status('wrapper', args), 'missing');
+  for (const other of [
+    [...args, 'other.test.mjs'], [...args.slice(0, 3), '--import=./other.mjs', ...args.slice(3)],
+    ['NODE_OPTIONS=--require=./other.cjs', ...args.slice(1)], ['PATH=other', ...args.slice(1)],
+    [args[0], 'sh', ...args.slice(2)], [args[0], 'node', '--test', 'other.test.mjs'],
+  ]) assert.equal(status('env', other), 'missing', JSON.stringify(other));
+});
