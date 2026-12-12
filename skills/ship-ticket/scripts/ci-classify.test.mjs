@@ -939,7 +939,7 @@ const MUTANTS = [
 // binding_app_mismatch holds, and is kept as defence in depth; the structuredClone try/catch is subsumed by the outer catch (same reason code);
 // the second shape validation of the clone is subsumed by the first (lib/shape refuses accessors, structuredClone refuses a Proxy), kept against exotic inputs.
 const CHILD_ENV = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT')), CLASSIFY_MUTANT_RUN: '1' };
-const runMutant = (src) => runTreeMutant({ root: HERE, testRel: 'ci-classify.test.mjs', env: CHILD_ENV, timeout: 120000, overrides: { 'ci-classify.mjs': src } });
+const runMutant = (src, args = []) => runTreeMutant({ args, root: HERE, testRel: 'ci-classify.test.mjs', env: CHILD_ENV, timeout: 120000, overrides: { 'ci-classify.mjs': src } });
 test('mutation harness self-test: a broken module is INVALID, an identical copy SURVIVES, a real mutant is KILLED', { skip: IN_CHILD }, () => {
   assert.equal(classifyMutant(runMutant(`${SRC}\nexport const = ;`)).verdict, 'invalid');
   assert.equal(classifyMutant(runMutant(SRC)).verdict, 'survived');
@@ -949,7 +949,11 @@ mutationTest('mutation: every mutant of ci-classify.mjs is killed by a real asse
   const bad = [];
   for (const [name, from, to] of MUTANTS) {
     assert.equal(SRC.split(from).length - 1, 1, `mutant "${name}": anchor must occur exactly once`);
-    const c = classifyMutant(runMutant(SRC.replace(from, to)));
+    // The full clean control and corpus remain. Try deterministic rows before
+    // starting CLI children or generating the corpus again for each edit.
+    const source = SRC.replace(from, to);
+    let c = classifyMutant(runMutant(source, ['--test-skip-pattern=^CLI|^property:|^NEG duplicate keys']));
+    if (c.verdict === 'survived') c = classifyMutant(runMutant(source));
     console.log(`# mutant ${c.verdict}: ${name} <- ${c.failing.slice(0, 2).map((n) => n.slice(0, 60)).join(' | ')}`);
     if (c.verdict !== 'killed') bad.push(`${name}: ${c.verdict} ${c.why ?? ''}`);
   }

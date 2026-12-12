@@ -12,13 +12,17 @@ Use a disposable checkout on Node 22 or newer with Git. The supervised replay us
 | `npm run verify:core` | START, authority, state, DAG, candidate identity, security, durable writes, CI recovery and verification wiring | Ordinary PR or included in full discovery |
 | `npm run verify:replay` | Mixed engineering batch through SHIP_READY with authorization refusal and provider fallback | Linux after validation |
 | `npm run verify:replay:failures` | Planning, recovery, review, project proof, contention and delivery cases | Ordinary PR or included in full discovery. Inspect named results when cases change. |
-| `npm run verify:changed` | Added or edited test files, including any new regression outside the selections | Ordinary PR. The replay directory runs separately. In CI, core and failure checks leave edited files to the changed job. Standalone focused commands always run their full selection. |
+| `npm run verify:changed` | Added or edited test files, including any new regression outside the selections | Ordinary PR. The replay directory runs separately. In CI, failure replay runs matching cases in every edited file and the changed job runs the remaining cases. The core selection leaves edited files to that pair. Standalone focused commands always run their full selection. |
 | `npm run verify` | Full regression discovery, replay, exhaustive and mutation | Main, manual dispatch and elevated changes. The full suite replaces the focused subsets. |
 | `npm run verify:platform` | Native install, io, process and recovery groups | Only affected groups. Use suffixes such as `npm run verify:platform:io`. |
 
 ### Selecting evidence
 
 Use `VERIFY_BASE=<base SHA> npm run -s verify:scope` on a committed candidate. Run the commands above for the returned scope. Git compares the whole branch against the merge base including both sides of renames. The [filters](../scripts/verify-scope.sh) keep authorization, publication, identity, proof and trusted state changes on the full path. A missing comparison base selects everything. The ordinary path uses focused assertions and the real lifecycle instead of repeating the state search or seeded and mutation campaigns. Its five-minute objective is a measurement, never a timeout or permission to ignore failures.
+
+The normal path needs two Linux runners in sequence, with one additional concurrent runner if tests changed. The workflow cancels superseded runs on the same PR. No cache is shared across runners or revisions.
+
+Broad compatibility combines install, io and process in one host job per OS and runs recovery alongside it. The aggregate-count oracle and injected exception sweeps run on Linux. Native path aliases, link identity, real process kills, journal recovery and macOS pressure cases stay on the affected hosts. Shared platform command or runner definition changes trigger the broad matrix.
 
 The native groups exercise installation and update, filesystem and Git identity, child processes and shells, and recovery respectively. A CLI installer change selects install. A launcher change selects process and recovery. Shared runtime changes can select all runtime groups. Linux joins the native groups on ordinary PRs and already covers them during full discovery. Portable classification and DAG rules alone need no extra OS. Windows skips POSIX process groups and cannot establish Unix quiescence.
 
@@ -27,6 +31,8 @@ Retain passing results for unchanged implementation, dependencies, platform and 
 ### Consolidation and cleanup
 
 The public replay stops at SHIP_READY with publication disabled. The original checkout must remain intact. Test teardown removes the sandbox and proves nothing about Factory cleanup. The [delivery cleanup regression](../skills/ship-ticket/scripts/workspace-cleanup.test.mjs) invokes Factory cleanup twice before teardown, observes removal of the linked worktree and local branch, checks the remote head survives and the archive callback runs once. The second call must be a no-op. Both assertions now share one real Git setup. Retain dirty-work, unpushed-work, archive failure and interruption cases. The separate routing regression checks same-drive fallback and builder attribution, which the batch alone cannot establish.
+
+On broad Linux runs the complete publication and supervisor kill sweeps check the exact representative operations too, including both active review hits. Only those two shorter repetitions are omitted there. They remain available locally and in the relevant native group. Record and security mutants start the files carrying their guard tag. A record witness must still fail with the expected tag. CI classifier mutants face the full corpus if the focused assertions survive. Controls still run unmodified.
 
 The effectiveness prefix excludes incidental mentions of mutants in ordinary tests. The same seeded runs, tagged mutants and exhaustive searches remain required at their existing scope. Each engine mutation must violate its own property on a directed trace with a passing control. This replaces repeating the entire exploration per guard. Event mutants run relevant assertions first, retry survivors against the full file and reject invalid runs. The complete event control and ordinary corpus remain. No release depends on a mutation percentage.
 

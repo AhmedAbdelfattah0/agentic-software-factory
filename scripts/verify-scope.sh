@@ -4,26 +4,27 @@ set -e
 base=${VERIFY_BASE:-origin/main}
 all() {
   echo 'full=true'
-  echo 'native=["install","io","process","recovery"]'
+  echo 'native=["host","recovery"]'
   exit 0
 }
 if [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]] || ! git merge-base "$base" HEAD >/dev/null 2>&1; then all; fi
 # --no-renames includes both sides. Git errors fail the job.
 range="$base...HEAD"
 files=$(git diff --no-renames --name-only "$range")
-env_change=$(git diff --name-only -G '"(engines|node|dependencies|devDependencies)"' "$range" -- package.json)
+env_change=$(git diff --name-only -G '"(engines|node|dependencies|devDependencies|verify:platform[^"]*)"|node-version:|uses: actions/(checkout|setup-node)|runs-on:|^ +os:' "$range" -- package.json .github/workflows/validate.yml)
 if grep -Eq '^(\.gitattributes|\.nvmrc|\.node-version|package-lock.json)$' <<<"$files" ||
    [[ -n $env_change ]]; then all; fi
 
 # Keep the full set on main and before integrating changes to trust boundaries.
 s=skills/ship-ticket/scripts
 runtime=$(git diff --no-renames --name-only --relative="$s" "$range" -- "$s" ':!*.test.mjs' ':!*.test-helper.mjs' ':!*-fixture.mjs')
-if [[ ${GITHUB_EVENT_NAME:-} == push ]] || grep -Eq '^skills/vapt/' <<<"$files" ||
+if [[ ${GITHUB_EVENT_NAME:-} == push ]] || grep -Eq '^(skills/vapt/|scripts/verify-(scope|mutation|exhaustive)|skills/ship-ticket/scripts/(engine-.*mutation|engine-mutation)\.test\.mjs)' <<<"$files" ||
    grep -Eq '^(engine-(authority|gates|security-.*|identity|io|prove|base-read|units|unit-review)|run-engine|github-identity|merge-ops|run-state|security-plan|gate|ship-ready-check|supervisor-journal|publish-ops|lib/(git-exec|git-env|durable-io))\.mjs$' <<<"$runtime"; then
   echo 'full=true'
 else
   echo 'full=false'
-  if grep -Eq '^(skills/.+|scripts/[^/]+)\.test\.mjs$' <<<"$files"; then echo 'changed=true'; fi
+  tests=$(git diff --no-renames --diff-filter=AMT --name-only "$range" -- 'skills/**/*.test.mjs' ':(glob)scripts/*.test.mjs')
+  if [[ -n $tests ]]; then echo 'changed=true'; fi
 fi
 
 native=()

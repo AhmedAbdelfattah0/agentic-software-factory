@@ -23,8 +23,11 @@ test('PR scope distinguishes portable, native, authorization, release and unknow
   commit();
   assert.equal(scope(), 'full=false\nnative=[]');
   assert.equal(scope('HEAD^', 'push'), 'full=true\nnative=[]');
-  assert.equal(scope('HEAD^', 'workflow_dispatch'), 'full=true\nnative=["install","io","process","recovery"]');
+  assert.equal(scope('HEAD^', 'workflow_dispatch'), 'full=true\nnative=["host","recovery"]');
   assert.equal(scope('HEAD~99'), scope('HEAD^', 'workflow_dispatch'));
+  writeFileSync(file('تجربة.test.mjs'), 'test');
+  commit();
+  assert.equal(scope(), 'full=false\nchanged=true\nnative=[]');
   writeFileSync(file('merge-ops.mjs'), 'c');
   commit();
   assert.equal(scope(), 'full=true\nnative=["recovery"]');

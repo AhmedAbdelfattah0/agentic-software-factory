@@ -80,6 +80,9 @@ jobs:
         with:
           node-version: '22'
       - run: npm run verify:behaviour:shard${{ matrix.shard }}
+        env:
+          # Both complete sweeps include the representative operation assertions.
+          CI_FULL_SWEEPS: '1'
 
   # Exercise native boundaries separately from the complete Linux run.
   platform:
