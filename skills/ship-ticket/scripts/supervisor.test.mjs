@@ -3032,7 +3032,8 @@ test('ASTF-208: under a route override the planning challenger follows its order
   const w = raisedWave(t);
   mkdirSync(join(w.o.stateDir, 'W-R'), { recursive: true });
   writeFileSync(join(w.o.stateDir, 'W-R', 'journal.json'), JSON.stringify({ ...readJournal(journalPaths(w.o.stateDir, 'W-R'), 'W-R'),
-    review_override: { routes: ['claude-strong-y', 'claude-strong-x'].map((model) => ({ role: 'plan_challenger', provider: 'claude', model })) } }));
+    review_override: { manifest_digest: w.deps.readManifest().digest, // as `handover --review-routes` records it: an unbound override belongs to one manifest
+      routes: ['claude-strong-y', 'claude-strong-x'].map((model) => ({ role: 'plan_challenger', provider: 'claude', model })) } }));
   w.down('claude-strong-y');
   assert.equal(w.fx.cli('drive').status, 0);
   assert.equal(w.fx.gate('reassess', {}).status, 0);
