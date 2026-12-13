@@ -1408,3 +1408,79 @@ test('ASTF-208 repair invalid RED inputs without permission to write the shared 
   d.actor = 'owner';
   assert.equal(redCorrectionWrites(S, r), null);
 });
+
+// A completed correction changed its pinned spec and an ordinary harness module the pending implementation also writes.
+async function movedComparisonFixture(t, extra = []) {
+  const { snapshot, sha } = await import('./engine-io.mjs');
+  const { mkdtempSync } = await import('node:fs');
+  const dir = mkdtempSync(join((await import('node:os')).tmpdir(), 'red-rebind-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  (await import('node:child_process')).execFileSync('git', ['init', '-q'], { cwd: dir });
+  const pre = snapshot(dir);
+  for (const path of ['api.test', 'harness', ...extra]) writeFileSync(join(dir, path), path);
+  const journal = mkdtempSync(join((await import('node:os')).tmpdir(), 'red-journal-'));
+  t.after(() => rmSync(journal, { recursive: true, force: true }));
+  const files = { input: join(journal, 'input'), out: join(journal, 'out') };
+  const brief = join(journal, 'brief');
+  const input = { node: 'api', addendum: 'add', command: 'test' };
+  const key = { gate: 'red', code: 'non_assertion_failure', candidate_id: 'after' };
+  writeFileSync(brief, 'diagnose');
+  writeFileSync(files.input, JSON.stringify(input));
+  writeFileSync(files.out, JSON.stringify({ ...key, ok: false, reasons: ['pair: runtime failure'] }));
+  const work = { id: 'implementation', kind: 'deviation', state: 'pending', old_candidate: 'before', writes: ['harness'] };
+  const fix = { id: `sec-red-12-${sha('before').slice(-12)}`, seq: 14, node: 'api', actor: 'factory', work: 'spec-fix', candidate_id: 'before', bound: { candidate: 'after' } };
+  const S = { run_id: 'run', authority_model: 2, plan_digest: 'sha256:' + 'a'.repeat(64), seq: 20, judgments: [], events: [], gates: {},
+    nodes: { api: { id: 'api', state: 'done', writes: ['api.test'], deps: [] } },
+    deviations: [{ id: 'add', seq: 12, node: 'api', work: work.id, controls: [{ node: 'api', specs: [{ name: 'pair', file: 'api.test' }] }] }, fix],
+    repairs: [work, { id: 'spec-fix', kind: 'deviation', state: 'done', writes: ['api.test', 'harness'] }],
+    attempts: [{ node: 'spec-fix', allowed: ['api.test', 'harness'], quiesced: true, pre_snapshot: pre, pre_snapshot_digest: sha(JSON.stringify(pre)) }] };
+  return { dir, files, brief, input, key, work, fix, S };
+}
+
+test('ASTF-208 a failed RED comparison after a completed harness correction dispatches its diagnosis on the verified candidate', async t => {
+  const { refusedControlSpecs } = await import('./supervisor.mjs');
+  const { rebindControlRepair, retainedControlInputs } = await import('./engine-attempts.mjs');
+  const { recordDeviation } = await import('./engine-deviation.mjs');
+  const { snapshot, sha } = await import('./engine-io.mjs');
+  const { dir, files, brief, input, key, work, fix, S } = await movedComparisonFixture(t);
+  rebindControlRepair(S, fix, ['api.test', 'harness']);
+  assert.equal(work.old_candidate, 'before', 'the completed correction leaves the earlier stamp: the harness is no pinned spec');
+
+  assert.equal(refusedControlSpecs(S, { ...key, candidate_id: 'elsewhere' }, { files }, dir), null);
+  const task = refusedControlSpecs(S, key, { files }, dir);
+  assert.deepEqual(task?.input, input, 'the failed comparison is eligible for diagnosis');
+  assert.equal(task.correction, undefined);
+  assert.equal(work.old_candidate, 'before', 'the predicate writes nothing');
+
+  const before = structuredClone({ gates: S.gates, judgments: S.judgments, deviations: S.deviations });
+  S.freeze = { candidate: 'before' };
+  const out = recordDeviation({ S, ctx: { repoRoot: dir } },
+    { id: task.id, objective: S.plan_digest, authorized_by: 'factory:supervisor', node: 'api', brief, reason: 'diagnose' }, { binding: [], candidate: 'after' });
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.equal(work.old_candidate, 'after');
+  assert.equal(work.state, 'pending');
+  const next = S.repairs.at(-1), second = S.deviations.at(-1);
+  assert.equal(next.old_candidate, 'after');
+  assert.deepEqual([S.gates, S.judgments, S.deviations.slice(0, 2)], [before.gates, before.judgments, before.deviations]);
+
+  // the diagnosis completes on the pinned spec: the pending implementation still follows the verified chain
+  const pre = snapshot(dir);
+  S.attempts.push({ node: next.id, allowed: ['api.test'], quiesced: true, pre_snapshot: pre, pre_snapshot_digest: sha(JSON.stringify(pre)) });
+  writeFileSync(join(dir, 'api.test'), 'corrected spec');
+  next.state = 'done';
+  second.bound = { candidate: 'final' };
+  rebindControlRepair(S, second, ['api.test']);
+  assert.equal(work.old_candidate === 'final' || retainedControlInputs(S, work, 'final', dir), true);
+});
+
+test('ASTF-208 a diagnosis never adopts unverified edits into the pending implementation', async t => {
+  const { refusedControlSpecs } = await import('./supervisor.mjs');
+  const { recordDeviation } = await import('./engine-deviation.mjs');
+  const { dir, files, brief, key, work, S } = await movedComparisonFixture(t, ['foreign']);
+  assert.equal(refusedControlSpecs(S, key, { files }, dir), null);
+  S.freeze = { candidate: 'before' };
+  const out = recordDeviation({ S, ctx: { repoRoot: dir } },
+    { id: 'sec-red-12-other', objective: S.plan_digest, authorized_by: 'factory:supervisor', node: 'api', brief, reason: 'diagnose' }, { binding: [], candidate: 'after' });
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.equal(work.old_candidate, 'before');
+});

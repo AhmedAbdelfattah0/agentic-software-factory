@@ -145,7 +145,7 @@ import { engineCommand, heavyCommand } from './engine-host-claim.mjs'; // ASTF-1
 import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS, approvedPlan, planObjective } from './publish-ops.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
-import { opResult, boundedDiagnosis, fenced, redCorrectionWrites } from './engine-attempts.mjs';
+import { opResult, boundedDiagnosis, fenced, redCorrectionWrites, retainedControlInputs } from './engine-attempts.mjs';
 import { failureSignature, proofCommandDigest, resolveExecutable } from './engine-prove.mjs'; // ASTF-210: the proof correction's own normalisation of a failure
 import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mjs'; // ASTF-171
 import { observeWait, causeOf, digest } from './wait-report.mjs'; // ASTF-198
@@ -2991,7 +2991,7 @@ export function refusedRedAfterHandover(S, n) {
 
 // A passing baseline probe cannot establish a new control. Keep the pinned
 // names and original implementation obligation, and send only the spec back.
-export function refusedControlSpecs(S, key, op) {
+export function refusedControlSpecs(S, key, op, root) {
   if (key?.gate !== 'red' || !['spec_not_failing', 'non_assertion_failure'].includes(key.code) || !key.candidate_id || !op?.files?.input) return null;
   const input = readJsonFile(op.files.input), out = readJsonFile(op.files.out);
   if (!input?.addendum || out?.ok !== false || out.code !== key.code || out.candidate_id !== key.candidate_id) return null;
@@ -3013,7 +3013,9 @@ export function refusedControlSpecs(S, key, op) {
   const changed = implementation.state === 'done' && d.node === input.node && key.code === 'spec_not_failing'
     && out.reasons.every(x => prior?.some(p => x === p.name + ': pass' && implementation.writes.includes(p.path)));
   if (!changed && implementation.state !== 'pending') return null;
-  if (!correction && (changed ? d.bound?.candidate : implementation.old_candidate) !== key.candidate_id) return null;
+  // A completed correction of a shared harness leaves the earlier stamp: its whole delta is verified, as at dispatch.
+  if (!correction && (changed ? d.bound?.candidate : implementation.old_candidate) !== key.candidate_id
+      && (changed || !root || !retainedControlInputs(S, implementation, key.candidate_id, root))) return null;
   return { id, input, reasons: out.reasons, correction, changed };
 }
 
@@ -3316,7 +3318,7 @@ async function stepTicket(J, ctx, t) {
       if (step === 'gate red') return engineRun('gate red', sep.input);
       return { parked: n.code, reason: n.reason };
     }
-    const task = refusedControlSpecs(S, refusal, op);
+    const task = refusedControlSpecs(S, refusal, op, t.worktree);
     if (task) {
       const { id, input, reasons, correction } = task;
       const work = correction && S.repairs.find(r => r.id === correction.work);

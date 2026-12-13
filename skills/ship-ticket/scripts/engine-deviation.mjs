@@ -33,6 +33,7 @@ import { actorClass, classedAuthority, securityEvents } from './engine-authority
 import { securityOn } from './engine-dag.mjs';
 import { LIVE, groupIdentity } from './engine-quiesce.mjs';
 import { restoreCheckFailed } from './engine-units.mjs';
+import { retainedControlInputs } from './engine-attempts.mjs';
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const FIELDS = ['id', 'objective', 'authorized_by', 'reason', 'node', 'paths', 'brief', 'replaces', 'rca', 'controls']; // ASTF-156: `rca` { cause, remedy, verification? }: the fresh original judges it (rca_verdict)
@@ -170,6 +171,12 @@ export function recordDeviation(E, input, { binding, candidate, fingerprints = n
   if (replacesNode && !['done', 'failed', 'stale', 'pending'].includes(n.state)) return no('deviation_invalid', [`node ${d.node} is ${n.state}`]);
 
   // ---- apply (one commit by the caller) ----
+  // A control diagnosis starts from a completed correction's candidate: the pending implementation follows it only when
+  // the whole delta verifies. Judged before this deviation joins the chain; later work could no longer show it.
+  for (const x of (actor === 'factory' && candidate ? S.deviations ?? [] : []).filter(x => x.controls?.length && d.id.startsWith(`sec-red-${x.seq}-`))) {
+    const r = S.repairs.find(r => r.id === x.work && r.state === 'pending');
+    if (r?.old_candidate && r.old_candidate !== candidate && retainedControlInputs(S, r, candidate, E.ctx.repoRoot)) r.old_candidate = candidate;
+  }
   const retained = [];
   const takeJudgments = (id) => {
     for (const j of S.judgments.filter(x => x.node === id)) retained.push({ judgment: j });
