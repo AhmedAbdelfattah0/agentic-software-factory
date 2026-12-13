@@ -230,7 +230,7 @@ export function routeCandidates(tier, config) {
 export const routeId = (c) => `${c.provider}:${c.model ?? 'provider-default'}`;
 
 /** A provider's own words for "not now": quota, rate or usage limit, overload, outage, a model it does not serve. Read only from a FAILED call. */
-export const unavailableSignal = (text) => /\b(429|503|529|quota|insufficient_quota|rate.?limit\w*|usage limit|overloaded|service unavailable|capacity|model_not_found|model[^.\n]{0,60}(not available|unavailable|not found|does not exist))\b/i.test(String(text ?? ''));
+export const unavailableSignal = (text) => /\b(429|503|529|quota|insufficient_quota|rate.?limit\w*|usage limit|hit your weekly limit|overloaded|service unavailable|capacity|model_not_found|model[^.\n]{0,60}(not available|unavailable|not found|does not exist))\b/i.test(String(text ?? ''));
 
 /**
  * The first candidate that is not cooling after a recorded failure. `failures(id)` -> { n, at } (derived by the caller from its own records, never a

@@ -1114,7 +1114,7 @@ function resultClass(res) {
   if (/_unavailable$/.test(String(res.status))) return 'provider';
   const text = `${res.error ?? ''} ${res.finalMessage ?? ''}`;
   if (/\b(401|unauthori[sz]ed|not logged in|log in|login|auth\w*)\b/i.test(text)) return 'auth';
-  if (/\b(429|quota|rate.?limit\w*|usage limit)\b/i.test(text)) return 'provider';
+  if (/\b(429|quota|rate.?limit\w*|usage limit|hit your weekly limit)\b/i.test(text)) return 'provider';
   if (/\b(EPERM|EACCES|permission denied|operation not permitted)\b/i.test(text)) return 'permission_denied';
   return 'relay';
 }

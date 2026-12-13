@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runStateAppendOnly, workerRunStateAppend, AUTHORITY_EVENTS, prepareDispatch, dispatch, childEnv, verifySubscription, verifyApproval, spawnSpec,
-  ownershipViolations, orchestratorPathsChanged, verifyReviewExecution, BILLING_ENV, prepareAgentTask } from './carrier.mjs';
+  ownershipViolations, orchestratorPathsChanged, verifyReviewExecution, BILLING_ENV, prepareAgentTask, unavailableSignal } from './carrier.mjs';
 import { claudeRoleArgs, codexRoleArgs } from './provider-env.mjs';
 import { extractUsage, summarizeUsage } from './usage.mjs';
 import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
@@ -180,6 +180,12 @@ test('subscription billing strips provider API credentials; API billing needs ex
   assert.deepEqual(Object.keys(mixed), ['Path'], 'case-insensitive stripping for Windows (CX-3)');
   for (const p of Object.keys(BILLING_ENV)) assert.ok(BILLING_ENV[p].length > 0);
   assert.throws(() => prepareDispatch(config(fx, { billing: 'api' })), /allowApiBilling/);
+});
+
+test('Claude weekly limit refusal is an unavailable route signal', () => {
+  assert.equal(unavailableSignal("You've hit your weekly limit · resets 10am (Africa/Cairo)"), true);
+  assert.equal(unavailableSignal('weekly limit validation failed'), false);
+  assert.equal(unavailableSignal('401 Unauthorized'), false);
 });
 
 test('subscription preflight discriminates real auth status output', () => {

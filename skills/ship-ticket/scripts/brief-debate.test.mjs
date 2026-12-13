@@ -1173,6 +1173,21 @@ test('[rr1-8] probe classifier is carrier-specific: a Claude relay uses sessionI
   assert.equal(B.classifyProbe({ ...obs, dispatch: { result: { ...obs.dispatch.result, readOnly: false } } }).fresh_result.result, 'fail');
 });
 
+test('Claude weekly limit is provider unavailability only for a failed, well-formed probe result', () => {
+  const obs = { carrier: 'claude', relay_present: true, cli_version: { status: 0 },
+    login: { status: 0, authMethod: 'claude.ai' }, nonce: 'n1' };
+  const refusal = "You've hit your weekly limit · resets 10am (Africa/Cairo)";
+  const failed = { status: 'failed', error: 'claude returned an error result (success)', finalMessage: refusal };
+  const probe = (result) => B.classifyProbe({ ...obs, dispatch: { result } });
+  assert.equal(probe(failed).dispatch.class, 'provider');
+  assert.equal(probe({ ...failed, error: '401 Unauthorized' }).dispatch.class, 'auth');
+  assert.equal(probe({ ...failed, exitCode: '1' }).dispatch.class, 'relay');
+  assert.equal(probe({ ...failed, finalMessage: 'weekly limit validation failed' }).dispatch.class, 'relay');
+  const completed = { status: 'completed', sessionId: 's-1', readOnly: true, finalMessage: refusal };
+  assert.equal(probe(completed).dispatch.result, 'pass');
+  assert.equal(probe(completed).fresh_result.class, 'relay');
+});
+
 const FAKE_CLAUDE = (method) => `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "2.0.0 (Claude Code)"; exit 0; fi\nif [ "$1" = "auth" ]; then echo '{"loggedIn":true,"authMethod":"${method}"}'; exit 0; fi\nexit 2\n`;
 test('[rr1-8] probe with a FAKE Claude relay (parser only): passes with subscription auth, auth class with an API key', { skip: POSIX_ONLY }, (t) => {
   for (const [method, want] of [['claude.ai', 'pass'], ['api_key', 'fail']]) {
