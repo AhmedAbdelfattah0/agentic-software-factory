@@ -1141,6 +1141,77 @@ test('ASTF-208 refused addendum RED routes only the pinned probes and retains th
   assert.deepEqual(refusedControlSpecs(S, key, { files }).input, input);
 });
 
+test('ASTF-208 a control tested by its own spec file is separated, re-declared and progresses to a fresh RED', async t => {
+  const { refusedSelfSubject, refusedControlSpecs } = await import('./supervisor.mjs');
+  const { securityEvents } = await import('./engine-authority.mjs');
+  const { declaredInputs, selfSubjectSurfaces } = await import('./engine-security-decl.mjs');
+  const { rebindControlRepair } = await import('./engine-attempts.mjs');
+  const { mkdtempSync } = await import('node:fs');
+  const dir = mkdtempSync(join((await import('node:os')).tmpdir(), 'red-self-subject-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const files = { input: join(dir, 'input'), out: join(dir, 'out') };
+  const probe = 'tests/runner.test.mjs', harness = 'tests/run.sh';
+  const key = { candidate_id: 'cand', code: 'red_overlay_implementation', gate: 'red' };
+  writeFileSync(files.input, JSON.stringify({ node: 'red', addendum: 'add', command: 'test' }));
+  const refuse = (path) => writeFileSync(files.out, JSON.stringify({ ...key, ok: false, reasons: [`${path} is overlaid (${path}) but a dependent of red writes it: the overlay may not carry candidate implementation`] }));
+  refuse(probe);
+  const surface = (id, path, principals = ['service', 'staff']) => ({ boundary_id: id, kind: 'external-input-operation', path, principals });
+  const control = (b, c) => ({ boundary: b, control: c, node: 'red', specs: [{ file: probe, name: `${b}:${c}` }] });
+  const S = { run_id: 'run', authority_model: 2, security_applicability: 1, security_checks: 1, policy_version: 2,
+    nodes: { red: { id: 'red', deps: [], writes: ['tests'] }, impl: { id: 'impl', deps: ['red'], writes: ['src'] } },
+    config: { controlCoverage: [] }, authority: { trusted: [] }, events: [], gates: {}, judgments: [],
+    repairs: [{ id: 'work', state: 'pending', kind: 'deviation', old_candidate: 'cand' }],
+    deviations: [{ id: 'add', seq: 11, work: 'work', actor: 'factory', authorized_by: 'factory:supervisor', reason: 'add controls', node: 'red',
+      controls: [control('exec', 'VAPT-API-01'), control('creds', 'VAPT-API-02')] }],
+    security: { declarations: [{ id: 'decl', seq: 14, surfaces: [surface('exec', probe), surface('creds', probe, ['anonymous'])], classifications: [] }] } };
+  const pinned = JSON.stringify(securityEvents(S).pairs);
+  // the parked state now has a correction: both mislocated subjects, the pending implementation obligation retained
+  const req = refusedSelfSubject(S, key, { files });
+  assert.deepEqual(req.subjects.map(s => s.boundary_id), ['exec', 'creds']);
+  assert.equal(req.correction, null);
+  assert.match(req.id, /^sec-red-11-sep-/);
+  assert.equal(refusedSelfSubject(S, { gate: key.gate, code: key.code }, { files }).id, req.id, 'journal GATE omits the candidate, recorded result and pending repair agree');
+  assert.equal(refusedSelfSubject(S, { ...key, candidate_id: 'stale' }, { files }), null);
+  S.repairs[0].old_candidate = 'other';
+  assert.equal(refusedSelfSubject(S, key, { files }), null);
+  S.repairs[0].old_candidate = 'cand';
+  assert.equal(refusedControlSpecs(S, key, { files }), null, 'not a baseline pass: no credit is routed');
+  // a refusal that names another file, or an implementation already done, is not this correction
+  refuse('src/other.mjs'); assert.equal(refusedSelfSubject(S, key, { files }), null); refuse(probe);
+  // dispatch: record the correction, drive its work, re-run the refused RED once, and park if the same refusal recurs afterwards
+  const { selfSubjectStep } = await import('./supervisor.mjs');
+  const op = { seq_at: 12, files };
+  assert.equal(selfSubjectStep(S, req, op), 'deviate');
+  // the correction is recorded, and its worker re-declares only the mislocated subjects at a path that is no pinned spec file
+  S.deviations.push({ id: req.id, seq: 20, node: 'red', candidate_id: 'cand', bound: { candidate: 'edited' }, actor: 'factory' });
+  assert.equal(refusedSelfSubject(S, key, { files }).correction.id, req.id, 'a recurrence finds the recorded correction instead of minting another');
+  S.repairs.push({ id: 'sep-work', state: 'pending' }); S.deviations.at(-1).work = 'sep-work';
+  const again1 = refusedSelfSubject(S, key, { files });
+  assert.equal(selfSubjectStep(S, again1, op), 'drive');
+  S.repairs.at(-1).state = 'done';
+  assert.equal(selfSubjectStep(S, again1, op), 'gate red');
+  assert.equal(selfSubjectStep(S, again1, { ...op, seq_at: 30 }), 'park', 'the same refusal after the re-run is not another correction');
+  S.repairs.at(-1).state = 'failed';
+  assert.equal(selfSubjectStep(S, again1, op), 'park');
+  // an unchanged self-overlay (a repeated declaration at the spec file, or another boundary identity or principals) changes nothing
+  S.security.declarations.push({ id: 'again', seq: 21, surfaces: [surface('exec', probe), surface('creds', harness, ['staff'])], classifications: [] });
+  assert.deepEqual(declaredInputs(S).surfaces.map(s => s.path), [probe, probe]);
+  // the true re-declaration supersedes each; the earlier declarations stay on record
+  S.security.declarations.push({ id: 'fix', seq: 22, surfaces: [surface('exec', harness), surface('creds', harness, ['anonymous'])], classifications: [] });
+  assert.deepEqual(declaredInputs(S).surfaces.map(s => [s.boundary_id, s.path]), [['exec', harness], ['creds', harness]]);
+  assert.deepEqual(selfSubjectSurfaces(S), []);
+  assert.equal(S.security.declarations.length, 3);
+  assert.equal(JSON.stringify(securityEvents(S).pairs), pinned, 'every pinned pair and spec name is unchanged');
+  // the pending implementation advances from the corrected candidate only when the edits stayed in the RED node's own files
+  const fix = S.deviations.find(d => d.id === req.id);
+  rebindControlRepair(S, fix, [harness, 'src/impl.mjs']);
+  assert.equal(S.repairs[0].old_candidate, 'cand');
+  rebindControlRepair(S, fix, [probe, harness]);
+  assert.equal(S.repairs[0].old_candidate, 'edited');
+  // and the surface is no longer a self-subject, so the same refusal no longer applies: the next drive runs a fresh RED
+  assert.equal(refusedSelfSubject(S, key, { files }), null);
+});
+
 test('ASTF-208 stopped control correction inherits only authorized edits from the failed attempt', async t => {
   const { failedControlEdits } = await import('./supervisor.mjs');
   const { snapshot, sha } = await import('./engine-io.mjs');

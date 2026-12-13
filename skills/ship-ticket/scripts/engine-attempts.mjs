@@ -873,7 +873,9 @@ export function retainedControlInputs(S, r, candidate, root) {
 // advance the pending implementation. Its original deviation retains the old pin.
 export function rebindControlRepair(S, fix, paths) {
   const d = S.deviations.find(x => x.controls?.length && fix.id.startsWith(`sec-red-${x.seq}-`));
-  if (!d || !paths.length || !paths.every(p => d.controls.some(c => c.node === fix.node && c.specs.some(s => s.file === p)))) return;
+  // a pinned spec file, or (ASTF-208 separation) a file of the RED node's own writes: test inputs, never the implementation
+  const mine = (p) => d.controls.some(c => c.node === fix.node && c.specs.some(s => s.file === p)) || (fix.id.includes('-sep-') && under(p, S.nodes?.[fix.node]?.writes ?? []));
+  if (!d || !paths.length || !paths.every(mine)) return;
   const r = S.repairs.find(x => x.id === d.work && x.state === 'pending');
   if (r?.old_candidate && r.old_candidate === fix.candidate_id) r.old_candidate = fix.bound.candidate;
 }

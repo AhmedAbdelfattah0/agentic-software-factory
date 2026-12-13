@@ -117,6 +117,16 @@ export function reconsiderClassification({ S, P }) {
   return true;
 }
 
+const same = (a, b) => JSON.stringify([...(a ?? [])].sort()) === JSON.stringify([...(b ?? [])].sort());
+/**
+ * ASTF-208: a declared surface whose path is a spec file pinned for a control of the SAME boundary is the test itself, not the code
+ * under test: RED refuses it (red_overlay_implementation). Only that mislocation can be corrected, by a later declaration of the same
+ * boundary (same kind and principals) at a path that is no such spec file; the earlier declaration stays on record.
+ */
+export const selfSubject = (S, s) => securityEvents(S).pairs.some(p => p.boundary === s.boundary_id && p.specs.some(x => x.file === s.path));
+/** The effective declared surfaces still at a pinned spec file of their own boundary. */
+export const selfSubjectSurfaces = (S) => declaredInputs(S, { dropped: new Set((S?.security?.dropped ?? []).map(x => x.key)) }).surfaces.filter(s => selfSubject(S, s));
+
 /**
  * The declared reassess inputs: surfaces not redefining an approved or earlier boundary (an identical one is that surface), and
  * classifications of signals the input does not classify, never of a signal the review rejected and never one only a
@@ -124,12 +134,17 @@ export function reconsiderClassification({ S, P }) {
  */
 export function declaredInputs(S, { approved = [], input = {}, dropped = new Set(), stale = new Set() } = {}) {
   const bound = new Map([...approved, ...(input.surfaces ?? [])].map(s => [s.boundary_id, JSON.stringify(s)]));
-  const surfaces = [];
+  const surfaces = [], at = new Map();
   for (const s of decls(S).flatMap(d => d.surfaces)) {
     const k = JSON.stringify({ boundary_id: s.boundary_id, kind: s.kind, path: s.path, principals: s.principals });
-    if (bound.has(s.boundary_id) || dropped.has(droppedKey('surface', s))) continue; // an approved or earlier boundary is never redefined
+    if (dropped.has(droppedKey('surface', s))) continue;
+    if (bound.has(s.boundary_id)) { // an approved or earlier boundary is never redefined, except by its own correction (selfSubject)
+      const i = at.get(s.boundary_id), was = i === undefined ? null : surfaces[i];
+      if (was && selfSubject(S, was) && !selfSubject(S, s) && was.kind === s.kind && same(was.principals, s.principals)) { bound.set(s.boundary_id, k); surfaces[i] = JSON.parse(k); }
+      continue;
+    }
     bound.set(s.boundary_id, k);
-    surfaces.push(JSON.parse(k));
+    at.set(s.boundary_id, surfaces.push(JSON.parse(k)) - 1);
   }
   const rejected = new Set(S?.security?.rejected ?? []);
   const taken = new Set((input.classifications ?? []).map(c => c.signal_id));
