@@ -184,7 +184,12 @@ A stage deferral in an approved `stage-policy-v1` line is not a risk acceptance 
 The plan's DAG carries three config keys, none defaulted:
 `securityPolicy: 2`, `catalogDigest: "sha256:<hex>"` (the catalog bytes the plan was
 approved against) and `controlCoverage: [{ boundary, control, node, specs: [{file,
-name}] }]`. The pair id is `<boundary>:<control>`, parsed on the **last colon**
+name}] }]`. For an existing invariant only, the original plan may mark its
+coverage entry with `existing: true`. Bind it to its approved surface. A passing
+baseline check requires an unchanged subject, negative control evidence and
+independent review of effectiveness. Never mark new behavior or a mandatory
+failing-first obligation this way. Omit the field by default.
+The pair id is `<boundary>:<control>`, parsed on the **last colon**
 (boundary ids may contain `:`). Each pair has its own named spec(s), never shared
 with another pair; the spec file lives inside the node's existing `writes`. A spec
 that would sit outside the existing node paths is a contract expansion:

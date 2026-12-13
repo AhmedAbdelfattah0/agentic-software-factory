@@ -384,7 +384,7 @@ export async function gateRed(input, deps) {
   else {
     const failures = specs.map(s => {
       const failure = specVerdict(s, parsed.results);
-      if (slot.map !== 'red_addendum' || failure?.[0] !== 'spec_not_failing') return failure;
+      if (!['red', 'red_addendum'].includes(slot.map) || failure?.[0] !== 'spec_not_failing') return failure;
       const check = input.regression?.find(x => x.name === s.name && x.file === s.file);
       const { load } = findSpec(s, parsed.results);
       if (!check || load || specStatus(s, parsed, command) !== 'pass' || parsed.results.filter(r => r.name === s.name).length !== 1) return failure;

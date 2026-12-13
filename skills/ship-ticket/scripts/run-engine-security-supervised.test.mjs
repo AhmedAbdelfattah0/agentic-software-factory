@@ -23,7 +23,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, mkdtempSync, symlinkSync, utimesSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { POSIX, fixture, withOrigin, passReview, primaryReview, runStateEvents, waitUntil, asLegacyRun } from './engine-test-fixture.mjs';
 import { examRows, qualityRows } from './engine-test-fixture.mjs';
@@ -54,23 +54,24 @@ const split = (id) => ({ boundary: id.slice(0, id.lastIndexOf(':')), control: id
 const report = (security) => ({ report: { security } });
 
 /** A classed policy-2 run (node api: the approved pair specs; node impl: the implementation and a new admin route). */
-function secRun(t, behaviour = {}, { runners = ['added'], checks, commands = {}, pinned = false } = {}) {
+function secRun(t, behaviour = {}, { runners = ['added'], checks, commands = {}, pinned = false, existing, baseFiles = {}, specFile } = {}) {
   const sel = SP.selectControls(CATALOG, { security_policy: 2,
     surfaces: [{ boundary_id: 'orders-api', kind: 'server-input', path: 'src/orders.ts', principals: ['service'] }],
     facts: Object.fromEntries(BOOLS.map(k => [k, false])), evidence: Object.fromEntries(BOOLS.map(k => [k, 'src/orders.ts:handler'])) });
   assert.equal(sel.ok, true, J(sel));
-  const cov = sel.pairs.map(p => ({ boundary: p.boundary_id, control: p.control_id, node: 'api', specs: [{ file: SEC_SPEC, name: p.pair_id }] }));
+  const cov = sel.pairs.map(p => ({ boundary: p.boundary_id, control: p.control_id, node: 'api', specs: [{ file: SEC_SPEC, name: p.pair_id }], ...(existing ? { existing } : {}) }));
   const ids = cov.map(c => `${c.boundary}:${c.control}`);
   const extra = Object.fromEntries(runners.map(r => [r, tap(`spec/${r}.test.mjs`)]));
   const fx = fixture(t, { commit: true, narrativeExtra: SP.renderSection3a(sel) + '\n\n',
     config: { width: 1, ...(pinned ? { base: 'main', pinnedBase: { remote: 'origin' }, succession: { version: 1 }, redEnvironment: { setup: [] } } : {}), testCommands: { unit: tap(SEC_SPEC), ...extra, ...commands }, securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov, ...(checks ? { securityChecks: checks } : {}),
       modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } },
     nodes: [{ id: 'api', writes: ['spec'], redSpecs: cov.flatMap(c => c.specs) }, { id: 'impl', deps: ['api'], writes: ['src'] }],
-    behaviour: { api: { write: { [SEC_SPEC]: specFor(ids, 'src/impl.txt') } },
+    behaviour: { api: { write: { [SEC_SPEC]: specFor(ids, specFile ?? 'src/impl.txt') } },
       impl: { write: { 'src/impl.txt': 'done', [ROUTE]: "app.get('/admin', (req, res) => res.send('ok'));\n" } }, ...behaviour } });
   const g = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: fx.repo, encoding: 'utf8' });
   // ASTF-126: the proof runs before review, so every declared runner's spec file exists at base (a later correction fills it in)
   mkdirSync(join(fx.repo, 'spec'), { recursive: true });
+  for (const [f, c] of Object.entries(baseFiles)) { mkdirSync(join(fx.repo, dirname(f)), { recursive: true }); writeFileSync(join(fx.repo, f), c); }
   for (const r of runners) writeFileSync(join(fx.repo, 'spec', `${r}.test.mjs`), "import { test } from 'node:test';\ntest('placeholder', () => {});\n");
   g('add', '-A'); assert.equal(g('commit', '-q', '-m', 'base').status, 0);
   const delta = (boundary) => ids.map(id => id.replace(/^orders-api:/, `${boundary}:`));
@@ -1596,4 +1597,54 @@ test('ASTF-208 resumed spec author receives prior failure without assuming imple
   assert.match(req.brief_text, /candidate assertion.*preserve assertions/);
   assert.match(req.brief_text, /Record failing assertions/);
   assert.match(req.brief_text, /Do NOT implement/);
+});
+
+// ------------------------------------------------------------------ I1: an explicitly marked existing invariant check
+
+const existingRun = (t, existing) => {
+  const fx = secRun(t, {}, { pinned: true, existing, baseFiles: { 'src/orders.ts': 'export const orders = 1;\n' }, specFile: 'src/orders.ts' });
+  withOrigin(fx).feature();
+  return fx;
+};
+
+test('I1 a pair the approved plan marks `existing` is accepted at RED as a passing check of unchanged base behaviour', { skip: WIN_SKIP }, (t) => {
+  const fx = existingRun(t, true);
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('red', { node: 'api', command: 'unit' }));
+  const red = fx.readState().gates.red.api;
+  assert.deepEqual(red.baseline_passes.map(x => [x.subject_id, x.path]).sort(), fx.ids.map(id => [id, 'src/orders.ts']).sort());
+});
+
+test('I1 the accepted passing check goes stale when its subject changes after RED', { skip: WIN_SKIP }, (t) => {
+  const fx = existingRun(t, true);
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  ok(fx.gate('red', { node: 'api', command: 'unit' }));
+  writeFileSync(join(fx.repo, 'src/orders.ts'), 'export const orders = 2;\n');
+  fx.cli('drive');
+  const S = fx.readState();
+  assert.ok(S.gates.red_invalid?.api, 'RED evidence of the changed subject is dropped: ' + J(Object.keys(S.gates)));
+});
+
+test('I1 with no `existing` mark a spec that passes on the base stays refused: failing-first is the default, never inferred from an unchanged path', { skip: WIN_SKIP }, (t) => {
+  const fx = existingRun(t, undefined);
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  refused(fx.gate('red', { node: 'api', command: 'unit' }), 'spec_not_failing');
+});
+
+test('I1 a marked subject that already differs from the base is no unchanged behaviour: the passing check is refused', { skip: WIN_SKIP }, (t) => {
+  const fx = existingRun(t, true);
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  writeFileSync(join(fx.repo, 'src/orders.ts'), 'export const orders = 2;\n');
+  refused(fx.gate('red', { node: 'api', command: 'unit' }), 'spec_not_failing');
+});
+
+test('I1 a malformed mark is refused at init', { skip: WIN_SKIP }, (t) => {
+  const fx = existingRun(t, 'unrelated-file');
+  const r = fx.cli('init', { dag: fx.dagFile });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr + r.stdout, /existing must be true/);
 });

@@ -153,8 +153,9 @@ const normalRel = (p) => typeof p === 'string' && p.length > 0 && !isAbsolute(p)
  * { shape } for a malformed pair, { contract } when its node is unknown or a spec is not under the
  * node's writes, { pinned } when a spec is missing from the node's named redSpecs, else {}.
  */
-export function pairProblem(p, nodesById, { needPinned = true } = {}) {
-  if (!isObj(p) || Object.keys(p).some(k => !['boundary', 'control', 'node', 'specs'].includes(k))) return { shape: 'a pair is { boundary, control, node, specs }' };
+export function pairProblem(p, nodesById, { needPinned = true, allowExisting = false } = {}) {
+  if (!isObj(p) || Object.keys(p).some(k => !['boundary', 'control', 'node', 'specs', ...(allowExisting ? ['existing'] : [])].includes(k))) return { shape: 'a pair is { boundary, control, node, specs }' };
+  if (p.existing !== undefined && p.existing !== true) return { shape: 'existing must be true for a planned invariant' };
   if (typeof p.boundary !== 'string' || !BOUNDARY_ID.test(p.boundary)) return { shape: `boundary ${J(p.boundary)} must be a printable id (no line break or control character, no edge whitespace)` };
   if (typeof p.control !== 'string' || !CONTROL_ID.test(p.control)) return { shape: `control ${J(p.control)} is not a catalog control id` };
   if (!pairRoundTrips(p.boundary, p.control)) return { shape: `pair id ${J(pairKey(p))} does not split back into its boundary and control` };
@@ -216,7 +217,7 @@ function validateSecurity(nodes, c, bad) {
   const byId = Object.fromEntries(nodes.map(n => [n.id, n]));
   const pairs = new Set(), specs = new Map();
   for (const pair of c.controlCoverage) {
-    const why = pairProblem(pair, byId);
+    const why = pairProblem(pair, byId, { allowExisting: true });
     if (why.shape || why.contract || why.pinned) bad(`config.controlCoverage: ${why.shape ?? why.contract ?? why.pinned}`);
     if (pairs.has(pairKey(pair))) bad(`config.controlCoverage: duplicate pair ${pairKey(pair)}`);
     pairs.add(pairKey(pair));
