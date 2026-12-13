@@ -2,7 +2,7 @@
 
 **Document:** FACTORY-BUSINESS-REQUIREMENTS-v1.0.md  
 **Owner:** Product Owner  
-**Status:** Approved — consolidated requirements (Product Owner instruction, 2026-12-06)  
+**Status:** Approved — consolidated requirements (Product Owner instruction, 2026-12-06); amended by Product Owner decision 2026-12-13 (G01–G18, Section 29)
 **Product:** Agentic Software Factory  
 **Decision history:** Appendix A is a historical register of the Product Owner decisions integrated into this document. It is not a source of requirements; Sections 1–29 are.
 
@@ -127,6 +127,8 @@ When a task originates from an external task management system, the Factory must
 
 The Factory must not rely exclusively on the task title or a partial description when additional information is available.
 
+An explicitly requested task is honored even when its tracker status falls outside the default selection filter. The Factory resolves the task and its repository from available evidence and asks only when genuine ambiguity about the objective remains (Owner decision 2026-12-13, G01).
+
 ## 2.3 Task Source Independence
 
 The internal execution lifecycle must not depend on the external task management platform.
@@ -246,6 +248,8 @@ A large implementation may have relatively low severity.
 
 Classification must not rely exclusively on estimated lines of code or the number of affected files.
 
+Classification follows actual impact, uncertainty and risk. File count or change size alone does not raise it. Mandatory planning debate and review requirements are unchanged (G05).
+
 ## 4.2 Dynamic Reclassification
 
 The Factory must update task classification when new information reveals that the original assessment was incorrect.
@@ -279,6 +283,8 @@ Roles include:
 
 The Factory must not unnecessarily assign the strongest available model to every operation.
 
+The Model Routing Engine chooses and switches eligible models automatically within capability, subscription, availability and authority limits. A provider change alone requires neither new approval nor repetition of valid work (G08).
+
 ## 4.4 Proportional Planning and Review
 
 Every task requires at least one independent review.
@@ -287,7 +293,7 @@ Simple, low-risk tasks may require one reviewer without planning debate.
 
 More complex or sensitive tasks require stronger independent challenge and review.
 
-High-complexity or high-severity tasks must receive appropriate planning debate and two independent reviews using different models.
+High-complexity or high-severity tasks must receive appropriate planning debate and two independent reviews using different models (Section 12.3).
 
 Review debate is required when independent reviewers materially disagree.
 
@@ -447,6 +453,8 @@ Plans must avoid:
 
 Technical details must remain available but should be placed in appropriate technical sections or appendices.
 
+Each task has one clear plan covering its objective, acceptance criteria, dependencies and required tests. A separate representation is kept only when it performs a necessary, distinct function; the same facts are not authored repeatedly (G04).
+
 A plan should contain, where applicable:
 
 1. Task objective.
@@ -469,6 +477,8 @@ A plan should contain, where applicable:
 The Product Owner must be able to understand what will be implemented and what outcomes will be verified before approving execution.
 
 Approval must not require the owner to inspect implementation-level code or understand internal Factory mechanisms.
+
+The owner approves the business objective, scope (including acceptance outcomes) and authority. Approval does not freeze the technical plan or a whole manifest (G02).
 
 **Acceptance criteria**
 
@@ -498,6 +508,8 @@ Planning waves are an organizational mechanism for preparing and presenting plan
 The Factory must prepare the complete set of task plans and present them for approval.
 
 The Product Owner approves the planned work once, as one final consolidated plan approval, before execution. Execution starts automatically after that approval.
+
+The approval is recorded once from a trusted source, preserving its scope, provenance and integrity. A worker cannot grant itself authority. Existing recording is simplified where possible before any additional mechanism is considered (G10).
 
 The Factory must not introduce additional routine approval checkpoints after execution has been authorized.
 
@@ -575,6 +587,8 @@ The Factory must not introduce additional routine approval requirements for:
 
 Owner involvement after plan approval is limited to the cases in Sections 7.3, 7.5, 17.10 and 18.7.
 
+Engineers change technical details without a new approval or a special handover to preserve consent. A change to the business objective, functional scope, acceptance outcomes or authority needs genuine owner approval, and returns only the affected task to the owner (G02).
+
 ## 7.2 Controlled Scope Flexibility
 
 The Factory may modify the original implementation approach or expand the technical work when necessary to:
@@ -590,9 +604,11 @@ The Factory may modify the original implementation approach or expand the techni
 
 The original implementation plan is a guide to achieving the approved objective, not a restriction that prevents necessary engineering decisions.
 
+Engineers may edit the files necessary for authorized work without requesting permission for each additional path. They coordinate actual conflicting writes, preserve other people's work, protected records and the approved scope, and correct in-scope defects without fresh business approval (G03).
+
 ## 7.3 Business Scope Protection
 
-Technical autonomy must not be interpreted as authorization to introduce unrelated business features, change approved product behavior arbitrarily, expand external permissions, or make unrelated destructive changes.
+Technical autonomy must not be interpreted as authorization to introduce unrelated business features, change approved product behavior arbitrarily, expand external permissions, or make unrelated destructive changes. Existing boundaries on external and destructive actions still apply.
 
 Material technical deviations must be documented and verified.
 
@@ -637,7 +653,9 @@ The Factory must execute multiple independent tasks concurrently using the agree
 
 Execution slots represent the permitted level of concurrent task execution.
 
-A task holds its slot from start until it is SHIPPED (Section 9.10), and the slot is released then. Work after SHIPPED holds no slot, such as the user's merge in manual delivery, deployment monitoring, and external task closure.
+A task with live work holds its slot until it is SHIPPED (Section 9.10), and the slot is released then. Work after SHIPPED holds no slot, such as the user's merge in manual delivery.
+
+A parked task, including one waiting on an external dependency, releases its idle execution capacity. It keeps ownership, state, evidence and necessary resource reservations, and is re-admitted safely when it can continue (G07).
 
 ## 8.2 No Host Admission or Resource-Based Execution Gates
 
@@ -652,6 +670,8 @@ Genuine command failures or unavailable dependencies must be handled through nor
 When a slot becomes available, the Factory must automatically schedule the next eligible task.
 
 It must not require manual intervention to activate a ready task.
+
+A free slot is refilled immediately with eligible work, respecting real dependencies, live work, conflicting writes and exclusive resources. A local problem holds only the affected work (G07).
 
 ## 8.4 Task Execution Isolation
 
@@ -708,7 +728,9 @@ Cleanup must preserve resources still required by active tasks and must not dele
 
 The Factory must preserve a clear, engine-controlled execution lifecycle based on the existing execution model:
 
-INIT → BUILD → RED → PROVE → REVIEW → SHIP_READY → Delivery → SHIPPED
+INIT → BUILD → REVIEW → SHIP_READY → Delivery → SHIPPED
+
+Adversarial examination (RED, Section 10) and verification (PROVE, Section 11) are not mandatory separate stages. The outcomes in Sections 10 and 11 remain required where applicable; stage, order, method and evidence format are engineering choices. Engineers choose a strategy suited to the task, project and risk, and may simplify, merge, replace or remove RED and PROVE procedure; no failing-first sequence is universally required (Owner decision 2026-12-13, G11).
 
 Each stage must have a defined purpose and completion conditions.
 
@@ -728,6 +750,8 @@ Applicable responsibilities include:
 - Identifying applicable verification requirements.
 - Preparing necessary execution context.
 
+The task receives a working isolated worktree through native project setup, including applicable dependencies, services and migrations. Engineers use authorized tools, skills, MCP integrations, CLIs, Docker and local servers directly; the Factory does not duplicate ordinary tasks through a proxy of its own. Shared resources and credentials stay protected (G06).
+
 ## 9.3 BUILD
 
 BUILD must implement the approved requirements using the target project's existing architecture and engineering conventions.
@@ -744,7 +768,7 @@ Implementation must:
 
 ## 9.4 RED
 
-RED must perform adversarial testing and critical examination of the implementation.
+RED is the adversarial testing and critical examination of the implementation.
 
 Its objective is to identify incorrect behavior, missing scenarios, weak tests, and hidden defects before delivery.
 
@@ -752,7 +776,7 @@ Detailed RED requirements are defined in Section 10.
 
 ## 9.5 PROVE
 
-PROVE must establish reliable evidence that the implementation satisfies all applicable requirements and verification gates.
+PROVE is the gathering of reliable evidence that the implementation satisfies all applicable requirements and verification gates.
 
 Detailed PROVE requirements are defined in Section 11.
 
@@ -793,7 +817,7 @@ The entire lifecycle must not restart unnecessarily.
 
 SHIPPED means the task's delivery in the selected mode is complete and verified:
 
-- Automatic delivery: SHIPPED after the merge is verified.
+- Automatic delivery: SHIPPED after the merge is verified and, where owed, deployment is verified and applicable tracker updates are complete. An incomplete automatic delivery is not SHIPPED; while it only waits, it holds no idle capacity (Section 8.1) (G17).
 - Manual delivery: SHIPPED after the pull request is verified as handed over (pushed, prepared, and required CI passed). SHIPPED in manual delivery does not imply a merge.
 
 SHIPPED must not be reported as merged, deployed or closed unless that is also true (Section 16.6).
@@ -805,7 +829,7 @@ SHIPPED must not be reported as merged, deployed or closed unless that is also t
 - Failed mandatory verification prevents SHIP_READY.
 - A localized review finding triggers targeted correction and revalidation.
 - SHIP_READY accurately represents verified readiness rather than completed delivery.
-- SHIPPED is reached only after the delivery step of the selected mode is verified, and releases the execution slot.
+- SHIPPED is reached only after the delivery of the selected mode is complete and verified, and releases any execution slot still held.
 
 ---
 
@@ -818,6 +842,8 @@ RED must actively attempt to expose defects in the implementation.
 It is not merely a repeated execution of existing tests.
 
 RED must challenge the implementation from functional, technical, operational, and security perspectives.
+
+These are outcomes to achieve, not a required separate stage or sequence. A failure is never manufactured to satisfy workflow (G11).
 
 ## 10.2 Adversarial Coverage
 
@@ -890,9 +916,11 @@ Valid evidence from previous verification activities may be reused when it remai
 
 ## 11.1 Verification Objective
 
-PROVE must establish objective evidence that the implementation satisfies applicable requirements.
+Verification (PROVE) must establish objective evidence that the implementation satisfies applicable requirements.
 
 Verification must not rely solely on AI-generated statements claiming success.
+
+The Factory verifies acceptance criteria, test effectiveness, meaningful regression coverage, mandatory project checks, applicable security and VAPT, independent review and successful delivery. A missing prerequisite, failed command, unexecuted assertion or incomplete verification never counts as evidence of success (G11).
 
 ## 11.2 Native-First Verification
 
@@ -945,6 +973,8 @@ Changes that invalidate previous evidence must trigger appropriate revalidation.
 
 Evidence unaffected by a change may be retained.
 
+Implementation, verification and review evidence is kept where its continued validity is demonstrable, and only affected work is repeated. A model or Factory revision change alone does not invalidate prior results. When applicability is uncertain, the affected portion is verified before it is relied on (G12).
+
 ## 11.6 Failure Handling
 
 A failed verification gate must trigger diagnosis and remediation.
@@ -988,11 +1018,15 @@ The reviewer must assess the implementation against:
 - Regression risks.
 - Relevant project standards.
 
+Review is against the approved requirements and genuine engineering defects. Engineers may challenge an unsupported finding or choose a simpler fix; real disagreements are still resolved independently and fixes receive targeted confirmation (G15).
+
 ## 12.2 Proportional Review
 
 Simple and low-risk tasks may receive one independent reviewer.
 
 Substantial, complex, sensitive, or high-severity tasks must receive two independent reviews using different AI models.
+
+A builder cannot approve its own work. Reviewers work in fresh context with risk-appropriate capability, and required planning challenges stay mandatory. If no eligible independent reviewer is available, only the affected work is held (G14).
 
 The number of reviewers must reflect actual engineering risk rather than arbitrary code size.
 
@@ -1001,6 +1035,8 @@ The number of reviewers must reflect actual engineering risk rather than arbitra
 When two reviews are required, each reviewer must form its initial findings independently.
 
 The second reviewer must not merely repeat or endorse the first review.
+
+Provider diversity is preferred and never mandatory, including for high-risk work: the Model Routing Engine may choose a different eligible model from the same provider when another provider is unavailable. Business rules name no provider and fix no model pairing (G14).
 
 ## 12.4 Review Debate
 
@@ -1029,6 +1065,8 @@ Review findings must receive an evidence-based disposition, such as:
 
 The Factory must not silently discard unresolved blocking findings.
 
+No fixed limit applies to the number of findings, and no finding format is required beyond what is needed to decide and verify its disposition (G15).
+
 ## 12.6 Automatic Remediation
 
 Confirmed actionable findings must be corrected automatically within the approved objective.
@@ -1047,7 +1085,7 @@ For the same underlying finding and the same repair approach, the Factory must p
 
 If the same problem appears for the third time, the Factory must stop repeating the same approach.
 
-The third occurrence must trigger mandatory Root Cause Analysis.
+The third occurrence, after two failed repair-and-re-review rounds, must trigger mandatory Root Cause Analysis and an approach change, without unnecessary paperwork (G15).
 
 This is not a limit of two total reviews for an entire task.
 
@@ -1263,7 +1301,7 @@ Existing project conventions must be respected when they do not conflict with co
 
 ## 13.10 Quality Throughout Execution
 
-Quality must be considered during planning, implementation, RED, PROVE, and independent review.
+Quality must be considered during planning, implementation, adversarial examination, verification, and independent review.
 
 Quality must not be treated exclusively as a final gate.
 
@@ -1323,7 +1361,7 @@ Their useful engineering principles must be incorporated into existing Factory r
 
 ## 14.1 Security Throughout the Lifecycle
 
-Security must be considered throughout planning, implementation, RED, PROVE, and independent review.
+Security must be considered throughout planning, implementation, adversarial examination, verification, and independent review.
 
 Security is not exclusively a final scanning activity.
 
@@ -1371,8 +1409,12 @@ Applicable VAPT activities must include:
 - Tenant isolation testing.
 - Security regression testing.
 - Relevant infrastructure security verification.
+- Applicable Cloudflare security verification.
+- Independent security review.
 
 The Factory must preserve all required security and VAPT capabilities.
+
+Every applicable security scan, Cloudflare security check, VAPT activity and independent security review is non-waivable. Testing focuses on the changed scope and its surrounding context, within authorized targets. Execution and evidence collection are simplified only where coverage and assurance stay intact. In-scope issues are corrected autonomously; genuinely separate findings are reported without expanding scope (G13).
 
 ## 14.4 Behavioral Security Verification
 
@@ -1528,6 +1570,7 @@ Cleanup must not delete:
 - Active task workspaces.
 - Remote branches still required for manual delivery.
 - Shared resources required by other tasks.
+- Other runs' resources, or any resource not confirmed as owned by this run (G17).
 
 Deferred cleanup must be completed automatically when its prerequisites become satisfied, including after session recovery.
 
@@ -1565,12 +1608,14 @@ When automatic delivery is selected, the Factory must perform applicable authori
 - Completing required verification.
 - Completing required reviews.
 - Resolving recoverable conflicts.
-- Merging according to repository policy (the task is SHIPPED when the merge is verified).
-- Executing the applicable deployment workflow, monitored after SHIPPED without holding an execution slot.
+- Merging according to repository policy.
+- Executing the applicable deployment workflow, without holding idle execution capacity while it runs.
 - Verifying deployment.
 - Updating external task status.
 - Closing completed tasks.
 - Cleaning temporary workspaces.
+
+Only the exact authorized candidate is merged, and only after all mandatory checks pass. A check proven inapplicable under the governing rules does not block the merge; a failure, cancellation or missing result alone proves no such thing. In-scope CI failures are repaired without new owner approval. A merge the Factory performed under its authorization is recognized as its own (G16).
 
 ## 16.3 Manual Delivery
 
@@ -1601,7 +1646,7 @@ Projects may deploy:
 - Per release.
 - Through another established deployment process.
 
-The Factory must not impose a universal deployment strategy.
+The Factory must not impose a universal deployment strategy, or any deployment where none is owed.
 
 ## 16.5 Deployment Verification
 
@@ -1625,6 +1670,8 @@ The Factory must distinguish between:
 - Blocked.
 
 A task must not be reported as fully delivered when required delivery operations remain incomplete.
+
+Outstanding cleanup is reported separately from delivery (G17, G18).
 
 ## 16.7 Non-Blocking Manual Delivery
 
@@ -1691,6 +1738,8 @@ The Factory must not enter indefinite loops that repeat equivalent unsuccessful 
 
 When the current approach stops producing progress, the Factory must diagnose the problem and change its approach or escalate.
 
+A recoverable failure is continued from the last valid checkpoint, without arbitrary retry cutoffs or blind repetition. The Factory stops only for a genuine unresolved blocker or a deliberate owner stop (Section 18.3) (G09).
+
 Environmental failures (an unavailable service, a database connection failure, an occupied port) are recovered by a retry only when there is evidence that the cause was resolved. Recovery does not require an artificial code change, preserves the original failure evidence, and needs no owner approval. A failed check on unchanged work is never re-run merely to obtain a passing result. The mechanism that discarded a failed check's evidence so unchanged work could be re-run (UNIT_CLEAR) is retired.
 
 ## 17.5 Targeted Resume
@@ -1717,7 +1766,7 @@ The Factory must not silently downgrade mandatory verification requirements.
 
 ## 17.8 Availability Recovery
 
-When previously unavailable required capabilities become available again during execution, the Factory must resume affected eligible work automatically.
+When previously unavailable required capabilities become available again, or another blocking condition changes, the Factory must automatically reconsider and resume affected eligible work (G09).
 
 ## 17.9 Independent Task Continuation
 
@@ -1815,7 +1864,7 @@ Resuming execution must not unnecessarily repeat completed operations or create 
 
 ## 18.7 Resume Without Reapproval
 
-Previously approved plans remain approved unless a genuine new business decision is required.
+Previously approved plans remain approved unless the objective, functional scope, acceptance outcomes or authority change (Section 7.1); only the affected task returns to the owner (G02).
 
 Routine recovery and plan adjustments must not require renewed approval.
 
@@ -1852,6 +1901,8 @@ Periodic reporting must remain independent of host-admission or resource-monitor
 
 Reporting must not unnecessarily interrupt task execution.
 
+Optional reporting never blocks execution and preserves privacy (G18).
+
 Displaying already recorded execution state must not require an AI model invocation.
 
 ## 19.3 Significant Event Notifications
@@ -1884,7 +1935,8 @@ Completed tasks must receive concise reports describing:
 - Review outcome.
 - Security outcome.
 - Delivery status.
-- Relevant remaining limitations.
+- Outstanding cleanup, separately from delivery.
+- Relevant remaining limitations and effort.
 
 Detailed supporting evidence must remain available without requiring it to be displayed in every progress message.
 
@@ -2090,6 +2142,8 @@ The Harness executes operations and returns reliable outcomes.
 
 AI subagents perform engineering activities requiring intelligence.
 
+The Harness is not a mandatory proxy for engineers' direct use of authorized tools (Section 9.2). Engine lifecycle control and evidence requirements are unchanged (G06).
+
 These responsibilities must be achieved through improvement of the existing Factory, not through an assumed architectural replacement.
 
 **Acceptance criteria**
@@ -2231,6 +2285,8 @@ The Factory must update only after an explicit user instruction.
 
 It must not automatically install a new version or change the running version during active execution.
 
+After an explicit upgrade, compatible work continues from preserved approvals, checkpoints and valid evidence through authorized handover, repeating only affected steps (G18).
+
 ## 23.4 Backward Compatibility
 
 Updates must preserve applicable:
@@ -2257,7 +2313,7 @@ The previous working version must remain recoverable.
 
 Each execution must record the Factory version used.
 
-Factory bug reports and execution evidence must be traceable to the responsible version.
+Factory bug reports and execution evidence must be traceable to the responsible version. Runtime identity stays verifiable, and a version difference alone does not block compatible work (G18).
 
 ## 23.7 Non-Blocking Update Checks
 
@@ -2326,7 +2382,7 @@ Independent tasks execute concurrently.
 
 ### Slot Release
 
-A slot is released when its task is SHIPPED, and an eligible task starts when an execution slot becomes available.
+A slot is released when its task is SHIPPED or parked (Section 8.1), and an eligible task starts when an execution slot becomes available.
 
 ### Cross-Wave Execution
 
@@ -2400,7 +2456,7 @@ Temporary workspaces and resources are removed without deleting required work.
 
 Every fixed Factory defect must receive a regression test when the defect is testable.
 
-The regression test should demonstrate the defect before the fix and successful remediation afterward.
+The regression test must be shown to detect the defect and to pass on the remediation. A failing-first sequence is one way to show this, not a required one (G11).
 
 Passing unrelated existing tests is not sufficient evidence that the reported defect was corrected.
 
@@ -2534,7 +2590,7 @@ The following requirements apply across all Factory capabilities and take preced
 
 32. No waiver may bypass a mandatory quality, security, authorization or verification requirement.
 
-33. A code dependency is satisfied only by the actual merge; an execution slot is held until SHIPPED and released then.
+33. A code dependency is satisfied only by the actual merge; a task with live work holds its execution slot until SHIPPED, while a parked or externally waiting task releases idle capacity and retains ownership, state and evidence.
 
 34. Each task has one publication mechanism and one pull request.
 
@@ -2544,7 +2600,7 @@ The following requirements apply across all Factory capabilities and take preced
 
 ## 26.1 Assessment Objective
 
-After Product Owner approval of this document, Claude and Codex must independently assess the existing Factory implementation against the approved requirements.
+After Product Owner approval of this document, two independent reviewers using different models (Section 12.3) must assess the existing Factory implementation against the approved requirements.
 
 The purpose is to identify what prevents the existing Factory from reliably delivering the required business behavior.
 
@@ -2554,7 +2610,7 @@ It must also not assume that a new architecture is necessary.
 
 ## 26.2 Independent Assessment
 
-Claude and Codex must perform their initial assessments independently.
+The two reviewers must perform their initial assessments independently (G14).
 
 Each reviewer must examine the actual repository, relevant implementation, tests, documentation, and available execution evidence.
 
@@ -2789,6 +2845,8 @@ Where the existing implementation conflicts with an approved requirement, the co
 Where the existing implementation already satisfies a requirement, it should be preserved unless a demonstrated improvement is necessary.
 
 Any proposed removal or material alteration of an approved business capability requires an explicit Product Owner decision.
+
+The Product Owner decision of 2026-12-13 (G01–G18) is integrated in Sections 1–29. Where it conflicts with earlier wording, invariants, Jira acceptance criteria, instructions or assumptions, including Appendix A, it governs. It grants no new permission and relaxes no mandatory safety, authority, verification or independence requirement.
 
 Appendix A records the decisions integrated into this document. Where Appendix A and Sections 1–29 differ, Sections 1–29 govern.
 
