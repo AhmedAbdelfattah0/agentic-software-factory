@@ -126,7 +126,7 @@ async function redGate(E, input, candidate) {
   const baseCommit = baseCommit_(E.ctx.repoRoot, E.S);
   // PR-4b D-RED (config.succession only): RED runs in a verified export of the APPROVED BASE, prepared by the declared
   // environment, plus the approved test-input overlay; never on the candidate tree, never with the checkout's dependencies.
-  const planned = !slot && (E.S.config.controlCoverage ?? []).filter(p => p.node === node.id && p.existing);
+  const planned = !slot && (E.S.config.controlCoverage ?? []).filter(p => p.node === node.id && p.specs.some(s => s.existing));
   let tree = null, approved = [], surfaces = [];
   if (successionOn(E.S)) {
     // A test helper can itself become the subject of a later addendum.
@@ -155,7 +155,7 @@ async function redGate(E, input, candidate) {
         const related = (pairs ?? planned).filter(p => p.boundary === boundary_id);
         if (!related.length || (slot && approved.some(s => s.path === path)) || overlaid.has(path)
             || reader.digestOf(path) !== 'base' || !reader.baseBytes(path)?.length) continue;
-        for (const pair of related) for (const { file, name } of pair.specs)
+        for (const pair of related) for (const { file, name, existing } of pair.specs) if (slot || existing)
           regression.push({ file, name, path, subject_id: pairKey(pair) });
       }
     }

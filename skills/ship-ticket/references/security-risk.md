@@ -185,7 +185,7 @@ The plan's DAG carries three config keys, none defaulted:
 `securityPolicy: 2`, `catalogDigest: "sha256:<hex>"` (the catalog bytes the plan was
 approved against) and `controlCoverage: [{ boundary, control, node, specs: [{file,
 name}] }]`. For an existing invariant only, the original plan may mark its
-coverage entry with `existing: true`. Bind it to its approved surface. A passing
+individual spec in `controlCoverage` with `existing: true` alongside `file` and `name`. Bind it to its approved surface. A passing
 baseline check requires an unchanged subject, negative control evidence and
 independent review of effectiveness. Never mark new behavior or a mandatory
 failing-first obligation this way. Omit the field by default.

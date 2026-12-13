@@ -144,7 +144,7 @@ export const pairRoundTrips = (boundary, control) => { const m = PAIR_ID.exec(`$
 const SPEC_KINDS = new Set(Object.values(RISK_EVIDENCE).flat().filter(k => k.endsWith('-spec')));
 const specKey = (s) => `${s.file}\u0000${s.name}`;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
-const isSpec = (s) => isObj(s) && Object.keys(s).length === 2 && typeof s.file === 'string' && s.file.length > 0 && typeof s.name === 'string' && s.name.length > 0;
+const isSpec = (s, allowExisting) => isObj(s) && Object.keys(s).length === (allowExisting && s.existing === true ? 3 : 2) && typeof s.file === 'string' && s.file.length > 0 && typeof s.name === 'string' && s.name.length > 0;
 /** A repository-relative, normalized path: not absolute, no backslash, no '.', '..' or empty segment (writes, othersOwned, pair specs). */
 const normalRel = (p) => typeof p === 'string' && p.length > 0 && !isAbsolute(p) && !p.includes('\\') && !p.split('/').some(x => x === '..' || x === '.' || !x);
 
@@ -154,13 +154,12 @@ const normalRel = (p) => typeof p === 'string' && p.length > 0 && !isAbsolute(p)
  * node's writes, { pinned } when a spec is missing from the node's named redSpecs, else {}.
  */
 export function pairProblem(p, nodesById, { needPinned = true, allowExisting = false } = {}) {
-  if (!isObj(p) || Object.keys(p).some(k => !['boundary', 'control', 'node', 'specs', ...(allowExisting ? ['existing'] : [])].includes(k))) return { shape: 'a pair is { boundary, control, node, specs }' };
-  if (p.existing !== undefined && p.existing !== true) return { shape: 'existing must be true for a planned invariant' };
+  if (!isObj(p) || Object.keys(p).some(k => !['boundary', 'control', 'node', 'specs'].includes(k))) return { shape: 'a pair is { boundary, control, node, specs }' };
   if (typeof p.boundary !== 'string' || !BOUNDARY_ID.test(p.boundary)) return { shape: `boundary ${J(p.boundary)} must be a printable id (no line break or control character, no edge whitespace)` };
   if (typeof p.control !== 'string' || !CONTROL_ID.test(p.control)) return { shape: `control ${J(p.control)} is not a catalog control id` };
   if (!pairRoundTrips(p.boundary, p.control)) return { shape: `pair id ${J(pairKey(p))} does not split back into its boundary and control` };
   if (typeof p.node !== 'string') return { shape: 'node must be a node id' };
-  if (!Array.isArray(p.specs) || !p.specs.length || !p.specs.every(isSpec)) return { shape: `${pairKey(p)}: specs must be a non-empty [{ file, name }]` };
+  if (!Array.isArray(p.specs) || !p.specs.length || !p.specs.every(s => isSpec(s, allowExisting))) return { shape: `${pairKey(p)}: specs must be a non-empty [{ file, name }]` };
   // A backslash would match a different file on POSIX than the one the spec names; held to the othersOwned rule.
   const odd = p.specs.find(s => !normalRel(s.file));
   if (odd) return { shape: `${pairKey(p)}: spec file ${J(odd.file)} must be repository-relative and normalized (no backslash, '.', '..' or empty segment)` };
