@@ -1378,3 +1378,28 @@ test('ASTF-208 a failed authorized replacement of a proof correction is the work
   delete S.repairs[1].deviation_request;
   assert.equal(failedProofWork(S, f)?.id, 'deviation-dev-red-1', 'another completed correction cannot hide failed work');
 });
+
+test('ASTF-208 repair invalid RED inputs without permission to write the shared implementation', async () => {
+  const { redCorrectionWrites } = await import('./engine-attempts.mjs');
+  const { refusedRedAfterHandover } = await import('./supervisor.mjs');
+  const r = { id: 'fix', kind: 'deviation', state: 'pending', deviation: 'sec-red-11-sep-a', writes: ['spec', 'harness', 'shared', 'unrelated'] };
+  const d = { id: r.deviation, work: r.id, actor: 'factory', node: 'red' };
+  const S = { repairs: [r], deviations: [d], nodes: {
+    red: { redSpecs: ['case'], writes: ['spec', 'harness', 'shared'] }, impl: { writes: ['shared'] } },
+    gates: { red_invalid: { red: { rerun: { ok: false }, command: 'db', evidence: { command: 'db' } } } },
+    events: [{ type: 'RED_RERUN', node: 'red', seq: 4 }] };
+  const n = { code: 'red_invalidated', facts: { judgments: [{ node: 'red', code: 'red_invalidated' }] } };
+  assert.deepEqual(redCorrectionWrites(S, r), ['spec', 'harness']);
+  assert.deepEqual(refusedRedAfterHandover(S, n), { drive: true });
+  n.facts.judgments.push({ code: 'red_required', node: 'other' });
+  assert.equal(refusedRedAfterHandover(S, n), null);
+  n.facts.judgments.pop();
+  r.state = 'done';
+  r.changed = ['spec'];
+  d.bound = { seq: 5 };
+  assert.deepEqual(refusedRedAfterHandover(S, n), { node: 'red', command: 'db' });
+  S.events.push({ type: 'RED_RERUN', node: 'red', seq: 6 });
+  assert.equal(refusedRedAfterHandover(S, n), null);
+  d.actor = 'owner';
+  assert.equal(redCorrectionWrites(S, r), null);
+});

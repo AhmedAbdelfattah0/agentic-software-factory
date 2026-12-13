@@ -159,6 +159,18 @@ function redValid(E, d, transient) {
 /** RED barrier for a node: every dependency that declares redSpecs has valid accepted RED. */
 const redReady = (E, n, transient) => n.deps.every(d => !E.S.nodes[d].redSpecs.length || redValid(E, d, transient));
 
+// A test correction can inherit a shared script also owned by an implementation
+// dependent. While its RED is invalid, dispatch only the test's exclusive paths.
+// Check the ordinary barrier and enforce ownership on that same reduced set.
+export function redCorrectionWrites(S, r) {
+  if (r.kind !== 'deviation' || !r.deviation?.startsWith('sec-red-')) return null;
+  const d = S.deviations?.find(d => d.actor === 'factory' && d.id === r.deviation && d.work === r.id);
+  if (!d || !S.gates.red_invalid?.[d.node]?.rerun || !S.nodes[d.node]?.redSpecs?.length) return null;
+  const peers = Object.entries(S.nodes).filter(([id]) => id !== d.node).flatMap(([, n]) => n.writes);
+  const own = r.writes.filter(p => under(p, S.nodes[d.node].writes) && !peers.some(w => overlap(w, p)));
+  return own.length ? own : null;
+}
+
 /** RED barrier for a repair: it inherits the prerequisites of every node whose writes it overlaps. */
 function repairRedReady(E, r, transient) {
   const affected = Object.values(E.S.nodes).filter(n => n.writes.some(w => r.writes.some(p => overlap(w, p))));
@@ -269,7 +281,7 @@ function recordOutcome(E, a, item, env) {
         }
       }
       if (item.kind === 'deviation') item.changed = [...changed]; // ASTF-156: what the corrective work ACTUALLY changed (ship-ready re-judges the RED specs among them)
-      completeRepair(E, item, a, changed.length ? changed : item.writes);
+      completeRepair(E, item, a, changed.length ? changed : a.allowed);
     }
     return;
   }
@@ -807,7 +819,7 @@ function authorize(S, r) {
   // ASTF-133: a recorded deviation's corrective work, authorized by its engine-state record (never by a RUN-STATE line)
   if (r.kind === 'deviation') {
     if (!(S.deviations ?? []).some(d => d.id === r.deviation && d.work === r.id)) return { code: 'repair_unauthorized', reason: `no recorded deviation ${r.deviation} owns ${r.id}` };
-    return { allowed: r.writes, phase: 'BUILD' };
+    return { allowed: redCorrectionWrites(S, r) ?? r.writes, phase: 'BUILD' };
   }
   return { code: 'repair_unauthorized', reason: `unknown repair kind ${r.kind}` };
 }
@@ -891,7 +903,7 @@ export async function runRepairs(E, transient) {
       && control.controls.some(c => !S.gates.red_addendum?.[`${control.id}/${c.node}`])) continue;
     const auth = authorize(S, r);
     if (auth.code) { transient.push(judgment(auth.code, r.id, auth.reason)); continue; }
-    if (!repairRedReady(E, r, transient)) continue;
+    if (!repairRedReady(E, { ...r, writes: auth.allowed }, transient)) continue;
     if (r.kind === 'deviation' && workBlockers(S, r.deviation).length) continue; // ASTF-196: after the other writers
     if (r.kind === 'review' && !startsFromFreeze(E, r, transient)) continue;
     if (r.kind === 'deviation' && r.old_candidate !== undefined && !startsFrom(E, r, transient)) continue; // ASTF-133: after the freeze
@@ -908,7 +920,7 @@ export async function runRepairs(E, transient) {
     const affected = Object.values(S.nodes).filter(n => n.writes.some(w => r.writes.some(p => overlap(w, p))));
     const risk = [...new Set(affected.flatMap(n => n.risk ?? []))].sort();
     const complexity = r.complexity === 'high' || affected.some(n => n.complexity === 'high') ? 'high' : undefined; 
-    await runAttempt(E, { kind: 'repair', item: r, phase: auth.phase, writes: r.writes, othersOwned: [], allowed: auth.allowed,
+    await runAttempt(E, { kind: 'repair', item: r, phase: auth.phase, writes: auth.allowed, othersOwned: [], allowed: auth.allowed,
       promptFile: r.promptFile, reviewExecution: r.review_execution ?? r.id, onLaunch, risk, complexity, transient }); // an rca remedy names its own id (carrier: the round being repaired)
   }
 }

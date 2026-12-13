@@ -145,7 +145,7 @@ import { engineCommand, heavyCommand } from './engine-host-claim.mjs'; // ASTF-1
 import { publishStep, settlePublish, publishIntent, publishCommand, publishLaunchFailed, publishPreconditions, publishTarget, parseLsRemote, PR_FIELDS, approvedPlan, planObjective } from './publish-ops.mjs';
 import { remoteIdentity } from './remote-identity.mjs';
 import { strictGithub } from './github-identity.mjs';
-import { opResult, boundedDiagnosis, fenced } from './engine-attempts.mjs';
+import { opResult, boundedDiagnosis, fenced, redCorrectionWrites } from './engine-attempts.mjs';
 import { failureSignature, proofCommandDigest, resolveExecutable } from './engine-prove.mjs'; // ASTF-210: the proof correction's own normalisation of a failure
 import { faultOf, diagnostic, environmental, stageOf } from './factory-defect.mjs'; // ASTF-171
 import { observeWait, causeOf, digest } from './wait-report.mjs'; // ASTF-198
@@ -2957,6 +2957,19 @@ async function recordCorrection(J, ctx, t, S) {
 // A corrected runtime or restored baseline can rerun a refused RED check.
 // The original runner and specs stay bound. A fresh refusal still stops work.
 export function refusedRedAfterHandover(S, n) {
+  if (n.code === 'red_invalidated' && n.facts?.judgments?.length) {
+    for (const r of S.repairs ?? []) {
+      if (!['pending', 'done'].includes(r.state) || !redCorrectionWrites(S, r)) continue;
+      const d = S.deviations.find(x => x.work === r.id);
+      if (!n.facts.judgments.every(j => (j.code === 'red_invalidated' && j.node === d.node)
+          || (j.code === 'red_required' && j.node === r.id))) continue;
+      if (r.state === 'pending') return { drive: true };
+      const inv = S.gates.red_invalid[d.node];
+      const last = S.events.findLast(e => e.type === 'RED_RERUN' && e.node === d.node);
+      if (d.bound?.seq > last?.seq && r.changed?.length && inv.command && inv.command === inv.evidence.command)
+        return { node: d.node, command: inv.command };
+    }
+  }
   if (n.code !== 'red_invalidated' || !n.facts?.judgments?.every(j => j.code === 'red_invalidated')) return null;
   // Let the existing repair run before asking RED to read those same broken inputs.
   if (S.repairs?.some(r => r.state === 'pending' && r.deviation?.startsWith('sec-restore-')
