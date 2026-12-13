@@ -1446,6 +1446,15 @@ test('ASTF-208 a failed RED comparison after a completed harness correction disp
   rebindControlRepair(S, fix, ['api.test', 'harness']);
   assert.equal(work.old_candidate, 'before', 'the completed correction leaves the earlier stamp: the harness is no pinned spec');
 
+  // a statically imported harness absent at base is a load failure (gate.mjs): diagnosed for the pinned spec only, never credit
+  const refusal = reason => writeFileSync(files.out, JSON.stringify({ ...key, ok: false, reasons: [reason] }));
+  for (const other of ['other.test: failed to load (pair)', 'api.test: failed to load (other)']) {
+    refusal(other);
+    assert.equal(refusedControlSpecs(S, key, { files }, dir), null, other);
+  }
+  refusal('api.test: failed to load (pair)');
+  assert.deepEqual(refusedControlSpecs(S, key, { files }, dir)?.input, input);
+  refusal('pair: runtime failure');
   assert.equal(refusedControlSpecs(S, { ...key, candidate_id: 'elsewhere' }, { files }, dir), null);
   const task = refusedControlSpecs(S, key, { files }, dir);
   assert.deepEqual(task?.input, input, 'the failed comparison is eligible for diagnosis');

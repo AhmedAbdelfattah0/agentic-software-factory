@@ -3042,7 +3042,8 @@ export function refusedControlSpecs(S, key, op, root) {
   if (!implementation) return null;
   const specs = d.controls.filter(c => c.node === input.node).flatMap(c => c.specs);
   if (!specs.length || !Array.isArray(out.reasons) || !out.reasons.length ||
-      !out.reasons.every(x => specs.some(s => x === s.name + ': pass' || x === s.name + ': runtime failure'))) return null;
+      !out.reasons.every(x => specs.some(s => x === s.name + ': pass' || x === s.name + ': runtime failure'
+        || x === `${s.file}: failed to load (${s.name})`))) return null; // a failed comparison: diagnosed, never credited
   const id = `sec-red-${d.seq}-${sha(key.candidate_id).slice(-12)}`;
   let correction = S.deviations.findLast(x => x.id === id || x.id.startsWith(id + '-resume-'));
   // An authorized write-set extension replaces the same corrective work.
