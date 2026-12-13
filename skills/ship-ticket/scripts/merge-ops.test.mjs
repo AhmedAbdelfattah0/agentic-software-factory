@@ -2070,7 +2070,7 @@ test('ASTF-158: the environments a merge owes come from the approved plan and th
     [TREE]: [{ path: '.github/workflows/ci.yml', type: 'blob', sha: 'w1' }, ...extra] });
   const blobs = { w1: 'on:\n  push:\n    branches: [main]\njobs:\n  t:\n    runs-on: x\n',
     ws: 'on:\n  push:\n    branches: [main]\njobs:\n  ship:\n    runs-on: x\n    environment: staging\n',
-    wm: 'on:\n  workflow_dispatch:\njobs:\n  ship:\n    runs-on: x\n    environment: legacy\n' };
+    wm: 'on:\n  workflow_dispatch:\njobs:\n  deploy:\n    runs-on: x\n    environment: legacy\n' };
   const world = { environments: ['production', 'legacy', 'preview'], commit_tree: TREE, blobs,
     trees: trees([{ path: '.github/workflows/manual.yml', type: 'blob', sha: 'wm' }, { path: '.github/workflows/stage.yml', type: 'blob', sha: 'ws' }]),
     deployments: [{ id: 1, sha: OLD, environment: 'production', ref: 'abc123' }] }; // an integration deploys production by commit SHA: a ref filter would have missed it
@@ -2082,11 +2082,12 @@ test('ASTF-158: the environments a merge owes come from the approved plan and th
   assert.deepEqual(rec.deploy_dropped, { legacy: 'manual_workflow_only', preview: 'never_deployed' });
   assert.deepEqual(rec.deploy_named, ['legacy', 'staging']);
   assert.equal(rec.obligations_narrowed, true);
-  // a declared environment is never dropped; an undeterminable merge tree and an unreadable history narrow nothing
+  // A declared environment is never dropped. Adding a push trigger makes the same opaque
+  // deploy job merge-coupled, so an undeterminable merge tree narrows nothing.
   const d = await merged(t, [{ key: 'T1' }], { world, deployment: [{ environment: 'legacy', workflow: 'manual.yml' }] });
   await deployTicks(d.dir, 2);
   assert.ok(journal(d.dir).ship_ready.T1.deploy_obligations.includes('legacy'));
-  const u = await merged(t, [{ key: 'T1' }], { world: { ...world, blobs: { ...blobs, wm: 'on:\n  workflow_dispatch:\njobs:\n  deploy:\n    runs-on: x\n    environment: legacy\n' } } });
+  const u = await merged(t, [{ key: 'T1' }], { world: { ...world, blobs: { ...blobs, wm: blobs.wm.replace('on:\n  workflow_dispatch:', 'on: [workflow_dispatch, push]') } } });
   await deployTicks(u.dir, 2);
   assert.deepEqual([journal(u.dir).ship_ready.T1.deploy_obligations, journal(u.dir).ship_ready.T1.obligations_narrowed], [['legacy', 'preview', 'production'], 'undetermined']);
   const f = await merged(t, [{ key: 'T1' }], { world: { ...world, fail: { [`repos/${REPO}/deployments?environment=preview`]: true } } });
