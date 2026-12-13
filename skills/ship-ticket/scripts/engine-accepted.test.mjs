@@ -1263,3 +1263,28 @@ test('ASTF-208 a completed replacement binds its exact test and shared fixture d
   S.deviations[2].replaces = ['unrelated'];
   assert.equal(valid(), false);
 });
+
+test('ASTF-208 a failed authorized replacement of a proof correction is the work resumed after handover', async () => {
+  const { failedProofWork } = await import('./supervisor.mjs');
+  const f = { id: 'proof-failure-3-aaaaaaaa', candidate_id: 'c1' };
+  const S = {
+    repairs: [
+      { id: 'deviation-first', kind: 'deviation', deviation: `${f.id}-red`, state: 'replaced', deviation_request: { paths: ['x.spec.ts'] } },
+      { id: 'deviation-dev-red-1', kind: 'deviation', deviation: 'dev-red-1', state: 'failed', unsuccessful: true },
+    ],
+    deviations: [
+      { id: `${f.id}-red`, actor: 'factory', work: 'deviation-first', candidate_id: 'c1', replaces: [] },
+      { id: 'dev-red-1', actor: 'factory', work: 'deviation-dev-red-1', candidate_id: 'c2', replaces: ['deviation-first'] },
+    ],
+  };
+  assert.equal(failedProofWork(S, f)?.id, 'deviation-dev-red-1', 'the replacement on a newer candidate is followed to its correction');
+  assert.equal(failedProofWork(S, { ...f, candidate_id: 'other' }), undefined, 'a correction of another failure is not resumed');
+  S.deviations[1].actor = 'engine';
+  assert.equal(failedProofWork(S, f), undefined, 'only a Factory replacement is followed');
+  S.deviations[1].actor = 'factory';
+  S.repairs[1].deviation_request = { paths: ['y'] };
+  assert.equal(failedProofWork(S, f), undefined, 'a work that needs more paths is a deviation request, not a resume');
+  S.repairs.push({ id: 'own', kind: 'deviation', deviation: `${f.id}-api`, state: 'failed' });
+  S.deviations.push({ id: `${f.id}-api`, actor: 'factory', work: 'own', candidate_id: 'c1', replaces: [] });
+  assert.equal(failedProofWork(S, f)?.id, 'own', 'the correction itself is still found');
+});
