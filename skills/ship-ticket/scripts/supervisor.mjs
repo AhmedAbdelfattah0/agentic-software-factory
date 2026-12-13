@@ -3012,12 +3012,22 @@ export function refusedSelfSubject(S, key, op) {
   if (out.candidate_id !== candidate) return null;
   const d = S.deviations?.find(x => x.id === input.addendum && x.controls?.length);
   const implementation = d && S.repairs?.find(r => r.id === d.work);
-  if (!candidate || implementation?.state !== 'pending' || implementation.old_candidate !== candidate) return null;
-  const subjects = selfSubjectSurfaces(S).filter(s => d.controls.some(c => c.boundary === s.boundary_id && c.node === input.node)
-    && out.reasons.some(x => typeof x === 'string' && x.startsWith(`${s.path} is overlaid (`)));
-  if (!subjects.length) return null;
+  if (!candidate || implementation?.state !== 'pending') return null;
   const id = `sec-red-${d.seq}-sep-${sha(candidate).slice(-12)}`;
-  return { id, input, subjects, correction: S.deviations.findLast(x => x.id === id) ?? null };
+  const origin = S.deviations.find(x => x.id === id && x.actor === 'factory' && x.node === input.node && x.candidate_id === candidate);
+  const correction = origin ? currentCorrection(S, origin) : null;
+  const refused = path => out.reasons.some(x => typeof x === 'string' && x.startsWith(`${path} is overlaid (`));
+  // A completed separation changes the surface and can rebind the pending implementation.
+  // The original refusal still identifies the pinned spec and the exact correction.
+  if (correction && d.controls.some(c => c.node === input.node && c.specs.some(s => refused(s.file)))
+      && (implementation.old_candidate === candidate || (correction.bound?.candidate && implementation.old_candidate === correction.bound.candidate
+        && S.repairs.some(r => r.id === correction.work && r.state === 'done'))))
+    return { id, input, subjects: [], correction };
+  if (implementation.old_candidate !== candidate) return null;
+  const subjects = selfSubjectSurfaces(S).filter(s => d.controls.some(c => c.boundary === s.boundary_id && c.node === input.node)
+    && refused(s.path));
+  if (!subjects.length) return null;
+  return { id, input, subjects, correction };
 }
 
 /** The next action of a self-subject correction: record it, drive its work, re-run the refused RED once the work is done, else park. */
@@ -3050,14 +3060,15 @@ function currentCorrection(S, origin) {
   for (const d of S.deviations) {
     if (d.actor === 'factory' && d.node === origin.node && d.replaces?.length === 1 && d.replaces[0] === current.work) current = d;
   }
-  return S.repairs.find(r => r.id === current.work);
+  return current;
 }
 
 // The failed work of proof failure `f`: its own correction or an authorized Factory replacement of it
 // (a write-set extension, recorded on a newer candidate), traced back to the correction bound to `f`.
 export function failedProofWork(S, f) {
   const origin = S.deviations?.findLast(d => d.actor === 'factory' && d.id.startsWith(`${f.id}-`) && d.candidate_id === f.candidate_id);
-  const work = origin && currentCorrection(S, origin);
+  const current = origin && currentCorrection(S, origin);
+  const work = current && S.repairs.find(r => r.id === current.work);
   if (work?.kind === 'deviation' && work.state === 'failed' && !work.deviation_request) return work;
 }
 

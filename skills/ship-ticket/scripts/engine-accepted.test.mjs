@@ -1212,6 +1212,86 @@ test('ASTF-208 a control tested by its own spec file is separated, re-declared a
   assert.equal(refusedSelfSubject(S, key, { files }), null);
 });
 
+// Shared state for the self-subject continuation tests: the correction is recorded and its work `work` has the given state.
+async function selfSubjectFixture(t, state) {
+  const { refusedSelfSubject } = await import('./supervisor.mjs');
+  const { mkdtempSync } = await import('node:fs');
+  const dir = mkdtempSync(join((await import('node:os')).tmpdir(), 'red-self-continue-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const files = { input: join(dir, 'input'), out: join(dir, 'out') };
+  const probe = 'tests/runner.test.mjs', harness = 'tests/run.sh';
+  const key = { candidate_id: 'cand', code: 'red_overlay_implementation', gate: 'red' };
+  writeFileSync(files.input, JSON.stringify({ node: 'red', addendum: 'add', command: 'test' }));
+  const refuse = (path) => writeFileSync(files.out, JSON.stringify({ ...key, ok: false, reasons: [`${path} is overlaid (${path}) but a dependent of red writes it: the overlay may not carry candidate implementation`] }));
+  refuse(probe);
+  const surface = (path) => ({ boundary_id: 'exec', kind: 'external-input-operation', path, principals: ['service'] });
+  const S = { run_id: 'run', authority_model: 2, security_applicability: 1, security_checks: 1, policy_version: 2,
+    nodes: { red: { id: 'red', deps: [], writes: ['tests'] }, impl: { id: 'impl', deps: ['red'], writes: ['src'] } },
+    config: { controlCoverage: [] }, authority: { trusted: [] }, events: [], gates: {}, judgments: [],
+    repairs: [{ id: 'work', state: 'pending', kind: 'deviation', old_candidate: 'cand' }, { id: 'sep-work', state }],
+    deviations: [{ id: 'add', seq: 11, work: 'work', actor: 'factory', authorized_by: 'factory:supervisor', reason: 'add controls', node: 'red',
+      controls: [{ boundary: 'exec', control: 'VAPT-API-01', node: 'red', specs: [{ file: probe, name: 'exec:VAPT-API-01' }] }] }],
+    security: { declarations: [{ id: 'decl', seq: 14, surfaces: [surface(probe)], classifications: [] }] } };
+  const id = refusedSelfSubject(S, key, { files }).id;
+  S.deviations.push({ id, seq: 20, node: 'red', candidate_id: 'cand', bound: { candidate: 'edited' }, actor: 'factory', work: 'sep-work' });
+  return { S, key, files, probe, harness, id, refuse, surface, op: { seq_at: 12, files } };
+}
+
+test('ASTF-208 a successful self-subject correction rebinds the implementation and allows one retry of the original RED', async t => {
+  const { refusedSelfSubject, selfSubjectStep } = await import('./supervisor.mjs');
+  const { selfSubjectSurfaces } = await import('./engine-security-decl.mjs');
+  const { rebindControlRepair } = await import('./engine-attempts.mjs');
+  const { S, key, files, probe, harness, id, refuse, surface, op } = await selfSubjectFixture(t, 'done');
+  // the correction's edits stayed in the RED node's own files: the pending implementation advances and the surface is fixed
+  rebindControlRepair(S, S.deviations.at(-1), [probe, harness]);
+  S.security.declarations.push({ id: 'fix', seq: 22, surfaces: [surface(harness)], classifications: [] });
+  assert.equal(S.repairs[0].old_candidate, 'edited');
+  assert.deepEqual(selfSubjectSurfaces(S), []);
+  // the parked refusal of the original gate still finds its recorded correction, and runs that gate (and only it) once
+  const again = refusedSelfSubject(S, key, { files });
+  assert.equal(again?.correction?.id, id, 'the done correction is found although the candidate was rebound and the surface fixed');
+  assert.equal(S.deviations.filter(d => d.id.startsWith('sec-red-')).length, 1, 'no second correction is minted');
+  assert.equal(selfSubjectStep(S, again, op), 'gate red');
+  assert.equal(selfSubjectStep(S, again, { ...op, seq_at: 30 }), 'park', 'the same refusal after that re-run is not retried again');
+  // the implementation obligation and the pinned pair are untouched
+  assert.equal(S.repairs[0].state, 'pending');
+  assert.deepEqual(S.deviations[0].controls[0].specs, [{ file: probe, name: 'exec:VAPT-API-01' }]);
+  // a different candidate or a refusal of a file the correction never named is not this retry
+  assert.equal(refusedSelfSubject(S, { ...key, candidate_id: 'stale' }, { files }), null);
+  refuse('src/other.mjs');
+  assert.equal(refusedSelfSubject(S, key, { files }), null);
+});
+
+test('ASTF-208 a Factory replacement of the self-subject correction is driven or retried, never foreign work', async t => {
+  const { refusedSelfSubject, selfSubjectStep } = await import('./supervisor.mjs');
+  const { S, key, files, id, op } = await selfSubjectFixture(t, 'failed');
+  const ext = { id: 'dev-red-x', node: 'red', seq: 26, actor: 'factory', work: 'ext-work', replaces: ['sep-work'] };
+  S.repairs.push({ id: 'ext-work', state: 'pending' });
+  // foreign deviations never replace it: a sibling's work, another node, a non-Factory actor, or a replacement of several works
+  S.deviations.push({ ...ext, id: 'sib', work: 'sib-work', replaces: ['sibling'] });
+  S.deviations.push({ ...ext, id: 'node', node: 'impl', work: 'node-work' });
+  S.deviations.push({ ...ext, id: 'human', actor: 'owner', work: 'human-work' });
+  S.deviations.push({ ...ext, id: 'multi', work: 'multi-work', replaces: ['sep-work', 'sibling'] });
+  for (const w of ['sib-work', 'node-work', 'human-work', 'multi-work']) S.repairs.push({ id: w, state: 'pending' });
+  assert.equal(refusedSelfSubject(S, key, { files }).correction.id, id);
+  assert.equal(selfSubjectStep(S, refusedSelfSubject(S, key, { files }), op), 'park', 'the failed original work is not driven and nothing foreign replaced it');
+  // the authorized replacement is the correction: pending work is driven
+  S.deviations.push(ext);
+  const pending = refusedSelfSubject(S, key, { files });
+  assert.equal(pending.correction, ext);
+  assert.equal(S.deviations.filter(d => d.id.startsWith('sec-red-') && d !== ext).length, 1, 'no second correction is minted');
+  assert.equal(selfSubjectStep(S, pending, op), 'drive');
+  // once done, the same original gate is retried once
+  S.repairs.find(r => r.id === 'ext-work').state = 'done';
+  assert.equal(selfSubjectStep(S, pending, op), 'gate red');
+  assert.equal(selfSubjectStep(S, pending, { ...op, seq_at: 30 }), 'park');
+  // a later replacement of the replacement is followed the same way
+  S.deviations.push({ ...ext, id: 'dev-red-y', seq: 32, work: 'ext2-work', replaces: ['ext-work'] });
+  S.repairs.push({ id: 'ext2-work', state: 'pending' });
+  assert.equal(refusedSelfSubject(S, key, { files }).correction.id, 'dev-red-y');
+  assert.equal(selfSubjectStep(S, refusedSelfSubject(S, key, { files }), op), 'drive');
+});
+
 test('ASTF-208 stopped control correction inherits only authorized edits from the failed attempt', async t => {
   const { failedControlEdits } = await import('./supervisor.mjs');
   const { snapshot, sha } = await import('./engine-io.mjs');
