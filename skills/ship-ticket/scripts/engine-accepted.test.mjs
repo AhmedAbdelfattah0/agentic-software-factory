@@ -1398,7 +1398,12 @@ test('ASTF-208 repair invalid RED inputs without permission to write the shared 
   r.changed = ['spec'];
   d.bound = { seq: 5 };
   assert.deepEqual(refusedRedAfterHandover(S, n), { node: 'red', command: 'db' });
-  S.events.push({ type: 'RED_RERUN', node: 'red', seq: 6 });
+  S.events.push({ type: 'RED_REFUSED', node: 'other', seq: 6 });
+  assert.deepEqual(refusedRedAfterHandover(S, n), { node: 'red', command: 'db' });
+  S.events.push({ type: 'RED_REFUSED', node: 'red', seq: 7 });
+  assert.equal(refusedRedAfterHandover(S, n), null, 'an explicit refusal consumes this repair too');
+  S.events.pop();
+  S.events.push({ type: 'RED_RERUN', node: 'red', seq: 8 });
   assert.equal(refusedRedAfterHandover(S, n), null);
   d.actor = 'owner';
   assert.equal(redCorrectionWrites(S, r), null);

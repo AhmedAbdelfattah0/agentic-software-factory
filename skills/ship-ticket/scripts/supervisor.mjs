@@ -2965,7 +2965,9 @@ export function refusedRedAfterHandover(S, n) {
           || (j.code === 'red_required' && j.node === r.id))) continue;
       if (r.state === 'pending') return { drive: true };
       const inv = S.gates.red_invalid[d.node];
-      const last = S.events.findLast(e => e.type === 'RED_RERUN' && e.node === d.node);
+      // The engine records automatic refresh as RED_RERUN, explicit gate attempts
+      // as RED_REFUSED. A refusal already consumed this correction in either case.
+      const last = S.events.findLast(e => ['RED_RERUN', 'RED_REFUSED'].includes(e.type) && e.node === d.node);
       if (d.bound?.seq > last?.seq && r.changed?.length && inv.command && inv.command === inv.evidence.command)
         return { node: d.node, command: inv.command };
     }
