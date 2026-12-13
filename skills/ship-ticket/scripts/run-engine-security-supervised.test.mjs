@@ -1424,6 +1424,103 @@ test('ASTF-208: a corrected parser reconsiders only the bound classification, le
   assert.equal(run(), false);
 });
 
+test('ASTF-208: a completed self-subject separation recovers only its missed surface declaration, never proof', async t => {
+  const { reconsiderClassification, declaredInputs, selfSubjectSurfaces } = await import('./engine-security-decl.mjs');
+  const { sha } = await import('./engine-io.mjs');
+  const attempts = mkdtempSync(join(tmpdir(), 'self-subject-surface-'));
+  t.after(() => rmSync(attempts, { recursive: true, force: true }));
+  const probe = 'tests/runner.test.mjs', harness = 'tests/run.sh';
+  const surface = { boundary_id: 'exec', kind: 'external-input-operation', path: probe, principals: ['service'] };
+  const id = `sec-red-11-sep-${sha('before').slice(-12)}`, work = 'deviation-' + id;
+  const attempt_id = 'att-sep', out_file = join(attempts, attempt_id + '.out'), envelope_file = join(attempts, attempt_id + '.envelope.json');
+  const envelope = { schema: 'ship-ticket-engine-envelope-v1', attempt_id, stdout_file: out_file, exit_code: 0,
+    signal: null, spawn_error: null, ended_at: new Date(Date.now() + 10000).toISOString() };
+  const S = { run_id: 'run', authority_model: 2, security_applicability: 1, security_checks: 1, policy_version: 2,
+    config: { securityPolicy: 2, controlCoverage: [] }, authority: { trusted: [] }, judgments: [], review_chain: [], gates: {},
+    nodes: { red: { id: 'red', deps: [], writes: ['tests'] }, impl: { id: 'impl', deps: ['red'], writes: ['src'] } },
+    deviations: [
+      { id: 'add', seq: 11, work: 'implementation', actor: 'factory', authorized_by: 'factory:supervisor', reason: 'add controls', node: 'red',
+        controls: [{ boundary: 'exec', control: 'VAPT-API-01', node: 'red', specs: [{ file: probe, name: 'exec:VAPT-API-01' }] }] },
+      { id, seq: 18, node: 'red', actor: 'factory', work, candidate_id: 'before', bound: { candidate: 'c', seq: 19 } }],
+    repairs: [{ id: 'implementation', state: 'pending', kind: 'deviation', old_candidate: 'c' },
+      { id: work, deviation: id, state: 'done', kind: 'deviation', writes: ['tests'], changed: [probe, harness] }],
+    security: { declarations: [{ id: 'decl', seq: 14, surfaces: [surface], classifications: [] }] }, seq: 21,
+    attempts: [{ attempt_id, out_file, envelope_file, envelope, status: 'exited', quiesced: true, kind: 'repair', node: work,
+      provider: 'codex', started_at: new Date(Date.now() - 10000).toISOString(), allowed: ['tests'] },
+    { attempt_id: 'att-red', kind: 'gate-red', node: 'red', status: 'exited', quiesced: true }],
+    events: [{ seq: 19, type: 'DISPATCH', node: work, attempt_id },
+      { seq: 21, type: 'GATE', gate: 'red', ok: false, code: 'red_overlay_implementation' }] };
+  const fenced = (lang, v) => ['```' + lang, J(v), '```'].join('\n');
+  const report = { tests: [], blockers: [], needs_outside_ownership: [], red_seen: [] };
+  const fixed = { ...surface, path: harness };
+  // the shape a real worker answered with: the declaration beside, not inside, the four-key report
+  const emit = (surfaces, extra = {}) => writeFileSync(out_file, J({ type: 'item.completed', item: { type: 'agent_message',
+    text: ['`security.surfaces`:', fenced('json', surfaces), '', fenced('ship-ticket-report', { ...report, ...extra })].join('\n') } }));
+  const run = state => reconsiderClassification({ S: state, P: { attempts } });
+  const refused = (label, change = () => {}) => {
+    const copy = structuredClone(S);
+    change(copy);
+    const before = structuredClone(copy);
+    assert.equal(run(copy), false, label);
+    assert.deepEqual(copy, before, label);
+  };
+  writeFileSync(envelope_file, J(envelope));
+  assert.deepEqual(selfSubjectSurfaces(S), [surface]);
+
+  for (const [label, surfaces, extra] of [
+    ['another boundary', [{ ...fixed, boundary_id: 'other' }]],
+    ['another kind', [{ ...fixed, kind: 'rendering-sink' }]],
+    ['other principals', [{ ...fixed, principals: ['staff'] }]],
+    ['still the pinned spec', [surface]],
+    ['implementation path', [{ ...fixed, path: 'src/run.sh' }]],
+    ['an extra boundary', [fixed, { ...fixed, boundary_id: 'extra' }]],
+    ['classification authority', [fixed], { security: { classifications: [{ signal_id: 'x@tests/run.sh', reason: 'none' }] } }],
+    ['control authority', [fixed], { security: { controls: [{ boundary: 'exec', control: 'VAPT-API-02', specs: [{ file: probe, name: 'x' }] }] } }],
+    ['unfinished work', [fixed], { blockers: ['incomplete'] }],
+    ['unauthorized path request', [fixed], { needs_outside_ownership: ['src/run.sh'] }],
+  ]) {
+    emit(surfaces, extra);
+    refused(label);
+  }
+
+  emit([fixed]);
+  for (const [label, change] of [
+    ['not a separation', s => { s.deviations[1].id = s.repairs[1].deviation = 'sec-red-11-other'; }],
+    ['another addendum', s => { s.deviations[1].id = s.repairs[1].deviation = id.replace('-11-', '-12-'); }],
+    ['not the Factory', s => { s.deviations[1].actor = 'engine'; }],
+    ['unbound dispatch', s => { s.deviations[1].bound.seq = 20; }],
+    ['another attempt', s => { s.events[0].attempt_id = 'att-other'; }],
+    ['failed repair', s => { s.repairs[1].state = 'failed'; }],
+    ['not quiesced', s => { s.attempts[0].quiesced = false; }],
+    ['later worker attempt', s => { s.attempts.push({ attempt_id: 'att-next', kind: 'node', node: 'impl', status: 'exited', quiesced: true }); }],
+  ]) refused(label, change);
+  for (const change of [{ exit_code: 1 }, { attempt_id: 'att-other' }, { stdout_file: envelope_file }]) {
+    writeFileSync(envelope_file, J({ ...envelope, ...change }));
+    refused('mismatched envelope ' + J(change));
+  }
+  writeFileSync(envelope_file, J(envelope));
+
+  const extended = structuredClone(S);
+  const replacement = extended.deviations[1];
+  extended.deviations.splice(1, 0, { id, actor: 'factory', node: 'red', work: 'initial', seq: 16 });
+  replacement.id = extended.repairs[1].deviation = 'dev-red-extended';
+  replacement.replaces = ['initial'];
+  assert.equal(run(extended), true);
+  assert.deepEqual(declaredInputs(extended), { surfaces: [fixed], classifications: [] });
+  assert.deepEqual(extended.gates, S.gates);
+
+  const original = structuredClone(S);
+  assert.equal(run(S), true);
+  assert.deepEqual(selfSubjectSurfaces(S), []);
+  assert.deepEqual(declaredInputs(S), { surfaces: [fixed], classifications: [] });
+  assert.deepEqual(S.security.declarations[0], original.security.declarations[0]);
+  const added = S.security.declarations.at(-1);
+  assert.deepEqual([added.surfaces, added.classifications, added.controls, added.checks], [[fixed], [], [], undefined]);
+  assert.deepEqual(S.events, [...original.events, { seq: 22, type: 'SECURITY_DECLARED', id: 'decl-' + attempt_id, source: work }]);
+  for (const k of ['judgments', 'review_chain', 'gates', 'repairs', 'deviations']) assert.deepEqual(S[k], original[k], k);
+  assert.equal(S.security.reassessed, undefined);
+});
+
 test('ASTF-208 rejected docs citation needs fresh code evidence and a valid claim supersedes plain classification', async () => {
   const { securityRequest, surfaceClaims, declaredInputs } = await import('./engine-security-decl.mjs');
   const signal_id = 'migration-or-rls-change@docs/product.md';

@@ -24,13 +24,17 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { workerResult } from './engine-attempts.mjs';
-import { finalMessage, parseWorkerReport } from './worker-report.mjs';
+import { finalMessage, parseWorkerReport, securityProblem } from './worker-report.mjs';
 import { closure, note, isObj, under, securityOn, providerOk, workerBlockers } from './engine-dag.mjs';
 import { omits } from './gate.mjs';
 import { classedAuthority, securityEvents } from './engine-authority.mjs';
 
 const h = (v) => createHash('sha256').update(JSON.stringify(v)).digest('hex').slice(0, 12);
 const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;
+export const DECLARATION_REPORT = [
+  'End with one fenced JSON report. Fill security with your actual declarations. List only tests run as {"cmd":"command","result":"pass"} or "fail" for the result. Report any blockers.',
+  '```ship-ticket-report', '{"tests":[],"red_seen":[],"blockers":[],"needs_outside_ownership":[],"security":{}}', '```', '',
+];
 const OUTCOMES = ['PASS', 'FAIL'];
 /** ASTF-199: how a builder says a signalled file is no boundary (the worker brief and the classification request). */
 export const NOT_A_BOUNDARY = 'A new-route, auth-or-middleware-change or migration-or-rls-change signal on code that serves no production boundary (a test, a helper nothing registers) is classified { "signal_id", "reason", "no_boundary": "<path[:symbol]>" }: the reason says what production behaviour and registration you checked, and no_boundary cites the code that shows it. A file name or folder is never the reason. If the code is registered, imported into request handling, or you cannot tell, declare the surface.';
@@ -42,7 +46,7 @@ const decls = (S) => S?.security?.declarations ?? [];
  * A DONE attempt `a` of `item`: the tree changed, so what reassess owed and the recorded reassessment are stale; its declaration
  * (if any) is recorded once. Whatever work declared it, the next review (original or confirmation) judges it on its candidate.
  */
-export function recordDeclaration(S, a, item, out) {
+export function recordDeclaration(S, a, item, out, separation = null) {
   if (!declarationsOn(S)) return;
   if (S.security) { delete S.security.pending; delete S.security.reassessed; }
   if (typeof out !== 'string') return;
@@ -50,8 +54,18 @@ export function recordDeclaration(S, a, item, out) {
   // An ownership extension reuses the exact bound security brief under a new deviation id.
   const securityDeclaration = a.kind === 'repair' && (dev?.id?.startsWith('sec-') ||
     (dev?.brief_digest && S.deviations.some(d => d.id.startsWith('sec-') && d.brief_digest === dev.brief_digest && d.brief === dev.brief)));
-  const r = parseWorkerReport(finalMessage(a.provider, out).text, { securityDeclaration });
-  const sec = r.status === 'declaration' ? r.security : r.report?.security;
+  const text = finalMessage(a.provider, out).text;
+  const r = parseWorkerReport(text, { securityDeclaration });
+  let sec = r.status === 'declaration' ? r.security : r.report?.security;
+  // The earlier separation brief required exactly four keys and separately
+  // requested security.surfaces. Recover only that explicitly labelled JSON
+  // array from an otherwise complete response, never a verdict or a test.
+  if (!sec && r.status === 'structured' && separation && dev === separation) {
+    const matches = [...text.matchAll(/^`security\.surfaces`:\r?\n```json\r?\n([\s\S]*?)\r?\n```\s*$/gm)];
+    if (matches.length !== 1) return;
+    try { sec = { surfaces: JSON.parse(matches[0][1]) }; } catch { return; }
+    if (securityProblem(sec)) return;
+  }
   if (!isObj(sec)) return;
   const id = `decl-${a.attempt_id}`;
   if (decls(S).some(d => d.id === id)) return;
@@ -60,6 +74,22 @@ export function recordDeclaration(S, a, item, out) {
   (S.security.declarations ??= []).push({ id, source: item.id, kind: a.kind, node, writes: [...(item.writes ?? [])], seq: S.seq ?? 0,
     surfaces: sec.surfaces ?? [], classifications: sec.classifications ?? [], controls: sec.controls ?? [], ...(sec.checks?.length ? { checks: sec.checks } : {}) });
   note(S, 'SECURITY_DECLARED', { id, source: item.id });
+}
+
+// Follow only recorded Factory replacements of this exact correction in journal order.
+export function currentCorrection(S, origin) {
+  let current = origin;
+  for (const d of S.deviations) {
+    if (d.actor === 'factory' && d.node === origin.node && d.replaces?.length === 1 && d.replaces[0] === current.work) current = d;
+  }
+  return current;
+}
+
+export function pendingSeparation(S) {
+  const d = S.deviations?.at(-1);
+  if (S.security?.pending || !d?.bound?.candidate || S.events.at(-1)?.code !== 'red_overlay_implementation') return null;
+  const origin = S.deviations.find(x => x.actor === 'factory' && /^sec-red-\d+-sep-/.test(x.id) && currentCorrection(S, x) === d);
+  return origin && { origin, work: d, bound: d.bound };
 }
 
 /**
@@ -76,18 +106,22 @@ export function reconsiderClassification({ S, P }) {
     && S.deviations.find(d => d.id === request.deviation);
   if (p?.kind === 'add_controls' && (!prior || !p.candidate_id || prior.bound?.candidate !== p.candidate_id ||
       S.deviations.some(d => d.seq > prior.seq && (!d.id.startsWith('sec-classify-') || d.candidate_id !== p.candidate_id)))) return false;
-  const a = prior ? S.attempts.findLast(x => x.node === prior.work) : S.attempts.at(-1);
+  const pending = pendingSeparation(S);
+  const separation = pending?.work;
+  // Only the RED comparisons may follow the separation that supplied this response.
+  const a = prior ? S.attempts.findLast(x => x.node === prior.work)
+    : separation ? S.attempts.findLast(x => x.kind !== 'gate-red') : S.attempts.at(-1);
   const specs = prior || !p && S.deviations?.at(-1)?.id.startsWith('sec-spec-') && S.deviations.at(-1);
   const last = S.deviations?.at(-1);
   const omission = !p && last?.id.startsWith('sec-declare-') && last.bound?.candidate &&
     last.bound.candidate === S.security?.reassessed?.candidate_id && openOmissions(S).find(o =>
       last.seq > o.seq && last.id === `sec-declare-${last.node}-${h(uncoveredPaths(S, o))}` && !coveredOmission(S, o));
-  const d = specs || (omission && last) || (request?.blocked && S.deviations.find(x => x.id === request.deviation));
-  if (!d || (!prior && !omission && (specs ? d.bound?.seq !== S.seq : !p.candidate_id || p.candidate_id !== d.candidate_id))) return false;
+  const d = separation || specs || (omission && last) || (request?.blocked && S.deviations.find(x => x.id === request.deviation));
+  if (!d || (!prior && !omission && !separation && (specs ? d.bound?.seq !== S.seq : !p.candidate_id || p.candidate_id !== d.candidate_id))) return false;
   const item = S.repairs.find(r => r.id === d.work);
   if (item?.state !== 'done' || item.deviation !== d.id ||
       a?.kind !== 'repair' || a.node !== item.id || a.status !== 'exited' || !a.quiesced ||
-      !S.events.some(e => e.type === 'DISPATCH' && (prior ? e.seq > prior.seq && e.seq <= prior.bound.seq : e.seq === (specs || omission ? d.bound.seq : p.seq)) && e.attempt_id === a.attempt_id && e.node === a.node)) return false;
+      !S.events.some(e => e.type === 'DISPATCH' && (prior ? e.seq > prior.seq && e.seq <= prior.bound.seq : e.seq === (specs || omission || separation ? d.bound.seq : p.seq)) && e.attempt_id === a.attempt_id && e.node === a.node)) return false;
   if (!/^att-[a-zA-Z0-9-]+$/.test(a.attempt_id) || a.out_file !== join(P.attempts, a.attempt_id + '.out') ||
       a.envelope_file !== join(P.attempts, a.attempt_id + '.envelope.json')) return false;
   // Legacy envelopes bind the output path, not its digest. The launcher writes stdout immediately before
@@ -105,12 +139,19 @@ export function reconsiderClassification({ S, P }) {
   // A normal completion invalidates pending work even without a declaration. Here keep the original stall
   // unless this attempt actually contributes a relevant declaration for the next reassessment and review.
   const trial = { ...S, events: [], security: { ...S.security, declarations: [...decls(S)] } };
-  recordDeclaration(trial, a, item, out);
+  recordDeclaration(trial, a, item, out, separation);
   if (!trial.events.length) return false;
   const added = trial.security.declarations.at(-1);
   if (prior && (!added.controls.some(c => p.delta_pairs.includes(`${c.boundary}:${c.control}`)) ||
       added.surfaces.length || added.classifications.length || added.checks?.length)) return false;
-  if (omission ? !added.surfaces.some(s => omission.paths.includes(s.path)) : specs ? !added.controls.length : !added.classifications.some(c => p.signals.includes(c.signal_id)) && !added.surfaces.some(s => p.paths.includes(s.path))) return false;
+  if (separation) {
+    const original = S.deviations.find(x => pending.origin.id.startsWith(`sec-red-${x.seq}-sep-`) && x.controls?.length);
+    const before = selfSubjectSurfaces(S).filter(s => original?.controls.some(c => c.boundary === s.boundary_id && c.node === separation.node));
+    if (!added.surfaces.length || added.surfaces.length !== before.length || selfSubjectSurfaces(trial).some(s => before.some(b => b.boundary_id === s.boundary_id)) ||
+        added.controls.length || added.classifications.length || added.checks?.length ||
+        !added.surfaces.every(s => under(s.path, a.allowed ?? []) && before.some(b => b.boundary_id === s.boundary_id &&
+          b.kind === s.kind && same(b.principals, s.principals)) && !selfSubject(trial, s))) return false;
+  } else if (omission ? !added.surfaces.some(s => omission.paths.includes(s.path)) : specs ? !added.controls.length : !added.classifications.some(c => p.signals.includes(c.signal_id)) && !added.surfaces.some(s => p.paths.includes(s.path))) return false;
   S.security = trial.security;
   S.seq = trial.seq;
   S.events.push(...trial.events);
@@ -394,10 +435,7 @@ export function securityRequest(S) {
   };
   const ask = (seq, what, id, req) => {
     const d = devOf(id);
-    if (!d) return { id, ...req, brief_text: req.brief_text + [
-      'End with one fenced JSON report. Fill security with your actual declarations. List only tests run as {"cmd":"command","result":"pass"} or "fail" for the result. Report any blockers.',
-      '```ship-ticket-report', '{"tests":[],"red_seen":[],"blockers":[],"needs_outside_ownership":[],"security":{}}', '```', '',
-    ].join('\n') };
+    if (!d) return { id, ...req, brief_text: req.brief_text + DECLARATION_REPORT.join('\n') };
     if (!workDone(S, d) || seq <= d.seq) return null; // its work, then a fresh reassessment, come first
     return { blocked: `${id} was recorded and its work done, yet the reassessment still owes ${what}`, deviation: id };
   };

@@ -153,7 +153,7 @@ import { factsOf, reportOf, renderOutcome, renderStatus, renderSummary, eventsOf
 import { deliverReports, reportingAuthorized } from './defect-report.mjs'; // ASTF-172
 import { SUPERVISOR_ENV, supervisedRefusal, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
 import { deviationRequest, openDeviations } from './engine-deviation.mjs'; // ASTF-133
-import { securityRequest, securitySubjects, checkResults, exactRel, selfSubjectSurfaces } from './engine-security-decl.mjs'; // ASTF-134
+import { currentCorrection, DECLARATION_REPORT, securityRequest, securitySubjects, checkResults, exactRel, selfSubjectSurfaces } from './engine-security-decl.mjs'; // ASTF-134
 // ---- PR-6b merge (begin) ----
 import { observeDeployment, settleDelivery, settleDeploy, isDeployOp, reapAll } from './deploy-ops.mjs';
 import { mergeStep, observeOwnerMerge, deploymentOwed, runProbe, ghRunner, settleMerge, isMergeOp, nodeStateOf, MERGE_OP } from './merge-ops.mjs';
@@ -481,7 +481,8 @@ async function deviateStep(J, ctx, t, S, ask) {
     if (!previous || (prior?.brief_digest && sha(previous) !== prior.brief_digest)) return { parked: 'repair_brief_unreadable' };
     if (requested && !ask.paths.length && prior?.deviation?.startsWith('host-evidence-'))
       return { parked: 'deviation_no_progress', reason: prior.reason };
-    replacement = `${previous}\nThese worker responsibilities supersede earlier staging and formatting instructions. Keep valid changes and verify the repair in place. ${repairRole} See tmp/${t.key}/ for available host observations.\n${REPORT_LINES.join('\n')}\n`;
+    const reportLines = previous.includes(DECLARATION_REPORT.join('\n').trimEnd()) ? DECLARATION_REPORT : REPORT_LINES;
+    replacement = `${previous}\nThese worker responsibilities supersede earlier staging and formatting instructions. Keep valid changes and verify the repair in place. ${repairRole} See tmp/${t.key}/ for available host observations.\n${reportLines.join('\n')}\n`;
     if (!ask.paths.length || restoredRepair(S, t.worktree, ask))
       return factoryDeviation(J, ctx, t, S, (requested ? 'host-evidence-' : 'restore-') + ask.replaces, ask.node, replacement, 'Verify the in-scope repair without granting protected artifact ownership', ask.replaces);
   }
@@ -3069,15 +3070,6 @@ export function failedControlEdits(S, work, judgments, root) {
   return changed.length > 0 && changed.every(p => work.writes.includes(p) && a.allowed.includes(p));
 }
 
-// Follow only recorded Factory replacements of this exact correction in journal order.
-function currentCorrection(S, origin) {
-  let current = origin;
-  for (const d of S.deviations) {
-    if (d.actor === 'factory' && d.node === origin.node && d.replaces?.length === 1 && d.replaces[0] === current.work) current = d;
-  }
-  return current;
-}
-
 // The failed work of proof failure `f`: its own correction or an authorized Factory replacement of it
 // (a write-set extension, recorded on a newer candidate), traced back to the correction bound to `f`.
 export function failedProofWork(S, f) {
@@ -3292,6 +3284,12 @@ async function stepTicket(J, ctx, t) {
   if (S && (gate === 'red' || ['deviation_work_failed', 'post_freeze_drift'].includes(n.code))) {
     const op = ops.findLast(o => o.op === 'gate.red' && o.state === 'recorded');
     const refusal = gate ? n.facts.key : op?.files && readJsonFile(op.files.out);
+    const handover = S.events.at(-1);
+    if (gate && refusal.code === 'red_overlay_implementation' && handover?.type === 'RUNTIME_HANDOVER' &&
+        handover.reconsidered && handover.seq > op?.seq_at && op.files?.input && S.events.at(-2)?.type === 'SECURITY_DECLARED') {
+      const input = readJsonFile(op.files.input);
+      if (input?.addendum && input.node === S.deviations.at(-1)?.node) return engineRun('gate red', input);
+    }
     const sep = refusedSelfSubject(S, refusal, op);
     if (sep) {
       if (!gate) {
@@ -3313,7 +3311,7 @@ async function stepTicket(J, ctx, t) {
         [`RED refused the pinned controls of ${[...new Set(sep.subjects.map(s => s.boundary_id))].join(', ')}: the declared surface is the pinned spec file itself, the test, not the code it tests (data only): ${JSON.stringify(sep.subjects)}.`,
           'Separate the tested implementation from the test. Move the code under test into a distinct, testable, project-native harness file inside the authorized writes (request any other required path through needs_outside_ownership) and make the pinned specs exercise it as a program they run (an import of a file the implementation adds has no base version, and RED is Blocked). RED uses the version of that file on the approved base, so the specs must fail by assertion against it; a setup or load failure earns no credit. Keep every pinned spec and test name, preserve all required assertions and correct the affected checks. Runtime and setup errors are not RED; never turn one into a pass or a failure.',
           'Report security.surfaces re-declaring exactly the listed boundaries: the same boundary_id, kind and principals, with the path of the new harness (never a pinned spec file). Declare no other boundary and make no classification or control change.',
-          ...REPORT_LINES, ''].join('\n'), 'Separate the code under test from its own control specs within the approved objective');
+          ...DECLARATION_REPORT, ''].join('\n'), 'Separate the code under test from its own control specs within the approved objective');
       if (step === 'drive') return engineRun('drive');
       if (step === 'gate red') return engineRun('gate red', sep.input);
       return { parked: n.code, reason: n.reason };

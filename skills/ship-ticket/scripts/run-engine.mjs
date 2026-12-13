@@ -63,7 +63,7 @@ import { debateEvidence } from './brief.mjs';
 import { recordChallenge } from './engine-challenge.mjs';
 import { bindClassification, recompute, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
 import { enginePaths, durablePaths, legacyStatesAnywhere } from './lib/run-placement.mjs';
-import { reconsiderClassification } from './engine-security-decl.mjs';
+import { reconsiderClassification, pendingSeparation } from './engine-security-decl.mjs';
 import { resolvePinned, pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest, storedCatalog } from './engine-runtime.mjs'; // ASTF-131
 // ASTF-131: the digest of the code this process runs, taken as the module is evaluated: an update of the files after this
 // point can never pass the runtime guard or be pinned for a run this code initializes.
@@ -1541,7 +1541,7 @@ async function handoverRuntime(ctx, { from, reason, target, check }) {
     const last = S.deviations?.at(-1);
     const pendingCandidate = ['unclassified', 'add_controls'].includes(S.security?.pending?.kind) ? S.security.pending.candidate_id
       : !S.security?.pending && last?.id.startsWith('sec-declare-') ? S.security?.reassessed?.candidate_id
-      : !S.security?.pending && last?.id.startsWith('sec-spec-') && last.bound?.seq === S.seq && last.bound.candidate;
+      : pendingSeparation(S)?.bound.candidate || !S.security?.pending && last?.id.startsWith('sec-spec-') && last.bound?.seq === S.seq && last.bound.candidate;
     if (pendingCandidate) {
       const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
       if (!c.candidate_id) throw coded('candidate_unavailable', 'cannot verify the pending classification candidate, original pin preserved');

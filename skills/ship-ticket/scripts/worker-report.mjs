@@ -48,7 +48,7 @@ const exactKeys = (o, want, optional = []) => Object.keys(o).every(k => want.inc
 const boundaryId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(value);
 const CONTROL = /^VAPT-[A-Z]+-[0-9]{2}$/;
 /** Why a `security` declaration is malformed (null when well formed): { surfaces?, classifications?, controls? }, nothing else. */
-function securityProblem(sec) {
+export function securityProblem(sec) {
   if (!obj(sec)) return 'security must be an object';
   const extra = Object.keys(sec).filter(k => !['surfaces', 'classifications', 'controls', 'checks'].includes(k));
   if (extra.length) return `unknown key(s) ${extra.join(', ')}: a declaration only adds surfaces, classifications, controls and checks`;
