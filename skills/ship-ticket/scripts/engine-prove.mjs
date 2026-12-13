@@ -27,6 +27,7 @@
  * interpreter; ASTF-191). Not covered: scripts or configs a command reads through its arguments, services, container images,
  * network state, Windows PATHEXT.
  */
+import { uncomparedNodes } from './gate.mjs';
 import { statSync, accessSync, openSync, readSync, closeSync, realpathSync, constants as FS } from 'node:fs';
 import { randomUUID, createHash } from 'node:crypto';
 import { delimiter, isAbsolute, sep } from 'node:path';
@@ -382,7 +383,7 @@ export const proofExtras = (commands, inputs, reused = new Set()) => ({ inputs, 
  */
 function rerunSet(S, inputs, prior) {
   const cmds = S.config.testCommands ?? {}, names = Object.keys(cmds);
-  const reusable = (n) => !securityOn(S) && !inputs.unresolved.includes(n) && prior?.candidate_id === inputs.candidate_id && sameRunContext(prior.inputs, inputs)
+  const reusable = (n) => !securityOn(S) && !uncomparedNodes(S).length && !inputs.unresolved.includes(n) && prior?.candidate_id === inputs.candidate_id && sameRunContext(prior.inputs, inputs)
     && prior.inputs.commands?.[n] === inputs.commands[n] && prior.entries?.[n]?.result === 'pass' && prior.commands?.some(c => c.name === n && c.result === 'pass');
   const run = new Set(names.filter(n => !reusable(n)));
   for (let size = -1; size !== run.size;) {
@@ -528,7 +529,7 @@ export async function proveGate(E, input, candidate, hooks) {
   if (!commands.length) reasons.push('the DAG declares no testCommands entry: nothing proves the candidate');
   // Security policy 2: the same predicate ship-ready applies (control_unproven): every effective pair spec must be
   // 'pass' in this proof with its RED still binding; a skipped, missing or truncated spec result is not a pass.
-  const unproven = securityOn(S) ? await hooks.unprovenControls(E, candidate) : [];
+  const unproven = await hooks.unprovenControls(E, candidate);
   for (const p of unproven) reasons.push(`control ${p} is not proven by this proof (its spec is not 'pass', or its RED no longer binds)`);
   Object.assign(gen, { state: 'completed', ok: reasons.length === 0, completed_seq: S.seq });
   const summary = { generation: gen.id, early_checks: { result: ec.result, code: ec.code, scope: ec.scope, checks: ec.checks.map(c => ({ name: c.name, result: c.result })) },
@@ -562,7 +563,7 @@ export async function proveRefusal(E, candidate, hooks) {
   if (!proven(S, candidate)) why.push(`no passing proof of candidate ${candidate} (run gate prove)`);
   else if (!sameBinding(S.local_proof.inputs, proofInputs(E, candidate))) // an unfingerprinted executable (Windows, execute-only) binds its review and is re-run at ship-ready
     why.push('the proof inputs (base, scanned HEAD, environment or a command identity) changed since prove: run gate prove again');
-  else if (securityOn(S)) for (const p of await hooks.unprovenControls(E, candidate)) why.push(`control ${p} is not proven by the prove of this candidate`);
+  else for (const p of await hooks.unprovenControls(E, candidate)) why.push(`control ${p} is not proven by the prove of this candidate`);
   return why.length ? gateNo('prove_required', [`config.earlyChecks: REVIEW needs a passing pre-review prove of this candidate: ${why.join('; ')}`]) : null;
 }
 

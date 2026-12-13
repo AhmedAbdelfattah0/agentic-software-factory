@@ -14,7 +14,7 @@ import { isAbsolute, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { scrubbedGitEnv } from './lib/git-env.mjs';
-import { gateRed, gateReview, gateShipReady, specResults, redOwed, reviewRecordsOf, answeredGenerations, rcaCandidates } from './gate.mjs';
+import { gateRed, gateReview, gateShipReady, specResults, redOwed, uncompared, uncomparedNodes, reviewRecordsOf, answeredGenerations, rcaCandidates } from './gate.mjs';
 import * as io from './engine-io.mjs';
 import { retire, retireRunner, leaderStart, LIVE } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
@@ -140,7 +140,8 @@ async function redGate(E, input, candidate) {
     }
     const subjects = [...approved, ...surfaces].filter(s => (pairs ?? planned).some(p => p.boundary === s.boundary_id)).map(s => s.path);
     const prep = await prepareRedTree(E, node, pin.specs, baseCommit, (dir, envPin) => baseTreeDeps(E, dir, envPin), subjects);
-    if (!prep.ok) return prep;
+    // only the refusal that says "there is no base to compare with"; every other preparation refusal stands
+    if (!prep.ok) return (prep.uncompared && notComparable(E, node.id, slot?.key ?? node.id, prep.code, prep.reasons)) || strip(prep);
     tree = prep.tree;
   }
   let v;
@@ -165,12 +166,42 @@ async function redGate(E, input, candidate) {
   } finally { if (tree) removeRedTree(tree.top); }
   E.S = v.state; // gateRed re-verified the binding (deps.verifyBinding) before committing any evidence
   if (tree) forgetRedTree(E.S, tree.top); // PR-4b: removed above; a failed removal stays recorded and the next entry retries it
+  const id = slot?.key ?? node.id;
+  if (v.uncompared) return notComparable(E, node.id, id, v.code, v.reasons) ?? strip(v);
+  if (!v.ok && v.code === 'spec_not_failing' && uncompared(E.S, id)) note(E.S, 'RED_ADVERSE', { node: node.id, slot: id });
   // PR-4b: the evidence names the parser that read it and the base tree it ran in (succession runs only)
   const where = tree ? { parser: parserOf(E.S), base_tree: { commit: tree.commit, dir: tree.dir, verified: tree.verified, overlay: tree.overlay, environment: tree.environment } } : {};
   if (v.ok && slot) { Object.assign(E.S.gates.red_addendum[slot.key], { command: runner.name, base_commit: baseCommit, ...where }); recordRenewal(E.S, 'red_addendum', slot.key, v.evidence.attempt_id); }
   else if (v.ok) { Object.assign(E.S.gates.red[node.id], { command: runner.name, base_commit: baseCommit, ...where }); delete E.S.gates.red_invalid?.[node.id]; recordRenewal(E.S, 'red', node.id, v.evidence.attempt_id); }
-  const { state: _s, ...out } = v;
-  return out;
+  return strip(v);
+}
+/**
+ * A diagnosis correction an earlier refusal of this addendum slot recorded (`sec-red-<seq>-...`, its replacements included; never
+ * the `-sep-` separation) asks a worker to make the base fail: unfinished, it is replaced by nothing (G11: never manufactured).
+ */
+export function withdrawDiagnosis(S, addendum, node) {
+  const from = S.deviations?.find(d => d.id === addendum && d.controls?.length);
+  if (!from) return;
+  const works = new Set();
+  for (const d of S.deviations) {
+    if (d.node !== node || !d.work) continue;
+    const mine = d.id.startsWith(`sec-red-${from.seq}-`) && !d.id.startsWith(`sec-red-${from.seq}-sep-`);
+    if (mine || (d.actor === 'factory' && d.replaces?.some(x => works.has(x)))) works.add(d.work);
+  }
+  for (const r of S.repairs ?? []) if (works.has(r.id) && ['pending', 'failed'].includes(r.state))
+    Object.assign(r, { state: 'replaced', reason: 'withdrawn: no base comparison is possible' });
+}
+const strip = ({ state: _s, uncompared: _u, ...out }) => out;
+/**
+ * G11: record that the base could not be compared and let the lifecycle continue; nothing is credited (no evidence slot is
+ * written) and the refusal's own code and reasons are kept. null when this run's review carries no test-effectiveness row.
+ */
+function notComparable(E, node, slot, code, reasons) {
+  if (E.S.adversarial !== 1) return null;
+  note(E.S, 'RED_UNCOMPARED', { node, slot, comparison: code, reasons });
+  if (slot === node) { delete E.S.gates.red?.[node]; delete E.S.gates.red_invalid?.[node]; } // stale evidence stays in the events
+  else { delete E.S.gates.red_addendum?.[slot]; withdrawDiagnosis(E.S, slot.slice(0, -node.length - 1), node); }
+  return { ok: true, code: 'red_not_comparable', judgment_point: false, degraded: false, comparison: code, reasons };
 }
 
 /**
@@ -199,7 +230,7 @@ function barrierNeeded(S) {
   if (successionOn(S)) for (const r of S.repairs) if (r.state === 'done') {
     for (const n of Object.values(S.nodes)) if ((n.redSpecs ?? []).some(sp => r.writes.some(p => overlap(sp.file, p)))) ids.add(n.id);
   }
-  return [...ids].filter(d => S.nodes[d].redSpecs.length);
+  return [...ids].filter(d => S.nodes[d].redSpecs.length && !uncompared(S, d));
 }
 
 /**
@@ -230,7 +261,7 @@ export async function refreshRed(E, transient) {
     note(E.S, 'RED_RERUN', { node: d, attempt_id, ok: v.ok, code: v.code });
     const rerun = { attempt_id, ok: v.ok, code: v.code, reasons: v.reasons ?? [] };
     if (v.ok) transient.push(judgment('red_invalidated', d, `${invalidCause(d, inv)}; the engine re-ran RED (attempt ${attempt_id}): `
-      + 'red_accepted; dependents dispatch on the next drive'));
+      + `${v.code}; dependents dispatch on the next drive`));
     else E.S.gates.red_invalid[d] = { ...E.S.gates.red_invalid[d], rerun };
     await E.commit();
   }
@@ -458,7 +489,8 @@ export async function runProof(E, { only = null, resolved = null, failures = nul
       ...(earlyChecksOn(E.S) ? { timed_out: result.timedOut === true, timeout_ms: timeoutMs, attempt_id: a.attempt_id } : {}) });
   }
   // Policy 2 only: the parsed status of every effective pair spec (only pass proves; legacy proof bytes unchanged).
-  const specs = securityOn(E.S) ? [...securityEvents(E.S).pairs.flatMap(p => p.specs), ...checkSpecs(E.S)] : null;
+  const deferred = uncomparedNodes(E.S).flatMap(([, n]) => n.redSpecs); // G11: proven on the candidate, so their status is read
+  const specs = securityOn(E.S) ? [...securityEvents(E.S).pairs.flatMap(p => p.specs), ...checkSpecs(E.S), ...deferred] : deferred.length ? deferred : null;
   const spec_results = specs && (successionOn(E.S) ? specResults(specs, runs, { parser: parserOf(E.S) }) : specResults(specs, runs)); // PR-4b: parser 2 on succession runs
   if (failures) {
     // B59: a control this run did not prove is a failure of this code, recorded before any drift check and in the SAME commit as
@@ -537,6 +569,10 @@ function leafRedRefusal(E) {
   const owed = redOwed(S);
   return owed.length ? gateNo('red_missing', [`done RED-bearing node(s) without accepted RED: ${owed.join(', ')} (run gate red)`]) : null;
 }
+
+/** G11: the specs of done nodes with no base comparison that `results` does not show passing. */
+const unpassed = (S, results) => uncomparedNodes(S).flatMap(([node, n]) => n.redSpecs.map(s => ({ ...s, node })))
+  .filter(s => !results.some(r => r.file === s.file && r.name === s.name && r.status === 'pass'));
 
 /** Ship-ready: exclusions pinned, artifact digests and red_accepted derived; local proof run by the engine when it is all that is missing. */
 async function shipReadyGate(E, input, candidate) {
@@ -1055,7 +1091,8 @@ function controlPairs(E, sec, candidate, given) { // `given`: the spec results o
   const results = given ?? (S.local_proof?.candidate_id === candidate ? S.local_proof.spec_results ?? [] : []);
   return sec.events.pairs.map(p => {
     const ev = p.addendum ? S.gates.red_addendum?.[`${p.addendum}/${p.node}`] : S.gates.red?.[p.node];
-    const red = Boolean(ev) && p.specs.every(s => (ev.specs ?? []).some(x => x.file === s.file && x.name === s.name)) && !redChanges(E, ev);
+    const red = uncompared(S, p.addendum ? `${p.addendum}/${p.node}` : p.node) // G11: no comparison, the candidate pass decides
+      || Boolean(ev) && p.specs.every(s => (ev.specs ?? []).some(x => x.file === s.file && x.name === s.name)) && !redChanges(E, ev);
     const pass = p.specs.every(s => results.some(r => r.file === s.file && r.name === s.name && r.status === 'pass'));
     return { boundary: p.boundary, control: p.control, proven: red && pass, red, pass };
   });
@@ -1144,7 +1181,7 @@ async function reassessGate(E, input, candidate) {
   const dropped = () => new Set((S.security?.dropped ?? []).map(x => x.key));
   // ASTF-199: the claims that a signalled file is no boundary, checked against this candidate
   const claims = surfaceClaims(S, { read: (p) => { try { return readFileSync(join(E.ctx.repoRoot, p)); } catch { return null; } },
-    cited: (c) => sec.sp.verifyCitations({ policy: 3, surfaces: [{ boundary_id: 'claim', path: c.split(':')[0], evidence: { claim: c } }] }, { root: E.ctx.repoRoot }).ok });
+    cited: (c) => { const v = sec.sp.verifyCitations({ policy: 3, surfaces: [{ boundary_id: 'claim', path: c.split(':')[0], evidence: { claim: c } }] }, { root: E.ctx.repoRoot }); return v.ok || v.reasons; } });
   const outdated = () => (claims.changed.length ? { stale: claims.changed } : {});
   let decl = declaredInputs(S, { approved, input, dropped: dropped(), stale: claims.stale });
   const run = (d) => sec.sp.reassess({ plan, catalog: sec.catalog, inventory: { candidate_id: candidate, surfaces: [...(input.surfaces ?? []), ...d.surfaces] },
@@ -1270,10 +1307,14 @@ async function checkedProve(E, input, candidate) {
 }
 
 const proveHooks = { runProof, unprovenControls: async (E, candidate) => {
+  // G11: a spec with no base comparison must pass in this proof, so it is refused (and corrected) here, before review
+  const bound = E.S.local_proof?.candidate_id === candidate ? E.S.local_proof.spec_results ?? [] : [];
+  const deferred = unpassed(E.S, bound).map(s => `${s.node}:${s.name}`);
+  if (!securityOn(E.S)) return deferred;
   const sec = await securityContext(E, candidate);
   if (!sec.catalog.ok) return ['(catalog unavailable)'];
   const proof = E.S.local_proof?.candidate_id === candidate ? E.S.local_proof : null;
-  return [...controlPairs(E, sec, candidate).filter(p => !p.proven).map(p => `${p.boundary}:${p.control}`),
+  return [...deferred, ...controlPairs(E, sec, candidate).filter(p => !p.proven).map(p => `${p.boundary}:${p.control}`),
     ...unverifiedChecks(checkResults(E.S, proof)).map(c => `check:${c.category} (${c.status})`)]; // ASTF-165
 } };
 
@@ -1284,10 +1325,12 @@ const proveHooks = { runProof, unprovenControls: async (E, candidate) => {
  * None when a command of the run never started (its spec is missing because nothing ran: infrastructure).
  */
 async function failedControls(E, candidate, commands, spec_results, never = new Set()) {
-  if (!securityOn(E.S) || !spec_results || commands.some(c => never.has(c.name))) return []; // a command of this run never started (recordResult)
+  if (!spec_results || commands.some(c => never.has(c.name))) return []; // a command of this run never started (recordResult)
+  const deferred = unpassed(E.S, spec_results).map(s => ({ name: `spec ${s.node}:${s.name}`, exit_code: null, class: 'verification' }));
+  if (!securityOn(E.S)) return deferred;
   const sec = await securityContext(E, candidate);
   if (!sec.catalog.ok) return [{ name: 'controls', exit_code: null, error: 'the security catalog could not be loaded to evaluate the controls', class: 'verification' }]; // fail closed
-  return [...controlPairs(E, sec, candidate, spec_results).filter(p => p.red && !p.pass).map(p => ({ name: `control ${p.boundary}:${p.control}`, exit_code: null, class: 'verification' })),
+  return [...deferred, ...controlPairs(E, sec, candidate, spec_results).filter(p => p.red && !p.pass).map(p => ({ name: `control ${p.boundary}:${p.control}`, exit_code: null, class: 'verification' })),
     // ASTF-165: a check spec that did not pass (a command's failure is already its own row)
     ...unverifiedChecks(checkResults(E.S, { commands, spec_results })).filter(c => c.source?.specs).map(c => ({ name: `check ${c.category} (${c.status})`, exit_code: null, class: 'verification' }))];
 }

@@ -701,6 +701,24 @@ test('[S8] [S5] legacy run: a trusted addendum adds a pair that needs its own ad
   assert.ok(fx.readState().local_proof.spec_results.some(x => x.name === ADD_SPEC.name && x.status === 'pass'));
 });
 
+test('[G11] an addendum spec for a new capability that cannot load before it exists: no credit, and the pair is owed by the candidate pass', { skip: WIN_SKIP }, (t) => {
+  const source = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { added } from '../src/added.mjs';\n`
+    + `test(${J(ADD_SPEC.name)}, () => { assert.equal(added, 2); });\n`;
+  const fx = secFx(t, { extraNodes: [{ id: 'extra', writes: ['spec2'] }], implWrites: { 'src/added.mjs': 'export const added = 2;\n' },
+    behaviour: { extra: { write: { [ADD_SPEC.file]: source } } },
+    testCommands: { unit: UNIT, unit2: { cmd: process.execPath, args: ['--test', '--test-reporter=tap', ADD_SPEC.file], format: 'tap' } } });
+  ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));
+  fx.appendRunState(ADDENDUM);
+  ok(fx.gate('red', { node: 'api', command: 'unit' }));
+  const r = fx.gate('red', { node: 'extra', command: 'unit2', addendum: 'add-1' });
+  ok(r);
+  assert.deepEqual([r.out.code, r.out.comparison], ['red_not_comparable', 'non_assertion_failure'], r.stdout);
+  assert.equal(fx.readState().gates.red_addendum?.['add-1/extra'], undefined, 'nothing is credited');
+  ok(fx.cli('drive'));
+  ok(fx.gate('reassess', {}));
+  ok(fx.gate('prove', {}));
+});
+
 test('[S5] the addendum RED is taken against its own spec before the implementation and lands in its own slot', { skip: WIN_SKIP }, (t) => {
   const fx = addFx(t);
   ok(fx.cli('init', { dag: fx.dagFile })); ok(fx.cli('drive'));

@@ -1055,6 +1055,20 @@ test('ASTF-208 only a deviation that cleared security reapproval permits fresh r
   assert.equal(next().command?.cmd, 'gate reassess');
 });
 
+test('ASTF-208 a rerun that found no base comparison drives on: the BUILD stop is never a red_invalidated judgment', () => {
+  const input = crafted(i => {
+    i.S.adversarial = 1;
+    i.S.events.push({ seq: 1, type: 'RED_UNCOMPARED', node: 'a', slot: 'a' });
+    delete i.S.gates.red?.a;
+    i.last.value.outcome = 'judgment';
+    i.statusOut.judgments = [];
+    i.last.value.judgments = [{ code: 'red_invalidated', node: 'a' }];
+  });
+  assert.notEqual(nextStep(acceptedView(input)).code, 'drive_judgment');
+  input.S.events.push({ seq: 2, type: 'RED_ADVERSE', node: 'a', slot: 'a' });
+  assert.equal(nextStep(acceptedView(input)).code, 'drive_judgment');
+});
+
 test('ASTF-208 restored RED prerequisite uses the bound gate and cannot replay a fresh refusal', async () => {
   const { refusedRedAfterHandover } = await import('./supervisor.mjs');
   const input = crafted(i => {
@@ -1139,6 +1153,22 @@ test('ASTF-208 refused addendum RED routes only the pinned probes and retains th
   assert.equal(refusedControlSpecs(S, key, { files }), null);
   writeFileSync(files.out, JSON.stringify({ ...key, ok: false, reasons: ['pair: runtime failure'] }));
   assert.deepEqual(refusedControlSpecs(S, key, { files }).input, input);
+});
+
+test('ASTF-208 a retained load refusal is re-run after a handover, and its unfinished diagnosis is withdrawn, not dispatched', async () => {
+  const { uncomparableRerun } = await import('./supervisor.mjs');
+  const { withdrawDiagnosis } = await import('./engine-gates.mjs');
+  for (const state of ['pending', 'failed']) {
+    const S = { adversarial: 1, events: [{ type: 'RUNTIME_HANDOVER', seq: 30 }], repairs: [{ id: 'impl', state: 'pending' },
+      { id: 'work', state: 'replaced' }, { id: 'resumed', state }, { id: 'sep', state }],
+    deviations: [{ id: 'add', seq: 12, node: 'api', work: 'impl', controls: [{ node: 'api' }] },
+      { id: 'sec-red-12-abc', node: 'api', actor: 'factory', work: 'work' },
+      { id: 'other', node: 'api', actor: 'factory', work: 'resumed', replaces: ['work'] },
+      { id: 'sec-red-12-sep-abc', node: 'api', actor: 'factory', work: 'sep' }] };
+    assert.equal(uncomparableRerun(S, { code: 'non_assertion_failure' }, { seq_at: 20, files: { input: 'i' } }), true);
+    withdrawDiagnosis(S, 'add', 'api');
+    assert.deepEqual(S.repairs.map(r => r.state), ['pending', 'replaced', 'replaced', state], 'implementation and separation stay');
+  }
 });
 
 test('ASTF-208 a control tested by its own spec file is separated, re-declared and progresses to a fresh RED', async t => {

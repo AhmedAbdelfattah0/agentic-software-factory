@@ -16,7 +16,7 @@ import { extractUsage, evaluateBudget, addUsageRecords } from './usage.mjs';
 import * as io from './engine-io.mjs';
 import { retire, retireOrLeave, LIVE, leaderStart, processInfo, differentStart, zombieOnly } from './engine-quiesce.mjs';
 import { armAttempt } from './lib/deadline.mjs';
-import { redOwed, builtBy, reviewPair } from './gate.mjs';
+import { redOwed, builtBy, reviewPair, uncompared } from './gate.mjs';
 import { judgment, note, closure, scope, under, overlap, providerOk, workerBlockers, estimateMs, gateInput } from './engine-dag.mjs';
 import { depDone, stateMemo } from './engine-units.mjs';
 import { unitChain, unitRepairCurrent, recordUnitRepair, unitReviewOn, riskOf } from './engine-unit-review.mjs';
@@ -157,7 +157,7 @@ function redValid(E, d, transient) {
 }
 
 /** RED barrier for a node: every dependency that declares redSpecs has valid accepted RED. */
-const redReady = (E, n, transient) => n.deps.every(d => !E.S.nodes[d].redSpecs.length || redValid(E, d, transient));
+const redReady = (E, n, transient) => n.deps.every(d => !E.S.nodes[d].redSpecs.length || uncompared(E.S, d) || redValid(E, d, transient));
 
 // A test correction can inherit a shared script also owned by an implementation
 // dependent. While its RED is invalid, dispatch only the test's exclusive paths.
@@ -174,7 +174,7 @@ export function redCorrectionWrites(S, r) {
 /** RED barrier for a repair: it inherits the prerequisites of every node whose writes it overlaps. */
 function repairRedReady(E, r, transient) {
   const affected = Object.values(E.S.nodes).filter(n => n.writes.some(w => r.writes.some(p => overlap(w, p))));
-  const missing = [...new Set(affected.flatMap(n => n.deps))].filter(d => E.S.nodes[d].redSpecs.length && !E.S.gates.red[d]);
+  const missing = [...new Set(affected.flatMap(n => n.deps))].filter(d => E.S.nodes[d].redSpecs.length && !E.S.gates.red[d] && !uncompared(E.S, d));
   if (missing.length) { transientOnce(transient, 'red_required', r.id, `repair waits for accepted RED of ${missing.join(', ')}`); return false; }
   return affected.every(n => redReady(E, n, transient));
 }
@@ -900,7 +900,7 @@ export async function runRepairs(E, transient) {
     if (r.state !== 'pending' || S.judgments.length) continue;
     const control = r.kind === 'deviation' && S.deviations?.find(d => d.work === r.id && d.controls?.length);
     if (control && S.deviations.some(d => d.id.startsWith(`sec-red-${control.seq}-`))
-      && control.controls.some(c => !S.gates.red_addendum?.[`${control.id}/${c.node}`])) continue;
+      && control.controls.some(c => !S.gates.red_addendum?.[`${control.id}/${c.node}`] && !uncompared(S, `${control.id}/${c.node}`))) continue;
     const auth = authorize(S, r);
     if (auth.code) { transient.push(judgment(auth.code, r.id, auth.reason)); continue; }
     if (!repairRedReady(E, { ...r, writes: auth.allowed }, transient)) continue;

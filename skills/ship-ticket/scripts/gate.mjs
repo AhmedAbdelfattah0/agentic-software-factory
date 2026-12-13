@@ -391,7 +391,9 @@ export async function gateRed(input, deps) {
       baselinePasses.push(check);
       return null;
     }).filter(Boolean);
-    if (failures.length) verdict = refuse(state, failures[0][0], failures.map((f) => f[1]));
+    // G11: no named spec ran an assertion on the base (load or runtime failure): there is no comparison. Still a refusal here.
+    if (failures.length) verdict = refuse(state, failures[0][0], failures.map((f) => f[1]),
+      failures.every((f) => f[0] === 'non_assertion_failure') ? { uncompared: true } : {});
   }
   state.seq = Math.max(state.seq ?? 0, ...state.events.map((e) => e.seq ?? 0)) + 1;
   state.events.push({ seq: state.seq, type: verdict ? 'RED_REFUSED' : 'RED_ACCEPTED', node, attempt_id: attempt.attempt_id });
@@ -1042,6 +1044,20 @@ export function riskLabels(state) {
 }
 
 /**
+ * G11 (owner decision 2026-12-13): the slot's (node, or '<addendum_id>/<node>') latest comparison could not assert anything on the
+ * base. It blocks no dispatch and is never credit: ship-ready owes every pinned spec 'pass' in the candidate's own proof, next to
+ * the review's test-effectiveness row. Only on a run whose review carries that row (S.adversarial); a later baseline pass
+ * (RED_ADVERSE) ends it.
+ */
+export function uncompared(state, slot) {
+  if (state?.adversarial !== 1 || isObj(state.gates?.red?.[slot]) || isObj(state.gates?.red_addendum?.[slot])) return false; // accepted evidence governs
+  return (state.events ?? []).findLast((e) => (e.type === 'RED_UNCOMPARED' || e.type === 'RED_ADVERSE') && e.slot === slot)?.type === 'RED_UNCOMPARED';
+}
+/** The done nodes proven on the candidate instead of by a comparison. */
+export const uncomparedNodes = (state = {}) => Object.entries(isObj(state.nodes) ? state.nodes : {})
+  .filter(([id, n]) => n?.redSpecs?.length && n.state === 'done' && uncompared(state, id));
+
+/**
  * RED eligibility, the one definition: done nodes that declare redSpecs and have no accepted RED in
  * `state.gates.red` (a cancelled node owes none; an unfinished one is not yet due). `status` reports it as
  * `red_pending` (engine-attempts.mjs redPending) and ship-ready refuses on it as `red_missing`, leaf nodes
@@ -1052,7 +1068,7 @@ export function redOwed(state = {}) {
   // an own, object-valued record only: a node id such as `constructor` must not resolve through the prototype
   const accepted = (id) => Object.hasOwn(red, id) && isObj(red[id]);
   return Object.entries(isObj(state.nodes) ? state.nodes : {})
-    .filter(([id, n]) => Array.isArray(n?.redSpecs) && n.redSpecs.length && n.state === 'done' && !accepted(id)).map(([id]) => id);
+    .filter(([id, n]) => Array.isArray(n?.redSpecs) && n.redSpecs.length && n.state === 'done' && !accepted(id) && !uncompared(state, id)).map(([id]) => id);
 }
 
 /**
@@ -1096,17 +1112,22 @@ export function gateShipReady({ state = {}, current = {} } = {}) {
   // Before the proof: a run that owes RED is refused without running repository commands.
   if (redOwed(state).length) add('red_missing');
 
-  const missing = [];
-  for (const kind of requiredEvidence(riskLabels(state))) {
-    // spec kinds need accepted RED; other kinds an existing artifact (the engine binds `exists`; false is refused)
-    const ok = (state.risk_evidence ?? []).some((e) => e?.kind === kind && nonEmpty(e.path) && (kind.endsWith('-spec') ? e.red_accepted === true : e.exists !== false));
-    if (!ok) missing.push(kind);
-  }
-  if (missing.length) add('missing_risk_evidence');
-
   const lp = state.local_proof;
   const proofOk = isObj(lp) && lp.candidate_id === current.candidate_id && Array.isArray(lp.commands) && lp.commands.length > 0
     && lp.commands.every((c) => nonEmpty(c?.cmd) && c.result === 'pass');
+  // G11: a node with no comparison is judged on the candidate's proof, so only once that holds (never before the proof can run)
+  const deferred = uncomparedNodes(state).flatMap(([, n]) => n.redSpecs);
+  const passed = (s) => proofOk && (lp.spec_results ?? []).some((r) => r.file === s.file && r.name === s.name && r.status === 'pass');
+  if (proofOk && !deferred.every(passed)) add('red_missing');
+
+  const missing = [];
+  for (const kind of requiredEvidence(riskLabels(state))) {
+    // spec kinds need accepted RED (or, with no comparison, its own pass in the proof); other kinds an existing artifact
+    const ok = (state.risk_evidence ?? []).some((e) => e?.kind === kind && nonEmpty(e.path) && (kind.endsWith('-spec') ? e.red_accepted === true : e.exists !== false))
+      || deferred.some((s) => s.kind === kind && (!proofOk || passed(s)));
+    if (!ok) missing.push(kind);
+  }
+  if (missing.length) add('missing_risk_evidence');
   if (!proofOk) add('missing_local_proof');
 
   // Security policy 2: every effective (boundary, control) pair the engine derived needs its own

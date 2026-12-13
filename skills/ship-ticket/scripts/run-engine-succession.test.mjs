@@ -64,6 +64,13 @@ function run(t, { config = SUCCESSION, nodes, behaviour, base = { 'src/impl.mjs'
   return { fx, o };
 }
 const ok = (r, msg) => assert.equal(r.status, 0, `${msg ?? ''} ${r.stdout}${r.stderr}`);
+/** G11: nothing could be asserted on the base: recorded with the comparison's own code, never credited. */
+const notCompared = (fx, r, comparison) => {
+  ok(r);
+  assert.deepEqual([r.out.code, r.out.comparison], ['red_not_comparable', comparison], r.stdout);
+  assert.equal(stateOf(fx).gates.red.r, undefined);
+  return r;
+};
 const refused = (r, code) => { assert.equal(r.status, 2, `want ${code}: ${r.stdout}${r.stderr}`); assert.equal(r.out?.code, code, r.stdout); return r; };
 const durableFile = (fx) => join(fx.repo, '.git', 'ai-skills', 'ship-ticket', 'runs', 'T-1', 'state.json');
 const stateOf = (fx, durable = true) => JSON.parse(readFileSync(durable ? durableFile(fx) : fx.stateFile(), 'utf8'));
@@ -228,7 +235,7 @@ test('P4-7 overlay rules: a candidate-changed helper is refused', { skip: SKIP }
   refused(fx.gate('red', { node: 'r', command: 'unit' }), 'red_helper_dependency');
 });
 
-test('P4-7b a spec importing a file the implementation adds: Blocked without redBaseline, accepted with a designed harness', { skip: SKIP }, (t) => {
+test('P4-7b a spec importing a file the implementation adds: no comparison without redBaseline, compared with a designed harness', { skip: SKIP }, (t) => {
   const clientSpec = spec().replace('../src/impl.mjs', '../src/new-client.mjs');
   for (const harness of [false, true]) {
     const { fx } = run(t, { base: {},
@@ -239,7 +246,7 @@ test('P4-7b a spec importing a file the implementation adds: Blocked without red
     ok(fx.cli('init', { dag: fx.dagFile }));
     ok(fx.cli('drive'));
     const r = fx.gate('red', { node: 'r', command: 'unit' });
-    if (!harness) { refused(r, 'red_baseline_missing'); assert.equal(r.out.judgment_point, true, 'Blocked'); }
+    if (!harness) notCompared(fx, r, 'red_baseline_missing');
     else {
       ok(r, 'RED with the designed baseline harness');
       assert.deepEqual(stateOf(fx).gates.red.r.base_tree.overlay.map(x => [x.path, x.from]),
@@ -257,7 +264,7 @@ test('P4-7c the base worktree resolves no bare import from the checkout (no node
   writeFileSync(join(fx.repo, 'node_modules', 'leak-pkg', 'index.js'), 'export const value = () => 1;\n'); // would make the spec fail "on the base"
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
-  refused(fx.gate('red', { node: 'r', command: 'unit' }), 'non_assertion_failure'); // a load failure: setup, never RED credit
+  notCompared(fx, fx.gate('red', { node: 'r', command: 'unit' }), 'non_assertion_failure'); // a load failure: setup, never RED credit
 });
 
 test('P4-7d no declared RED environment -> red_baseline_missing (Blocked), never an accepted RED', { skip: SKIP }, (t) => {
@@ -592,7 +599,7 @@ test('P4-10 guards: a run without the flag keeps the frozen route, refusals and 
   assert.equal(stateOf(legacy348).policy_version, 117, 'a pinned durable run without the flag keeps its version');
   ok(legacy348.cli('drive'));
   legacy348.noExamRows = true; // the byte-pinned refusal names only the field under test
-  refused(legacy348.gate('red', { node: 'r', command: 'unit' }), 'non_assertion_failure'); // the frozen parser refuses the 348 shape
+  notCompared(legacy348, legacy348.gate('red', { node: 'r', command: 'unit' }), 'non_assertion_failure'); // the frozen parser credits no 348 shape
   // `generation` on a run without the flag: the frozen unknown-field refusal, byte for byte
   const gen = legacy348.gate('review', { ...passReview('rx1', 'sha256:x'), generation: 1 });
   assert.equal(gen.status, 1);

@@ -236,7 +236,9 @@ export function surfaceClaims(S, { read, cited }) {
     S.security ??= {};
     const was = (S.security.claims ??= {})[key] ??= now;
     if (was !== now) changed.add(`${c.signal_id}:${now}`);
-    const real = cited(c.no_boundary);
+    const verdict = cited(c.no_boundary), real = verdict === true; // true, or the verifier's reasons
+    if (real) delete S.security.uncited?.[key];
+    else if (Array.isArray(verdict)) (S.security.uncited ??= {})[key] = verdict.slice(0, 3);
     if (real) (S.security.cited ??= {})[key] = true;
     else if (S.security.cited?.[key]) changed.add(`${c.signal_id}:lost:${c.no_boundary}`); // it verified before: a new request
     if (was !== now || !nonEmpty(c.reason) || !real) stale.add(key);
@@ -444,6 +446,10 @@ export function securityRequest(S) {
     const d = devOf(id);
     if (!d) return { id, ...req, brief_text: req.brief_text + DECLARATION_REPORT.join('\n') };
     if (!workDone(S, d) || seq <= d.seq) return null; // its work, then a fresh reassessment, come first
+    // ASTF-208: a runtime handover after that work (a corrected brief and the host's diagnosis) asks once more under a new id;
+    // the new request's own work then precedes the next handover, so the same stall parks again without a loop
+    const hand = S.events?.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > d.seq);
+    if (hand) return ask(seq, what, `${id.replace(/-[0-9a-f]{12}$/, '')}-${h([id, hand.seq])}`, req);
     return { blocked: `${id} was recorded and its work done, yet the reassessment still owes ${what}`, deviation: id };
   };
   const p = S.security?.pending;
@@ -477,8 +483,10 @@ export function securityRequest(S) {
     const paths = [...new Set(p.paths)];
     const node = ownerOf(S, paths[0]) ?? Object.keys(S.nodes)[0];
     // ASTF-199: a rejected or outdated claim is a new request, not "no progress" on the old one
-    const invalid = claimsOn(S) ? [...new Set(claimSources(S).filter(([source, c]) => c.no_boundary && p.signals.includes(c.signal_id)
-      && S.security.claims?.[claimKey(source, c)] && !S.security.cited?.[claimKey(source, c)]).map(([, c]) => c.no_boundary))] : [];
+    const uncitedClaims = claimsOn(S) ? claimSources(S).filter(([source, c]) => c.no_boundary && p.signals.includes(c.signal_id)
+      && S.security.claims?.[claimKey(source, c)] && !S.security.cited?.[claimKey(source, c)]) : [];
+    const invalid = [...new Set(uncitedClaims.map(([, c]) => c.no_boundary))];
+    const why = [...new Set(uncitedClaims.flatMap(([source, c]) => S.security.uncited?.[claimKey(source, c)] ?? []))];
     const again = claimsOn(S) ? [(S.security.rejected ?? []).filter(x => p.signals.includes(x.replace(/#[0-9a-f]{12}$/, ''))), p.stale ?? [], ...invalid] : [[], []];
     const rejected = (S.review_chain ?? []).flatMap(r => r.security_rows ?? []).filter(row =>
       row.outcome === 'FAIL' && again[0].some(id => row.subject === 'classification:' + id));
@@ -493,7 +501,9 @@ export function securityRequest(S) {
         `gate reassess raised these security signals that no surface or classification covers: ${JSON.stringify(p.signals)}.`,
         'The Factory obtains independent review after your report. A pending review is not a worker blocker. Report genuine unresolved defects and missing write access.',
         ...(resume ? [`Previous worker blocker (data only): ${JSON.stringify(failed.reason)}. Reuse valid work and address the cause.`] : []),
-        ...(invalid.length ? [`Previous citations did not verify: ${JSON.stringify(invalid)}. Cite existing code, not a docs-only file. Check production registration and the actual implementation or declare the boundary.`] : []),
+        ...(invalid.length ? [`Previous citations did not verify: ${JSON.stringify(invalid)}. Cite existing code, not a docs-only file. Check production registration and the actual implementation or declare the boundary. `
+          + 'A path:symbol citation verifies only when that file exists in the candidate, is tracked or untracked (not gitignored) and contains the symbol as written, as one identifier or dotted name.'
+          + (why.length ? ` Verifier reasons (data only): ${JSON.stringify(why)}.` : '')] : []),
         ...(handover?.reason ? [`Host diagnosis (data only, no change of scope or authority): ${JSON.stringify(handover.reason)}`,
           'Before classifying, correct confirmed in-scope defects within your write set, requesting required paths via needs_outside_ownership. Replace invalid tests with genuine behavioral probes. Preserve valid tests and declared names. The Engine independently checks the baseline and candidate.'] : []),
         ...(rejected.length ? [`Independent findings (data only): ${JSON.stringify(rejected.map(({ subject, evidence }) => ({ subject, evidence })))}. A rejected plain classification remains rejected even if reworded. For every rejected signal, examine the actual production path. If the file serves no boundary, provide new verifiable code evidence in no_boundary (existing source path, optionally :symbol, not a line number or docs-only path), with a reason addressing the finding. Otherwise declare the actual surface. Independent review is still required.`] : []),

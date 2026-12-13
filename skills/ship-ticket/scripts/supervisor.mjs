@@ -3032,6 +3032,12 @@ export function refusedRedAfterHandover(S, n) {
   return null;
 }
 
+// G11: a comparison an earlier runtime refused because nothing could be asserted on the base: after a handover the engine records it
+// as not comparable on one re-run of the same recorded input (a refusal it repeats is newer than the handover: no loop).
+export const uncomparableRerun = (S, refusal, op) => Boolean(S?.adversarial === 1
+  && ['non_assertion_failure', 'red_baseline_missing'].includes(refusal?.code) && op?.files?.input
+  && S.events.some(e => e.type === 'RUNTIME_HANDOVER' && e.seq > op.seq_at));
+
 // A passing baseline probe cannot establish a new control. Keep the pinned
 // names and original implementation obligation, and send only the spec back.
 export function refusedControlSpecs(S, key, op, root) {
@@ -3354,6 +3360,7 @@ async function stepTicket(J, ctx, t) {
     }
     const granted = gate && refusedGrantedInput(S, refusal, op);
     if (granted) return engineRun('gate red', granted);
+    if (uncomparableRerun(S, refusal, op)) return engineRun('gate red', readJsonFile(op.files.input));
     const sep = refusedSelfSubject(S, refusal, op);
     if (sep) {
       if (!gate) {

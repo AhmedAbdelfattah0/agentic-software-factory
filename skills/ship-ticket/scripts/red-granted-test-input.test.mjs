@@ -100,5 +100,9 @@ test('an unpinned granted file never supplies candidate bytes to RED, whatever i
   const fx = run(t, { source: spec('./other.test.mjs') });
   grant(fx, [OTHER]);
   const r = red(fx);
-  assert.equal(r.out?.code, 'red_baseline_missing', r.stdout); // a file the implementation may add has no baseline
+  // a file the implementation may add has no baseline. G11: recorded as no comparison, never credited: the base was not
+  // compared with candidate bytes, no RED evidence is written and the spec is owed by the candidate's own proof
+  assert.equal(r.out?.code, 'red_not_comparable', r.stdout);
+  assert.equal(r.out?.comparison, 'red_baseline_missing', r.stdout);
+  assert.equal(fx.readState().gates.red?.r, undefined);
 });

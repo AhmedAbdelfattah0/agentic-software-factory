@@ -46,6 +46,7 @@
  *
  * No state, event, policy row, refusal-class table, proposal record or resolver is added.
  */
+import { uncompared } from './gate.mjs';
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -75,7 +76,7 @@ const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** Judgments only the binding check emits (run-engine.mjs verifyBinding): approval or security owner-class. */
 const BINDING = new Set(['run_mismatch', 'approval_mismatch', 'dag_mismatch', 'run_state_malformed', 'security_policy_required', 'security_reapproval']);
 /** Gate codes that record the gate's own acceptance (review_terminal is ok:true but never one). */
-const ACCEPT_CODES = new Set(['red_accepted', 'review_accepted', 'ship_ready', 'reassessed', 'unit_review_accepted', 'proved']); // ASTF-133 D1: a passing prove clears its window
+const ACCEPT_CODES = new Set(['red_accepted', 'review_accepted', 'ship_ready', 'reassessed', 'unit_review_accepted', 'proved', 'red_not_comparable']); // ASTF-133 D1: a passing prove clears its window
 /** ASTF-126: the codes of a proof that failed. A ship-ready one on an earlyChecks run (its own re-proof) is, like a prove
  * refusal, scoped to the candidate it rejected. `proof_entry_timeout` is no longer produced (D10, ASTF-215); it stays here
  * because a run recorded before D10 may still carry it in its GATE events. */
@@ -194,10 +195,11 @@ function phases(R) {
   out.push(group('BUILD', ids.filter(id => (S.nodes[id].phase ?? 'BUILD') === 'BUILD'), 'BUILD nodes'));
 
   // a cancelled node owes no RED (engine-attempts.mjs redPending counts done nodes only)
-  const redNodes = ids.filter(id => (S.nodes[id].redSpecs ?? []).length && S.nodes[id].state !== 'cancelled');
+  const redBearing = ids.filter(id => (S.nodes[id].redSpecs ?? []).length && S.nodes[id].state !== 'cancelled');
+  const redNodes = redBearing.filter(id => S.gates?.red?.[id] || !uncompared(S, id)); // G11: no comparison is proven at ship-ready
   const pending = R.statusOut.red_pending ?? [];
   let redP;
-  if (!redNodes.length) redP = P('RED', 'not_applicable', 'no live node declares redSpecs');
+  if (!redNodes.length) redP = P('RED', 'not_applicable', redBearing.length ? 'no base comparison is possible: the named specs are owed by the candidate proof' : 'no live node declares redSpecs');
   else if (pending.length) redP = P('RED', 'not_accepted', `done RED-bearing node(s) without accepted RED: ${pending.join(', ')}`, pending.map(id => at(['nodes', id, 'state'], S.nodes[id].state)), { code: 'red_pending', nodes: pending });
   else if (redNodes.some(id => !S.gates?.red?.[id])) redP = P('RED', 'not_accepted', 'a RED-bearing node is not built yet', [], { code: 'red_unbuilt' });
   else {
@@ -225,6 +227,7 @@ function addendumSlots({ S, sec, addendumRed }) {
   for (const a of sec?.addenda ?? []) {
     for (const node of [...new Set(a.pairs.map(p => p.node))]) {
       const specs = a.pairs.filter(p => p.node === node).flatMap(p => p.specs), key = `${a.addendum_id}/${node}`, ev = S.gates?.red_addendum?.[key];
+      if (uncompared(S, key)) continue; // G11: nothing to renew; ship-ready proves the pair on the candidate
       if (!ev && S.nodes?.[node] && !['done', 'cancelled'].includes(S.nodes[node].state)) continue; // its node (which writes the spec) is not built yet: drive owes that first
       // a slot the gate committed but did not finish (no base_commit, or no base tree on a succession run) never binds; redChanges alone would skip the base compare
       const complete = ev && typeof ev.base_commit === 'string' && (!successionOn(S) || ev.base_tree);
@@ -465,9 +468,10 @@ export function acceptedView(input) {
   const stillTerminal = (u) => statusOut.units?.[u]?.review?.terminal === true;
   // An accepted RED rerun ends that drive deliberately. Keep its outcome unsettled
   // so the next step drives again, never credits BUILD from a judgment.
-  const renewed = j => j.code === 'red_invalidated' && S.gates?.red?.[j.node]?.attempt_id
-    && !S.gates.red_invalid?.[j.node] && S.events.some(e => ((e.type === 'RED_RERUN' && e.ok) || e.type === 'RED_ACCEPTED')
-      && e.node === j.node && e.attempt_id === S.gates.red[j.node].attempt_id);
+  // (or the rerun found no base comparison possible: nothing is recorded, and the drive goes on)
+  const renewed = j => j.code === 'red_invalidated' && !S.gates?.red_invalid?.[j.node] && (uncompared(S, j.node)
+    || Boolean(S.gates?.red?.[j.node]?.attempt_id) && S.events.some(e => ((e.type === 'RED_RERUN' && e.ok) || e.type === 'RED_ACCEPTED')
+      && e.node === j.node && e.attempt_id === S.gates.red[j.node].attempt_id));
   const driveJ = L.usable && L.outcome === 'judgment' ? L.judgments.filter(j => !renewed(j) && !(j.code === 'unit_review_terminal' && (!stillTerminal(j.node) || (uNext?.release && j.node === uNext.unit)))) : [];
   if (driveJ.length && !L.judgments.some(j => BINDING.has(j.code))) block('drive_judgment', 'judgment', 'the drive output ended in a judgment', [{ source: 'last', file: L.file, pointer: '/outcome', value: 'judgment' }], { judgments: driveJ });
   if ((statusOut.unit_reviews_pending ?? []).length && !uNext) block('unit_review_owed', 'off_happy_path', 'unit review(s) are owed', [], { units: statusOut.unit_reviews_pending });

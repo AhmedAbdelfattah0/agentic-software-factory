@@ -35,7 +35,7 @@
 import { lstatSync, readFileSync, readlinkSync, mkdirSync, rmSync, writeFileSync, existsSync, realpathSync, mkdtempSync, symlinkSync, readdirSync, rmdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { reconcileRedRunners, unansweredFailedRecords } from './gate.mjs';
+import { reconcileRedRunners, unansweredFailedRecords, uncompared } from './gate.mjs';
 import { remedyForGeneration } from './engine-rca.mjs';
 import { exactFor } from './engine-deviation.mjs';
 import { tmpdir, devNull } from 'node:os';
@@ -448,7 +448,8 @@ export async function prepareRedTree(E, node, specs, commit, depsFor, subjects =
   const c = baseCandidate(root, S, S.pinned_exclusions);
   if (!c.candidate_id) return no('candidate_unavailable', [c.reason]);
   const o = redOverlay(root, S, node.id, specs, commit, c.paths ?? [], subjects);
-  if (!o.ok) return o;
+  // G11: only a file the base simply does not have yet is "no comparison"; a missing prerequisite (no environment) is not
+  if (!o.ok) return o.code === 'red_baseline_missing' ? { ...o, uncompared: true } : o;
   const env = S.config.redEnvironment;
   if (env === undefined) return no('red_baseline_missing', ['no declared RED environment (config.redEnvironment { setup }): RED on the approved base cannot be prepared, '
     + 'and the checkout\'s dependencies are never linked (an unchanged lockfile is no permission); RED is Blocked until the approved DAG declares it']);
@@ -835,7 +836,7 @@ export function successionShipRefusal(E) {
   if (!successionOn(S)) return null;
   const base = S.base.merge_base, readers = new Map(); // one candidate listing per freshness pass
   const stale = Object.entries(S.nodes).filter(([, n]) => (n.redSpecs ?? []).length && n.state !== 'cancelled')
-    .filter(([d]) => !S.gates.red?.[d] || S.gates.red[d].base_commit !== base || (S.gates.red[d].base_tree && redChanges(E, S.gates.red[d], readers))).map(([d]) => d); // the recorded overlay revalidated through the one reader
+    .filter(([d]) => !uncompared(S, d)).filter(([d]) => !S.gates.red?.[d] || S.gates.red[d].base_commit !== base || (S.gates.red[d].base_tree && redChanges(E, S.gates.red[d], readers))).map(([d]) => d); // the recorded overlay revalidated through the one reader
   if (stale.length) return no('red_renewal_pending', [`RED of ${stale.join(', ')} is not recorded on the current base ${base} (gate red renews it on the approved base)`]);
   const gen = (S.succession?.generations ?? []).findLast(x => x.review_required);
   if (!gen) return null;
