@@ -779,3 +779,11 @@ test('ASTF-138/139: the dispatch path routes on the task severity by role (an EL
   assert.equal(prepareDispatch(config(fx, { ...base, severity: 'ELEVATED' })).model_tier, 'inherit', 'a sensitive implementation leaves economy but is not strong');
   assert.equal(prepareDispatch(config(fx, { ...base, severity: 'ELEVATED', phase: 'REPAIR', reviewExecution: 'review-1' })).model_tier, 'strong', 'the repair of a reviewed sensitive task goes up');
 });
+
+test('ASTF-208 use native scratch space without granting the whole shared temp directory', () => {
+  const flag = 'sandbox_workspace_write.exclude_slash_tmp=true';
+  const args = (TMPDIR, review = false) => codexRoleArgs(review, 'subscription', { TMPDIR });
+  assert.ok(args('/var/folders/temporary/project').includes(flag));
+  assert.ok(!args('/var/folders/temporary/project', true).includes(flag));
+  for (const path of [undefined, '/tmp/', '/private/tmp', '/']) assert.ok(!args(path).includes(flag));
+});

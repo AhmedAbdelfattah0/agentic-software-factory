@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import { scrubbedGitEnv } from './lib/git-env.mjs';
 
 /** ASTF-152: the variable by which the supervisor issues its engine commands (engine-supervised.mjs); never inherited by a model. */
@@ -121,8 +121,12 @@ export function codexRoleArgs(readOnly, billing, env = process.env, workdir = nu
     const store = /^\s*cli_auth_credentials_store\s*=\s*["']([a-z]+)["']/m.exec(top)?.[1];
     return ['--ignore-user-config', ...rules, '--disable', 'apps', '--disable', 'plugins', ...WHOLE_DOC, ...(store ? ['-c', `cli_auth_credentials_store=${store}`] : [])];
   }
+  // A sandboxed cleanup cannot reliably detect host PIDs. With a separate
+  // native temp directory it needs no blanket write access to shared /tmp.
+  const separateTemp = env.TMPDIR && env.TMPDIR.startsWith('/') && !['/', '/tmp', '/private/tmp'].includes(posix.resolve(env.TMPDIR));
   const granular = ['mcp_elicitations=true', 'sandbox_approval=false', 'rules=false', 'skill_approval=false', 'request_permissions=false'];
-  return [...rules, ...WHOLE_DOC, ...[...granular.map((g) => `approval_policy.granular.${g}`), 'approvals_reviewer=auto_review',
+  return [...rules, ...WHOLE_DOC, ...[...(separateTemp ? ['sandbox_workspace_write.exclude_slash_tmp=true'] : []),
+    ...granular.map((g) => `approval_policy.granular.${g}`), 'approvals_reviewer=auto_review',
     ...(billing === 'subscription' ? ['model_provider=openai'] : [])].flatMap((c) => ['-c', c])];
 }
 
