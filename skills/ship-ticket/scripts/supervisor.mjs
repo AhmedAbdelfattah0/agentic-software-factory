@@ -3284,9 +3284,9 @@ async function stepTicket(J, ctx, t) {
   if (S && (gate === 'red' || ['deviation_work_failed', 'post_freeze_drift'].includes(n.code))) {
     const op = ops.findLast(o => o.op === 'gate.red' && o.state === 'recorded');
     const refusal = gate ? n.facts.key : op?.files && readJsonFile(op.files.out);
-    const handover = S.events.at(-1);
+    const events = S.events.filter(e => e.type !== 'MODEL_ROUTES'), handover = events.at(-1); // a route-only change corrects no code
     if (gate && refusal.code === 'red_overlay_implementation' && handover?.type === 'RUNTIME_HANDOVER' &&
-        handover.reconsidered && handover.seq > op?.seq_at && op.files?.input && S.events.at(-2)?.type === 'SECURITY_DECLARED') {
+        handover.reconsidered && handover.seq > op?.seq_at && op.files?.input && events.at(-2)?.type === 'SECURITY_DECLARED') {
       const input = readJsonFile(op.files.input);
       if (input?.addendum && input.node === S.deviations.at(-1)?.node) return engineRun('gate red', input);
     }
@@ -4603,11 +4603,14 @@ export async function recordOwnerDecision({ manifestPath, stateDir = DEFAULT_STA
 
 // A correction is an explicit maintenance operation on a stopped wave. No new START,
 // dispatch or resume. A retry after interruption visits the same immutable destination.
-async function handoverWave(manifestPath, stateDir, from, reason) {
+async function handoverWave(manifestPath, stateDir, from, reason, modelMap) {
   const refuse = (code, detail) => ({ code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, reason: detail } });
   const p = defaultDeps().readManifest(manifestPath);
   if (!p.ok || !/^sha256:[0-9a-f]{64}$/.test(from ?? '') || !reason?.trim())
     return refuse('handover_refused', 'supply the bound wave, --from sha256:<runtime digest> and --reason <verified correction and evidence impact>');
+  let routes = [];
+  try { if (modelMap !== undefined) routes = ['--model-map', JSON.stringify(JSON.parse(readFileSync(modelMap, 'utf8')))]; }
+  catch (e) { return refuse('handover_refused', `--model-map ${modelMap}: ${e.message}`); }
   const wave = p.manifest.wave_id, paths = journalPaths(stateDir, wave);
   if (!existsSync(paths.file)) return refuse('handover_refused', 'no existing wave journal');
   return withJournal(paths, wave, async J => {
@@ -4624,7 +4627,7 @@ async function handoverWave(manifestPath, stateDir, from, reason) {
     }
     for (const check of tickets.length > 1 ? [true, false] : [false]) for (const t of tickets) {
       const r = spawnSync(process.execPath, [RUN_ENGINE, 'handover', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id,
-        '--from', from, '--reason', reason, '--target', to, '--check', String(check)], { encoding: 'utf8', env: { ...process.env, [SUPERVISOR_ENV]: wave } });
+        '--from', from, '--reason', reason, '--target', to, '--check', String(check), ...routes], { encoding: 'utf8', env: { ...process.env, [SUPERVISOR_ENV]: wave } });
       if (r.status !== 0) return refuse('handover_failed', t.key + ': ' + (r.stderr || r.stdout || r.error?.message || r.signal));
       if (!check) changes.push(JSON.parse(r.stdout));
     }
@@ -4657,10 +4660,10 @@ export async function main(argv, deps = {}, { jobsHost = null } = {}) {
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) {
     const k = rest[i]?.startsWith('--') ? rest[i].slice(2) : null;
-    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !(cmd === 'handover' ? ['wave', 'state-dir', 'from', 'reason'] : ['wave', 'state-dir', 'write', 'ticket', 'format', 'decision', ...(cmd === 'owner-decision' ? ['environment'] : [])]).includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
+    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !(cmd === 'handover' ? ['wave', 'state-dir', 'from', 'reason', 'model-map'] : ['wave', 'state-dir', 'write', 'ticket', 'format', 'decision', ...(cmd === 'owner-decision' ? ['environment'] : [])]).includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
     flags[k] = rest[i + 1];
   }
-  if (cmd === 'handover' && flags.wave) return handoverWave(resolve(flags.wave), flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), flags.from, flags.reason);
+  if (cmd === 'handover' && flags.wave) return handoverWave(resolve(flags.wave), flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), flags.from, flags.reason, flags['model-map']);
   if (cmd === 'owner-decision' && flags.wave && flags.ticket && flags.decision) return recordOwnerDecision({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket, decision: flags.decision, environment: flags.environment }, deps);
   if (cmd === 'tracker-done' && flags.wave && flags.ticket) return trackerDone({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket }, deps);
   if (!['run', 'status', 'tick', 'sweep', 'install', 'uninstall', 'stop'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true') || (flags.format !== undefined && (cmd !== 'status' || flags.format !== 'text')))

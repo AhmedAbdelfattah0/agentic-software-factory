@@ -592,6 +592,10 @@ test('ASTF-208: stopped wave takes a correction in place without a new START, wo
   const cli = (cmd, flags) => engineCli(L.engine, fx, cmd, mark, flags);
   assert.equal(cli('init', { dag: fx.dagFile }).status, 0);
   assert.equal(cli('drive').status, 0);
+  // The stopped run is a Codex-provider one with all four tiers mapped. Seeded after the drive, so no provider is launched.
+  const seeded = fx.readState();
+  Object.assign(seeded.config, { provider: 'codex', modelMap: { strong: 'gpt-strong', balanced: 'gpt-balanced', economy: 'gpt-economy', inherit: 'gpt-inherit' } });
+  writeFileSync(fx.stateFile(), JSON.stringify(seeded));
   const old = fx.readState(), before = evidence(fx);
   assert.equal(old.nodes.a.state, 'done');
   const second = fixture(t, { commit: true });
@@ -606,8 +610,8 @@ test('ASTF-208: stopped wave takes a correction in place without a new START, wo
   await withJournal(paths, id, async J => { J.doc.binding = { manifest_digest: parsed.digest }; await J.commit(); });
   const head = L.publishB();
   assert.equal(L.cli(['update']).status, 0);
-  const move = (from = old.runtime.digest) => spawnSync(process.execPath, [join(dirname(L.engine), 'supervisor.mjs'), 'handover', '--wave', file, '--state-dir', state,
-    '--from', from, '--reason', 'B changes diagnostics only, all prior evidence remains applicable'], { encoding: 'utf8', env: fx.env });
+  const move = (from = old.runtime.digest, ...extra) => spawnSync(process.execPath, [join(dirname(L.engine), 'supervisor.mjs'), 'handover', '--wave', file, '--state-dir', state,
+    '--from', from, '--reason', 'B changes diagnostics only, all prior evidence remains applicable', ...extra], { encoding: 'utf8', env: fx.env });
   assert.match(move().stdout, /handover_busy/);
   await withJournal(paths, id, async J => { J.doc.wave_stop = { at: Date.now() }; await J.commit(); });
   const { writeMarker, releaseMarker, markerPath } = await import('./engine-supervised.mjs');
@@ -628,7 +632,16 @@ test('ASTF-208: stopped wave takes a correction in place without a new START, wo
   rmSync(other.state);
   assert.equal(move('sha256:' + '0'.repeat(64)).status, 2);
   assert.deepEqual(evidence(fx), before);
-  const r = move();
+  // ASTF-208: the route change travels with the correction in one command.
+  const routes = join(fx.root, 'routes.json'), claude = { provider: 'claude', model: 'claude-opus-5-5' };
+  const withRoutes = map => { writeFileSync(routes, JSON.stringify(map)); return move(old.runtime.digest, '--model-map', routes); };
+  for (const bad of [[], { fast: [claude] }, { strong: [] }, { strong: [{ provider: 'other', model: 'x' }] }]) {
+    assert.match(withRoutes(bad).stdout, /handover_refused|handover_failed/, JSON.stringify(bad));
+    assert.deepEqual(evidence(fx), before, JSON.stringify(bad));
+  }
+  const builder = { provider: 'claude', model: 'claude-sonnet-5-5' };
+  const map = { strong: [claude], balanced: [builder], economy: [builder], inherit: [builder] };
+  const r = withRoutes(map);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   const now = fx.readState();
   assert.equal(now.skill_commit, head);
@@ -645,4 +658,19 @@ test('ASTF-208: stopped wave takes a correction in place without a new START, wo
   assert.match(ranB(mark), /B-resume/);
   assert.equal(fx.readState().attempts.length, old.attempts.length);
   assert.equal(pinnedDigest(join(runtimeRoot(fx.repo), old.runtime.digest.slice(7))), old.runtime.digest.slice(7));
+  // ASTF-208: routes alone change on the same runtime too, and a second call restores an earlier map.
+  assert.deepEqual(now.config.modelMap, map);
+  assert.deepEqual(now.events.at(-1).previous_model_map, old.config.modelMap);
+  const earlier = now.events.at(-1).previous_model_map;
+  const restored = withRoutes(earlier);
+  assert.equal(restored.status, 0, restored.stdout + restored.stderr);
+  const after = fx.readState();
+  assert.deepEqual([after.events.at(-1).type, after.config.modelMap], ['MODEL_ROUTES', old.config.modelMap]);
+  for (const key of ['run_id', 'plan_digest', 'dag_digest', 'runtime', 'authority', 'nodes', 'attempts', 'gates']) assert.deepEqual(after[key], now[key], key);
+  assert.equal(withRoutes(earlier).status, 0);
+  assert.equal(fx.readState().events.length, after.events.length, 'repeating the command records nothing');
+  // An originally empty map is restorable too.
+  assert.equal(withRoutes({}).status, 0);
+  assert.deepEqual([fx.readState().config.modelMap, fx.readState().events.at(-1).previous_model_map], [{}, old.config.modelMap]);
+  assert.equal(engineCli(join(dirname(L.engine), 'run-engine.mjs'), fx, 'status', mark).status, 0);
 });

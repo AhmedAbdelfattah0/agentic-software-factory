@@ -1380,6 +1380,16 @@ test('ASTF-208: a corrected parser reconsiders only the bound classification, le
   assert.equal(run(spec), false);
   report.blockers = [];
   emit();
+  // ASTF-208: route-only changes (a change, then a restore) correct no code, so the response stays current.
+  const rerouted = structuredClone(spec);
+  rerouted.events.push({ seq: 20, type: 'MODEL_ROUTES' }, { seq: 21, type: 'MODEL_ROUTES' });
+  rerouted.seq = 21;
+  const moved = structuredClone(rerouted);
+  moved.events.push({ seq: 22, type: 'GATE' }, { seq: 23, type: 'MODEL_ROUTES' });
+  moved.seq = 23;
+  assert.equal(run(moved), false, 'any other later event still makes it stale');
+  assert.equal(run(rerouted), true);
+  assert.deepEqual(rerouted.security.declarations.at(-1).controls, controls);
   assert.equal(run(spec), true);
   assert.deepEqual(spec.security.declarations.at(-1).controls, controls);
   const later = structuredClone(original);

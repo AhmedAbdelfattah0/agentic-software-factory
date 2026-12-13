@@ -85,9 +85,16 @@ export function currentCorrection(S, origin) {
   return current;
 }
 
+/** ASTF-208: S.seq without trailing route-only events, which leave a completed response current. */
+export function workSeq(S) {
+  let seq = S.seq;
+  while (S.events.some(e => e.seq === seq && e.type === 'MODEL_ROUTES')) seq--;
+  return seq;
+}
+
 export function pendingSeparation(S) {
   const d = S.deviations?.at(-1);
-  if (S.security?.pending || !d?.bound?.candidate || S.events.at(-1)?.code !== 'red_overlay_implementation') return null;
+  if (S.security?.pending || !d?.bound?.candidate || S.events.findLast(e => e.type !== 'MODEL_ROUTES')?.code !== 'red_overlay_implementation') return null;
   const origin = S.deviations.find(x => x.actor === 'factory' && /^sec-red-\d+-sep-/.test(x.id) && currentCorrection(S, x) === d);
   return origin && { origin, work: d, bound: d.bound };
 }
@@ -117,7 +124,7 @@ export function reconsiderClassification({ S, P }) {
     last.bound.candidate === S.security?.reassessed?.candidate_id && openOmissions(S).find(o =>
       last.seq > o.seq && last.id === `sec-declare-${last.node}-${h(uncoveredPaths(S, o))}` && !coveredOmission(S, o));
   const d = separation || specs || (omission && last) || (request?.blocked && S.deviations.find(x => x.id === request.deviation));
-  if (!d || (!prior && !omission && !separation && (specs ? d.bound?.seq !== S.seq : !p.candidate_id || p.candidate_id !== d.candidate_id))) return false;
+  if (!d || (!prior && !omission && !separation && (specs ? d.bound?.seq !== workSeq(S) : !p.candidate_id || p.candidate_id !== d.candidate_id))) return false;
   const item = S.repairs.find(r => r.id === d.work);
   if (item?.state !== 'done' || item.deviation !== d.id ||
       a?.kind !== 'repair' || a.node !== item.id || a.status !== 'exited' || !a.quiesced ||

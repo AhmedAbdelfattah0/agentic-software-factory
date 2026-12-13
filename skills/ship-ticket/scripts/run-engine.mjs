@@ -32,7 +32,7 @@ import { scrubbedGitEnv } from './lib/git-env.mjs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { isEntrypoint } from './harness.mjs';
+import { isEntrypoint, VALID_MODELS } from './harness.mjs';
 import { truncatedOutputs } from './run-summary.mjs';
 import { eventLine, RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 import * as io from './engine-io.mjs';
@@ -52,6 +52,7 @@ import { redChanges, invalidateRed } from './engine-attempts.mjs';
 import { planArtifactPath, repoIdentityOn, earlyChecksOn, hostClaimRequiredOn, widthAdvisory } from './engine-dag.mjs';
 import { repoIdentityVersion, earlyChecksVersion, stageVersion, hostClaimVersion, successionVersion } from './engine-policy.mjs';
 import { successionOn, isObj, REDENV_ADVICE, redEnvironmentMissing, recoveryDefaultsLegacy, namedBase, durableHatchLegacy } from './engine-dag.mjs';
+import { routeCandidates } from './carrier.mjs';
 import { defaultRecovery, suppliedPin, sameFileAt, hasFileAt } from './engine-base-read.mjs';
 import { succeed as succeedGeneration, headOid, transitionPhase } from './engine-succession.mjs'; // PR-4b
 import { stageOn, parseStagePolicy, feasibility, initialStage, stageStateRefusal, stageBindingRefusal } from './stage-obligations.mjs';
@@ -63,7 +64,7 @@ import { debateEvidence } from './brief.mjs';
 import { recordChallenge } from './engine-challenge.mjs';
 import { bindClassification, recompute, obligations as classObligations } from './engine-classification.mjs'; // ASTF-138/139
 import { enginePaths, durablePaths, legacyStatesAnywhere } from './lib/run-placement.mjs';
-import { reconsiderClassification, pendingSeparation } from './engine-security-decl.mjs';
+import { reconsiderClassification, pendingSeparation, workSeq } from './engine-security-decl.mjs';
 import { resolvePinned, pinRuntime, pinnedEngine, skillDirOf, checkRuntime, commitOf, registerOwn, ownDigest, storedCatalog } from './engine-runtime.mjs'; // ASTF-131
 // ASTF-131: the digest of the code this process runs, taken as the module is evaluated: an update of the files after this
 // point can never pass the runtime guard or be pinned for a run this code initializes.
@@ -1466,7 +1467,7 @@ export async function main(argv) {
     if (extra.length || !flags.repo || !flags.ticket || !flags.dag) throw new Error('Usage: run-engine.mjs preflight --repo <dir> --ticket <key> --dag <file> [--plan <file>]');
     return preflight({ repoRoot: resolve(flags.repo), ticket: flags.ticket, dagFile: resolve(flags.dag), ...(flags.plan ? { planFile: resolve(flags.plan) } : {}) });
   }
-  const allowed = cmd === 'handover' ? ['repo', 'ticket', 'run-id', 'from', 'reason', 'target', 'check'] : ['repo', 'ticket', 'run-id', 'dag', 'until', 'node', 'transition', 'reason', 'input', 'unit', 'retire', 'from', 'deadlines', 'review-routes', 'head'];
+  const allowed = cmd === 'handover' ? ['repo', 'ticket', 'run-id', 'from', 'reason', 'target', 'check', 'model-map'] : ['repo', 'ticket', 'run-id', 'dag', 'until', 'node', 'transition', 'reason', 'input', 'unit', 'retire', 'from', 'deadlines', 'review-routes', 'head'];
   const unknown = Object.keys(flags).filter(k => !allowed.includes(k));
   if (unknown.length || !flags.repo || !flags.ticket || !flags['run-id'] || (cmd === 'gate') !== Boolean(flags.input)) throw new Error('Usage: run-engine.mjs init|status|drive|resume|mark|rebind|archive|adopt --repo <dir> --ticket <key> --run-id <id> [--dag <file>] [--until <node>] [--node <id> --transition <t> --reason <text>]\n       run-engine.mjs rebind --repo <dir> --ticket <key> --run-id <id> --reason <text>\n       run-engine.mjs archive ... [--retire true] | adopt ... --from <archive dir>\n       run-engine.mjs gate red|review|ship-ready|unit-review|reassess|prove --repo <dir> --ticket <key> --run-id <id> --input <json-file> [--unit <unit>]');
   const ctx = { repoRoot: resolve(flags.repo), ticket: flags.ticket, runId: flags['run-id'],
@@ -1525,7 +1526,7 @@ export async function cli(argv) {
 
 // ASTF-208: no drive, provider call, gate or owner event here. The supervisor holds the stopped
 // journal. The normal lock, policy checks, authority observation and atomic snapshot remain in force.
-async function handoverRuntime(ctx, { from, reason, target, check }) {
+async function handoverRuntime(ctx, { from, reason, target, check, 'model-map': routes }) {
   if (!process.env[SUPERVISOR_ENV] || !/^sha256:[0-9a-f]{64}$/.test(from ?? '') || !reason?.trim())
     throw coded('handover_refused', 'use supervisor handover for a stopped wave with the source digest and correction reason');
   const to = 'sha256:' + ownDigestStrict();
@@ -1536,12 +1537,19 @@ async function handoverRuntime(ctx, { from, reason, target, check }) {
     if (invalid.length) throw coded(invalid[0].code, invalid[0].reason);
     if (S.ticket !== ctx.ticket || S.attempts.some(a => LIVE.includes(a.status) || a.leftover_process && groupIdentity(a, E.alive) !== 'gone'))
       throw coded('handover_busy', 'settle outstanding work on the original runtime first');
-    if (S.runtime.digest === to) return { ticket: S.ticket, to, unchanged: true };
-    const change = { from, to, reason, previous_commit: S.skill_commit, skill_commit: commitOf(dirname(fileURLToPath(import.meta.url)), skillCommit) };
+    // ASTF-208: an owner's route correction replaces config.modelMap in the run's state; the approved DAG, plan and START stand.
+    const rerouted = routes === undefined ? null : reroute(S.config, routes);
+    if (rerouted) S.config.modelMap = rerouted.model_map;
+    if (S.runtime.digest === to) {
+      if (!rerouted) return { ticket: S.ticket, to, unchanged: true };
+      note(S, 'MODEL_ROUTES', { reason, ...rerouted });
+      return { ticket: S.ticket, to, ...rerouted };
+    }
+    const change = { from, to, reason, ...rerouted, previous_commit: S.skill_commit, skill_commit: commitOf(dirname(fileURLToPath(import.meta.url)), skillCommit) };
     const last = S.deviations?.at(-1);
     const pendingCandidate = ['unclassified', 'add_controls'].includes(S.security?.pending?.kind) ? S.security.pending.candidate_id
       : !S.security?.pending && last?.id.startsWith('sec-declare-') ? S.security?.reassessed?.candidate_id
-      : pendingSeparation(S)?.bound.candidate || !S.security?.pending && last?.id.startsWith('sec-spec-') && last.bound?.seq === S.seq && last.bound.candidate;
+      : pendingSeparation(S)?.bound.candidate || !S.security?.pending && last?.id.startsWith('sec-spec-') && last.bound?.seq === workSeq(S) && last.bound.candidate;
     if (pendingCandidate) {
       const c = baseCandidate(ctx.repoRoot, S, S.pinned_exclusions);
       if (!c.candidate_id) throw coded('candidate_unavailable', 'cannot verify the pending classification candidate, original pin preserved');
@@ -1565,6 +1573,18 @@ async function handoverRuntime(ctx, { from, reason, target, check }) {
     note(S, 'RUNTIME_HANDOVER', change);
     return { ticket: S.ticket, ...change };
   }, { handover: { from, to, check: check === 'true' } });
+}
+
+/** The route change of `--model-map`, or null when the run already has these routes. Refused as dispatch would refuse the routes. */
+function reroute(config, text) {
+  let map;
+  try { map = JSON.parse(text); } catch { map = null; }
+  if (!isObj(map)) throw coded('handover_refused', '--model-map must be a JSON object of tier routes');
+  for (const [tier, v] of Object.entries(map)) {
+    if (!VALID_MODELS.has(tier) || ![v].flat().length) throw coded('handover_refused', `--model-map ${tier}: tiers are ${[...VALID_MODELS].join(', ')}, each with a route`);
+    try { routeCandidates(tier, { ...config, modelMap: map }); } catch (e) { throw coded('handover_refused', `--model-map ${tier}: ${e.message}`); }
+  }
+  return JSON.stringify(map) === JSON.stringify(config.modelMap ?? {}) ? null : { previous_model_map: config.modelMap ?? {}, model_map: map };
 }
 
 /** `runtime`: the code this run is executed by (served by its pinned copy when it has one): where to run its scripts from. */

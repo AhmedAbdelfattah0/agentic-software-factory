@@ -769,6 +769,11 @@ started on.
   Retain applicable results. If a correction invalidates proof or review, use the affected gate's normal
   invalidation and verification path before relying on those results. Do not transfer incompatible evidence
   or routinely archive, replan or repeat completed engineering work for a runtime fix.
+  When the owner changes model routing for interrupted work, add `--model-map <file.json>` to the same command (the
+  run's current digest is a valid `--from` when the installation did not change). The file replaces the whole
+  `config.modelMap` of every run in the wave; map `strong`, `balanced`, `economy` and `inherit`, since an unmapped tier
+  uses the run provider's default (`strong` has none). The approved DAG, plan, START and manifest `review_routes` are unchanged, the old and new maps are
+  recorded, and the same command with the earlier map restores it.
 - **Install side (`scripts/cli.mjs`).**
   - A copy promotion records the hash it is about to land (`pending`) in the manifest, written
     atomically, before the swap, and does not start if that write fails. An update killed after

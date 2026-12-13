@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { redirectToPinned } from './engine-runtime.mjs'; // ASTF-131
 
 export const PHASES = Object.freeze(['UNDERSTAND', 'BUILD', 'PROVE', 'REVIEW', 'SHIP', 'REPAIR']);
-const VALID_MODELS = new Set(['economy', 'balanced', 'strong', 'inherit']);
+export const VALID_MODELS = new Set(['economy', 'balanced', 'strong', 'inherit']);
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 const HIGH_RISK = new Set(['security', 'auth', 'tenancy', 'payments', 'migration', 'schema', 'shared-contract', 'concurrency']);
 const RESOURCE_PREFIXES = ['port:', 'db:', 'cache:', 'docker:', 'fixture:', 'generator:', 'lock:'];
