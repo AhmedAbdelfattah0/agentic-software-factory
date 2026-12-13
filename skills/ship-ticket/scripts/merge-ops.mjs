@@ -847,7 +847,7 @@ export function readCoupling(gh, repo, rules, trees, authorizedEnvironment) {
   if (inp.unreadable) return inp;
   const c = deployCoupling({ ...inp, rules: rules ?? [] });
   if (c.determined && authorizedEnvironment !== undefined) {
-    // A later merge-only decision grants no implicit deployment permission.
+    // An explicit environment restriction limits merge-to-deploy coupling.
     let unreadable;
     const { required } = requiredEnvironments({ candidates: c.obligations, workflowTexts: inp.workflowTexts,
       declared: authorizedEnvironment ? [authorizedEnvironment] : [],

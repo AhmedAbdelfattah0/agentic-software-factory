@@ -109,7 +109,8 @@ boundary or an execution barrier: there is no per-wave approval and no per-ticke
 3. Write ONE unified plan file. It holds: the batch header (tickets, dependencies
    and file or resource conflicts between them, the dependency order (waves are labels),
    the delivery choice (`owner` for Manual or `automatic` for Automatic, asked
-   once, with no per-class scope), and the model
+   once, with no per-class scope), any explicit environment restriction for
+   Automatic Merge (record it as `authorized_environment` in the batch manifest), and the model
    routing for builders, primary reviewer,
    second opinion and orchestrator); each ticket's staged plan embedded verbatim,
    byte for byte, then a technical Appendix, the last part of the unified plan, holding the table of
@@ -140,7 +141,8 @@ adds protected plan artifacts to the product diff and can block reassessment. Ch
 `scripts/wave.mjs verify|status --wave <manifest>` and `scripts/host-admit.mjs` are helpers. For ONE task, before the plan is
 presented run `scripts/wave.mjs one --ticket <KEY> --run-id <id> --repo <worktree> --branch <branch> --dag <repo-relative DAG>
 --second-opinion <provider:model>[,...] [--merge owner|automatic]` (add `--tracker-sync false` for a Markdown document or direct request, and put the `tracker_note` it prints, "No tracker item is closed for <KEY>: its source has none (tracker_sync false).", in the owner-facing delivery text of the plan, so the approval covers it; a batch plan states it for each such ticket): name the second-opinion route for EVERY task, also one recorded light (a light task never launches it, but a risk raise after START, BRD 4.1, then owes two reviews, and the Factory never invents a route: without one that task is Blocked `second_opinion_route_missing`). It prints the one-ticket manifest, its file name and the
-`wave: <id> sha256:<digest>` line. Save the manifest beside the plan as `.specs/plans/<wave id>.wave.json` and put that line in
+`wave: <id> sha256:<digest>` line. Pass `--environment <name>` with `--merge automatic` when the owner explicitly limits the merge to that environment.
+Save the manifest beside the plan as `.specs/plans/<wave id>.wave.json` and put that line in
 the plan narrative, so the one approval binds the manifest exactly as for a batch; the run id is chosen now and START uses it.
 See [sprint.md](sprint.md) for a sprint or an explicit ticket list; the batch runs through the same supervisor as one ticket.
 

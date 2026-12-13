@@ -3366,6 +3366,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
   const byKey = new Map(w.manifest.tickets.map((t) => [t.key, t]));
   const repos = new Map();
   const ctx = { deps, strategy: w.merge_strategy, secondRoutes: w.second_routes, publication: w.publication, ticket: (k) => byKey.get(k) ?? null, adopted: new Set(w.adopted),
+    authorizedEnvironment: w.manifest.authorized_environment,
     manifest: w.manifest, launch, act, // manifest/launch/act: PR-6b merge-ops
     agentJson, agentFailed, providerWait, strongRoute, agentBound: AGENT_BOUND_MS, // ASTF-156: CI recovery's diagnosis reuses the RCA's agent op and the provider pacing
     repo: (t) => { if (!repos.has(t.key)) repos.set(t.key, deps.repoOf(t)); return repos.get(t.key); } };

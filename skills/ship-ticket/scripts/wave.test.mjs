@@ -1113,6 +1113,39 @@ test('ASTF-152: a single task is a batch of one: singleManifest is a valid one-t
   assert.equal(real.singleManifest({ ticket: 'T-1', runId: 'run-1', worktree: 'relative/path', branch: 'feat/T-1-a', routes: [] }).ok, false, 'the same validation as any manifest');
 });
 
+test('initial Automatic Merge binds an explicit environment in single and batch manifests', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'wave-environment-'));
+  try {
+    writeFileSync(join(repo, 'dag.json'), JSON.stringify({ config: { base: 'origin/main' }, nodes: [] }));
+    const one = (...flags) => spawnSync(process.execPath, [join(HERE, 'wave.mjs'), 'one', '--ticket', 'T-1',
+      '--run-id', 'run-1', '--repo', repo, '--branch', 'feat/a', '--dag', 'dag.json', ...flags], { encoding: 'utf8', timeout: 60000 });
+    const scoped = one('--merge', 'automatic', '--environment', 'staging');
+    assert.equal(scoped.status, 0, scoped.stdout + scoped.stderr);
+    const parsed = JSON.parse(scoped.stdout);
+    assert.equal(JSON.parse(parsed.text).authorized_environment, 'staging');
+    assert.equal(parsed.wave_line, `wave: ${parsed.wave_id} ${real.manifestDigest(parsed.text)}`);
+    const unrestricted = one('--merge', 'automatic');
+    assert.equal(unrestricted.status, 0, unrestricted.stdout + unrestricted.stderr);
+    assert.equal(JSON.parse(JSON.parse(unrestricted.stdout).text).authorized_environment, undefined);
+    assert.notEqual(JSON.parse(unrestricted.stdout).digest, parsed.digest);
+    const manual = one();
+    assert.equal(manual.status, 0, manual.stdout + manual.stderr);
+    assert.equal(real.mergeStrategyOf(JSON.parse(JSON.parse(manual.stdout).text)), 'owner');
+    assert.equal(one('--environment', 'staging').status, 2, 'default Manual cannot carry automatic merge scope');
+
+    const batch = manifest(undefined, { merge_strategy: 'automatic', publication: 'pull_request', authorized_environment: 'staging' });
+    const trigger = environment => real.parseManifest(JSON.stringify({ ...batch, deployment: [{ environment, workflow: 'deploy.yml' }] }));
+    assert.equal(trigger('staging').ok, true);
+    assert.equal(trigger('production').ok, false, 'a trigger may not widen the supplied merge environment');
+    const result = real.parseManifest(JSON.stringify(batch));
+    assert.equal(result.ok, true, JSON.stringify(result.problems));
+    assert.equal(result.manifest.authorized_environment, 'staging');
+    for (const env of ['', ' staging', 'staging\nproduction', null]) {
+      assert.equal(real.parseManifest(JSON.stringify({ ...batch, authorized_environment: env })).ok, false);
+    }
+  } finally { rmSync(repo, { recursive: true, force: true }); }
+});
+
 test('ASTF-185: the one-ticket manifest declares what the plan\'s DAG nodes declare exclusive, so two single-ticket runs exclude each other', () => {
   const repo = mkdtempSync(join(tmpdir(), 'wave-one-'));
   try {
