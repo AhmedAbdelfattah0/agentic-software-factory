@@ -632,7 +632,7 @@ test('child: lost response -> reconcile confirms (no second merge); queue/ack wi
 // ------------------------------------------------------------------------------------------------- the supervisor (real children)
 
 /** A wave of tickets at owner_publish with real worktrees (git), seeded PR-6a publication records and a fake gh on PATH. */
-async function wave(t, tickets, { strategy = 'automatic', world = {}, publication = 'pull_request', deployment, linked = false } = {}) {
+async function wave(t, tickets, { strategy = 'automatic', world = {}, publication = 'pull_request', deployment, authorizedEnvironment, linked = false } = {}) {
   let dir;
   // registered BEFORE the directory's removal (hooks run in order): a failing test must never leave a detached op group (a trigger runner,
   // a gated deployment command) running; they own files in `dir`, and removing it under them is the ENOTEMPTY teardown failure
@@ -646,6 +646,7 @@ async function wave(t, tickets, { strategy = 'automatic', world = {}, publicatio
   dir = tmp(t, 'mo-sup-');
   makeWorld(dir, tickets.map((x) => ({ key: x.key, deps: x.deps })), { merge_strategy: strategy, publication: publication ?? undefined, deployment });
   const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
+  if (authorizedEnvironment !== undefined) manifest.authorized_environment = authorizedEnvironment;
   for (const [i, x] of tickets.entries()) if (x.merge_class !== null) manifest.tickets[i].merge_class = x.merge_class ?? STD;
   for (const [i, x] of tickets.entries()) if (x.tracker_sync !== undefined) manifest.tickets[i].tracker_sync = x.tracker_sync;
   writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
@@ -694,12 +695,12 @@ const deps = (dir, over = {}) => worldDeps(dir, { readManifest: () => ({ ok: tru
 
 test('supervisor, Automatic Merge: only the all-green ticket merges; each other ticket is prevented or parked alone; no publication -> not armed', { skip: SKIP }, async (t) => {
   const { dir } = await wave(t, [
-    { key: 'T1' },                                                        // green -> merged
+    { key: 'T1', world: { environments: ['production'] } },              // unrestricted -> merged
     { key: 'T2', world: { rules: [{ type: 'workflows' }] } },            // deploy coupling undetermined -> needs-owner-authority
     { key: 'T3', world: { rules: [{ type: 'workflows' }] } },            // the same, independently
     { key: 'T4', state: { local_proof: { candidate_id: X, commands: [{ name: 'db', result: 'fail', exit_code: 1 }] } } }, // proof red -> never SHIP_READY (B59)
     { key: 'T5', published: false },                                     // PR-6a has not recorded push + PR -> never armed
-  ]);
+  ], { deployment: [{ repo: 'other/repo', environment: 'staging', workflow: 'deploy.yml' }] });
   const J = await runWith(dir);
   assert.equal(J.ship_ready.T1?.merge, 'merged', JSON.stringify(J.ship_ready));
   assert.equal(J.ship_ready.T1.merge_commit_sha, MERGED);
@@ -720,6 +721,24 @@ test('supervisor, Automatic Merge: only the all-green ticket merges; each other 
 
   await runWith(dir, 3);
   assert.deepEqual(perTicketMerges(dir), { T1: 1 }, 'idempotent: later ticks never merge again');
+});
+
+test('initial Automatic Merge respects the environment bound to the wave', { skip: SKIP }, async t => {
+  const { dir } = await wave(t, [
+    { key: 'T1', world: { environments: ['production'] } },
+    { key: 'T2', world: { environments: ['staging'] } },
+  ], { authorizedEnvironment: 'staging' });
+  const J = await runWith(dir);
+  assert.deepEqual(perTicketMerges(dir), { T2: 1 });
+  assert.equal(J.ship_ready.T1?.merge, 'needs-owner-authority');
+  assert.deepEqual(J.ship_ready.T1.reasons, ['deploy_coupling_undetermined']);
+  assert.equal(J.ship_ready.T2?.merge, 'merged');
+  const manifest = deps(dir).readManifest().manifest;
+  delete manifest.authorized_environment;
+  writeFileSync(opts(dir).manifestPath, JSON.stringify(manifest));
+  const resumed = await tick(opts(dir), deps(dir));
+  assert.equal(resumed.out.code, 'wave_plan_changed');
+  assert.deepEqual(perTicketMerges(dir), { T2: 1 });
 });
 
 test('explicit mid-run Automatic Merge stays ticket-bound and keeps proof, publication and CI gates', { skip: SKIP }, async t => {

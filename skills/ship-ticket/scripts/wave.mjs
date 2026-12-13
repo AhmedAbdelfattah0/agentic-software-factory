@@ -9,7 +9,7 @@
  * are later units), and imports no engine/gate/carrier module: the CLI reads state only through `run-engine.mjs status`.
  *
  * MANIFEST `.specs/plans/<WAVE-ID>.wave.json`, schema `ship-ticket-wave-v2` (or `-v1`, Manual only: ASTF-154), closed keys:
- *   { schema, wave_id, endpoint:'SHIP_READY', release_mode?:'manual', heavy_slots:positive integer (agreed slots), merge_strategy?, width_reason?,
+ *   { schema, wave_id, endpoint:'SHIP_READY', release_mode?:'manual', heavy_slots:positive integer (agreed slots), merge_strategy?, authorized_environment?, width_reason?,
  *     tickets:[{ key, plan, run_id, worktree, branch, deps[], dep_mode:'merged', resources[],
  *                priority?:uint (higher first, default 0), owns?:[repo-relative path], owner_required?:boolean, wave?:label,
  *                dag?:path (ASTF-144: the bound DAG file the supervisor passes to the engine's own `init`, which refuses an unapproved or unbound one),
@@ -82,7 +82,8 @@ export const MERGE_STRATEGIES = Object.freeze(['owner', 'automatic']);
 export const DEFAULT_MERGE_STRATEGY = 'owner';
 // ---- ASTF-154 (B31): ONE delivery choice, digest-bound like every manifest field ----
 /**
- * `merge_strategy` is the whole delivery choice: `automatic` or Manual (`owner`, the default; Automatic is never inferred). The
+ * `merge_strategy` selects `automatic` or Manual (`owner`, the default; Automatic is never inferred).
+ * Optional `authorized_environment` limits Automatic Merge coupling to the environment the owner named. The
  * retired per-class `merge_scope` matrix is not a manifest key: the closed schema refuses it (`wave_schema_invalid`), so no
  * manifest can carry a per-class re-approval. Sensitive changes are governed by the repository's native policy.
  * Per ticket `merge_class` (optional, descriptive): { profile: STANDARD|ELEVATED, sensitive: [SENSITIVE_CLASSES members] }. It
@@ -133,7 +134,7 @@ const DEPLOY_WORKFLOW = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.ya?ml$/;
 const ROUTE_SCHEMA = { object: { role: 'string', provider: 'string', model: 'string', budget_ms: '?posint' } };
 export const MANIFEST_SCHEMA = { object: {
   schema: { enum: [WAVE_SCHEMA_V1, WAVE_SCHEMA] }, wave_id: 'string', endpoint: { enum: [ENDPOINT] }, release_mode: '?string',
-  heavy_slots: 'posint', merge_strategy: '?string', width_reason: '?string', review_routes: { arrayOf: ROUTE_SCHEMA, optional: true },
+  heavy_slots: 'posint', merge_strategy: '?string', authorized_environment: '?string', width_reason: '?string', review_routes: { arrayOf: ROUTE_SCHEMA, optional: true },
   publication: '?string', deployment: { arrayOf: DEPLOY_SCHEMA, optional: true }, tickets: { arrayOf: TICKET_SCHEMA } } };
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
@@ -177,6 +178,8 @@ function deploymentProblems(m) {
   for (const d of m.deployment) {
     const e = typeof d.environment === 'string' ? d.environment : '';
     if (!e || e.length > 100 || /[\0\r\n]/.test(e)) { out.push('a deployment entry needs a single-line environment'); continue; }
+    if (m.authorized_environment !== undefined && e !== m.authorized_environment)
+      out.push('deployment trigger is outside the authorized environment');
     const key = `${(d.repo ?? '').toLowerCase()}|${e}`;
     if (seen.has(key)) out.push(`environment ${JSON.stringify(e)} is listed twice`);
     seen.add(key);
@@ -232,6 +235,11 @@ export function validateManifest(m) {
   if (!SAFE_WAVE_ID.test(m.wave_id)) add('wave_id_invalid', 'wave_id must be a safe id');
   if (m.release_mode !== undefined && !RELEASE_MODES.includes(m.release_mode)) add('release_mode_unsupported', `release_mode ${JSON.stringify(m.release_mode)} is reserved; only ${RELEASE_MODES.join(', ')} is accepted in v1`);
   if (m.merge_strategy !== undefined && !MERGE_STRATEGIES.includes(m.merge_strategy)) add('wave_merge_strategy_invalid', `merge_strategy must be one of ${MERGE_STRATEGIES.join(', ')}`);
+  if (m.authorized_environment !== undefined) {
+    const env = m.authorized_environment;
+    if (m.merge_strategy !== 'automatic' || !env || env !== env.trim() || env.length > 100 || /[\0\r\n]/.test(env))
+      add('wave_merge_strategy_invalid', 'authorized_environment requires automatic delivery and a single-line environment name');
+  }
   // ASTF-154: under v1, `automatic` without a scope covered nothing; the same bytes must never gain merge authority on resume, so
   // Automatic needs a v2 manifest (new bytes, new digest, a fresh approval). A v1 Manual manifest keeps its bytes and digest.
   if (m.merge_strategy === 'automatic' && m.schema !== WAVE_SCHEMA) add('wave_delivery_reapproval', `merge_strategy automatic was approved under the retired per-class scope of ${WAVE_SCHEMA_V1}: re-approve it as a ${WAVE_SCHEMA} manifest`);
@@ -979,9 +987,10 @@ export function waveLabels(manifest) {
  * the `wave:` line in the plan narrative BEFORE the one plan approval, so the approval binds it exactly as for any wave.
  * `routes` = the owner's ordered second-opinion routes [{ provider, model }]. -> { ok, wave_id, file, text, digest, wave_line } | { ok: false, problems }
  */
-export function singleManifest({ ticket, runId, worktree, branch, dag, routes, mergeStrategy = DEFAULT_MERGE_STRATEGY, publication = 'pull_request', resources = [], trackerSync = true }) {
+export function singleManifest({ ticket, runId, worktree, branch, dag, routes, mergeStrategy = DEFAULT_MERGE_STRATEGY, authorizedEnvironment, publication = 'pull_request', resources = [], trackerSync = true }) {
   const wave_id = `${ticket}-${runId}`.slice(0, 64);
   const manifest = { schema: WAVE_SCHEMA, wave_id, endpoint: ENDPOINT, heavy_slots: 1, ...(mergeStrategy !== DEFAULT_MERGE_STRATEGY ? { merge_strategy: mergeStrategy } : {}),
+    ...(authorizedEnvironment !== undefined ? { authorized_environment: authorizedEnvironment } : {}),
     review_routes: (routes ?? []).map((r) => ({ role: r.role ?? 'second_opinion', provider: r.provider, model: r.model })), publication,
     tickets: [{ key: ticket, plan: `.specs/plans/${ticket}.md`, run_id: runId, worktree, branch, deps: [], dep_mode: 'merged', resources, ...(dag ? { dag } : {}), ...(trackerSync === false ? { tracker_sync: false } : {}) }] };
   const text = JSON.stringify(manifest, null, 2) + '\n';
@@ -1003,8 +1012,8 @@ export function main(argv) {
   }
   if (cmd === 'one') { // ASTF-152: prints the one-ticket manifest and its plan line (writes nothing; the planner saves them before approval)
     const need = ['ticket', 'run-id', 'repo', 'branch'];
-    const extra = Object.keys(flags).filter((k) => ![...need, 'second-opinion', 'planner', 'plan-challenger', 'dag', 'merge', 'publication', 'tracker-sync'].includes(k));
-    if (need.some((k) => typeof flags[k] !== 'string') || extra.length) throw Object.assign(new Error('Usage: wave.mjs one --ticket <KEY> --run-id <id> --repo <worktree> --branch <branch> [--second-opinion <provider:model>[,<provider:model>...]] [--planner <routes>] [--plan-challenger <routes>] [--dag <repo-relative .json>] [--merge owner|automatic] [--publication pull_request|none] [--tracker-sync true|false]'), { usage: true });
+    const extra = Object.keys(flags).filter((k) => ![...need, 'second-opinion', 'planner', 'plan-challenger', 'dag', 'merge', 'environment', 'publication', 'tracker-sync'].includes(k));
+    if (need.some((k) => typeof flags[k] !== 'string') || extra.length) throw Object.assign(new Error('Usage: wave.mjs one --ticket <KEY> --run-id <id> --repo <worktree> --branch <branch> [--second-opinion <provider:model>[,<provider:model>...]] [--planner <routes>] [--plan-challenger <routes>] [--dag <repo-relative .json>] [--merge owner|automatic] [--environment <name>] [--publication pull_request|none] [--tracker-sync true|false]'), { usage: true });
     if (flags['tracker-sync'] !== undefined && !['true', 'false'].includes(flags['tracker-sync'])) throw Object.assign(new Error('--tracker-sync is true or false'), { usage: true });
     const named = [['second-opinion', 'second_opinion'], ['planner', 'planner'], ['plan-challenger', 'plan_challenger']].flatMap(([flag, role]) => (typeof flags[flag] === 'string' ? flags[flag].split(',') : []).map((x) => ({ role, x }))); // all optional (ASTF-139)
     const parts = named.map((n) => n.x);
@@ -1022,6 +1031,7 @@ export function main(argv) {
     // ASTF-135 (BRD 6.6): the RED-environment rule of preflight and init (one predicate, declared or defaulted succession), before approval
     if (isObjLike(dag?.config) && redEnvironmentMissing(dag.config, Array.isArray(dag.nodes) ? dag.nodes : [])) return problem('red_environment_required', REDENV_ADVICE);
     const out = singleManifest({ ticket: flags.ticket, runId: flags['run-id'], worktree: resolve(flags.repo), branch: flags.branch, dag: flags.dag, routes, mergeStrategy: flags.merge, publication: flags.publication, trackerSync: flags['tracker-sync'] !== 'false',
+      authorizedEnvironment: flags.environment,
       // ASTF-185: what the plan's DAG nodes declare exclusive is the ticket's claim too, bound by the one approval
       resources: [...new Set((Array.isArray(dag?.nodes) ? dag.nodes : []).flatMap((n) => (Array.isArray(n?.resources) ? n.resources : [])).map(claimName))].sort() });
     process.stdout.write(JSON.stringify(out, null, 2) + '\n');
