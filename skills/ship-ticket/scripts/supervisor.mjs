@@ -1477,7 +1477,7 @@ export async function reviewControls(t, S, candidate) {
   const proof = S.local_proof?.candidate_id === candidate ? S.local_proof : null;
   return {
     effective: events.pairs.map(pairKey),
-    baseline_passes: Object.values(S.gates?.red_addendum ?? {}).flatMap(ev => ev.baseline_passes ?? []),
+    baseline_passes: [...Object.values(S.gates?.red ?? {}), ...Object.values(S.gates?.red_addendum ?? {})].flatMap(ev => ev.baseline_passes ?? []),
     dropped: pendingNa(block, events).map(n => ({ subject_id: n.pair_id, citations: n.facts.map(f => n.evidence[f]) })),
     ...(proof ? { commands: proof.commands?.map(({ name, result }) => [name, result]), spec_results: proof.spec_results } : {}),
   };
@@ -1524,7 +1524,7 @@ export function reviewPrompt(t, leg, kind, rx, facts, artifacts = null, earlier 
       `security_rows subjects: ${JSON.stringify(facts.security_subjects)}`, ...(facts.security_claims?.length ? [`No-boundary claims to verify (reason and cited code): ${JSON.stringify(facts.security_claims)}`] : []), ...(facts.security_checks?.length ? [`Security check sources: ${JSON.stringify(facts.security_checks)}`] : [])] : []),
     ...(leg !== 'reconcile' && kind === 'original' ? [leg === 'primary' ? SCOPE_BRIEF : SCOPE_BRIEF_SECOND] : []), // ASTF-180: both reviewers of an original are told its scope (a confirmation stays targeted)
     ...(leg !== 'reconcile' && facts.controls?.baseline_passes?.length ? [
-      'These supplemental checks passed on the verified base. Independently confirm the covered behaviour is pre-existing and unchanged. Challenge test effectiveness for every check with a concrete negative control. Identify what incorrect behaviour each assertion detects and why in primary rule_rows evidence. Report any missing evidence or ineffective check as a finding and FAIL. A baseline pass alone proves no correction.',
+      'These regression checks passed on the verified base. Independently confirm the covered behaviour is pre-existing and unchanged. Challenge test effectiveness for every check with a concrete negative control. Identify what incorrect behaviour each assertion detects and why in primary rule_rows evidence. Report any missing evidence or ineffective check as a finding and FAIL. A baseline pass alone proves no correction.',
       JSON.stringify(facts.controls.baseline_passes),
     ] : []),
     ...(leg === 'primary' && kind === 'original' && facts.controls ? [

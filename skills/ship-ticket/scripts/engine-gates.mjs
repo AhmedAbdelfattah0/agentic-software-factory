@@ -126,32 +126,35 @@ async function redGate(E, input, candidate) {
   const baseCommit = baseCommit_(E.ctx.repoRoot, E.S);
   // PR-4b D-RED (config.succession only): RED runs in a verified export of the APPROVED BASE, prepared by the declared
   // environment, plus the approved test-input overlay; never on the candidate tree, never with the checkout's dependencies.
+  const planned = !slot && (E.S.config.controlCoverage ?? []).filter(p => p.node === node.id && p.existing);
   let tree = null, approved = [], surfaces = [];
   if (successionOn(E.S)) {
     // A test helper can itself become the subject of a later addendum.
     // In that baseline its implementation must come from the approved base.
-    if (pairs && declarationsOnRun(E.S)) {
+    if ((pairs || planned?.length) && declarationsOnRun(E.S)) {
       const { block } = await securityContext(E, candidate);
       if (Array.isArray(block?.surfaces)) {
         approved = block.surfaces;
         surfaces = declaredInputs(E.S, { approved, dropped: new Set((E.S.security?.dropped ?? []).map(x => x.key)) }).surfaces;
       }
     }
-    const subjects = [...approved, ...surfaces].filter(s => pairs.some(p => p.boundary === s.boundary_id)).map(s => s.path);
+    const subjects = [...approved, ...surfaces].filter(s => (pairs ?? planned).some(p => p.boundary === s.boundary_id)).map(s => s.path);
     const prep = await prepareRedTree(E, node, pin.specs, baseCommit, (dir, envPin) => baseTreeDeps(E, dir, envPin), subjects);
     if (!prep.ok) return prep;
     tree = prep.tree;
   }
   let v;
   try {
-    // BRD 10.3–4. An additional regression check of existing behaviour can
-    // find no defect. Never apply this to planned controls or changed surfaces.
+    // Only the bound subject of a planned invariant or an additional surface
+    // can provide regression evidence. The usual failing-first rule remains the default.
     const regression = [];
-    if (surfaces.length && tree?.verified && E.S.security_checks === 1 && qualityRowsOn(E.S) && adversarialOn(E.S)) {
+    if (tree?.verified && E.S.security_checks === 1 && qualityRowsOn(E.S) && adversarialOn(E.S)) {
       const reader = candidateReader(E.ctx.repoRoot, baseCommit, E.S.pinned_exclusions);
-      for (const { boundary_id, path } of surfaces) {
-        const related = pairs.filter(p => p.boundary === boundary_id);
-        if (!related.length || approved.some(s => s.path === path) || reader.digestOf(path) !== 'base' || !reader.baseBytes(path)?.length) continue;
+      const overlaid = new Set((tree.overlay ?? []).flatMap(x => [x.from, x.path]));
+      for (const { boundary_id, path } of (slot ? surfaces : approved)) {
+        const related = (pairs ?? planned).filter(p => p.boundary === boundary_id);
+        if (!related.length || (slot && approved.some(s => s.path === path)) || overlaid.has(path)
+            || reader.digestOf(path) !== 'base' || !reader.baseBytes(path)?.length) continue;
         for (const pair of related) for (const { file, name } of pair.specs)
           regression.push({ file, name, path, subject_id: pairKey(pair) });
       }

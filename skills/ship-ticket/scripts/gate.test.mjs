@@ -489,13 +489,18 @@ test('D10 (ASTF-215, G03): RED has no elapsed-time verdict: a result is judged b
   assert.equal(spawns(log).length, 1);
 });
 
-test('only eligible addendum checks can record a distinct baseline pass, never a runtime error', async () => {
+test('only eligible regression checks can record a distinct baseline pass, never a runtime error', async () => {
   const slot = { map: 'red_addendum', key: 'extra/red-gate' };
   const spec = { file: 'a.test.mjs', name: 'outer > inner passes' };
   const regression = [{ ...spec, path: 'existing.js', subject_id: 'existing:control' }];
   const run = over => gateRed(redInput({ specs: [spec], regression, slot, ...over }), fakeDeps().deps);
   assert.deepEqual((await run({})).evidence.baseline_passes, regression);
-  assert.equal((await run({ slot: undefined })).code, 'spec_not_failing');
+  // I1: node RED takes the same entry, but only when the engine built it from a pair the approved plan marked `existing`
+  assert.deepEqual((await run({ slot: undefined })).evidence.baseline_passes, regression);
+  assert.equal((await run({ slot: { map: 'red_adversarial', key: 'x' } })).code, 'spec_not_failing');
+  assert.equal((await run({ slot: undefined, regression: [] })).code, 'spec_not_failing'); // unmarked: failing-first stays mandatory
+  // the exemption is per spec: a mark naming another spec (here another file) never covers this passing one
+  assert.equal((await run({ slot: undefined, regression: [{ ...regression[0], file: 'b.test.mjs' }] })).code, 'spec_not_failing');
   assert.equal((await run({ regression: [] })).code, 'spec_not_failing');
   const flat = { ...spec, name: 'passes' };
   for (const files of [['a.test.mjs'], ['b.test.mjs'], ['a.test.mjs', 'b.test.mjs']]) {
