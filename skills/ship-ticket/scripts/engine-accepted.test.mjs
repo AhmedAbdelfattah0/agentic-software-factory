@@ -1338,6 +1338,13 @@ test('ASTF-208 a completed replacement binds its exact test and shared fixture d
   S.deviations[2].id = 'dev-red-ownership-extension';
   S.attempts.push({ node: 'resume', quiesced: true, allowed: ['other'] });
   assert.equal(valid(), false);
+  S.nodes = { red: { writes: ['other'] } };
+  assert.equal(valid(), false, 'ordinary corrections still require verified shared inputs');
+  first.id = 'sec-red-12-sep-abcd';
+  assert.equal(valid(), true, 'authorized separation can add its own harness outside the spec overlay');
+  S.nodes.red.writes = ['elsewhere'];
+  assert.equal(valid(), false);
+  first.id = 'sec-red-12-fix';
   S.gates = { red: { red: { base_tree: { verified: true, overlay: [{ from: 'other' }] } } } };
   assert.equal(valid(), true);
   S.deviations[2].replaces = ['unrelated'];
@@ -1367,4 +1374,7 @@ test('ASTF-208 a failed authorized replacement of a proof correction is the work
   S.repairs.push({ id: 'own', kind: 'deviation', deviation: `${f.id}-api`, state: 'failed' });
   S.deviations.push({ id: `${f.id}-api`, actor: 'factory', work: 'own', candidate_id: 'c1', replaces: [] });
   assert.equal(failedProofWork(S, f)?.id, 'own', 'the correction itself is still found');
+  S.repairs.at(-1).state = 'done';
+  delete S.repairs[1].deviation_request;
+  assert.equal(failedProofWork(S, f)?.id, 'deviation-dev-red-1', 'another completed correction cannot hide failed work');
 });

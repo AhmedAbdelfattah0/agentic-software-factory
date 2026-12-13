@@ -866,6 +866,7 @@ export function retainedControlInputs(S, r, candidate, root) {
   const allowed = new Set(S.attempts.filter(x => chain.has(x.node) && x.quiesced).flatMap(x => x.allowed));
   const tree = S.gates?.red?.[fix.node]?.base_tree;
   return paths.some(spec) && paths.every(p => allowed.has(p) && (spec(p) || r.writes.includes(p) ||
+    (first.id.startsWith(`sec-red-${d.seq}-sep-`) && under(p, S.nodes?.[fix.node]?.writes ?? [])) ||
     (tree?.verified && tree.overlay.some(x => x.from === p))));
 }
 

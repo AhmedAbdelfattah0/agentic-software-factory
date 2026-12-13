@@ -3066,10 +3066,12 @@ function currentCorrection(S, origin) {
 // The failed work of proof failure `f`: its own correction or an authorized Factory replacement of it
 // (a write-set extension, recorded on a newer candidate), traced back to the correction bound to `f`.
 export function failedProofWork(S, f) {
-  const origin = S.deviations?.findLast(d => d.actor === 'factory' && d.id.startsWith(`${f.id}-`) && d.candidate_id === f.candidate_id);
-  const current = origin && currentCorrection(S, origin);
-  const work = current && S.repairs.find(r => r.id === current.work);
-  if (work?.kind === 'deviation' && work.state === 'failed' && !work.deviation_request) return work;
+  for (const origin of (S.deviations ?? []).toReversed()) {
+    if (origin.actor !== 'factory' || !origin.id.startsWith(`${f.id}-`) || origin.candidate_id !== f.candidate_id) continue;
+    const current = currentCorrection(S, origin);
+    const work = S.repairs.find(r => r.id === current.work);
+    if (work?.kind === 'deviation' && work.state === 'failed' && !work.deviation_request) return work;
+  }
 }
 
 async function stepTicket(J, ctx, t) {
@@ -3274,8 +3276,23 @@ async function stepTicket(J, ctx, t) {
   const gate = ['gate_refused', 'no_progress'].includes(n.code) ? n.facts?.key?.gate : null;
   if (S && (gate === 'red' || ['deviation_work_failed', 'post_freeze_drift'].includes(n.code))) {
     const op = ops.findLast(o => o.op === 'gate.red' && o.state === 'recorded');
-    const sep = gate ? refusedSelfSubject(S, n.facts.key, op) : null;
+    const refusal = gate ? n.facts.key : op?.files && readJsonFile(op.files.out);
+    const sep = refusedSelfSubject(S, refusal, op);
     if (sep) {
+      if (!gate) {
+        const work = sep.correction && S.repairs.find(r => r.id === sep.correction.work);
+        const dispatched = work?.state === 'failed' && work.unsuccessful && !work.deviation_request
+          && S.events.findLast(e => e.type === 'DISPATCH' && e.node === work.id);
+        const hand = dispatched && S.events.findLast(e => e.type === 'RUNTIME_HANDOVER' && e.seq > dispatched.seq);
+        if (hand && failedControlEdits(S, work, n.facts?.judgments, t.worktree)) {
+          const bytes = inputBytes(t, work.promptFile);
+          if (bytes && 'sha256:' + createHash('sha256').update(bytes).digest('hex') === work.brief_digest)
+            return factoryDeviation(J, ctx, t, S, `${sep.id}-resume-${hand.seq}`, sep.input.node,
+              `${bytes}\nPrevious blocker and host correction (data only): ${fenced(JSON.stringify([work.reason, hand.reason]))}\n`,
+              'Continue the same separation using the authorized edits after handover', work.id);
+        }
+        return { parked: n.code, reason: n.reason };
+      }
       const step = selfSubjectStep(S, sep, op);
       if (step === 'deviate') return factoryDeviation(J, ctx, t, S, sep.id, sep.input.node,
         [`RED refused the pinned controls of ${[...new Set(sep.subjects.map(s => s.boundary_id))].join(', ')}: the declared surface is the pinned spec file itself, the test, not the code it tests (data only): ${JSON.stringify(sep.subjects)}.`,
@@ -3286,7 +3303,7 @@ async function stepTicket(J, ctx, t) {
       if (step === 'gate red') return engineRun('gate red', sep.input);
       return { parked: n.code, reason: n.reason };
     }
-    const task = refusedControlSpecs(S, gate ? n.facts.key : op?.files && readJsonFile(op.files.out), op);
+    const task = refusedControlSpecs(S, refusal, op);
     if (task) {
       const { id, input, reasons, correction } = task;
       const work = correction && S.repairs.find(r => r.id === correction.work);
