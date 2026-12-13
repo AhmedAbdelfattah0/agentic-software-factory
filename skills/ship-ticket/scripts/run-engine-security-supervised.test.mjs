@@ -54,18 +54,19 @@ const split = (id) => ({ boundary: id.slice(0, id.lastIndexOf(':')), control: id
 const report = (security) => ({ report: { security } });
 
 /** A classed policy-2 run (node api: the approved pair specs; node impl: the implementation and a new admin route). */
-function secRun(t, behaviour = {}, { runners = ['added'], checks, commands = {}, pinned = false, existing, baseFiles = {}, specFile } = {}) {
+function secRun(t, behaviour = {}, { runners = ['added'], checks, commands = {}, pinned = false, existing, mixed = false, baseFiles = {}, specFile } = {}) {
   const sel = SP.selectControls(CATALOG, { security_policy: 2,
     surfaces: [{ boundary_id: 'orders-api', kind: 'server-input', path: 'src/orders.ts', principals: ['service'] }],
     facts: Object.fromEntries(BOOLS.map(k => [k, false])), evidence: Object.fromEntries(BOOLS.map(k => [k, 'src/orders.ts:handler'])) });
   assert.equal(sel.ok, true, J(sel));
-  const cov = sel.pairs.map(p => ({ boundary: p.boundary_id, control: p.control_id, node: 'api', specs: [{ file: SEC_SPEC, name: p.pair_id }], ...(existing ? { existing } : {}) }));
-  const ids = cov.map(c => `${c.boundary}:${c.control}`);
+  const cov = sel.pairs.map(p => ({ boundary: p.boundary_id, control: p.control_id, node: 'api', specs: [{ file: SEC_SPEC, name: p.pair_id, ...(existing ? { existing } : {}) }] }));
+  if (mixed) cov[0].specs.push({ file: SEC_SPEC, name: 'new behaviour' });
+  const ids = cov.flatMap(c => c.specs.map(s => s.name));
   const extra = Object.fromEntries(runners.map(r => [r, tap(`spec/${r}.test.mjs`)]));
   const fx = fixture(t, { commit: true, narrativeExtra: SP.renderSection3a(sel) + '\n\n',
     config: { width: 1, ...(pinned ? { base: 'main', pinnedBase: { remote: 'origin' }, succession: { version: 1 }, redEnvironment: { setup: [] } } : {}), testCommands: { unit: tap(SEC_SPEC), ...extra, ...commands }, securityPolicy: 2, catalogDigest: CATALOG.digest, controlCoverage: cov, ...(checks ? { securityChecks: checks } : {}),
       modelMap: { strong: 'claude-strong-x', inherit: 'claude-inherit-x' } },
-    nodes: [{ id: 'api', writes: ['spec'], redSpecs: cov.flatMap(c => c.specs) }, { id: 'impl', deps: ['api'], writes: ['src'] }],
+    nodes: [{ id: 'api', writes: ['spec'], redSpecs: cov.flatMap(c => c.specs.map(({ file, name }) => ({ file, name }))) }, { id: 'impl', deps: ['api'], writes: ['src'] }],
     behaviour: { api: { write: { [SEC_SPEC]: specFor(ids, specFile ?? 'src/impl.txt') } },
       impl: { write: { 'src/impl.txt': 'done', [ROUTE]: "app.get('/admin', (req, res) => res.send('ok'));\n" } }, ...behaviour } });
   const g = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: fx.repo, encoding: 'utf8' });
@@ -1601,13 +1602,13 @@ test('ASTF-208 resumed spec author receives prior failure without assuming imple
 
 // ------------------------------------------------------------------ I1: an explicitly marked existing invariant check
 
-const existingRun = (t, existing) => {
-  const fx = secRun(t, {}, { pinned: true, existing, baseFiles: { 'src/orders.ts': 'export const orders = 1;\n' }, specFile: 'src/orders.ts' });
+const existingRun = (t, existing, mixed = false) => {
+  const fx = secRun(t, {}, { pinned: true, existing, mixed, baseFiles: { 'src/orders.ts': 'export const orders = 1;\n' }, specFile: 'src/orders.ts' });
   withOrigin(fx).feature();
   return fx;
 };
 
-test('I1 a pair the approved plan marks `existing` is accepted at RED as a passing check of unchanged base behaviour', { skip: WIN_SKIP }, (t) => {
+test('I1 a spec the approved plan marks `existing` is accepted at RED as a passing check of unchanged base behaviour', { skip: WIN_SKIP }, (t) => {
   const fx = existingRun(t, true);
   ok(fx.cli('init', { dag: fx.dagFile }));
   ok(fx.cli('drive'));
@@ -1646,5 +1647,14 @@ test('I1 a malformed mark is refused at init', { skip: WIN_SKIP }, (t) => {
   const fx = existingRun(t, 'unrelated-file');
   const r = fx.cli('init', { dag: fx.dagFile });
   assert.equal(r.status, 1, r.stdout + r.stderr);
-  assert.match(r.stderr + r.stdout, /existing must be true/);
+  assert.match(r.stderr + r.stdout, /specs must be a non-empty/);
+});
+
+test('I1 an existing check cannot excuse a passing new spec in the same pair', { skip: WIN_SKIP }, t => {
+  const fx = existingRun(t, true, true);
+  ok(fx.cli('init', { dag: fx.dagFile }));
+  ok(fx.cli('drive'));
+  const r = fx.gate('red', { node: 'api', command: 'unit' });
+  refused(r, 'spec_not_failing');
+  assert.match(r.stdout, /new behaviour/);
 });
