@@ -3103,7 +3103,8 @@ export function refusedGrantedInput(S, key, op) {
     .filter(c => c.node === input.node).flatMap(c => c.specs)];
   const path = out.reasons?.map(x => /^(.+?) is overlaid \(/.exec(x)?.[1]).find(Boolean);
   if (!specs.some(s => s.file === path) || selfSubjectSurfaces(S).some(s => s.path === path)) return null;
-  return redImplementation(S, input.node, specs).some(w => under(path, [w])) ? null : input;
+  const holds = list => redImplementation(S, input.node, list).some(w => under(path, [w]));
+  return holds([]) && !holds(specs) ? input : null; // only a grant the earlier rule counted: every other refusal stays where it was
 }
 
 /** The next action of a self-subject correction:record it, drive its work, re-run the refused RED once the work is done, else park. */

@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
+import { createHash } from 'node:crypto';
 import { POSIX, fixture, withOrigin } from './engine-test-fixture.mjs';
 
 const SKIP = POSIX ? false : 'POSIX process groups (Windows quiescence is unknown)';
@@ -35,7 +36,20 @@ const red = (fx) => fx.gate('red', { node: 'r', command: 'unit' });
 test('a pinned spec granted to a dependent by a deviation is still a test input of RED', { skip: SKIP }, (t) => {
   const fx = run(t);
   grant(fx, [SPEC]);
+  const edited = spec('../src/impl.mjs') + '// repaired by the dependent\n';
+  writeFileSync(join(fx.repo, SPEC), edited);
   ok(red(fx));
+  const entry = fx.readState().gates.red.r.base_tree.overlay.find(x => x.path === SPEC);
+  assert.equal(entry?.digest, 'sha256:' + createHash('sha256').update(edited).digest('hex'), 'RED ran the edited test on the base');
+});
+
+test('a granted pinned spec that is also a declared subject stays refused', { skip: SKIP }, async (t) => {
+  const { redOverlay } = await import('./engine-succession.mjs');
+  const fx = run(t);
+  grant(fx, [SPEC]);
+  const S = fx.readState();
+  const r = redOverlay(fx.repo, S, 'r', [{ file: SPEC, name: 'fails on assertion' }], S.base.merge_base, [SPEC], [SPEC]);
+  assert.equal(r.code, 'red_overlay_implementation', JSON.stringify(r));
 });
 
 // The stalled sequence (seq358): an addendum RED's recorded refusal, then a runtime handover carrying this correction.
@@ -61,6 +75,10 @@ test('a runtime handover re-runs the refused addendum RED once with its recorded
   const declared = structuredClone(S);
   declared.deviations.pop(); // the same write, declared by the approved DAG
   assert.equal(refusedGrantedInput(declared, key, op), null);
+  const unheld = structuredClone(S); // refused for another reason (a subject): no dependent holds the path
+  unheld.nodes['dev-be'].writes = ['apps/api/src/impl.ts'];
+  unheld.deviations.pop();
+  assert.equal(refusedGrantedInput(unheld, key, op), null);
   const directory = structuredClone(S);
   directory.nodes['dev-be'].writes.push('apps/api/src/middleware');
   assert.equal(refusedGrantedInput(directory, key, op), null, 'a declared directory still holds it');
