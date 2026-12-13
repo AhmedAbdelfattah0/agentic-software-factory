@@ -550,10 +550,15 @@ or **WAIT_FOR_USER**, never a **FAIL** by count.
 Load [references/plan.md](references/plan.md); cross-model.md is already loaded
 from UNDERSTAND.
 
-**Before planning, settle two things with the owner.** Read the repository's
-CLAUDE.md (or AGENTS.md) for the base branch (for example `main` or `qa`); if it
-is unclear, ASK the owner before planning, never guess. At the START of the
-ticket (for a batch, once in the unified plan, never again at a wave start), ask ONCE for the delivery choice: Manual (Owner Merge, the default: prepare and validate the PR, then wait for the owner's "merge"; it never merges or deploys) or Automatic (Automatic Merge). There is no per-class scope: the repository's native policy (branch protection, required checks, deployment environments) governs. The choice is recorded and holds for the whole run; on resume read the recorded choice and never ask again. Its conditions are in [references/sprint.md](references/sprint.md) "Merge mode", for a single ticket and a sprint alike. Automatic is never inferred, never extends a credential and never overrides branch protection.
+**Before planning, carry the owner's decisions into the plan and every review brief.**
+Use the explicit base and delivery mode for this ticket or batch when already supplied.
+Resolve a missing base from the project instructions. Ask only if the target remains
+ambiguous. Keep existing access rules and resolve technical choices within the
+approved objective. Use the Model Router for role selection, including when older
+host preferences name specific models. Preserve mandatory reviewer independence.
+
+If the owner has not supplied a delivery mode, at intake (once per batch, never
+at a wave start), ask ONCE for the delivery choice: Manual (Owner Merge, the default: prepare and validate the PR, then wait for the owner's "merge"; it never merges or deploys) or Automatic (Automatic Merge). There is no per-class scope: the repository's native policy (branch protection, required checks, deployment environments) governs. The choice is recorded and holds for the whole run; on resume read the recorded choice and never ask again. Its conditions are in [references/sprint.md](references/sprint.md) "Merge mode", for a single ticket and a sprint alike. Automatic is never inferred, never extends a credential and never overrides branch protection.
 
 In an interactive session the orchestrator owns the Plan Mode lifecycle; follow
 the host-specific procedure in the plan reference. On Claude, `EnterPlanMode` and

@@ -217,6 +217,8 @@ test('ASTF-132: no instruction anywhere closes the tracker on green CI', () => {
 
 test('ASTF-154: one Automatic/Manual delivery choice, asked once and recorded; native policy governs; coupled deployments are obligations', () => {
   const ship = doc('ship.md'), plan = doc('plan.md');
+  assert.ok(skill.includes('Use the explicit base and delivery mode for this ticket or batch when already supplied.'));
+  assert.match(skill, /If the owner has not supplied a delivery mode,[^)]*\), ask ONCE for the delivery choice/);
   assert.ok(skill.includes('ask ONCE for the delivery choice: Manual (Owner Merge, the default: prepare and validate the PR, then wait for the owner\'s "merge"; it never merges or deploys) or Automatic (Automatic Merge). There is no per-class scope: the repository\'s native policy (branch protection, required checks, deployment environments) governs. The choice is recorded and holds for the whole run; on resume read the recorded choice and never ask again.'));
   assert.ok(skill.includes('Automatic is never inferred, never extends a credential and never overrides branch protection.'));
   assert.ok(plan.includes('the delivery choice (`owner` for Manual or `automatic` for Automatic, asked once, with no per-class scope)'));
