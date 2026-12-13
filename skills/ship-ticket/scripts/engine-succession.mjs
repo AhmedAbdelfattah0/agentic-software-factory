@@ -37,6 +37,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { reconcileRedRunners, unansweredFailedRecords } from './gate.mjs';
 import { remedyForGeneration } from './engine-rca.mjs';
+import { exactFor } from './engine-deviation.mjs';
 import { tmpdir, devNull } from 'node:os';
 import { join, posix } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -135,7 +136,19 @@ const transitiveDependents = (S, id) => {
   while (stack.length) { const x = stack.pop(); for (const [k, n] of Object.entries(S.nodes)) if ((n.deps ?? []).includes(x) && !out.has(k)) { out.add(k); stack.push(k); } }
   return [...out];
 };
-const inBase = (root, commit, p) => git(root, ['cat-file', '-e', `${commit}:${p}`]).status === 0;
+/**
+ * ASTF-208: the writes of `node`'s dependents that may carry candidate implementation. A deviation grant of one of the RED's
+ * pinned `specs` to a dependent is permission to edit that test, not authorship of implementation (BRD 7.2); a write the
+ * approved DAG declares, and every other granted file, stays implementation.
+ */
+export function redImplementation(S, node, specs) {
+  const pinned = new Set(specs.map(s => canonPath(s.file)));
+  return transitiveDependents(S, node).flatMap(d => {
+    const granted = exactFor(S, d);
+    return (S.nodes[d].writes ?? []).filter(w => !(granted.has(w) && pinned.has(canonPath(w)))).map(w => canonPath(w) ?? w);
+  });
+}
+const inBase = (root, commit, p) =>git(root, ['cat-file', '-e', `${commit}:${p}`]).status === 0;
 
 /**
  * The overlay for RED of `node` on base `commit` (the changed-helper falsification, kept from S3): the node's spec files plus
@@ -226,7 +239,7 @@ export function redOverlay(root, S, node, specs, commit, changedPaths, subjects 
   const canon = (p) => { const c = canonPath(p); if (c === null) invalid ??= String(p); return c; };
   const R = candidateReader(root, commit, S.pinned_exclusions ?? []);
   const n = S.nodes[node], changed = new Set(changedPaths.map(canon).filter(Boolean));
-  const own = (n.writes ?? []).map(w => canonPath(w) ?? w), impl = transitiveDependents(S, node).flatMap(d => S.nodes[d].writes ?? []).map(w => canonPath(w) ?? w);
+  const own = (n.writes ?? []).map(w => canonPath(w) ?? w), impl = redImplementation(S, node, specs);
   for (const path of subjects) impl.push(canonPath(path) ?? path);
   const harness = new Map((n.redBaseline ?? []).map(b => [canon(b.path), canon(b.harness)]));
   const overlay = new Map(), queue = [];

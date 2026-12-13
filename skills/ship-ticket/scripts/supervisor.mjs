@@ -121,7 +121,8 @@ import { REPORT_LINES } from './brief.mjs';
 import { readRun, nextStep, ARTIFACT_REFUSALS, PROOF_RED } from './engine-accepted.mjs';
 import { securityEvents } from './engine-authority.mjs';
 import { pendingNa, securityPlan, confirmationPolicy } from './engine-gates.mjs';
-import { planArtifactPath, securityOn, pairKey, GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
+import { planArtifactPath, securityOn, pairKey, GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding, under } from './engine-dag.mjs';
+import { redImplementation } from './engine-succession.mjs'; // ASTF-208
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
 import { challengeOwed, openChallengeFindings, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
 import { rcaCandidates, reviewRecordsOf, earlierFixFindings, assembleDispositions, rejectionsToRevalidate, sameContent } from './gate.mjs';
@@ -3091,7 +3092,21 @@ export function refusedSelfSubject(S, key, op) {
   return { id, input, subjects, correction };
 }
 
-/** The next action of a self-subject correction: record it, drive its work, re-run the refused RED once the work is done, else park. */
+// ASTF-208: an earlier runtime refused a pinned test only because a deviation let a dependent edit it. After a handover the same
+// recorded RED input runs again, once: that run's operation is newer than the handover. Declared surfaces stay the separation's.
+export function refusedGrantedInput(S, key, op) {
+  if (key?.gate !== 'red' || key.code !== 'red_overlay_implementation' || !op?.files?.input) return null;
+  if (!S.events.some(e => e.type === 'RUNTIME_HANDOVER' && e.seq > op.seq_at)) return null;
+  const input = readJsonFile(op.files.input), out = readJsonFile(op.files.out);
+  if (out?.ok !== false || out.code !== key.code || !S.nodes[input?.node]) return null;
+  const specs = [...(S.nodes[input.node].redSpecs ?? []), ...(S.deviations?.find(d => d.id === input.addendum)?.controls ?? [])
+    .filter(c => c.node === input.node).flatMap(c => c.specs)];
+  const path = out.reasons?.map(x => /^(.+?) is overlaid \(/.exec(x)?.[1]).find(Boolean);
+  if (!specs.some(s => s.file === path) || selfSubjectSurfaces(S).some(s => s.path === path)) return null;
+  return redImplementation(S, input.node, specs).some(w => under(path, [w])) ? null : input;
+}
+
+/** The next action of a self-subject correction:record it, drive its work, re-run the refused RED once the work is done, else park. */
 export function selfSubjectStep(S, sep, op) {
   if (!sep.correction) return 'deviate';
   const work = S.repairs.find(r => r.id === sep.correction.work);
@@ -3336,6 +3351,8 @@ async function stepTicket(J, ctx, t) {
       const input = readJsonFile(op.files.input);
       if (input?.addendum && input.node === S.deviations.at(-1)?.node) return engineRun('gate red', input);
     }
+    const granted = gate && refusedGrantedInput(S, refusal, op);
+    if (granted) return engineRun('gate red', granted);
     const sep = refusedSelfSubject(S, refusal, op);
     if (sep) {
       if (!gate) {
