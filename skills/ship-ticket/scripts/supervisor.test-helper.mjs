@@ -72,6 +72,7 @@ if (sub === 'gate review') {
   if (extra.length) { process.stderr.write('run-engine: bad_input: unknown input field(s) ' + extra.join(',')); process.exit(1); }
   if (S.review_chain.some((r) => r.review_execution === input.review_execution && r.kind === input.kind)) refuse('chain_broken');
   // the real gate refuses a same-provider second opinion when a builder ran on that provider's unresolved default model
+  if (beh === 'refuse_contract_once' && !S.refused_once) { S.refused_once = true; refuse('incomplete_contract'); }
   if (beh === 'refuse_claude_second' && /^claude:/.test(input.second_opinion?.reviewer_identity || '')) refuse('reviewer_is_builder');
   // ASTF-139: the real gate owes the second opinion unless the run's stored classification is explicit low + STANDARD
   const cls = S.classification;

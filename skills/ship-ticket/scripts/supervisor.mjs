@@ -116,11 +116,11 @@ import { isatty } from 'node:tty';
 import { performance } from 'node:perf_hooks';
 import { isEntrypoint } from './harness.mjs';
 import { ownDigest, readRunState, waveRuntimeChoice, checkRuntime, readRegular } from './engine-runtime.mjs'; // ASTF-131; ASTF-147: the one safe read
-import { WAVE_SCHEMA, parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, publicationOf, ownsOverlap, releasedTickets, DEFAULT_STATE_DIR, ownerJudgment } from './wave.mjs';
+import { WAVE_SCHEMA, parseManifest, verifyWave, takeoverRuntimeProblem, readTicket, stackedDeps, baseGated, dispatchedOps, reconcileSlots, grantable, mayLaunch, evaluateReadiness, admissionOrder, planAdmissions, mergeStrategyOf, reviewRoutesOf, routeProblems, publicationOf, ownsOverlap, releasedTickets, DEFAULT_STATE_DIR, ownerJudgment } from './wave.mjs';
 import { REPORT_LINES } from './brief.mjs';
 import { readRun, nextStep, ARTIFACT_REFUSALS, PROOF_RED } from './engine-accepted.mjs';
 import { securityEvents } from './engine-authority.mjs';
-import { pendingNa, securityPlan } from './engine-gates.mjs';
+import { pendingNa, securityPlan, confirmationPolicy } from './engine-gates.mjs';
 import { planArtifactPath, securityOn, pairKey, GATE_FIELDS, pinnableBase, DEFAULT_PIN_REMOTE, dagBinding } from './engine-dag.mjs';
 import { defaultRecovery } from './engine-base-read.mjs'; // ASTF-135 (C4): the decision init makes, for a dependent not initialized yet
 import { challengeOwed, openChallengeFindings, correctionState, challengeRequestId, readAnswer } from './engine-challenge.mjs';
@@ -152,6 +152,7 @@ import { observeWait, causeOf, digest } from './wait-report.mjs'; // ASTF-198
 import { factsOf, reportOf, renderOutcome, renderStatus, renderSummary, eventsOf } from './status-report.mjs'; // ASTF-169
 import { deliverReports, reportingAuthorized } from './defect-report.mjs'; // ASTF-172
 import { SUPERVISOR_ENV, supervisedRefusal, writeMarker, releaseMarker } from './engine-supervised.mjs'; // ASTF-152: the run's state-changing commands are the supervisor's while it manages the ticket
+import { reroute } from './run-engine.mjs';
 import { deviationRequest, openDeviations } from './engine-deviation.mjs'; // ASTF-133
 import { currentCorrection, DECLARATION_REPORT, securityRequest, securitySubjects, checkResults, exactRel, selfSubjectSurfaces } from './engine-security-decl.mjs'; // ASTF-134
 // ---- PR-6b merge (begin) ----
@@ -1567,6 +1568,37 @@ function secondPool(ctx, S) {
   const other = distinctRoutes([...reviewRoutesOf(ctx.manifest, 'plan_challenger'), ...strongOf(S)]); // cross-provider challenger first
   return other.length > 1 ? other : []; // one model is the primary itself: there is no second reviewer to route
 }
+/** An unreadable confirmation policy is the strictest: the second opinion is owed. */
+const confirmationOptional = (S, rx) => { try { return confirmationPolicy(S, rx) === 'optional'; } catch { return false; } };
+const ofGeneration = (gen, opx) => gen === opx || (gen.startsWith(opx) && /^\.r\d+$/.test(gen.slice(opx.length)));
+/**
+ * The journal slot of each second-opinion route under an override: a route that already has a leg of this review (op generation
+ * `opx` or a round of it) keeps its slot, so no leg is ever reassigned; a new route takes the lowest unused one. -> { routes,
+ * slots }, in the override's order, except that routes whose leg is under way or usable come first (no second attempt beside one).
+ */
+function legSlots(J, repo, key, prefix, opx, wanted) {
+  const taken = new Map(); // slot -> { route, holds }
+  for (const o of Object.values(J.doc.ops)) {
+    const m = o.ticket === key && o.op?.startsWith(`${prefix}.`) && /^second(?:-(\d+))?$/.exec(o.op.slice(prefix.length + 1));
+    if (!m || !o.route || !ofGeneration(String(o.gen), opx) || o.op_id !== opId(repo, key, o.op, o.gen)) continue;
+    const slot = m[1] ? Number(m[1]) - 1 : 0, holds = live(o) || secondVerdict(o).usable === true;
+    taken.set(slot, { route: { provider: o.route.provider, model: o.route.modelMap.strong }, holds: holds || taken.get(slot)?.holds === true });
+  }
+  const slotOf = new Map([...taken].map(([slot, x]) => [routeId(x.route), slot]));
+  let free = 0;
+  // a route the list no longer names is kept only while its leg is under way or usable; a spent one keeps its slot, unasked
+  const list = distinctRoutes([...wanted, ...[...taken.values()].filter((x) => x.holds).map((x) => x.route)]).map((route) => {
+    let slot = slotOf.get(routeId(route));
+    if (slot === undefined) { while (taken.has(free)) free++; slot = free++; }
+    return { route, slot, holds: taken.get(slot)?.holds === true };
+  }).sort((a, b) => Number(b.holds) - Number(a.holds));
+  return { routes: list.map((x) => x.route), slots: list.map((x) => x.slot) };
+}
+/** The first route of `pool`, rotating from `at`, that none of the journal ops `attempts` was launched on. */
+export const firstUntried = (pool, at, attempts) => {
+  const tried = new Set(attempts.map((o) => routeId({ provider: o.route.provider, model: o.route.modelMap.strong })));
+  return pool.map((_, i) => pool[(at + i) % pool.length]).find((c) => !tried.has(routeId(c)));
+};
 const strongOf = (S) => { try { return routeCandidates('strong', S?.config ?? {}); } catch { return []; } };
 const distinctRoutes = (list) => [...new Map(list.map((r) => [routeId(r), { provider: r.provider, model: r.model }])).values()];
 const ROUTE_WAIT_MS = 60_000;
@@ -1832,9 +1864,12 @@ async function challengeStep(J, ctx, t, S, facts) {
     // A format failure on one model says nothing about a different eligible challenger.
     const allUnreadable = pool.every(c => unread.some(x => x.route.provider === c.provider && x.route.modelMap.strong === c.model));
     if (allUnreadable && unread.length >= ENVIRONMENT_RETRIES && !ctx.deps.newRun) return { parked: 'planning_challenge_unreadable', op_id: unread.at(-1).op_id, reason: `${unread.length} challenge replies did not answer the contract; asked again on the next run` }; // ASTF-200, ASTF-215
-    const w = prior && !stale(prior) ? providerWait(ctx, k, prior.result.at, 'challenge') : null; // a superseded answer is no failure: asked again at once
+    // ASTF-208: under an override the first route, in order from the defender, with no failed attempt this round is asked at once
+    const failed = Array.from({ length: k }, (_, i) => J.op(opId(repo, t.key, 'challenge', `v${round}.r${i}`))).filter((x) => !stale(x));
+    const untried = ctx.routeOverride ? firstUntried(pool, at, failed) : undefined;
+    const w = prior && !stale(prior) && !untried ? providerWait(ctx, k, prior.result.at, 'challenge') : null; // a superseded answer is no failure: asked again at once
     if (w) return w;
-    const c = pool[(at + k) % pool.length];
+    const c = untried ?? pool[(at + k) % pool.length];
     const request = { v: 1, request_id: challengeRequestId(round), plan_version: `v${round}`, plan_digest: S.plan_digest };
     return { dispatched: [await launch(J, ctx, t, { op: 'challenge', gen: `v${round}.r${k}`, bound: AGENT_BOUND_MS, route: routeOf(S, c), requested: { provider: c.provider, model: c.model }, nodeId: 'planning-challenge', record: { asked },
       prompt: `You are the independent planning challenger (BRD 5.7). The run's risk rose after it started. Challenge the approved plan ${t.plan} against the requirements and the changes now in the worktree: correctness, security, completeness. Do not edit anything.\n`
@@ -2000,8 +2035,8 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   const repo = ctx.repo(t), prefix = (unit ? `u${kind === 'original' ? 'review' : 'confirmation'}.${unit}` : kind === 'original' ? 'review' : 'confirmation');
   // BRD 4.4, 12.2 (ASTF-139): the recorded classification, recomputed from the changed paths now (a raise is seen on every tick),
   // decides whether one independent reviewer or two are launched; a failed recompute is the strictest (two).
-  const light = unit ? facts.risky !== true : obligations(recompute({ S, ctx: { repoRoot: t.worktree } }).cls, S).reviewers === 1; // a unit's second opinion is required only when the unit is risky (engine-unit-review.mjs)
-  const soRoutes = light ? [] : secondPool(ctx, S);
+  let light = unit ? facts.risky !== true : obligations(recompute({ S, ctx: { repoRoot: t.worktree } }).cls, S).reviewers === 1; // a unit's second opinion is required only when the unit is risky (engine-unit-review.mjs)
+  let soRoutes = light ? [] : secondPool(ctx, S), slots = null;
   // a generation review is told what the recorded RCA promised (the reviewers judge it; the supervisor judges nothing)
   // (the latest RCA generation at or before this one: a re-recording of the work before the review never drops it)
   const gens = S?.succession?.generations ?? [];
@@ -2013,7 +2048,7 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   if (!unit && S) facts = { ...facts, artifacts: reviewArtifacts(t, S),
     controls: kind === 'original' ? await reviewControls(t, S, facts.candidate_id) : undefined };
   const rcaNote = owedRemedies(S, { unit, kind, rca: rcaSrc });
-  const soName = (i) => (i === 0 ? 'second' : `second-${i + 1}`);
+  const soName = (i) => { const n = slots ? slots[i] : i; return n === 0 ? 'second' : `second-${n + 1}`; };
   const soRoute = (r) => routeOf(S, r);
   const requestedOf = (r) => ({ provider: r.provider, model: r.model });
   // the op generation binds the evidence the reviewers were shown: a unit (or a final review on unit evidence) whose evidence moved before collection gets fresh legs, never the old ones
@@ -2050,6 +2085,10 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
     }, {});
     facts = { ...facts, refused: { code: refused.at(-1).result.code, reasons: refusalReasons(refused.at(-1)), carried, ...(unverified.length ? { unverified_claims_to_reexamine: unverified } : {}) } };
   }
+  // ASTF-208: a confirmation whose second opinion is optional launches none; one already launched, or one a refused input carries, stands
+  if (!unit && kind === 'confirmation' && !earlier.some((x) => x.second_opinion) && confirmationOptional(S, rx)
+    && !Object.values(J.doc.ops).some((o) => o.ticket === t.key && o.op?.startsWith(`${prefix}.second`) && ofGeneration(String(o.gen), opx))) { light = true; soRoutes = []; }
+  if (ctx.routeSlots && !light) ({ routes: soRoutes, slots } = legSlots(J, repo, t.key, prefix, opx, soRoutes)); // also after a restore
   const legGen = (r) => (r ? `${opx}.r${r}` : opx);
   const leg = (name, r = 0) => J.op(opId(repo, t.key, `${prefix}.${name}`, legGen(r)));
   // ASTF-147 (BRD 17.3, 17.4, 17.8): a leg that FAILED (the provider or process, not a refused route) is retried under a derived generation,
@@ -2067,7 +2106,8 @@ async function review(J, ctx, t, S, { kind, rx, facts, generation, unit }) {
   try { strong = routeCandidates('strong', S?.config ?? {}); } catch (e) { return routePark('review_route_refused', `primary: ${e.message}`); }
   // ASTF-173: the manifest's `primary` routes (host routing, like the second-opinion routes) follow the DAG's strong tier, so a run whose
   // every tier is its one builder model still has an independent primary; independence is decided per route below as for every route
-  strong = distinctRoutes([...strong, ...reviewRoutesOf(ctx.manifest, 'primary')]).map((r) => ({ ...r, tier: 'strong' }));
+  const hosted = reviewRoutesOf(ctx.manifest, 'primary'); // under an override the owner's order is the preference: its routes come first
+  strong = distinctRoutes(ctx.routeOverride ? [...hosted, ...strong] : [...strong, ...hosted]).map((r) => ({ ...r, tier: 'strong' }));
   if (!strong.length) return routePark('review_route_refused', 'primary: strong tier requires modelMap.strong on a verified adapter; refusing an unresolved model');
   // every leg's route is resolved (the carrier's own refusals, second-opinion provenance) before any leg is launched
   for (const [name, c] of [...strong.map((r) => ['primary', r]), ...soRoutes.map((r, i) => [soName(i), r])]) {
@@ -2296,8 +2336,10 @@ const refusedReviews = (J, repo, t, prefix, opx) => {
   return opsOf(J, t.key).filter((o) => o.op_id.startsWith(head) && /^(\.b-[0-9a-f]{40}(?:[0-9a-f]{24})?)?(\.f\d+)?(\.r\d+)?$/.test(o.op_id.slice(head.length))
     && o.state === 'recorded' && o.result?.outcome !== 'collected' && (ARTIFACT_REFUSALS.has(o.result?.code) || o.result?.code === 'prove_required')); // ASTF-126: re-proved, then collected afresh
 };
-/** The collect op used a fallback second opinion (not one of the approved `second` legs). */
-const fallbackSecond = (o, prefix) => Boolean(o.second_opinion_op) && !o.second_opinion_op.includes(`:${prefix}.second:`);
+/** The collect op used a fallback second opinion: not the first approved route (under an override, slots say nothing: its list's first). */
+const fallbackSecond = (ctx, o, prefix) => Boolean(o.second_opinion_op) && (ctx.routeSlots
+  ? reviewRoutesOf(ctx.manifest, 'second_opinion').slice(0, 1).every((r) => routeId(r) !== o.second_opinion)
+  : !o.second_opinion_op.includes(`:${prefix}.second:`));
 const endedAt = (o) => { try { return statSync(o.files.out).mtimeMs; } catch { return NaN; } };
 // D3: every reason of a contract refusal reaches the retry (a whole missing contract is 13 fields, plus the wrapper note)
 const refusalReasons = (o) => { const r = readJsonFile(o.files.out)?.reasons; return Array.isArray(r) ? r : []; };
@@ -2511,7 +2553,7 @@ async function collect(J, ctx, t, { prefix, kind, rx, opx = rx, input, provenanc
     if (prior.result?.outcome === 'collected') return { collected: prior.op_id };
     // a FALLBACK second opinion the real gate refused (an artifact refusal already took fresh legs in review()): a fresh review under the same
     // routing would get the same independence refusal, so the ticket parks naming the gate code and reasons, recomputed every tick (ASTF-215)
-    if (fallbackSecond(prior, prefix))
+    if (fallbackSecond(ctx, prior, prefix))
       return { parked: 'second_opinion_unavailable', op_id: prior.op_id, gate_code: prior.result?.code ?? null, reasons: refusalReasons(prior), reason: `the gate refused the fallback second opinion ${prior.second_opinion_op}: ${prior.result?.code ?? 'refused'}${refusalReasons(prior).length ? ` (${refusalReasons(prior).join('; ')})` : ''}` };
     return { parked: 'gate_refused', op_id: prior.op_id, code: prior.result?.code ?? null };
   }
@@ -3204,7 +3246,8 @@ async function stepTicket(J, ctx, t) {
       if (!t.dag) return { parked: 'init_dag_not_named' };
       if (t.plan !== `.specs/plans/${t.key}.md`) return { parked: 'init_plan_path_mismatch' }; // init reads the canonical plan: it must be the one the wave verified
       if (!inWorktreeFile(t, t.plan) || !inWorktreeFile(t, t.dag)) return { parked: 'init_input_invalid' }; // ASTF-144: a FIFO, symlink or foreign path is never read
-      return engineRun('init', undefined, ['--dag', resolve(t.worktree, t.dag)]);
+      const map = J.doc.model_map_override?.model_map; // ASTF-208: handed over before this run existed
+      return engineRun('init', undefined, ['--dag', resolve(t.worktree, t.dag), ...(map ? ['--model-map', JSON.stringify(map)] : [])]);
     }
     return engineRun(n.command.cmd, n.command.input);
   }
@@ -3476,6 +3519,15 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
     ctx.measured = readForMetrics(deps, w.manifest);
     let committed = null;
     const ticked = await withJournal(paths, w.manifest.wave_id, async (J) => {
+      // ASTF-208: routes handed over before the wave was bound belong to the manifest they were chosen for
+      if (!J.doc.binding && [J.doc.review_override, J.doc.model_map_override].some((o) => o && o.manifest_digest !== w.digest))
+        return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: 'route_handover_stale', reason: 'the manifest changed since its routes were handed over, before any run: hand over again, with every file given before' } };
+      ctx.routeSlots = Boolean(J.doc.review_route_changes);
+      if (J.doc.review_override) { // ASTF-208: recorded by `handover --review-routes`; the bound manifest is never edited
+        ctx.routeOverride = J.doc.review_override;
+        ctx.manifest = { ...w.manifest, review_routes: ctx.routeOverride.routes };
+        ctx.secondRoutes = reviewRoutesOf(ctx.manifest, 'second_opinion').map((c) => ({ provider: c.provider, model: c.model }));
+      }
       const info = processInfo(process.pid);
       J.doc.tick = { pid: process.pid, start_identity: info.startTime ?? null, deadline: armRecord(TICK_BOUND_MS, deps.armClock ?? undefined) };
       // ASTF-145 (BRD 7.5, 17.9): the manifest's authority (its digest, listed plans, no unlisted claim) is verified before this point;
@@ -3491,7 +3543,7 @@ export async function tick({ manifestPath, stateDir = DEFAULT_STATE_DIR() }, dep
       if (!J.doc.binding) for (const k of w.adopted) {
         const t = byKey.get(k);
         const a = adoptRecord(ctx, t, deps.readState(t), w.publication);
-        const r = a.rec ? adoptRouteProblem(w.manifest, t, deps.readState(t)) ?? a : a; // routes after the rebind: kept bytes may owe two reviews
+        const r = a.rec ? adoptRouteProblem(ctx.manifest, t, deps.readState(t)) ?? a : a; // routes after the rebind: kept bytes may owe two reviews
         if (!r.rec) { J.doc.tick = null; await J.commit(); return { code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code: r.code, reason: r.reason } }; }
         adoptedRecs[k] = r.rec;
       }
@@ -4605,7 +4657,7 @@ export async function recordOwnerDecision({ manifestPath, stateDir = DEFAULT_STA
 
 // A correction is an explicit maintenance operation on a stopped wave. No new START,
 // dispatch or resume. A retry after interruption visits the same immutable destination.
-async function handoverWave(manifestPath, stateDir, from, reason, modelMap) {
+async function handoverWave(manifestPath, stateDir, from, reason, modelMap, reviewRoutes) {
   const refuse = (code, detail) => ({ code: 2, out: { schema: SUPERVISOR_SCHEMA, outcome: 'refused', code, reason: detail } });
   const p = defaultDeps().readManifest(manifestPath);
   if (!p.ok || !/^sha256:[0-9a-f]{64}$/.test(from ?? '') || !reason?.trim())
@@ -4613,11 +4665,26 @@ async function handoverWave(manifestPath, stateDir, from, reason, modelMap) {
   let routes = [];
   try { if (modelMap !== undefined) routes = ['--model-map', JSON.stringify(JSON.parse(readFileSync(modelMap, 'utf8')))]; }
   catch (e) { return refuse('handover_refused', `--model-map ${modelMap}: ${e.message}`); }
+  let override;
+  if (reviewRoutes !== undefined) {
+    const bad = (detail) => refuse('handover_refused', `--review-routes ${reviewRoutes}: ${detail}`);
+    try { override = JSON.parse(readFileSync(reviewRoutes, 'utf8')); } catch (e) { return bad(e.message); }
+    const roles = ['primary', 'second_opinion', 'plan_challenger'];
+    if (!Array.isArray(override) || !override.every((r) => isObj(r) && roles.includes(r.role) && typeof r.provider === 'string' && typeof r.model === 'string'))
+      return bad(`a list of { role: ${roles.join(' | ')}, provider, model }, or [] for the manifest's routes`);
+    const problems = routeProblems(override), checked = reviewRoutesCheck({ review_routes: override });
+    if (problems.length || !checked.ok) return bad(problems.join('; ') || checked.detail);
+    override = override.map((r) => ({ role: r.role, provider: r.provider, model: r.model }));
+  }
   const wave = p.manifest.wave_id, paths = journalPaths(stateDir, wave);
-  if (!existsSync(paths.file)) return refuse('handover_refused', 'no existing wave journal');
+  // ASTF-208: an approved wave that never ran has nothing bound, assigned or to stop: its routes may be set before the first run
+  const routing = modelMap !== undefined || reviewRoutes !== undefined;
+  if (!existsSync(paths.file) && !routing) return refuse('handover_refused', 'no existing wave journal');
+  mkdirSync(paths.dir, { recursive: true });
   return withJournal(paths, wave, async J => {
-    if (J.doc.binding?.manifest_digest !== p.digest) return refuse('wave_plan_changed', 'the manifest differs from the bound wave');
-    if (!J.doc.wave_stop || Object.values(J.doc.ops).some(o => o.state !== 'recorded'))
+    const unrun = routing && !J.doc.binding && !Object.keys(J.doc.ops).length;
+    if (!unrun && J.doc.binding?.manifest_digest !== p.digest) return refuse('wave_plan_changed', 'the manifest differs from the bound wave');
+    if (!unrun && !J.doc.wave_stop || Object.values(J.doc.ops).some(o => o.state !== 'recorded'))
       return refuse('handover_busy', 'stop the wave and allow outstanding operations to settle on the original runtime');
     const to = 'sha256:' + ownDigest(import.meta.url), changes = [];
     // Validate every run before moving any. A partly moved wave stays stopped and this same command
@@ -4627,12 +4694,30 @@ async function handoverWave(manifestPath, stateDir, from, reason, modelMap) {
       const held = supervisedRefusal({ repoRoot: t.worktree, ticket: t.key, runId: t.run_id, cmd: 'handover', env: {} });
       if (held && (held.holder?.journal !== paths.file || held.holder?.wave_id !== wave)) return refuse(held.code, held.reason);
     }
+    // ASTF-208: a ticket with no run yet takes the model map at its init; refused now if its approved DAG cannot take it
+    const map = routes[1], pending = [], unchecked = [];
+    if (map !== undefined) for (const t of p.manifest.tickets.filter((x) => !tickets.includes(x) && !J.doc.ship_ready[x.key])) {
+      let config = null, why = 'the manifest names no DAG';
+      if (t.dag) try { config = JSON.parse(readFileSync(join(t.worktree, t.dag), 'utf8')).config ?? null; why = 'its DAG has no config'; } catch (e) { why = e.message; }
+      if (!config) { unchecked.push({ ticket: t.key, reason: why }); continue; } // nothing to check against yet: its init checks the map
+      try { reroute(config, map); } catch (e) { return refuse('handover_refused', `${t.key} has no run state yet and its DAG cannot take --model-map: ${e.message}`); }
+      pending.push(t.key);
+    }
     for (const check of tickets.length > 1 ? [true, false] : [false]) for (const t of tickets) {
       const r = spawnSync(process.execPath, [RUN_ENGINE, 'handover', '--repo', t.worktree, '--ticket', t.key, '--run-id', t.run_id,
         '--from', from, '--reason', reason, '--target', to, '--check', String(check), ...routes], { encoding: 'utf8', env: { ...process.env, [SUPERVISOR_ENV]: wave } });
       if (r.status !== 0) return refuse('handover_failed', t.key + ': ' + (r.stderr || r.stdout || r.error?.message || r.signal));
       if (!check) changes.push(JSON.parse(r.stdout));
     }
+    const previous = J.doc.review_override?.routes ?? null, next = override?.length ? override : null;
+    const rerouted = override !== undefined && (JSON.stringify(previous) !== JSON.stringify(next) || next && J.doc.review_override.manifest_digest !== p.digest)
+      ? { previous_review_routes: previous, review_routes: next } : null;
+    if (rerouted) { // ASTF-208: for legs not yet assigned; the bound manifest, its digest and every recorded leg stand
+      if (next) J.doc.review_override = { routes: next, manifest_digest: p.digest }; else delete J.doc.review_override;
+      (J.doc.review_route_changes ??= []).push({ at: Date.now(), reason, ...rerouted });
+    }
+    if (map !== undefined) J.doc.model_map_override = { model_map: JSON.parse(map), manifest_digest: p.digest, reason };
+    if (rerouted || map !== undefined) await J.commit();
     // Engine handover has checked the original DAG digest again. Revisit only corrected deviation refusals.
     for (const t of tickets) {
       const b = J.doc.blocked[t.key];
@@ -4649,7 +4734,7 @@ async function handoverWave(manifestPath, stateDir, from, reason, modelMap) {
       delete J.doc.blocked[t.key];
       await J.commit();
     }
-    return { code: 0, out: { schema: SUPERVISOR_SCHEMA, outcome: 'handed_over', wave_id: wave, wave_stop: J.doc.wave_stop, changes } };
+    return { code: 0, out: { schema: SUPERVISOR_SCHEMA, outcome: 'handed_over', wave_id: wave, wave_stop: J.doc.wave_stop, changes, ...rerouted, ...(pending.length ? { model_map_pending: pending } : {}), ...(unchecked.length ? { model_map_unchecked: unchecked } : {}) } };
   });
 }
 
@@ -4662,10 +4747,10 @@ export async function main(argv, deps = {}, { jobsHost = null } = {}) {
   const flags = {};
   for (let i = 0; i < rest.length; i += 2) {
     const k = rest[i]?.startsWith('--') ? rest[i].slice(2) : null;
-    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !(cmd === 'handover' ? ['wave', 'state-dir', 'from', 'reason', 'model-map'] : ['wave', 'state-dir', 'write', 'ticket', 'format', 'decision', ...(cmd === 'owner-decision' ? ['environment'] : [])]).includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
+    if (!k || rest[i + 1] === undefined || Object.hasOwn(flags, k) || !(cmd === 'handover' ? ['wave', 'state-dir', 'from', 'reason', 'model-map', 'review-routes'] : ['wave', 'state-dir', 'write', 'ticket', 'format', 'decision', ...(cmd === 'owner-decision' ? ['environment'] : [])]).includes(k)) throw Object.assign(new Error(`bad, unknown or repeated flag: ${rest[i]}`), { usage: true });
     flags[k] = rest[i + 1];
   }
-  if (cmd === 'handover' && flags.wave) return handoverWave(resolve(flags.wave), flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), flags.from, flags.reason, flags['model-map']);
+  if (cmd === 'handover' && flags.wave) return handoverWave(resolve(flags.wave), flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), flags.from, flags.reason, flags['model-map'], flags['review-routes']);
   if (cmd === 'owner-decision' && flags.wave && flags.ticket && flags.decision) return recordOwnerDecision({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket, decision: flags.decision, environment: flags.environment }, deps);
   if (cmd === 'tracker-done' && flags.wave && flags.ticket) return trackerDone({ manifestPath: resolve(flags.wave), stateDir: flags['state-dir'] ? resolve(flags['state-dir']) : DEFAULT_STATE_DIR(), ticket: flags.ticket }, deps);
   if (!['run', 'status', 'tick', 'sweep', 'install', 'uninstall', 'stop'].includes(cmd) || !flags.wave || (flags.write !== undefined && flags.write !== 'true') || (flags.format !== undefined && (cmd !== 'status' || flags.format !== 'text')))

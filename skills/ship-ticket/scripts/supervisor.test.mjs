@@ -2011,6 +2011,7 @@ test('real gate: FAIL -> supervisor repair brief -> repair_owed -> repair -> con
   assert.deepEqual(w.S().review_chain.map((r) => [r.kind, r.outcome ?? null]), [['original', 'FAIL'], ['repair', null], ['confirmation', 'FAIL'], ['repair', null]]);
   const rec = findingRecurrence(w.S().review_chain);
   assert.deepEqual(rec.keys.map((k) => [k.key, k.occurrences]), [['rx-1:F1', 2]], 'the one finding failed twice');
+  assert.ok(Object.values(w.J().ops).every((x) => x.op !== 'confirmation.second'), 'ASTF-208: the real gate accepted the confirmation with no optional second opinion');
   assert.deepEqual(rec.needs_rca, []);
   assert.equal(Object.values(w.J().ops).filter((x) => x.op === 'rca').length, 0, 'no RCA and no RETRY request at the second occurrence');
   assert.equal(readFileSync(join(w.fx.repo, 'src', 'a.txt'), 'utf8'), 'fixed at the cause', 'the second repair ran from the supervisor brief');
@@ -3025,6 +3026,21 @@ test('ASTF-216: a recorded ship refusal for missing debate recovers by challengi
   await w.run(() => w.S().events.some(e => e.gate === 'ship-ready' && e.ok), 12);
   assert.equal(w.S().challenges.at(-1).verdict, 'AGREE');
   await w.run(() => true, 1);
+});
+
+test('ASTF-208: under a route override the planning challenger follows its order and an untried alternate is asked at once', { skip: SKIP }, async (t) => {
+  const w = raisedWave(t);
+  mkdirSync(join(w.o.stateDir, 'W-R'), { recursive: true });
+  writeFileSync(join(w.o.stateDir, 'W-R', 'journal.json'), JSON.stringify({ ...readJournal(journalPaths(w.o.stateDir, 'W-R'), 'W-R'),
+    review_override: { routes: ['claude-strong-y', 'claude-strong-x'].map((model) => ({ role: 'plan_challenger', provider: 'claude', model })) } }));
+  w.down('claude-strong-y');
+  assert.equal(w.fx.cli('drive').status, 0);
+  assert.equal(w.fx.gate('reassess', {}).status, 0);
+  assert.equal(w.fx.gate('review', passReview('rx-1', w.fx.candidate())).status, 0);
+  assert.equal(w.fx.gate('ship-ready', {}).out.code, 'planning_debate_missing');
+  w.art('rca-rca', { v: 1, request_id: 'post-start-1', plan_version: 'v1', plan_digest: w.S().plan_digest, verdict: 'AGREE', findings: [] });
+  await w.run(() => w.S().challenges?.length === 1, 12);
+  assert.deepEqual(w.launches().filter((l) => l.startsWith('rca ')).map((l) => l.split(':').at(-1)), ['claude-strong-y', 'claude-strong-x']);
 });
 
 test('ASTF-216: a recorded ship refusal for a missing second reviewer recovers through raise-review', { skip: SKIP }, async (t) => {

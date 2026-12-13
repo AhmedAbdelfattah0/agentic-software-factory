@@ -774,6 +774,13 @@ started on.
   `config.modelMap` of every run in the wave; map `strong`, `balanced`, `economy` and `inherit`, since an unmapped tier
   uses the run provider's default (`strong` has none). The approved DAG, plan, START and manifest `review_routes` are unchanged, the old and new maps are
   recorded, and the same command with the earlier map restores it.
+  Review routes change with `--review-routes <file.json>`: an ordered list of `{ role, provider, model }` (`primary`,
+  `second_opinion`, `plan_challenger`) that stands in for the whole manifest list for legs not yet assigned. It is kept in
+  the wave journal; the bound manifest is not edited, and a recorded leg keeps its route. List order is preference, and its
+  `primary` routes come before the strong tier. A later handover without the flag keeps it; `[]` restores the manifest's.
+  An approved wave that never ran takes either file the same way, with no stop first. A ticket with no run state yet gets the
+  `--model-map` at its supervised `init` (`model_map_pending` names it); the approved DAG is not edited. Files handed over
+  before the first run are bound to that manifest: if it changes, the run is refused `route_handover_stale`.
 - **Install side (`scripts/cli.mjs`).**
   - A copy promotion records the hash it is about to land (`pending`) in the manifest, written
     atomically, before the swap, and does not start if that write fails. An update killed after

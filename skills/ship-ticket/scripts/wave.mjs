@@ -155,7 +155,7 @@ const safeReason = (r) => typeof r === 'string' && r.length > 0 && r.length <= W
 export const ROUTE_BUDGET_MS = Object.freeze({ min: 1000, max: 3600000 });
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,127}$/;
 /** Problems of an optional review route list: unsafe role/provider/model, a budget out of range, a duplicate route. */
-function routeProblems(routes) {
+export function routeProblems(routes) {
   if (routes === undefined) return [];
   const out = [], seen = new Set();
   routes.forEach((r, i) => {
