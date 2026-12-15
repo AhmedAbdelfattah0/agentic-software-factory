@@ -20,7 +20,7 @@ import path, { dirname, join } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { buildRecord, readEntry, commandFor, evidenceIdentity, commandDigest, configDigest, toRepoRel, LIMITS, REFUSALS, FILE_VOIDS, CLAIM, RUNNER } from './engine-test-kinds-io.mjs';
+import { validRecord, buildRecord, readEntry, commandFor, evidenceIdentity, commandDigest, configDigest, toRepoRel, LIMITS, REFUSALS, FILE_VOIDS, CLAIM, RUNNER } from './engine-test-kinds-io.mjs';
 import { tkVerdict, recordUsable } from './engine-test-kinds-reuse.mjs';
 import { RETIRED_AUTHORITY_EVENTS } from './run-state.mjs';
 import { globMatches } from './risk-floor.mjs';
@@ -1108,24 +1108,31 @@ test('[P4r-18] I1: a stored record is checked against its schema and the candida
   symlinkSync(join(r.dir, 'libs/money/new.test.ts'), join(r.dir, 'libs/money/link.test.ts'));
   put(r.dir, 'apps/web/x.test.ts', "it('x', () => {});\n");
   const rec2 = good(r); // the same evidence on the candidate with the helper and the link
-  const state = (mut, base = rec2) => { const c = clone(base); mut(c); return verdict(r, c).records.unit; };
+  const changed = (mut, base = rec2) => { const c = clone(base); mut(c); return c; };
+  const state = (mut, base = rec2) => verdict(r, changed(mut, base)).records.unit; // through the verdict: the candidate is read
+  // the schema alone, no git: validRecord as the reuse side calls it (engine-test-kinds-reuse.mjs `usable`, a fresh ctx as in
+  // `recordUsable`). Most rows return null; a bad `credited` throws, which `usable` turns into the same `malformed`.
+  const schema = (mut) => validRecord(changed(mut), { work: 0, max: 5_000_000, glob: { steps: 0 } });
+  const malformed = (mut, why = mut.toString()) => { let got; assert.doesNotThrow(() => { got = schema(mut); }, why); assert.equal(got, null, why); }; // returns, never throws
+  const throwing = (mut) => assert.throws(() => schema(mut), (e) => e.code === 'test_kinds_error', mut.toString());
+  assert.ok(schema(() => {}), 'the control: the unchanged record passes the schema');
   const row = (o) => (c) => { c.files = [{ file: null, outcome: 'result_outside_repo', credited: [], unknown: 0, ...o }]; c.counts.marker_files = 1; c.counts.credited = (o.credited ?? []).length; c.counts.unknown_markers = o.unknown ?? 0; };
   // Codex M1: every void outcome, and an invented one, with a credit: malformed, never a pass
   for (const outcome of [...FILE_VOIDS, 'invented', 'COUNTED']) {
     const file = outcome === 'result_outside_repo' ? null : 'libs/money/new.test.ts';
-    assert.equal(state(row({ file, outcome, credited: ['kind:negative'] })), 'stale:malformed', outcome);
+    malformed(row({ file, outcome, credited: ['kind:negative'] }), outcome);
   }
-  assert.equal(state(row({ file: 'libs/money/new.test.ts', outcome: 'invented' })), 'stale:malformed', 'an invented outcome, even with no credit');
+  malformed(row({ file: 'libs/money/new.test.ts', outcome: 'invented' }), 'an invented outcome, even with no credit');
   // a void row counts no unknown marker either (the totals agree with the rows)
   assert.equal(state(row({ file: 'libs/money/helper.ts', outcome: 'not_test_file' })), 'current', 'the control: a bare void row');
-  assert.equal(state(row({ file: 'libs/money/helper.ts', outcome: 'not_test_file', unknown: 1 })), 'stale:malformed', 'a void row counts unknown markers');
+  malformed(row({ file: 'libs/money/helper.ts', outcome: 'not_test_file', unknown: 1 }), 'a void row counts unknown markers');
   // schema: provenance fields, extra keys, ids, ordering, counts
-  assert.equal(state((c) => { for (const k of ['attempt_id', 'report_sha256', 'report_len', 'runner', 'claim']) delete c[k]; }), 'stale:malformed');
-  for (const k of ['attempt_id', 'report_sha256', 'report_len', 'runner', 'claim', 'counts', 'files', 'exit_code', 'command_digest']) assert.equal(state((c) => { delete c[k]; }), 'stale:malformed', k);
+  malformed((c) => { for (const k of ['attempt_id', 'report_sha256', 'report_len', 'runner', 'claim']) delete c[k]; });
+  for (const k of ['attempt_id', 'report_sha256', 'report_len', 'runner', 'claim', 'counts', 'files', 'exit_code', 'command_digest']) malformed((c) => { delete c[k]; }, k);
   for (const mut of [(c) => { c.extra = 1; }, (c) => { c.runner.extra = 1; }, (c) => { c.integrity.extra = true; }, (c) => { c.counts.extra = 0; }, (c) => { c.files[0].extra = 1; },
     (c) => { delete c.runner.format; }, (c) => { c.integrity.sealed = 'true'; }, (c) => { c.report_len = -1; }, (c) => { c.exit_code = '0'; }, (c) => { c.attempt_id = ''; },
-    (c) => { c.files[0].credited = ['kind:not-a-kind']; }, (c) => { c.files[0].credited = ['plan:9x']; }, (c) => { c.files[0].credited = ['kind:negative', 'kind:negative']; c.counts.credited = 2; },
-    (c) => { c.files[0].credited = 'kind:negative'; }, (c) => { c.counts.credited = 0; }, (c) => { c.counts.marker_files = 2; }, (c) => { c.counts.unknown_markers = -1; },
+    (c) => { c.files[0].credited = ['kind:negative', 'kind:negative']; c.counts.credited = 2; },
+    (c) => { c.counts.credited = 0; }, (c) => { c.counts.marker_files = 2; }, (c) => { c.counts.unknown_markers = -1; },
     (c) => { c.counts.unknown_markers = 1.5; }, (c) => { c.counts.passed = 1; }, (c) => { c.files[0].skipped = {}; }, (c) => { c.files[0].withheld = {}; },
     (c) => { c.files.push(clone(c.files[0])); c.counts.marker_files = 2; c.counts.credited = 2; },
     (c) => { delete c.files[0].credited; c.counts.credited = 0; }, (c) => { delete c.files[0].unknown; }, (c) => { c.files[0].unknown = -1; c.counts.unknown_markers = -1; },
@@ -1133,7 +1140,13 @@ test('[P4r-18] I1: a stored record is checked against its schema and the candida
     (c) => { c.files[0].file = '../escape.test.ts'; }, (c) => { c.report_sha256 = 5; }, (c) => { c.report_sha256 = 'x'; }, (c) => { c.runner.version = 5; },
     (c) => { c.runner.version = ''; }, (c) => { c.runner.id = 5; }, (c) => { c.runner.format = ''; }, (c) => { c.dag_digest = 'D'.repeat(64); }, (c) => { c.config_digest = null; }, (c) => { c.base_sha = 'HEAD'; }, (c) => { c.entry = '-x'; },
     (c) => { c.claim = 5; }, (c) => { c.counts.unknown_markers = 1e9; }, (c) => { c.report_len = LIMITS.maxReportBytes + 1; }, (c) => { c.files[0].credited = ['kind:race', 'kind:negative']; c.counts.credited = 2; }, (c) => { c.files[0].file = null; }, (c) => { c.evidence_id = c.evidence_id.slice(3); }])
+    malformed(mut);
+  for (const mut of [(c) => { c.files[0].credited = ['kind:not-a-kind']; }, (c) => { c.files[0].credited = ['plan:9x']; }, (c) => { c.files[0].credited = 'kind:negative'; }]) throwing(mut);
+  // the wiring: one row that returns null and one that throws, through BOTH reuse interfaces (a void row with a credit: Codex M1)
+  for (const mut of [row({ file: 'libs/money/new.test.ts', outcome: 'not_test_file', credited: ['kind:negative'] }), (c) => { c.files[0].credited = 'kind:negative'; }]) {
     assert.equal(state(mut), 'stale:malformed', mut.toString());
+    assert.deepEqual(recordUsable(changed(mut), cur(r)), { ok: false, reason: 'malformed' }, mut.toString());
+  }
   // re-derived applicability (the record is otherwise well-formed): a file outside P, missing, not a test file, a symlink, uncovered
   const counted = (file, credited) => (c) => { c.files = [{ file, outcome: 'counted', credited, unknown: 0 }]; c.counts.marker_files = 1; c.counts.credited = credited.length; };
   for (const [file, credited, why] of [['libs/money/unchanged.test.ts', [], 'not in P, even with no credit'], ['libs/money/does-not-exist.test.ts', ['kind:negative'], 'missing'],
